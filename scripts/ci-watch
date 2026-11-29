@@ -21,7 +21,7 @@ while true; do
       sigs=$($RC SMEMBERS claude:known-red-sig 2>/dev/null)
       if [ -n "$sigs" ]; then
         sha=$(gh pr view "$p" --repo $REPO --json headRefOid -q .headRefOid 2>/dev/null)
-        logs=$(for id in $(gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" -q '.check_runs[]|select(.conclusion=="failure")|.id' 2>/dev/null); do gh run view --repo $REPO --job "$id" --log 2>/dev/null | tail -300; done)
+        logs=$(for id in $(gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" -q '.check_runs[]|select(.conclusion=="failure")|.id' 2>/dev/null); do gh run view --repo $REPO --job "$id" --log 2>/dev/null | tail -300; done)
         known=""; while IFS= read -r sg; do [ -n "$sg" ] && grep -qF "$sg" <<<"$logs" && known="$sg"; done <<<"$sigs"
         if [ -n "$known" ]; then $RC SET "claude:watch:$NS:$p" "$line" >/dev/null; $RC SADD claude:known-red-hits "$p" >/dev/null; continue; fi
       fi;;

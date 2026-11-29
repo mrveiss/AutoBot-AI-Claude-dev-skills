@@ -34,7 +34,7 @@ if [ -n "${merged:-}" ]; then
     # 31 cancelled vs 2 real failures on #16853 cost a session a full investigation before
     # anyone noticed the difference. Restart them as the pool is handed over.
     sha=$(gh pr view "$nxt" --repo $REPO --json headRefOid -q .headRefOid 2>/dev/null)
-    ids=$(gh api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" \
+    ids=$(gh api --paginate "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" \
             -q '.workflow_runs[]|select(.conclusion=="cancelled")|.id' 2>/dev/null)
     if [ -n "$ids" ] && ! "$HOME/.claude/scripts/pr-coordinator" --proof-check "$nxt" 2>/dev/null; then
       echo "#$nxt: not restarting cancelled runs (requirement-proof gate)"

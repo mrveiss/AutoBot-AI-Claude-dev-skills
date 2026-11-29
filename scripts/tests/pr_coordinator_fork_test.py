@@ -171,12 +171,12 @@ class ForkGates(unittest.TestCase):
         self.assertEqual(self.calls, [])              # BEHIND short-circuits: no compare call
 
     def test_runs_awaiting_approval_with_no_check_runs_are_detected(self):
-        p = self.fork("2")
+        p = self.fork("12\n13")
         self.assertTrue(PC.fork_runs_await_approval(p))
         self.assertIn(f"actions/runs?head_sha={HEAD}", self.calls[0][2])
         self.assertIn("action_required", self.calls[0][-1])
         self.assertNotIn("waiting", self.calls[0][-1])
-        self.assertFalse(PC.fork_runs_await_approval(self.fork("0")))
+        self.assertFalse(PC.fork_runs_await_approval(self.fork("")))
 
     def test_action_required_only_on_a_fork_is_awaiting_approval_not_red(self):
         fork = {"isCrossRepository": True, "action_required": ["ci"]}
