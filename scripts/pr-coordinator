@@ -116,10 +116,10 @@ MIGRATION_GROUP = set(json.loads((STATE / "migration-siblings.json").read_text(e
 
 def migration_gate_ran(head):
     """True when a run-migration-gate job concluded success (not skipped) in a CI run at this head."""
-    out = sh("gh", "api", f"repos/{REPO}/actions/runs?head_sha={head}&per_page=50", "--jq",
+    out = sh("gh", "api", f"repos/{REPO}/actions/runs?head_sha={head}&per_page=100", "--paginate", "--jq",
              '.workflow_runs[]|select(.path==".github/workflows/ci.yml")|.id')
     for rid in out.split():
-        jobs = sh("gh", "api", f"repos/{REPO}/actions/runs/{rid}/jobs?per_page=100", "--jq",
+        jobs = sh("gh", "api", f"repos/{REPO}/actions/runs/{rid}/jobs?per_page=100", "--paginate", "--jq",
                   '.jobs[]|select(.name|test("migration-gate|migration_gate"))|.conclusion')
         if "success" in jobs.split():
             return True
@@ -324,7 +324,7 @@ def actions_runs():
     runs = []
     for status in ("in_progress", "queued", "waiting", "pending"):
         raw = sh("gh", "api", f"repos/{REPO}/actions/runs?status={status}&per_page=100",
-                 "--jq", f'.workflow_runs[]|select(.created_at > "{_ghost_cutoff()}")|[.id,.head_branch,.head_sha,.event,.head_repository.full_name,.name]|@tsv')
+                 "--paginate", "--jq", f'.workflow_runs[]|select(.created_at > "{_ghost_cutoff()}")|[.id,.head_branch,.head_sha,.event,.head_repository.full_name,.name]|@tsv')
         runs += [line.split("\t") for line in raw.splitlines() if line]
     return [r[:5] for r in {r[0]: r for r in runs}.values() if (r[5:6] or [""])[0] not in EXEMPT_WORKFLOWS]   # a run can appear under two status filters
 
@@ -398,9 +398,9 @@ def fork_stuck_behind(p):
 def fork_runs_await_approval(p):
     """A first-time contributor's runs may create no check runs at all: ask Actions for this head's runs that wait
     for a maintainer's approval (conclusion action_required only: status waiting also covers environment protection)."""
-    out = sh("gh", "api", f"repos/{REPO}/actions/runs?head_sha={p['headRefOid']}&per_page=100", "--jq",
-             '[.workflow_runs[]|select(.conclusion=="action_required")]|length')
-    return out.strip().isdigit() and int(out) > 0
+    out = sh("gh", "api", f"repos/{REPO}/actions/runs?head_sha={p['headRefOid']}&per_page=100", "--paginate", "--jq",
+             '.workflow_runs[]|select(.conclusion=="action_required")|.id')
+    return bool(out.split())
 
 
 def fork_awaiting_approval(p, red):
@@ -551,7 +551,7 @@ def start_ci_or_report(n, p, gate, seen, log, attention):
         return                                    # the head moved mid-tick (sync push): next tick sees it
     advisory = json.dumps(sorted(EXEMPT_WORKFLOWS - REQUIRED_CONTEXT_PUBLISHERS))   # advisory lane / notes runs are not "the suite": they must not mask an idle slot
     queued = sh("gh", "api", f"repos/{REPO}/actions/runs?head_sha={p['headRefOid']}&per_page=100",
-                "--jq", f'[.workflow_runs[]|select(.status!="completed" and (.name as $n|{advisory}|index($n)|not))]|length')
+                "--paginate", "--jq", f'.workflow_runs[]|select(.status!="completed" and (.name as $n|{advisory}|index($n)|not))|.id')
     if queued not in ("", "0"):                   # a suite run is live (queued or running): CI is underway
         return
     k = f"{n}:start-ci:{p['headRefOid']}"
@@ -673,10 +673,10 @@ def dispatch_key(n, wf, sha, digest="", generation=0):
 
 def dispatched_runs(sha):
     """workflow_dispatch runs at this head (id, path, status, conclusion), or None when unreadable."""
-    rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/actions/runs?head_sha={sha}&event=workflow_dispatch&per_page=100", "--jq",
-                       "[.workflow_runs[]|{id,path,status,conclusion,created_at,head_branch}]")
+    rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/actions/runs?head_sha={sha}&event=workflow_dispatch&per_page=100", "--paginate", "--jq",
+                       ".workflow_runs[]|{id,path,status,conclusion,created_at,head_branch}|tojson")
     try:
-        return json.loads(out) if rc == 0 else None
+        return [json.loads(line) for line in out.splitlines() if line.strip()] if rc == 0 else None
     except ValueError:
         return None
 
@@ -1530,7 +1530,7 @@ def slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=False):
         log.append(f"dispatch #{n} again (stale red at a recheck head), generation {seen[gen_k]}")
     dispatching = not blocked and not skip_dispatch and dispatch_ci(n, p, seen, log, attention, seen.get(gen_k, 0))   # False = legacy
     runs_here = sh("gh", "api", f"repos/{REPO}/actions/runs?head_sha={p['headRefOid']}&per_page=100",
-                   "--jq", '.workflow_runs[]|[.id, .status, (.conclusion // "")]|@tsv').splitlines()
+                   "--paginate", "--jq", '.workflow_runs[]|[.id, .status, (.conclusion // "")]|@tsv').splitlines()
     if _recheck_step(n, p, runs_here, blocked, seen, log, dispatching):
         return True
     cancelled = [r.split("\t")[0] for r in runs_here if r.endswith("\tcancelled")]

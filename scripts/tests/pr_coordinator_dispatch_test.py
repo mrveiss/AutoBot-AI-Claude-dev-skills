@@ -40,7 +40,7 @@ class Base(unittest.TestCase):
             return self.post_result[wf] if isinstance(self.post_result, dict) and wf in self.post_result else (
                 self.post_result if isinstance(self.post_result, tuple) else (0, "", ""))
         if "actions/runs?head_sha" in j:
-            return 0, json.dumps(self.runs), ""
+            return 0, "\n".join(json.dumps(r) for r in self.runs), ""   # --paginate: one object per line
         if "contents/.github/workflows/ci.yml" in j:
             return 0, "on:\n  workflow_dispatch:\n" if self.dispatchable else "on:\n  pull_request:\n", ""
         self.calls.append(a)

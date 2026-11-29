@@ -25,8 +25,8 @@ for p in "$@"; do
     redis-cli --no-auth-warning -n 15 HSET "claude:gate:$p" sha "$sha" verdict DRAFT at "$(date +%s)" >/dev/null 2>&1
     echo "#$p ${sha:0:9} DRAFT"; continue
   fi
-  runs=$(gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" -q '.check_runs[]|"\(.id)\t\(.name)\t\(.status)\t\(.conclusion)"' 2>/dev/null | sort -t$'\t' -k1,1nr)
-  sts=$(gh api "repos/$REPO/commits/$sha/status" -q '.statuses[]|"999999999999\t\(.context)\t\(if .state=="pending" then "queued" else "completed" end)\t\(.state)"' 2>/dev/null)
+  runs=$(gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" -q '.check_runs[]|"\(.id)\t\(.name)\t\(.status)\t\(.conclusion)"' 2>/dev/null | sort -t$'\t' -k1,1nr)
+  sts=$(gh api --paginate "repos/$REPO/commits/$sha/status?per_page=100" -q '.statuses[]|"999999999999\t\(.context)\t\(if .state=="pending" then "queued" else "completed" end)\t\(.state)"' 2>/dev/null)
   all=$(printf '%s\n%s\n' "$sts" "$runs"); red=""; wait=""; rerun=""; skipped=""; unset pend
   while IFS= read -r ctx; do
     [ -z "$ctx" ] && continue
@@ -49,7 +49,7 @@ for p in "$@"; do
       # published `skipped` for the bare context and, in that instant, no *workflow run* was
       # non-completed, so this read 0 and the drain abandoned the PR. A queued or running shard
       # is direct evidence the real job exists; "no run pending YET" is not "nothing will run".
-      [ -z "${pend+x}" ] && pend=$(( $(gh api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" -q '[.workflow_runs[]|select(.status!="completed")]|length' 2>/dev/null || echo 0)
+      [ -z "${pend+x}" ] && pend=$(( $(gh api --paginate "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" -q '.workflow_runs[]|select(.status!="completed")|.id' 2>/dev/null | grep -c .)
                                    + $(awk -F'\t' '$3!="completed"' <<<"$all" | grep -c .) ))
       if [ "${pend:-0}" -gt 0 ]; then wait="$wait,$ctx"; else red="$red,$ctx(all-skipped: no run reported success)"; fi
       continue

@@ -4,7 +4,7 @@
 set -u
 REPO=mrveiss/AutoBot-AI; p=$1; want=${2:-}
 sha=$(gh pr view "$p" --repo $REPO --json headRefOid -q .headRefOid) || exit 1
-gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" \
+gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" \
   -q '.check_runs[]|select(.conclusion=="failure" or .conclusion=="timed_out")|"\(.id)\t\(.name)"' |
 while IFS=$'\t' read -r id name; do
   [ -n "$want" ] && [ "$name" != "$want" ] && continue
