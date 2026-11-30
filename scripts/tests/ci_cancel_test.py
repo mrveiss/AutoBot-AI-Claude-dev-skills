@@ -1,5 +1,5 @@
 """ci-cancel (dev-skills #90): refuses main/release and push/schedule/release runs; the guard uses the run's REAL branch/event/repo (one GET), never the caller's."""
-import stat, subprocess, tempfile, unittest
+import json, stat, subprocess, tempfile, unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ci-cancel"
@@ -10,6 +10,27 @@ def stub(path, body):
     path.chmod(path.stat().st_mode | stat.S_IEXEC)
 
 
+def _run(branch, event, repo):
+    return {"head_branch": branch, "event": event, "head_repository": None if repo is None else {"full_name": repo}}
+
+
+MINE = "mrveiss/AutoBot-AI"
+RUNS = {
+    5: _run("issue-5", "pull_request", MINE),
+    6: _run("main", "push", MINE),
+    7: _run("main", "pull_request", "someone/AutoBot-AI"),
+    8: _run("main", "pull_request", MINE),
+    9: _run(None, "push", MINE),                 # null head_branch
+    10: _run("issue-5", None, MINE),             # null event
+    11: _run("main", "pull_request", None),      # null head_repository on main
+    12: _run("issue-5", "schedule", MINE),
+    13: _run("issue-5", "release", MINE),
+    14: _run("release", "pull_request", MINE),
+    15: _run("issue-5", "pull_request", None),   # null head_repository off main: not protected by the repo rule
+    16: _run(None, "pull_request", MINE),        # null head_branch on a PR event
+}
+
+
 class CiCancel(unittest.TestCase):
     def cancel(self, *args, env_event=None):
         """Returns (exit code, gh calls, ci-cancels.log lines)."""
@@ -17,18 +38,18 @@ class CiCancel(unittest.TestCase):
         self.addCleanup(subprocess.run, ["rm", "-rf", str(tmp)])
         (tmp / "bin").mkdir()
         calls, log = tmp / "gh.calls", tmp / "cancels.log"
+        (tmp / "runs").mkdir()
+        for rid, run in RUNS.items():
+            (tmp / "runs" / f"{rid}.json").write_text(json.dumps(run), encoding="utf-8")
+        # the stub serves the sample run JSON and applies the caller's REAL --jq filter with jq, so the filter and the read line are exercised
         stub(tmp / "bin" / "gh", f'''echo "$*" >> {calls}
+filter=
+args=("$@")
+for i in "${{!args[@]}}"; do [ "${{args[$i]}}" = "--jq" ] && filter=${{args[$((i+1))]}}; done
 case "$*" in
-  "api repos/mrveiss/AutoBot-AI/actions/runs/5 "*) printf 'issue-5\\tpull_request\\tmrveiss/AutoBot-AI';;
-  "api repos/mrveiss/AutoBot-AI/actions/runs/6 "*) printf 'main\\tpush\\tmrveiss/AutoBot-AI';;
-  "api repos/mrveiss/AutoBot-AI/actions/runs/7 "*) printf 'main\\tpull_request\\tsomeone/AutoBot-AI';;
-  "api repos/mrveiss/AutoBot-AI/actions/runs/8 "*) printf 'main\\tpull_request\\tmrveiss/AutoBot-AI';;
-  "api repos/mrveiss/AutoBot-AI/actions/runs/9 "*) printf -- '-\tpush\tmrveiss/AutoBot-AI';;
-  "api repos/mrveiss/AutoBot-AI/actions/runs/10 "*) printf -- 'issue-5\t-\tmrveiss/AutoBot-AI';;
-  "api repos/mrveiss/AutoBot-AI/actions/runs/11 "*) printf -- 'main\tpull_request\t-';;
-  "api repos/mrveiss/AutoBot-AI/actions/runs/12 "*) printf -- 'issue-5\tschedule\tmrveiss/AutoBot-AI';;
-  "api repos/mrveiss/AutoBot-AI/actions/runs/13 "*) printf -- 'issue-5\trelease\tmrveiss/AutoBot-AI';;
-  "api repos/mrveiss/AutoBot-AI/actions/runs/14 "*) printf -- 'release\tpull_request\tmrveiss/AutoBot-AI';;
+  "api repos/mrveiss/AutoBot-AI/actions/runs/"*)
+    f={tmp}/runs/$(echo "$2" | sed 's|.*/runs/||').json
+    [ -f "$f" ] && jq -r "$filter" "$f";;
   "pr list"*) echo 55;;
 esac
 ''')
@@ -82,10 +103,14 @@ esac
             self.assertTrue(log[0].endswith("\t" + ev), log)
 
     def test_null_branch_event_or_repo_on_main_refused(self):
-        for run in ("9", "10", "11"):   # null head_branch (push), null event, empty head_repository on main
+        for run in ("9", "10", "11", "16"):   # null head_branch (push and PR), null event, null head_repository on main
             rc, calls, log = self.cancel(run, "hand", "why", "issue-5", "7", "pull_request")
             self.assertEqual((rc, self.posts(calls)), (3, []), run)
             self.assertIn("REFUSED", log[0])
+
+    def test_null_head_repository_off_main_is_cancellable(self):
+        rc, calls, _ = self.cancel("15", "hand", "why", "issue-5", "7", "pull_request")
+        self.assertEqual((rc, len(self.posts(calls))), (0, 1))
 
     def test_unknown_run_fails_closed(self):
         rc, calls, _ = self.cancel("1", "hand", "why", "issue-1", "7", "pull_request")   # lookup returns nothing

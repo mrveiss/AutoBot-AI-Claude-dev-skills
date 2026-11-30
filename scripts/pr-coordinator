@@ -508,6 +508,18 @@ def lane_result(runs, head):
     return read_preboard(run_id, head)
 
 
+def preboard_inputs(n, ref):
+    """`-f` args for the lane dispatch. `pr_number` (per-PR concurrency group, AutoBot-AI #22690) is passed only when
+    the workflow file ON THE DISPATCH REF declares it: an undeclared input is an HTTP 422 that would mark the lane
+    unavailable. Unreadable file or no declaration -> base only."""
+    args = ["-f", "base=main"]
+    src = sh("gh", "api", f"repos/{REPO}/contents/.github/workflows/{PREBOARD_WORKFLOW}?ref={ref}",
+             "-H", "Accept: application/vnd.github.raw") or ""
+    if re.search(r"^\s+pr_number:\s*$", src, re.M):
+        args += ["-f", f"pr_number={n}"]
+    return args
+
+
 def preboard_dispatch(n, p, seen, log):
     """One dispatch attempt of the lane on the PR branch, at most PREBOARD_MAX_TRIES per head. The marker is set only
     on success. A branch without the workflow or its input is marked unavailable (no more attempts)."""
@@ -515,7 +527,7 @@ def preboard_dispatch(n, p, seen, log):
     seen[tk] = seen.get(tk, 0) + 1
     rc, err = 0, ""
     if not DRY:
-        rc, _out, err = sh_rc("gh", "workflow", "run", PREBOARD_WORKFLOW, "--repo", REPO, "--ref", p["headRefName"], "-f", "base=main")
+        rc, _out, err = sh_rc("gh", "workflow", "run", PREBOARD_WORKFLOW, "--repo", REPO, "--ref", p["headRefName"], *preboard_inputs(n, p["headRefName"]))
     if rc and LANE_MISSING.search(err):
         seen[f"{n}:preboard-unavailable:{head}"] = int(time.time())
         log.append(f"#{n} preboard lane unavailable for branch {p['headRefName']} ({err[:160]})")

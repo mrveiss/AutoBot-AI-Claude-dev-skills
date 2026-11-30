@@ -31,6 +31,7 @@ class Base(unittest.TestCase):
         PC.DRY = False
         self.calls, self.dispatched = [], []
         self.runs, self.runs_by_head, self.artifact, self.dispatch_rc = "", {}, None, (0, "", "")
+        self.wf_src = ""
         self.p = {"number": 7, "headRefOid": HEAD, "headRefName": "issue-7-x", "title": "t", "owner": "o", "alive": "a", "total": 1}
         PC.sh, PC.sh_rc = self.fake_sh, self.fake_rc
 
@@ -45,6 +46,8 @@ class Base(unittest.TestCase):
             return "RED"
         if "workflows/dispatch-preboard-guards.yml/runs" in s:
             return next((v for h, v in self.runs_by_head.items() if f"head_sha={h}" in s), self.runs)
+        if "contents/.github/workflows/dispatch-preboard-guards.yml?ref=" in s:
+            return self.wf_src
         if a[:3] == ("gh", "run", "download"):
             if self.artifact is not None:
                 (Path(a[a.index("-D") + 1]) / "result.json").write_text(json.dumps(self.artifact), encoding="utf-8")
@@ -131,6 +134,18 @@ class Advisory(Base):
                 self.adv(seen, log, [])
             self.assertIn(prkey(7, "preboard-unavailable"), seen, err)
             self.assertEqual(len(self.dispatched), 1, err)
+
+    def test_pr_number_input_is_passed_only_when_the_dispatch_ref_declares_it(self):
+        declared = "on:\n  workflow_dispatch:\n    inputs:\n      base:\n        type: string\n      pr_number:\n        type: string\n"
+        for src, want in ((declared, True), ("on:\n  workflow_dispatch:\n    inputs:\n      base:\n        type: string\n", False),
+                          ("", False)):
+            self.dispatched.clear()
+            self.wf_src = src
+            self.adv({}, [], [])
+            args = self.dispatched[0]
+            self.assertIn("base=main", args)
+            self.assertEqual("pr_number=7" in args, want, src)
+            self.assertEqual(self.dispatched[0][args.index("--ref") + 1], "issue-7-x")
 
     def test_fork_pr_gets_no_lane(self):
         self.p["isCrossRepository"] = True
