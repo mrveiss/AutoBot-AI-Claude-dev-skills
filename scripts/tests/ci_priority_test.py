@@ -29,15 +29,17 @@ class CiPriority(unittest.TestCase):
         listing = "".join(f"{i} {b} {e}\\n" for i, b, e in RUNS)
         stub(tmp / "bin" / "gh", f'''case "$*" in
   "run list"*) printf "{listing}";;
+  "pr list"*) echo "issue-9-other=93";;
   "pr view 7"*) echo issue-7-next;;
   "pr view 8"*) {'echo issue-8-slot;;' if holder_lookup_ok else 'exit 1;;'}
 esac
 ''')
         stub(s / "ledger", ledger)
-        stub(s / "ci-cancel", f'echo "$1" >> {log}\n')
+        stub(s / "ci-cancel", f'echo "$*" >> {log}\n')
         r = subprocess.run(["bash", str(SCRIPT), "7"], env={"HOME": str(tmp), "PATH": f"{tmp}/bin:/usr/bin:/bin"},
                            capture_output=True, text=True)
-        return r.returncode, (log.read_text().split() if log.exists() else [])
+        self.calls = log.read_text().splitlines() if log.exists() else []
+        return r.returncode, [c.split()[0] for c in self.calls]
 
     def cancelled(self):
         rc, ids = self.run_priority()
@@ -48,6 +50,12 @@ esac
         # release push (1), release event (6), main push/schedule/PR (2,7,8), non-PR push (9) are kept;
         # the kept PR (4) and the slot PR (5) too; only 3 (pull_request) and 10 (workflow_dispatch) on the non-slot PR branch are cancelled; 11/12 main/release dispatch and 13 slot dispatch are kept.
         self.assertEqual(sorted(self.cancelled(), key=int), ["3", "10"])
+
+    def test_cancel_gets_branch_pr_and_event_so_it_needs_no_lookup(self):
+        self.cancelled()
+        by_id = {c.split()[0]: c for c in self.calls}
+        self.assertTrue(by_id["3"].endswith("issue-9-other 93 pull_request"), by_id["3"])
+        self.assertTrue(by_id["10"].endswith("issue-9-other 93 workflow_dispatch"), by_id["10"])
 
     def test_unreadable_ledger_cancels_nothing(self):
         rc, ids = self.run_priority(ledger="exit 1\n")    # #18589: an incomplete kept list must never cancel

@@ -40,6 +40,8 @@ PROTECTED = {"main", "release", "master"}   # a promotion PR's head is main: its
 S = Path.home() / ".claude/scripts"
 STATE = Path.home() / ".claude/state/pr-coordinator"
 DRY = "--dry" in sys.argv
+RATE_LOW = int(os.environ.get("PR_COORDINATOR_RATE_LOW", "300"))   # core remaining below this: the tick runs DEGRADED (#90)
+LOW_QUOTA = False   # set per tick by rate_snapshot(); True skips the non-essential sweeps
 # Every live pass takes this lock itself (#57). It must NOT be the loop's `flock -n /tmp/pr-coordinator.lock` file:
 # flock(1) holds that one on its own open file description, so a second flock() on the same path would always block.
 LOCK_PATH = os.environ.get("PR_COORDINATOR_PASS_LOCK", "/tmp/pr-coordinator.pass.lock")
@@ -376,7 +378,7 @@ def sweep_runs(runs, prs, verdict, keep_heads, orphan_reason, log):
     """Cancel runs per `verdict`, once per run id; PR-less runs go unless their (repo, branch) is in keep_heads."""
     for run in runs:
         p, reason = classify_run(run, prs, verdict)
-        rid, branch, repo = run[0], run[1], run[4]
+        rid, branch, repo, event = run[0], run[1], run[4], run[3]
         if reason == "protected":
             continue
         if reason == "ambiguous":
@@ -384,9 +386,9 @@ def sweep_runs(runs, prs, verdict, keep_heads, orphan_reason, log):
                 RECENT[f"ambiguous:{rid}"] = time.time()
                 log.append(f"run {rid} {repo}:{branch} maps to PRs that disagree: left running")
         elif p is None and (repo, branch) not in keep_heads:
-            cancel(rid, branch, "-", orphan_reason, log)
+            cancel(rid, branch, "-", orphan_reason, log, event)
         elif p is not None and reason:
-            cancel(rid, branch, p["number"], reason, log)
+            cancel(rid, branch, p["number"], reason, log, event)
 
 
 def _compare_ahead(head):
@@ -447,7 +449,7 @@ MAX_CANCELS = 50   # 1 POST/s stays under the ~80/min write limit; 25 could not 
 RECENT = {}   # run id -> epoch of our cancel; a cancelled run stays in_progress for minutes
 
 
-def cancel(run_id, branch, n, reason, log):
+def cancel(run_id, branch, n, reason, log, event=""):
     if time.time() - RECENT.get(run_id, 0) < 600:
         return
     if sum(1 for line in log if line.startswith("cancel ")) >= MAX_CANCELS:
@@ -456,7 +458,7 @@ def cancel(run_id, branch, n, reason, log):
     log.append(f"cancel run {run_id} #{n}: {reason}")
     if not DRY:
         time.sleep(1)
-        sh(str(S / "ci-cancel"), run_id, ME, reason, branch, str(n))
+        sh(str(S / "ci-cancel"), run_id, ME, reason, branch, str(n), event)
 
 
 def preboard_failures(res):
@@ -1802,6 +1804,31 @@ def admission_why(p, r, red, deps, open_now, seen):
     return p["why"]
 
 
+def rate_snapshot(log):
+    """ONE `gh api rate_limit` call per tick (not counted against the quota): record core + graphql remaining and
+    reset to STATE/rate-limit.log, and set LOW_QUOTA when core remaining is under RATE_LOW (#90). An unreadable
+    answer leaves the tick normal and says so in the log."""
+    global LOW_QUOTA
+    LOW_QUOTA = False
+    raw = sh("gh", "api", "rate_limit", "--jq",
+             '[.resources.core.remaining,.resources.core.reset,.resources.graphql.remaining,.resources.graphql.reset]|@tsv')
+    f = raw.split("\t")
+    if len(f) != 4 or not all(x.isdigit() for x in f):
+        log.append("rate-limit: snapshot unreadable, tick runs normally")
+        return None
+    core, core_reset, gql_rem, gql_reset = map(int, f)
+    LOW_QUOTA = core < RATE_LOW
+    line = (f"{time.strftime('%FT%TZ', time.gmtime())}\tcore_remaining={core}\tcore_reset={core_reset}"
+            f"\tgraphql_remaining={gql_rem}\tgraphql_reset={gql_reset}\tdegraded={int(LOW_QUOTA)}")
+    if LOW_QUOTA:
+        log.append(f"rate-limit: core remaining {core} < {RATE_LOW}: DEGRADED tick, skipping infra reruns, "
+                   "CodeRabbit sweeps, preboard advisory, fork-run lookups and mirror cleanup")
+    if not DRY:
+        with open(STATE / "rate-limit.log", "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    return line
+
+
 def main():
     lg = ledger_mod()
     r = lg.conn()
@@ -1822,6 +1849,7 @@ def main():
     held = {int(k.rsplit(":", 1)[1]): r.hgetall(k) for k in r.scan_iter("lg:hold:ci-slot:*")}
     open_nums = {p["number"] for p in prs}
     log, attention, rows, eligible = [], [], [], []
+    rate_snapshot(log)
     deps_path = STATE / "deps.json"                # {"<pr>": [<pr it must land after>, ...]}, set by the coordinator
     deps = json.loads(deps_path.read_text(encoding="utf-8")) if deps_path.exists() else {}
     open_now = {p["number"] for p in prs}
@@ -1832,9 +1860,10 @@ def main():
     for p in prs:
         n, red, active, total = p["number"], *ci_state(p)
         p["red"], p["active"], p["total"] = red, active, total
-        p["red"] = red = infra_rerun(p, seen, log)
+        if not LOW_QUOTA:
+            p["red"] = red = infra_rerun(p, seen, log)
         p["awaiting"] = fork_awaiting_approval(p, red)
-        if not p["awaiting"] and p.get("isCrossRepository") and not p["total"] and not p["isDraft"] \
+        if not LOW_QUOTA and not p["awaiting"] and p.get("isCrossRepository") and not p["total"] and not p["isDraft"] \
                 and p["mergeable"] != "CONFLICTING":
             p["awaiting"] = fork_runs_await_approval(p)   # no check runs at all: look at the Actions runs
         if p["awaiting"]:
@@ -1859,7 +1888,7 @@ def main():
             page("fork-approval", p["headRefOid"])
         elif red and not is_parked(p):            # rule 4 (a parked draft is red by design)
             page("red", p["headRefOid"], checks=red)
-        fresh = [(tid, ts, url) for tid, ts, url in rabbit_threads(p) if f"{n}:coderabbit:{tid}:{ts}" not in seen]
+        fresh = [] if LOW_QUOTA else [(tid, ts, url) for tid, ts, url in rabbit_threads(p) if f"{n}:coderabbit:{tid}:{ts}" not in seen]
         if fresh:                                 # rule 3: one page per PR, every new thread marked seen
             for tid, ts, _ in fresh[1:]:
                 seen[f"{n}:coderabbit:{tid}:{ts}"] = int(time.time())
@@ -1905,7 +1934,7 @@ def main():
 
     pmap0 = {p["number"]: p for p in prs}
     slot_heads = {(pr_repo(pmap0[n]), pmap0[n]["headRefName"]) for n in slots if n in pmap0} | mirror_keep_heads(prs, slots)
-    if not DRY:
+    if not DRY and not LOW_QUOTA:
         mirror_cleanup(prs, slots, log, seen)
     sweep_runs(runs, prs, lambda p: ("" if p["number"] in slots or is_release_promotion(p) else      # an admitted PR's runs are never cancelled, red or not
                                      f"rule4: red at head ({', '.join(p['red'][:3])})" if p["red"] else "rule2: no CI slot (FIFO)"),
@@ -1922,7 +1951,7 @@ def main():
         if p["awaiting"] and (not dispatch_enabled() or cutover_state() is False):
             approve_fork_runs(n, p, seen, log, attention)   # legacy, secretless event runs (dropped in PR-B)
         blocked = proof_blocked(p, seen, log, attention)   # gates ONLY the CI starters; every other page still runs
-        if not blocked:
+        if not blocked and not LOW_QUOTA:
             preboard_advisory(n, p, seen, log, attention)  # advisory only: never changes what happens next (#49)
         if slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=n in unpark_failed):
             continue

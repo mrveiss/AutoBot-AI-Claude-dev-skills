@@ -87,7 +87,7 @@ class SweepRuns(unittest.TestCase):
     def setUp(self):
         restore_after(self)
         PC.DRY, self.cancelled = True, []
-        PC.cancel = lambda rid, branch, n, reason, log: self.cancelled.append((rid, n, reason))
+        PC.cancel = lambda rid, branch, n, reason, log, event="": self.cancelled.append((rid, n, reason))
 
     def sweep(self, runs, prs, slots=(), keep=()):
         log = []
