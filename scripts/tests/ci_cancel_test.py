@@ -23,6 +23,12 @@ case "$*" in
   "api repos/mrveiss/AutoBot-AI/actions/runs/6 "*) printf 'main\\tpush\\tmrveiss/AutoBot-AI';;
   "api repos/mrveiss/AutoBot-AI/actions/runs/7 "*) printf 'main\\tpull_request\\tsomeone/AutoBot-AI';;
   "api repos/mrveiss/AutoBot-AI/actions/runs/8 "*) printf 'main\\tpull_request\\tmrveiss/AutoBot-AI';;
+  "api repos/mrveiss/AutoBot-AI/actions/runs/9 "*) printf -- '-\tpush\tmrveiss/AutoBot-AI';;
+  "api repos/mrveiss/AutoBot-AI/actions/runs/10 "*) printf -- 'issue-5\t-\tmrveiss/AutoBot-AI';;
+  "api repos/mrveiss/AutoBot-AI/actions/runs/11 "*) printf -- 'main\tpull_request\t-';;
+  "api repos/mrveiss/AutoBot-AI/actions/runs/12 "*) printf -- 'issue-5\tschedule\tmrveiss/AutoBot-AI';;
+  "api repos/mrveiss/AutoBot-AI/actions/runs/13 "*) printf -- 'issue-5\trelease\tmrveiss/AutoBot-AI';;
+  "api repos/mrveiss/AutoBot-AI/actions/runs/14 "*) printf -- 'release\tpull_request\tmrveiss/AutoBot-AI';;
   "pr list"*) echo 55;;
 esac
 ''')
@@ -38,7 +44,7 @@ esac
         return [c for c in calls if "-X POST" in c]
 
     def test_refuses_main_and_release_branches(self):
-        for run, b in (("8", "main"),):
+        for run, b in (("8", "main"), ("14", "release")):
             rc, calls, log = self.cancel(run, "hand", "why", b, "-", "pull_request")
             self.assertEqual(rc, 3, b)
             self.assertEqual(self.posts(calls), [], b)
@@ -68,6 +74,18 @@ esac
         rc, calls, log = self.cancel("6", "hand", "why", "issue-1", "7", "pull_request")
         self.assertEqual((rc, self.posts(calls)), (3, []))
         self.assertTrue(log[0].endswith("\tpush"), log)
+
+    def test_schedule_and_release_events_refused(self):
+        for run, ev in (("12", "schedule"), ("13", "release")):
+            rc, calls, log = self.cancel(run, "hand", "why", "issue-5", "7", "pull_request")
+            self.assertEqual((rc, self.posts(calls)), (3, []), ev)
+            self.assertTrue(log[0].endswith("\t" + ev), log)
+
+    def test_null_branch_event_or_repo_on_main_refused(self):
+        for run in ("9", "10", "11"):   # null head_branch (push), null event, empty head_repository on main
+            rc, calls, log = self.cancel(run, "hand", "why", "issue-5", "7", "pull_request")
+            self.assertEqual((rc, self.posts(calls)), (3, []), run)
+            self.assertIn("REFUSED", log[0])
 
     def test_unknown_run_fails_closed(self):
         rc, calls, _ = self.cancel("1", "hand", "why", "issue-1", "7", "pull_request")   # lookup returns nothing

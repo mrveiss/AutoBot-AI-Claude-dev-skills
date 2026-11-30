@@ -16,12 +16,14 @@ REPO=mrveiss/AutoBot-AI
 LOG="${CI_CANCEL_LOG:-$HOME/.claude/logs/ci-cancels.log}"
 [ $# -ge 3 ] || { echo "usage: ci-cancel RUN_ID SOURCE REASON [BRANCH] [PR] [EVENT]" >&2; exit 2; }
 run=$1 source=$2 reason=${3//$'\t'/ } pr=${5:-} prot=
-info=$(gh api "repos/$REPO/actions/runs/$run" --jq '[.head_branch,.event,(.head_repository.full_name // "")]|@tsv' 2>/dev/null)
+info=$(gh api "repos/$REPO/actions/runs/$run" --jq 'def f: if . == null or . == "" then "-" else . end; [(.head_branch|f),(.event|f),(.head_repository.full_name|f)]|@tsv' 2>/dev/null)
 IFS=$'\t' read -r branch event hrepo <<<"$info"
-case $branch in main|release) case $hrepo in ""|"$REPO") prot=1 ;; esac ;; esac
+# jq emits "-" for a null/empty field (a bare tab-separated empty leading field would be collapsed by read, shifting the rest)
+case $branch in main|release) case $hrepo in "-"|""|"$REPO") prot=1 ;; esac ;; esac
 case $event in push|schedule|release) prot=1 ;; esac
 # fail closed: an unreadable lookup is not provably a PR run
-[ -n "$branch" ] && [ -n "$event" ] || prot=1
+case $branch in ""|-) prot=1 ;; esac
+case $event in ""|-) prot=1 ;; esac
 if [ -n "$prot" ]; then
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$run" "${branch:--}" "${pr:--}" "$source" "REFUSED protected or push run: $reason" "${event:--}" >>"$LOG"
   echo "refused: run $run on '${branch:--}' event '${event:--}' is protected" >&2
