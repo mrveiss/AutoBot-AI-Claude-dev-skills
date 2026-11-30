@@ -5,7 +5,7 @@
     unblocker lane (batch=unblocker) and with deps.json pins kept; the milestone no longer orders anything, it is only displayed. A PR that is draft, conflicting or red keeps
     its place but gets no CI slot; once fixed it is ahead of everything submitted after it.
     Approval of an external PR (ledger approve; --fork-approved for forks) is recorded by an OWNER-side session after a reviewer pass; this tool's own identity never approves.
-    The release promotion (#19456) is always last. External (fork) PRs are slotted like own PRs (owner 2026-11-27:
+    A release promotion (any PR with base `release`; owner 2026-11-30) is always last, takes no CI slot and no CI dispatch. External (fork) PRs are slotted like own PRs (owner 2026-11-27:
     "we are owners, we do not need approval, we do the approval"); every landing gate still applies.
   2 At most WIDTH (2) PRs hold CI. Slots are ledger holds `ci-slot:N` (other sessions' holds count).
     A granted slot is kept through red and conflict until the PR merges, closes or gets a ledger hold
@@ -14,7 +14,9 @@
     loses `pull_request`; PR_COORDINATOR_DISPATCH=0 is the kill switch). Parking holds BEFORE cutover (every
     non-slot ready PR is drafted + `ci-parked`); after cutover it is over and existing ones are unparked once. A draft without that label is the author's own.
     A ledger approve is required for EXTERNAL PRs only (fork or non-owner author); own PRs merge on quality.
-    The release promotion (#19456) gets a slot only by a manual ledger ci-slot hold.
+    A release promotion promotes a main commit whose post-merge CI already passed, so it is never given a slot and never gets
+    CI dispatched. It still gets release'"'"'s required metadata checks dispatched at its head, and is merged through safe-merge
+    once ci-gate reports GREEN for it (main'"'"'s own ci.yml push run at that sha succeeded; dev-skills #90).
     Every other PR's in-flight Actions runs are cancelled through ci-cancel. A slot PR that is behind
     main is updated (update-branch); its cancelled runs are re-run. Only the oldest slot PR may land.
   3 CodeRabbit threads awaiting a reply are reported for EVERY open PR, at once, regardless of CI.
@@ -28,7 +30,8 @@ State: ~/.claude/state/pr-coordinator/ (notified keys, queue.md).
 import datetime, fcntl, hashlib, importlib.machinery, importlib.util, json, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 
-REPO, WIDTH, LAST = "mrveiss/AutoBot-AI", 2, {19456}
+REPO, WIDTH = "mrveiss/AutoBot-AI", 2
+RELEASE_BASE = "release"   # a PR into this base is a release promotion: last in order, no CI slot/dispatch (owner 2026-11-30)
 ME = "pr-coordinator"
 STUCK_SLOT_SECS = int(os.environ.get("PR_COORDINATOR_STUCK_SLOT_SECS", 6 * 3600))   # red/conflicting slot PR: page after this
 PARK_LABEL = "ci-parked"   # we drafted this PR to keep it off CI (AutoBot-AI#20825); admission undoes it
@@ -37,6 +40,9 @@ PROTECTED = {"main", "release", "master"}   # a promotion PR's head is main: its
 S = Path.home() / ".claude/scripts"
 STATE = Path.home() / ".claude/state/pr-coordinator"
 DRY = "--dry" in sys.argv
+RATE_LOW = int(os.environ.get("PR_COORDINATOR_RATE_LOW", "300"))   # core remaining below this: the tick runs DEGRADED (#90)
+GRAPHQL_LOW = int(os.environ.get("PR_COORDINATOR_GRAPHQL_LOW", "300"))   # graphql remaining below this: DEGRADED too (the PR list is graphql)
+LOW_QUOTA = False   # set per tick by rate_snapshot(); True skips the non-essential sweeps
 # Every live pass takes this lock itself (#57). It must NOT be the loop's `flock -n /tmp/pr-coordinator.lock` file:
 # flock(1) holds that one on its own open file description, so a second flock() on the same path would always block.
 LOCK_PATH = os.environ.get("PR_COORDINATOR_PASS_LOCK", "/tmp/pr-coordinator.pass.lock")
@@ -174,9 +180,17 @@ def milestone_rank(p):
     return int(m.group(1)) if m else NO_MILESTONE_RANK
 
 
+def is_release_promotion(p):
+    """A promotion is any PR whose base is `release`; its head is a main commit whose CI already passed on main.
+    It must be head=`main` (same repo), base=`release`: the product's pr-context admits only that, so a pinned
+    promote/* branch would fail its metadata checks. A moving main tip can produce WAIT or a cancelled run; the next
+    tick retries, and the merge is pinned by safe-merge's --match-head-commit."""
+    return p.get("baseRefName") == RELEASE_BASE
+
+
 def admission_key(p):
-    """Admission order: strictly arrival order (ascending PR number); only the explicit LAST set goes after."""
-    return (p["number"] in LAST, p["number"])
+    """Admission order: strictly arrival order (ascending PR number); release promotions go after everything."""
+    return (is_release_promotion(p), p["number"])
 
 
 def ms_label(p):
@@ -365,7 +379,7 @@ def sweep_runs(runs, prs, verdict, keep_heads, orphan_reason, log):
     """Cancel runs per `verdict`, once per run id; PR-less runs go unless their (repo, branch) is in keep_heads."""
     for run in runs:
         p, reason = classify_run(run, prs, verdict)
-        rid, branch, repo = run[0], run[1], run[4]
+        rid, branch, repo, event = run[0], run[1], run[4], run[3]
         if reason == "protected":
             continue
         if reason == "ambiguous":
@@ -373,9 +387,9 @@ def sweep_runs(runs, prs, verdict, keep_heads, orphan_reason, log):
                 RECENT[f"ambiguous:{rid}"] = time.time()
                 log.append(f"run {rid} {repo}:{branch} maps to PRs that disagree: left running")
         elif p is None and (repo, branch) not in keep_heads:
-            cancel(rid, branch, "-", orphan_reason, log)
+            cancel(rid, branch, "-", orphan_reason, log, event)
         elif p is not None and reason:
-            cancel(rid, branch, p["number"], reason, log)
+            cancel(rid, branch, p["number"], reason, log, event)
 
 
 def _compare_ahead(head):
@@ -436,7 +450,7 @@ MAX_CANCELS = 50   # 1 POST/s stays under the ~80/min write limit; 25 could not 
 RECENT = {}   # run id -> epoch of our cancel; a cancelled run stays in_progress for minutes
 
 
-def cancel(run_id, branch, n, reason, log):
+def cancel(run_id, branch, n, reason, log, event=""):
     if time.time() - RECENT.get(run_id, 0) < 600:
         return
     if sum(1 for line in log if line.startswith("cancel ")) >= MAX_CANCELS:
@@ -445,7 +459,7 @@ def cancel(run_id, branch, n, reason, log):
     log.append(f"cancel run {run_id} #{n}: {reason}")
     if not DRY:
         time.sleep(1)
-        sh(str(S / "ci-cancel"), run_id, ME, reason, branch, str(n))
+        sh(str(S / "ci-cancel"), run_id, ME, reason, branch, str(n), event)
 
 
 def preboard_failures(res):
@@ -579,6 +593,7 @@ SUITE_WORKFLOWS = ("ci.yml", "no-commit-trailers.yml")            # key: head SH
 META_WORKFLOWS = ("pr-blocking-findings.yml", "pr-template-check.yml",
                   "pr-issue-validation.yml", "pr-structure.yml")  # key: head SHA + metadata digest
 FINDINGS_WORKFLOW = "pr-blocking-findings.yml"
+RELEASE_CHECK_WORKFLOWS = (FINDINGS_WORKFLOW, "no-commit-trailers.yml")   # release's two required checks (branch protection)
 DISPATCH_GRACE_SECS = int(os.environ.get("PR_COORDINATOR_DISPATCH_GRACE_SECS", "180"))
 DISPATCH_MAX_TRIES = int(os.environ.get("PR_COORDINATOR_DISPATCH_MAX_TRIES", "3"))
 FINDINGS_WAIT_SECS = int(os.environ.get("PR_COORDINATOR_FINDINGS_WAIT_SECS", "300"))
@@ -1581,6 +1596,45 @@ def slot_land_phase(n, p, r, seen, log, attention):
             log.append(sh(str(S / "safe-merge"), str(n)))
 
 
+def dispatch_release_checks(n, p, seen, log, attention):
+    """Dispatch ONLY release's required metadata checks at the promotion head (never ci.yml, never update-branch:
+    the head is a main commit and must stay exactly that). Same dedupe/grace/retry as the CI dispatch."""
+    if not dispatch_enabled() or not p.get("headRefName"):
+        return
+    base, runs = merge_base(p), dispatched_runs(p["headRefOid"])
+    if not base or runs is None:
+        log.append(f"release #{n}: merge base or run list unreadable, retry next tick")
+        return
+    sha, digest, now = p["headRefOid"], meta_digest(p), int(time.time())
+    for wf in RELEASE_CHECK_WORKFLOWS:
+        dg = digest if wf in META_WORKFLOWS else ""
+        verdict = _decide(n, wf, sha, dg, 0, runs, seen, now)
+        if verdict == "page":
+            _page_once(n, p, "no-ci", f"lost-dispatch:{wf}:{sha}", seen, attention, workflow=wf, tries=DISPATCH_MAX_TRIES)
+        elif verdict == "go":
+            dispatch_workflow(n, p, wf, p["headRefName"], dispatch_key(n, wf, sha, dg, 0), base, dg, seen, log, attention)
+
+
+def release_promotion_phase(prs, r, seen, log, attention):
+    """Owner 2026-11-30: each open base=release PR gets its required metadata checks dispatched and is merged through
+    safe-merge when ci-gate says GREEN (main's CI at that sha passed; no CI slot, no CI dispatch). A draft, a ledger
+    hold or unresolved review threads keep it from merging, never from the dispatch."""
+    for p in prs:
+        n = p["number"]
+        if not is_release_promotion(p) or p["isDraft"] or r.exists(f"lg:hold:pr:{n}") or p["mergeable"] == "CONFLICTING":
+            continue
+        dispatch_release_checks(n, p, seen, log, attention)
+        gate = sh(str(S / "ci-gate"), str(n))
+        if not gate.endswith("GREEN"):
+            log.append(f"release #{n}: {gate.strip()[-90:] or 'ci-gate unreadable'}")
+        elif any(not t["isResolved"] for t in p["reviewThreads"]["nodes"]):
+            log.append(f"release #{n} green but has unresolved review threads: no merge")
+        else:
+            log.append(f"merge release promotion #{n}")
+            if not DRY:
+                log.append(sh(str(S / "safe-merge"), str(n)))
+
+
 def land_order(slots):
     """Arrival order: when several slot PRs are green in one tick the lower PR number merges first."""
     return sorted(slots)
@@ -1684,7 +1738,7 @@ def unpark_phase(prs, slots, log, seen=None, attention=None):
     """Before cutover (#20825: dev-skills #78 stopped parking too early) every pull_request event starts a suite, so
     every open non-draft non-slot PR is drafted and labelled `ci-parked`, and an admitted PR carrying the label is
     made ready again. AFTER cutover (main's ci.yml has no pull_request trigger) nothing is parked and every remaining
-    `ci-parked` PR is unparked once, except LAST (the release promotion PR, promoted by hand). Unreadable cutover: do nothing. A draft without the label is the author's own and
+    `ci-parked` PR is unparked once. A release promotion is never parked (a draft cannot merge) and is unparked whenever parked. Unreadable cutover: do nothing. A draft without the label is the author's own and
     is never touched. Returns the admitted PRs whose unpark failed."""
     attention = [] if attention is None else attention
     failed, cut, state = set(), cutover_state(), {"label_made": False}
@@ -1692,11 +1746,11 @@ def unpark_phase(prs, slots, log, seen=None, attention=None):
         return failed
     for p in prs:
         n = p["number"]
-        if is_parked(p) and (n in slots or (cut and n not in LAST)):   # LAST stays a draft: promoted by hand
+        if is_parked(p) and (n in slots or cut or is_release_promotion(p)):
             log.append(f"unpark #{n} ({'admitted to a slot' if n in slots else 'cutover: parking is over'}): gh pr ready, drop {PARK_LABEL}")
             if not DRY and not _unpark(n, p, log, attention):
                 failed.add(n)
-        elif not cut and n not in slots and not p["isDraft"]:
+        elif not cut and n not in slots and not p["isDraft"] and not is_release_promotion(p):
             log.append(f"park #{n} (no CI slot, before cutover): gh pr ready --undo, label {PARK_LABEL}")
             if not DRY:
                 _park(n, p, state, log, attention)
@@ -1709,6 +1763,9 @@ def unblocker_first(eligible, unblock):
 
 
 PROOF_WHY = "proof table missing/invalid: no slot until fixed"
+
+
+LOW_FORK_WHY = "fork PR not admitted in a DEGRADED (low API quota) tick: its approval state cannot be checked"
 
 
 def admission_why(p, r, red, deps, open_now, seen):
@@ -1726,8 +1783,8 @@ def admission_why(p, r, red, deps, open_now, seen):
         p["why"] = "held: " + (r.hget(f"lg:hold:pr:{n}", "reason") or "")[:60]
     elif p["isDraft"] and not parked:         # a parked draft is ours: it can still be admitted
         p["why"] = "draft"
-    elif n in LAST:                           # release promotion: promoted by hand
-        p["why"] = "parked by owner (release promotion): report only, no slot"
+    elif is_release_promotion(p):             # owner 2026-11-30: main's CI already passed; release_promotion_phase lands it
+        p["why"] = "release promotion: no CI slot (main CI already passed); merged via ci-gate GREEN"
     elif p["headRefName"].startswith("train-") and not r.exists("lg:hold:trainmaster"):
         p["why"] = "old merge train: no slot without an active trainmaster"   # owner 2026-11-18
     elif p["mergeable"] == "CONFLICTING":
@@ -1740,6 +1797,8 @@ def admission_why(p, r, red, deps, open_now, seen):
         p["why"] = "fork behind, maintainer edits off: needs manual sync"
     elif p["awaiting"]:
         p["why"] = "fork CI awaits workflow approval"
+    elif LOW_QUOTA and p.get("isCrossRepository"):   # the fork-run approval lookup is skipped while degraded: unknown, not clear
+        p["why"] = LOW_FORK_WHY
     elif red and not parked:
         p["why"] = "red"
     elif not parked and f"{n}:red:{p['headRefOid']}" in seen:   # paged red at THIS head; a later cancel must not hide it
@@ -1749,6 +1808,31 @@ def admission_why(p, r, red, deps, open_now, seen):
     else:
         p["why"] = ""
     return p["why"]
+
+
+def rate_snapshot(log):
+    """ONE `gh api rate_limit` call per tick (not counted against the quota): record core + graphql remaining and
+    reset to STATE/rate-limit.log, and set LOW_QUOTA when core remaining is under RATE_LOW (#90). An unreadable
+    answer leaves the tick normal and says so in the log."""
+    global LOW_QUOTA
+    LOW_QUOTA = False
+    raw = sh("gh", "api", "rate_limit", "--jq",
+             '[.resources.core.remaining,.resources.core.reset,.resources.graphql.remaining,.resources.graphql.reset]|@tsv')
+    f = raw.split("\t")
+    if len(f) != 4 or not all(x.isdigit() for x in f):
+        log.append("rate-limit: snapshot unreadable, tick runs normally")
+        return None
+    core, core_reset, gql_rem, gql_reset = map(int, f)
+    LOW_QUOTA = core < RATE_LOW or gql_rem < GRAPHQL_LOW
+    line = (f"{time.strftime('%FT%TZ', time.gmtime())}\tcore_remaining={core}\tcore_reset={core_reset}"
+            f"\tgraphql_remaining={gql_rem}\tgraphql_reset={gql_reset}\tdegraded={int(LOW_QUOTA)}")
+    if LOW_QUOTA:
+        log.append(f"rate-limit: core remaining {core} (< {RATE_LOW}?) graphql remaining {gql_rem} (< {GRAPHQL_LOW}?): DEGRADED tick, skipping infra reruns, "
+                   "CodeRabbit sweeps, preboard advisory, fork-run lookups and mirror cleanup")
+    if not DRY:
+        with open(STATE / "rate-limit.log", "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    return line
 
 
 def main():
@@ -1771,6 +1855,7 @@ def main():
     held = {int(k.rsplit(":", 1)[1]): r.hgetall(k) for k in r.scan_iter("lg:hold:ci-slot:*")}
     open_nums = {p["number"] for p in prs}
     log, attention, rows, eligible = [], [], [], []
+    rate_snapshot(log)
     deps_path = STATE / "deps.json"                # {"<pr>": [<pr it must land after>, ...]}, set by the coordinator
     deps = json.loads(deps_path.read_text(encoding="utf-8")) if deps_path.exists() else {}
     open_now = {p["number"] for p in prs}
@@ -1781,15 +1866,18 @@ def main():
     for p in prs:
         n, red, active, total = p["number"], *ci_state(p)
         p["red"], p["active"], p["total"] = red, active, total
-        p["red"] = red = infra_rerun(p, seen, log)
+        if not LOW_QUOTA:
+            p["red"] = red = infra_rerun(p, seen, log)
         p["awaiting"] = fork_awaiting_approval(p, red)
-        if not p["awaiting"] and p.get("isCrossRepository") and not p["total"] and not p["isDraft"] \
+        if not LOW_QUOTA and not p["awaiting"] and p.get("isCrossRepository") and not p["total"] and not p["isDraft"] \
                 and p["mergeable"] != "CONFLICTING":
             p["awaiting"] = fork_runs_await_approval(p)   # no check runs at all: look at the Actions runs
         if p["awaiting"]:
             p["red"] = red = []                   # not a failure: the fork's runs wait for a maintainer to approve them
         p["owner"], p["alive"] = owner_of(r, lg, p)
         p["why"] = admission_why(p, r, red, deps, open_now, seen)
+        if p["why"] == LOW_FORK_WHY:
+            log.append(f"#{n}: {LOW_FORK_WHY}")
         if p["why"] == PROOF_WHY:                 # once per head: the owner session or coordinator fixes the body
             proof_blocked(p, seen, log, attention)
         if not p["why"]:
@@ -1808,7 +1896,7 @@ def main():
             page("fork-approval", p["headRefOid"])
         elif red and not is_parked(p):            # rule 4 (a parked draft is red by design)
             page("red", p["headRefOid"], checks=red)
-        fresh = [(tid, ts, url) for tid, ts, url in rabbit_threads(p) if f"{n}:coderabbit:{tid}:{ts}" not in seen]
+        fresh = [] if LOW_QUOTA else [(tid, ts, url) for tid, ts, url in rabbit_threads(p) if f"{n}:coderabbit:{tid}:{ts}" not in seen]
         if fresh:                                 # rule 3: one page per PR, every new thread marked seen
             for tid, ts, _ in fresh[1:]:
                 seen[f"{n}:coderabbit:{tid}:{ts}"] = int(time.time())
@@ -1816,11 +1904,11 @@ def main():
 
     # rule 2 + 1: slots = live holds by others first, then FIFO-eligible up to WIDTH
     slots = [n for n in sorted(held, key=lambda x: next((i for i, p in enumerate(prs) if p["number"] == x), 999))
-             if n in open_nums and held[n].get("by") != ME]
+             if n in open_nums and held[n].get("by") != ME and not is_release_promotion(next(p for p in prs if p["number"] == n))]
     # no pre-emption: a slot this tool granted is kept until the PR merges, closes or gets a ledger hold, through
     # red, conflict and fork-awaiting-approval (owner 2026-11-28); it is released only for an empty diff, an unmet
     # declared dependency or a fork stuck behind. Only FREE slots are filled in FIFO order
-    release = {p["number"] for p in prs if p["changedFiles"] == 0 or fork_stuck_behind(p)
+    release = {p["number"] for p in prs if p["changedFiles"] == 0 or fork_stuck_behind(p) or is_release_promotion(p)
                or any(d in open_now for d in deps.get(str(p["number"]), []))
                or (p.get("isCrossRepository") and dispatch_enabled() and cutover_done()
                    and not fork_approved(p["number"], p["headRefOid"]))}   # no CI path for an unapproved fork: do not hold the slot
@@ -1854,9 +1942,9 @@ def main():
 
     pmap0 = {p["number"]: p for p in prs}
     slot_heads = {(pr_repo(pmap0[n]), pmap0[n]["headRefName"]) for n in slots if n in pmap0} | mirror_keep_heads(prs, slots)
-    if not DRY:
+    if not DRY and not LOW_QUOTA:
         mirror_cleanup(prs, slots, log, seen)
-    sweep_runs(runs, prs, lambda p: ("" if p["number"] in slots else      # an admitted PR's runs are never cancelled, red or not
+    sweep_runs(runs, prs, lambda p: ("" if p["number"] in slots or is_release_promotion(p) else      # an admitted PR's runs are never cancelled, red or not
                                      f"rule4: red at head ({', '.join(p['red'][:3])})" if p["red"] else "rule2: no CI slot (FIFO)"),
                slot_heads, "rule2: branch has no open PR and no CI slot", log)
 
@@ -1871,12 +1959,13 @@ def main():
         if p["awaiting"] and (not dispatch_enabled() or cutover_state() is False):
             approve_fork_runs(n, p, seen, log, attention)   # legacy, secretless event runs (dropped in PR-B)
         blocked = proof_blocked(p, seen, log, attention)   # gates ONLY the CI starters; every other page still runs
-        if not blocked:
+        if not blocked and not LOW_QUOTA:
             preboard_advisory(n, p, seen, log, attention)  # advisory only: never changes what happens next (#49)
         if slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=n in unpark_failed):
             continue
         slot_land_phase(n, p, r, seen, log, attention)
 
+    release_promotion_phase(prs, r, seen, log, attention)
     if not DRY:
         prune_seen(seen)
         write_atomic(seen_path, json.dumps(seen))

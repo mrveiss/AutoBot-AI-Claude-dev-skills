@@ -1,15 +1,34 @@
 #!/usr/bin/env bash
-# ci-cancel RUN_ID SOURCE REASON [BRANCH] [PR] — the one way to cancel a workflow run: cancels it and, on
+# ci-cancel RUN_ID SOURCE REASON [BRANCH] [PR] [EVENT] — the one way to cancel a workflow run: cancels it and, on
 # success, appends who and why to ~/.claude/logs/ci-cancels.log, so a cancel is never unattributed (owner
-# 2026-11-01). Columns: UTC time, run id, head branch, PR or -, source, reason. Source: pr-coordinator,
-# ci-priority, branch-refresh or hand. Prints ok or fail; exit status is the cancel's.
+# 2026-11-01). Columns: UTC time, run id, head branch, PR or -, source, reason, event (appended last, #90). Source:
+# pr-coordinator, ci-priority, branch-refresh or hand. Prints ok or fail; exit status is the cancel's.
+# BRANCH and EVENT (and $CI_CANCEL_EVENT) are accepted for compatibility but never trusted: every cancel makes ONE
+# run lookup (GET run: real head_branch, event, head repo) and the guard uses those. A caller-supplied PR ("-" = none)
+# skips the `gh pr list`. A cancel costs 2 calls (GET + POST), 3 when the PR is not supplied.
+# Branch guard (#90): REFUSES (exit 3, line in the log, nothing cancelled) any run on THIS repo's main or release
+# (a fork's branch of that name is an ordinary PR head, as in pr-coordinator is_protected), and any run
+# whose event is push, schedule or release (post-merge verification, the release build). There is no override:
+# no caller (branch-refresh, push-and-park, pr-coordinator, ci-priority) needs to cancel such a run.
 # Fallback (owner 2026-11-16): a 409 on a queued/waiting/pending run is retried via /force-cancel; logged method=force-cancel.
 set -u
 REPO=mrveiss/AutoBot-AI
 LOG="${CI_CANCEL_LOG:-$HOME/.claude/logs/ci-cancels.log}"
-[ $# -ge 3 ] || { echo "usage: ci-cancel RUN_ID SOURCE REASON [BRANCH] [PR]" >&2; exit 2; }
-run=$1 source=$2 reason=${3//$'\t'/ } branch=${4:-} pr=${5:-}
-[ -n "$branch" ] || branch=$(gh api "repos/$REPO/actions/runs/$run" --jq .head_branch 2>/dev/null)
+[ $# -ge 3 ] || { echo "usage: ci-cancel RUN_ID SOURCE REASON [BRANCH] [PR] [EVENT]" >&2; exit 2; }
+run=$1 source=$2 reason=${3//$'\t'/ } pr=${5:-} prot=
+info=$(gh api "repos/$REPO/actions/runs/$run" --jq 'def f: if . == null or . == "" then "-" else . end; [(.head_branch|f),(.event|f),(.head_repository.full_name|f)]|@tsv' 2>/dev/null)
+IFS=$'\t' read -r branch event hrepo <<<"$info"
+# jq emits "-" for a null/empty field (a bare tab-separated empty leading field would be collapsed by read, shifting the rest)
+case $branch in main|release) case $hrepo in "-"|""|"$REPO") prot=1 ;; esac ;; esac
+case $event in push|schedule|release) prot=1 ;; esac
+# fail closed: an unreadable lookup is not provably a PR run
+case $branch in ""|-) prot=1 ;; esac
+case $event in ""|-) prot=1 ;; esac
+if [ -n "$prot" ]; then
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$run" "${branch:--}" "${pr:--}" "$source" "REFUSED protected or push run: $reason" "${event:--}" >>"$LOG"
+  echo "refused: run $run on '${branch:--}' event '${event:--}' is protected" >&2
+  exit 3
+fi
 [ -n "$pr" ] || pr=$(gh pr list --repo $REPO --head "$branch" --state open --json number --jq '.[0].number // empty' 2>/dev/null)
 if ! out=$(gh api -X POST "repos/$REPO/actions/runs/$run/cancel" 2>&1); then
   case $out in *"HTTP 409"*) st=$(gh api "repos/$REPO/actions/runs/$run" -q .status 2>/dev/null) ;; *) st= ;; esac
@@ -20,5 +39,5 @@ if ! out=$(gh api -X POST "repos/$REPO/actions/runs/$run/cancel" 2>&1); then
     *) echo fail; exit 1 ;;
   esac
 fi
-printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$run" "${branch:--}" "${pr:--}" "$source" "$reason" >>"$LOG"
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$run" "${branch:--}" "${pr:--}" "$source" "$reason" "$event" >>"$LOG"
 echo ok

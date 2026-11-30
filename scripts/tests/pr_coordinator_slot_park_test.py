@@ -239,18 +239,18 @@ class Unpark(Base):
         self.assertTrue(any("--remove-label" in c and "ci-parked" in c for c in self.calls))
         self.assertFalse([c for c in self.calls if c[:4] == ("gh", "pr", "ready", "2")])   # author's draft untouched
 
-    def test_after_cutover_last_pr_stays_parked_others_unpark(self):
-        self.cut = True
-        last = next(iter(PC.LAST))
-        PC.unpark_phase([pr(last, draft=True, parked=True), pr(7, draft=True, parked=True)], [], [])
-        self.assertNotIn(("gh", "pr", "ready", str(last), "--repo", PC.REPO), self.calls)
-        self.assertFalse([c for c in self.calls if str(last) in c])
-        self.assertIn(("gh", "pr", "ready", "7", "--repo", PC.REPO), self.calls)
+    def test_after_cutover_release_promotion_is_unparked_like_any_other(self):
+        self.cut = True   # owner 2026-11-30: a promotion is merged by the coordinator, so it must not stay a draft
+        PC.unpark_phase([dict(pr(19456, draft=True, parked=True), baseRefName="release")], [], [])
+        self.assertIn(("gh", "pr", "ready", "19456", "--repo", PC.REPO), self.calls)
 
-    def test_before_cutover_last_pr_outside_slot_is_parked(self):
-        last = next(iter(PC.LAST))
-        PC.unpark_phase([pr(last)], [], [])
-        self.assertEqual([c for c in self.flat() if "--undo" in c], [f"gh pr ready --undo {last} --repo " + PC.REPO])
+    def test_before_cutover_release_promotion_is_never_parked(self):
+        PC.unpark_phase([dict(pr(19456), baseRefName="release")], [], [])
+        self.assertEqual([c for c in self.flat() if "--undo" in c or "--add-label" in c], [])
+
+    def test_before_cutover_release_promotion_that_is_parked_is_unparked(self):
+        PC.unpark_phase([dict(pr(19456, draft=True, parked=True), baseRefName="release")], [], [])
+        self.assertIn(("gh", "pr", "ready", "19456", "--repo", PC.REPO), self.calls)
 
     def test_before_cutover_fork_pr_outside_slot_is_parked(self):
         fork = dict(pr(8), isCrossRepository=True)
@@ -363,8 +363,14 @@ class AdmissionOrder(unittest.TestCase):
     def test_valid_proof_pr_admitted(self):
         self.assertEqual(self.why(self.mk(51), red=()), "")
 
-    def test_release_promotion_stays_excluded(self):
-        self.assertIn("release promotion", self.why(self.mk(19456), red=()))
+    def test_release_promotion_is_a_base_rule_not_a_pr_number(self):
+        rel = dict(self.mk(40000), baseRefName="release")
+        self.assertIn("release promotion", self.why(rel, red=()))
+        self.assertEqual(self.why(dict(self.mk(19456), baseRefName="main"), red=()), "")   # the old number means nothing now
+
+    def test_release_promotion_sorts_after_every_other_pr(self):
+        prs = sorted([dict(self.mk(5), baseRefName="release"), self.mk(30), self.mk(10)], key=PC.admission_key)
+        self.assertEqual([p["number"] for p in prs], [10, 30, 5])
 
     def test_unblocker_admitted_first_even_parked_and_red(self):
         prs = sorted([self.mk(22176, parked=True), self.mk(22380, parked=True)], key=PC.admission_key)

@@ -3,8 +3,8 @@
 # in-flight workflow run whose head branch is not one of theirs. GitHub has no "pause"; a
 # cancelled PR gets its fresh run when its turn comes (it has to update to main then anyway).
 # Owner rule 2026-09-19: "make sure that CI of pr that supposed to land first is running with
-# priority, pause the ones that will have to land later". Runs on main (post-merge verification)
-# are kept. Dry run with CI_PRIORITY_DRY=1.
+# priority, pause the ones that will have to land later". Runs on main and release, and all non-PR runs,
+# are never cancelled. Each cancel is handed the run's branch, PR and event (no lookups in ci-cancel). Dry run with CI_PRIORITY_DRY=1.
 set -u
 REPO=mrveiss/AutoBot-AI
 [ $# -ge 1 ] || { echo "usage: ci-priority PR [PR...]" >&2; exit 2; }
@@ -17,18 +17,25 @@ done
 # cancel there costs a full rerun (owner, 2026-10-16: "patch both to skip branches whose PR
 # holds a ci-slot"). pr-coordinator keeps ci-slot pins; this tool did not, so a safe-merge of one
 # PR cancelled another session's train (#18589, 2026-10-16).
-for p in $("$HOME/.claude/scripts/ledger" holds 2>/dev/null | sed -n 's/^ci-slot:\([0-9][0-9]*\).*/\1/p'); do
-  b=$(gh pr view "$p" --repo $REPO --json headRefName,state -q 'select(.state=="OPEN")|.headRefName' 2>/dev/null)
+# Fail safe: if the ledger or any holder lookup cannot be read, the kept list would be incomplete and slot
+# holders' runs would be cancelled (#18589), so exit 2 and cancel nothing.
+holds=$("$HOME/.claude/scripts/ledger" holds 2>/dev/null) || { echo "ci-priority: ledger holds unreadable; cancelling nothing" >&2; exit 2; }
+for p in $(sed -n 's/^ci-slot:\([0-9][0-9]*\).*/\1/p' <<<"$holds"); do
+  b=$(gh pr view "$p" --repo $REPO --json headRefName,state -q 'select(.state=="OPEN")|.headRefName' 2>/dev/null) \
+    || { echo "ci-priority: lookup of ci-slot holder #$p failed; cancelling nothing" >&2; exit 2; }
   [ -n "$b" ] && { keep="$keep $b"; echo "kept: #$p ($b) holds ledger ci-slot:$p"; }
 done
-# Keep main for push (post-merge verification, own lane keys) and for workflow_dispatch/schedule:
-# maintenance runs on main (test-durations refresh, 2026-10-26) are what a train waits on.
-# Otherwise main is not kept. A pull_request run whose head
-# is main (the release-promotion PR) shares the PR shard lanes and lands later: it gets paused too.
+# Only PR-branch CI runs (pull_request, pull_request_target, or the coordinator's workflow_dispatch
+# on the PR head) may be cancelled (#90). Never cancelled: any run on main or release, any
+# push/schedule/release run (post-merge verification,
+# the release build+tag+publish: a priority sweep cancelled the v0.11.0 Release run, 2026-11-30),
+# and any branch kept above.
+# ONE `gh pr list` maps branch -> open PR so ci-cancel needs no per-run lookup (gh run list has no PR field).
+prmap=$(gh pr list --repo $REPO --state open --limit 300 --json number,headRefName -q '.[]|"\(.headRefName)=\(.number)"' 2>/dev/null | tr '\n' ' ')
 ids=$(gh run list --repo $REPO --limit 300 --json databaseId,status,headBranch,event,workflowName \
   -q '.[]|select(.status!="completed" and .workflowName!="Dispatch Preboard Guards")|"\(.databaseId) \(.headBranch) \(.event)"' \
-  | awk -v k=" $keep " '!($2=="main" && ($3=="push" || $3=="workflow_dispatch" || $3=="schedule")) && !($2!="main" && index(k, " "$2" ")>0) {print $1}')
+  | awk -v k=" $keep " -v prs="$prmap" 'BEGIN{n=split(prs,a," ");for(i=1;i<=n;i++){j=match(a[i],/=[0-9]+$/);pr[substr(a[i],1,j-1)]=substr(a[i],j+1)}} ($3=="pull_request" || $3=="pull_request_target" || $3=="workflow_dispatch") && $2!="main" && $2!="release" && $2!="" && index(k, " "$2" ")==0 {print $1, $2, ($2 in pr ? pr[$2] : "-"), $3}')
 n=$(grep -c . <<<"$ids")
 echo "priority to: $*  (branches kept: $keep); cancelling $n other in-flight run(s)"
 [ "${CI_PRIORITY_DRY:-}" = 1 ] && exit 0
-[ "$n" -gt 0 ] && xargs -r -P6 -I{} "$HOME/.claude/scripts/ci-cancel" {} ci-priority "priority to: $*" <<<"$ids" | sort | uniq -c
+[ "$n" -gt 0 ] && xargs -r -P6 -L1 env R="priority to: $*" bash -c '"$HOME/.claude/scripts/ci-cancel" "$1" ci-priority "$R" "$2" "$3" "$4"' _ <<<"$ids" | sort | uniq -c
