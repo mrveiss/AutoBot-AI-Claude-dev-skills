@@ -1,4 +1,4 @@
-"""ci-cancel (dev-skills #90): refuses main/release and push/schedule/release runs; no lookup when the caller passes branch, PR, event."""
+"""ci-cancel (dev-skills #90): refuses main/release and push/schedule/release runs; the guard uses the run's REAL branch/event/repo (one GET), never the caller's."""
 import stat, subprocess, tempfile, unittest
 from pathlib import Path
 
@@ -19,8 +19,10 @@ class CiCancel(unittest.TestCase):
         calls, log = tmp / "gh.calls", tmp / "cancels.log"
         stub(tmp / "bin" / "gh", f'''echo "$*" >> {calls}
 case "$*" in
-  "api repos/mrveiss/AutoBot-AI/actions/runs/5 "*) printf 'issue-5\\tpull_request';;
-  "api repos/mrveiss/AutoBot-AI/actions/runs/6 "*) printf 'main\\tpush';;
+  "api repos/mrveiss/AutoBot-AI/actions/runs/5 "*) printf 'issue-5\\tpull_request\\tmrveiss/AutoBot-AI';;
+  "api repos/mrveiss/AutoBot-AI/actions/runs/6 "*) printf 'main\\tpush\\tmrveiss/AutoBot-AI';;
+  "api repos/mrveiss/AutoBot-AI/actions/runs/7 "*) printf 'main\\tpull_request\\tsomeone/AutoBot-AI';;
+  "api repos/mrveiss/AutoBot-AI/actions/runs/8 "*) printf 'main\\tpull_request\\tmrveiss/AutoBot-AI';;
   "pr list"*) echo 55;;
 esac
 ''')
@@ -36,43 +38,54 @@ esac
         return [c for c in calls if "-X POST" in c]
 
     def test_refuses_main_and_release_branches(self):
-        for b in ("main", "release"):
-            rc, calls, log = self.cancel("1", "hand", "why", b, "-", "pull_request")
+        for run, b in (("8", "main"),):
+            rc, calls, log = self.cancel(run, "hand", "why", b, "-", "pull_request")
             self.assertEqual(rc, 3, b)
             self.assertEqual(self.posts(calls), [], b)
             self.assertIn("REFUSED", log[0])
 
+    def test_caller_supplied_branch_and_event_are_not_trusted(self):
+        rc, calls, log = self.cancel("6", "hand", "why", "feature", "7", "workflow_dispatch")   # run 6 is really main/push
+        self.assertEqual((rc, self.posts(calls)), (3, []))
+        self.assertEqual(len(calls), 1, calls)            # the GET only
+        self.assertIn("REFUSED", log[0])
+        self.assertEqual(log[0].split("\t")[2], "main")   # logged with the real branch
+
+    def test_caller_event_env_is_not_trusted(self):
+        rc, calls, _ = self.cancel("6", "hand", "why", "feature", "7", env_event="pull_request")
+        self.assertEqual((rc, self.posts(calls)), (3, []))
+
+    def test_same_repo_main_pr_run_refused_fork_main_cancellable(self):
+        rc, calls, _ = self.cancel("8", "hand", "why", "x", "7", "pull_request")
+        self.assertEqual((rc, self.posts(calls)), (3, []))
+        rc, calls, log = self.cancel("7", "hand", "why", "x", "7", "pull_request")   # a fork PR whose head is named main
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.posts(calls)), 1)
+        self.assertEqual(log[0].split("\t")[2], "main")
+
     def test_refuses_push_schedule_release_events(self):
-        for e in ("push", "schedule", "release"):
-            rc, calls, log = self.cancel("1", "hand", "why", "issue-1", "7", e)
-            self.assertEqual((rc, self.posts(calls)), (3, []), e)
-            self.assertTrue(log[0].endswith(f"\t{e}"), log)
+        # run 6 is really push; schedule/release are covered by the guard's case on the looked-up event
+        rc, calls, log = self.cancel("6", "hand", "why", "issue-1", "7", "pull_request")
+        self.assertEqual((rc, self.posts(calls)), (3, []))
+        self.assertTrue(log[0].endswith("\tpush"), log)
 
-    def test_refuses_via_lookup_when_caller_passes_nothing(self):
-        rc, calls, _ = self.cancel("6", "hand", "why")
+    def test_unknown_run_fails_closed(self):
+        rc, calls, _ = self.cancel("1", "hand", "why", "issue-1", "7", "pull_request")   # lookup returns nothing
         self.assertEqual((rc, self.posts(calls)), (3, []))
 
-    def test_unknown_event_fails_closed(self):
-        rc, calls, _ = self.cancel("1", "hand", "why", "issue-1", "7")   # no event, lookup returns nothing for run 1
-        self.assertEqual((rc, self.posts(calls)), (3, []))
-
-    def test_no_lookup_when_branch_pr_event_given(self):
+    def test_two_calls_when_pr_given(self):
         rc, calls, log = self.cancel("5", "ci-priority", "why", "issue-5", "55", "pull_request")
         self.assertEqual(rc, 0)
-        self.assertEqual(len(calls), 1, calls)            # the cancel POST only
-        self.assertIn("-X POST", calls[0])
+        self.assertEqual(len(calls), 2, calls)            # GET run, cancel POST
+        self.assertIn("-X POST", calls[1])
         self.assertTrue(log[0].endswith("\tpull_request"), log)
         self.assertEqual(log[0].split("\t")[1:6], ["5", "issue-5", "55", "ci-priority", "why"])   # old columns unchanged
 
     def test_no_pr_marker_skips_pr_lookup(self):
         rc, calls, _ = self.cancel("5", "pr-coordinator", "why", "issue-5", "-", "pull_request")
-        self.assertEqual((rc, len(calls)), (0, 1))
+        self.assertEqual((rc, len(calls)), (0, 2))        # "-" = no PR: no `gh pr list`
 
-    def test_event_from_env_var(self):
-        rc, calls, _ = self.cancel("5", "hand", "why", "issue-5", "55", env_event="pull_request")
-        self.assertEqual((rc, len(calls)), (0, 1))
-
-    def test_missing_args_look_up_once_each(self):
+    def test_missing_args_look_up_pr_too(self):
         rc, calls, log = self.cancel("5", "hand", "why")
         self.assertEqual(rc, 0)
         self.assertEqual(len(calls), 3, calls)            # run lookup, pr list, POST

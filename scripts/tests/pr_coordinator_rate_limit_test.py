@@ -42,6 +42,28 @@ class RateSnapshot(unittest.TestCase):
         self.assertIn("degraded=1", written)
         self.assertTrue(any("DEGRADED" in x and "120" in x for x in log), log)
 
+    def test_low_graphql_alone_degrades(self):
+        line, log, written = self.snap("4000\t1700000000\t120\t1700000100")
+        self.assertTrue(PC.LOW_QUOTA)
+        self.assertIn("degraded=1", written)
+        self.assertTrue(any("DEGRADED" in x and "graphql remaining 120" in x for x in log), log)
+
+    def test_degraded_tick_admits_no_fork_pr(self):
+        p = {"number": 7, "headRefName": "f", "headRefOid": "a" * 40, "isDraft": False, "mergeable": "MERGEABLE",
+             "changedFiles": 1, "awaiting": False, "isCrossRepository": True, "labels": []}
+        r = mock.MagicMock()
+        r.hgetall.return_value = {}
+        r.exists.return_value = False
+        with mock.patch.object(PC, "LOW_QUOTA", True), mock.patch.object(PC, "fork_stuck_behind", return_value=False), \
+                mock.patch.object(PC, "proof_status", return_value=None):
+            self.assertEqual(PC.admission_why(p, r, [], {}, {7}, {}), PC.LOW_FORK_WHY)
+            p["isCrossRepository"] = False
+            self.assertEqual(PC.admission_why(p, r, [], {}, {7}, {}), "")
+        with mock.patch.object(PC, "LOW_QUOTA", False), mock.patch.object(PC, "fork_stuck_behind", return_value=False), \
+                mock.patch.object(PC, "proof_status", return_value=None):
+            p["isCrossRepository"] = True
+            self.assertEqual(PC.admission_why(p, r, [], {}, {7}, {}), "")
+
     def test_unreadable_snapshot_stays_normal_and_logs(self):
         line, log, written = self.snap("")
         self.assertFalse(PC.LOW_QUOTA)

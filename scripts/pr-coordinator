@@ -41,6 +41,7 @@ S = Path.home() / ".claude/scripts"
 STATE = Path.home() / ".claude/state/pr-coordinator"
 DRY = "--dry" in sys.argv
 RATE_LOW = int(os.environ.get("PR_COORDINATOR_RATE_LOW", "300"))   # core remaining below this: the tick runs DEGRADED (#90)
+GRAPHQL_LOW = int(os.environ.get("PR_COORDINATOR_GRAPHQL_LOW", "300"))   # graphql remaining below this: DEGRADED too (the PR list is graphql)
 LOW_QUOTA = False   # set per tick by rate_snapshot(); True skips the non-essential sweeps
 # Every live pass takes this lock itself (#57). It must NOT be the loop's `flock -n /tmp/pr-coordinator.lock` file:
 # flock(1) holds that one on its own open file description, so a second flock() on the same path would always block.
@@ -1764,6 +1765,9 @@ def unblocker_first(eligible, unblock):
 PROOF_WHY = "proof table missing/invalid: no slot until fixed"
 
 
+LOW_FORK_WHY = "fork PR not admitted in a DEGRADED (low API quota) tick: its approval state cannot be checked"
+
+
 def admission_why(p, r, red, deps, open_now, seen):
     """Why PR p gets no slot ("" = eligible). Arrival order is the owner goal (2026-11-28: land all PRs in order), so
     dependabot PRs are eligible like any external PR (ledger approve applies). A PARKED draft's red is not evidence:
@@ -1793,6 +1797,8 @@ def admission_why(p, r, red, deps, open_now, seen):
         p["why"] = "fork behind, maintainer edits off: needs manual sync"
     elif p["awaiting"]:
         p["why"] = "fork CI awaits workflow approval"
+    elif LOW_QUOTA and p.get("isCrossRepository"):   # the fork-run approval lookup is skipped while degraded: unknown, not clear
+        p["why"] = LOW_FORK_WHY
     elif red and not parked:
         p["why"] = "red"
     elif not parked and f"{n}:red:{p['headRefOid']}" in seen:   # paged red at THIS head; a later cancel must not hide it
@@ -1817,11 +1823,11 @@ def rate_snapshot(log):
         log.append("rate-limit: snapshot unreadable, tick runs normally")
         return None
     core, core_reset, gql_rem, gql_reset = map(int, f)
-    LOW_QUOTA = core < RATE_LOW
+    LOW_QUOTA = core < RATE_LOW or gql_rem < GRAPHQL_LOW
     line = (f"{time.strftime('%FT%TZ', time.gmtime())}\tcore_remaining={core}\tcore_reset={core_reset}"
             f"\tgraphql_remaining={gql_rem}\tgraphql_reset={gql_reset}\tdegraded={int(LOW_QUOTA)}")
     if LOW_QUOTA:
-        log.append(f"rate-limit: core remaining {core} < {RATE_LOW}: DEGRADED tick, skipping infra reruns, "
+        log.append(f"rate-limit: core remaining {core} (< {RATE_LOW}?) graphql remaining {gql_rem} (< {GRAPHQL_LOW}?): DEGRADED tick, skipping infra reruns, "
                    "CodeRabbit sweeps, preboard advisory, fork-run lookups and mirror cleanup")
     if not DRY:
         with open(STATE / "rate-limit.log", "a", encoding="utf-8") as fh:
@@ -1870,6 +1876,8 @@ def main():
             p["red"] = red = []                   # not a failure: the fork's runs wait for a maintainer to approve them
         p["owner"], p["alive"] = owner_of(r, lg, p)
         p["why"] = admission_why(p, r, red, deps, open_now, seen)
+        if p["why"] == LOW_FORK_WHY:
+            log.append(f"#{n}: {LOW_FORK_WHY}")
         if p["why"] == PROOF_WHY:                 # once per head: the owner session or coordinator fixes the body
             proof_blocked(p, seen, log, attention)
         if not p["why"]:
