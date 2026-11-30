@@ -31,11 +31,13 @@ class Base(unittest.TestCase):
         PC.DRY = False
         self.calls, self.dispatched = [], []
         self.runs, self.runs_by_head, self.artifact, self.dispatch_rc = "", {}, None, (0, "", "")
-        self.wf_src = ""
+        self.wf_src, self.wf_rc = "", (0, "")
         self.p = {"number": 7, "headRefOid": HEAD, "headRefName": "issue-7-x", "title": "t", "owner": "o", "alive": "a", "total": 1}
         PC.sh, PC.sh_rc = self.fake_sh, self.fake_rc
 
     def fake_rc(self, *a):
+        if "contents/.github/workflows/dispatch-preboard-guards.yml?ref=" in " ".join(a):
+            return (self.wf_rc[0], self.wf_src, self.wf_rc[1])
         self.dispatched.append(a)
         return self.dispatch_rc
 
@@ -135,10 +137,21 @@ class Advisory(Base):
             self.assertIn(prkey(7, "preboard-unavailable"), seen, err)
             self.assertEqual(len(self.dispatched), 1, err)
 
-    def test_pr_number_input_is_passed_only_when_the_dispatch_ref_declares_it(self):
-        declared = "on:\n  workflow_dispatch:\n    inputs:\n      base:\n        type: string\n      pr_number:\n        type: string\n"
-        for src, want in ((declared, True), ("on:\n  workflow_dispatch:\n    inputs:\n      base:\n        type: string\n", False),
-                          ("", False)):
+    def test_pr_number_input_is_passed_only_when_workflow_dispatch_inputs_declares_it(self):
+        base = "on:\n  workflow_dispatch:\n    inputs:\n      base:\n        type: string\n"
+        pr = "      pr_number:\n        type: string\n"
+        cases = (
+            (base + pr, True),
+            (base, False),
+            ("", False),
+            ("'on':\n  workflow_dispatch:\n    inputs:\n" + pr, True),
+            ("true:\n  workflow_dispatch:\n    inputs:\n" + pr, True),
+            ("on:\n  workflow_call:\n    inputs:\n" + pr + "  workflow_dispatch:\n    inputs:\n      base:\n        type: string\n", False),
+            (base + "env:\n  pr_number:\n", False),
+            (base + "jobs:\n  x:\n    outputs:\n      pr_number:\n", False),
+            (base + "      # pr_number:\n", False),
+        )
+        for src, want in cases:
             self.dispatched.clear()
             self.wf_src = src
             self.adv({}, [], [])
@@ -146,6 +159,12 @@ class Advisory(Base):
             self.assertIn("base=main", args)
             self.assertEqual("pr_number=7" in args, want, src)
             self.assertEqual(self.dispatched[0][args.index("--ref") + 1], "issue-7-x")
+
+    def test_unreadable_inputs_log_one_line_and_dispatch_base_only(self):
+        self.wf_rc, log = (1, "HTTP 502"), []
+        self.adv({}, log, [])
+        self.assertEqual(self.dispatched[0][-2:], ("-f", "base=main"))
+        self.assertEqual(log.count("preboard: inputs unreadable at issue-7-x, dispatching base only"), 1)
 
     def test_fork_pr_gets_no_lane(self):
         self.p["isCrossRepository"] = True

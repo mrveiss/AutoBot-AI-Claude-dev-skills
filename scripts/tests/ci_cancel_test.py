@@ -1,5 +1,5 @@
 """ci-cancel (dev-skills #90): refuses main/release and push/schedule/release runs; the guard uses the run's REAL branch/event/repo (one GET), never the caller's."""
-import json, stat, subprocess, tempfile, unittest
+import json, shutil, stat, subprocess, tempfile, unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ci-cancel"
@@ -32,6 +32,12 @@ RUNS = {
 
 
 class CiCancel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # jq is a hard dependency of ci-cancel: without it the refusal tests would pass vacuously
+        if not shutil.which("jq"):
+            raise RuntimeError("jq is required by ci-cancel and these tests; install it")
+
     def cancel(self, *args, env_event=None):
         """Returns (exit code, gh calls, ci-cancels.log lines)."""
         tmp = Path(tempfile.mkdtemp())
