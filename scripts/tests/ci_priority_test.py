@@ -7,7 +7,9 @@ RUNS = [  # id, branch, event
     (1, "release", "push"), (2, "main", "push"), (3, "issue-9-other", "pull_request"),
     (4, "issue-7-next", "pull_request"), (5, "issue-8-slot", "pull_request"),
     (6, "release", "release"), (7, "main", "schedule"), (8, "main", "pull_request"),
-    (9, "issue-9-other", "push"),
+    (9, "issue-9-other", "push"), (10, "issue-9-other", "workflow_dispatch"),
+    (11, "main", "workflow_dispatch"), (12, "release", "workflow_dispatch"),
+    (13, "issue-8-slot", "workflow_dispatch"),
 ]
 
 
@@ -38,8 +40,8 @@ esac
 
     def test_only_non_slot_pr_branch_run_cancelled(self):
         # release push (1), release event (6), main push/schedule/PR (2,7,8), non-PR push (9) are kept;
-        # the kept PR (4) and the slot PR (5) too; only 3 is cancelled.
-        self.assertEqual(self.cancelled(), ["3"])
+        # the kept PR (4) and the slot PR (5) too; only 3 (pull_request) and 10 (workflow_dispatch) on the non-slot PR branch are cancelled; 11/12 main/release dispatch and 13 slot dispatch are kept.
+        self.assertEqual(sorted(self.cancelled(), key=int), ["3", "10"])
 
 
 if __name__ == "__main__":

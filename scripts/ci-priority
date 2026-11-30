@@ -21,13 +21,14 @@ for p in $("$HOME/.claude/scripts/ledger" holds 2>/dev/null | sed -n 's/^ci-slot
   b=$(gh pr view "$p" --repo $REPO --json headRefName,state -q 'select(.state=="OPEN")|.headRefName' 2>/dev/null)
   [ -n "$b" ] && { keep="$keep $b"; echo "kept: #$p ($b) holds ledger ci-slot:$p"; }
 done
-# Only pull_request-event runs of PR head branches may be cancelled (#90). Never cancelled: any
-# run on main or release, any push/schedule/workflow_dispatch/release run (post-merge verification,
+# Only PR-branch CI runs (pull_request, pull_request_target, or the coordinator's workflow_dispatch
+# on the PR head) may be cancelled (#90). Never cancelled: any run on main or release, any
+# push/schedule/release run (post-merge verification,
 # the release build+tag+publish: a priority sweep cancelled the v0.11.0 Release run, 2026-11-30),
 # and any branch kept above.
 ids=$(gh run list --repo $REPO --limit 300 --json databaseId,status,headBranch,event,workflowName \
   -q '.[]|select(.status!="completed" and .workflowName!="Dispatch Preboard Guards")|"\(.databaseId) \(.headBranch) \(.event)"' \
-  | awk -v k=" $keep " '($3=="pull_request" || $3=="pull_request_target") && $2!="main" && $2!="release" && $2!="" && index(k, " "$2" ")==0 {print $1}')
+  | awk -v k=" $keep " '($3=="pull_request" || $3=="pull_request_target" || $3=="workflow_dispatch") && $2!="main" && $2!="release" && $2!="" && index(k, " "$2" ")==0 {print $1}')
 n=$(grep -c . <<<"$ids")
 echo "priority to: $*  (branches kept: $keep); cancelling $n other in-flight run(s)"
 [ "${CI_PRIORITY_DRY:-}" = 1 ] && exit 0
