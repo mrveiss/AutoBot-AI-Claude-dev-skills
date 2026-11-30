@@ -8,7 +8,14 @@ REPO=mrveiss/AutoBot-AI; S=~/.claude/scripts
 for p in "$@"; do
   sha=$(gh pr view "$p" --repo $REPO --json headRefOid -q .headRefOid) || { echo "#$p ? no PR"; continue; }
   g=$($S/ci-gate "$p"); case "$g" in *" ${sha:0:9} GREEN") ;; *) echo "#$p SKIP gate: $g"; continue;; esac
-  b=$($S/behind-ok "$p"); case "$b" in "#$p OK"*) ;; *) echo "#$p SKIP behind: $b"; continue;; esac
+  # Owner rule 2026-11-30 (#90): a base=release PR promotes a main commit, so its head is by design "behind" main
+  # whenever main has moved on; behind-ok answers a question that does not apply. ci-gate GREEN already proved
+  # the head is main and its main CI passed; --match-head-commit below still pins the exact head.
+  if [ "$(gh pr view "$p" --repo $REPO --json baseRefName -q .baseRefName 2>/dev/null)" = release ]; then
+    b="#$p OK release-promotion (head is a main commit; behind-ok not applicable)"
+  else
+    b=$($S/behind-ok "$p"); case "$b" in "#$p OK"*) ;; *) echo "#$p SKIP behind: $b"; continue;; esac
+  fi
   # Owner 2026-11-28 (Q8): a blocking issue can be filed after CI ran, so re-dispatch pr-blocking-findings for this head
   # and wait (bounded) right before the merge. Exit 3 = dual mode before cutover: keep today's behaviour.
   f=$($S/pr-coordinator --findings-gate "$p" 2>&1); frc=$?
