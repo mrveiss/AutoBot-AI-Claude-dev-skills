@@ -19,6 +19,11 @@ R=$( (gh api repos/$REPO/branches/main/protection/required_status_checks -q '.co
 # Owner rule 2026-11-30 (dev-skills #90): a release promotes a main commit whose post-merge CI already passed, so a
 # base=release PR is NOT gated on CI again. GREEN = head is main (ancestor or equal) AND main's own push-run of ci.yml
 # at that sha succeeded AND release's required metadata checks succeeded at that head. Prints the verdict only.
+# A promotion PR must be head=`main` (same repo), base=`release`: the product's pr-context admits only that shape, so a
+# pinned promote/* branch would fail its metadata checks. main's tip moves: a PR whose head falls behind main's tip is
+# still GREEN (compare=ahead/identical is checked against the head), but a main-CI run that is in flight or was
+# cancelled yields WAIT/RED for that tick and the next coordinator tick retries; the merge itself is pinned by
+# safe-merge's --match-head-commit, so a head that moved after the verdict is never merged.
 RELEASE_META_DEFAULT=$'No open blocks-merge issues reference this PR\nNo commit trailers'
 release_verdict() {
   local sha=$1 cmp runs meta ctx rows real r red="" wait=""

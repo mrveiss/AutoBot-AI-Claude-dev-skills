@@ -19,7 +19,8 @@ def stub(path, body):
 
 
 class CiPriority(unittest.TestCase):
-    def cancelled(self):
+    def run_priority(self, ledger='echo "ci-slot:8 x"\n', holder_lookup_ok=True):
+        """Returns (exit code, cancelled run ids)."""
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(subprocess.run, ["rm", "-rf", str(tmp)])
         s = tmp / ".claude" / "scripts"
@@ -29,19 +30,32 @@ class CiPriority(unittest.TestCase):
         stub(tmp / "bin" / "gh", f'''case "$*" in
   "run list"*) printf "{listing}";;
   "pr view 7"*) echo issue-7-next;;
-  "pr view 8"*) echo issue-8-slot;;
+  "pr view 8"*) {'echo issue-8-slot;;' if holder_lookup_ok else 'exit 1;;'}
 esac
 ''')
-        stub(s / "ledger", 'echo "ci-slot:8 x"\n')
+        stub(s / "ledger", ledger)
         stub(s / "ci-cancel", f'echo "$1" >> {log}\n')
-        subprocess.run(["bash", str(SCRIPT), "7"], env={"HOME": str(tmp), "PATH": f"{tmp}/bin:/usr/bin:/bin"},
-                       check=True, capture_output=True, text=True)
-        return log.read_text().split() if log.exists() else []
+        r = subprocess.run(["bash", str(SCRIPT), "7"], env={"HOME": str(tmp), "PATH": f"{tmp}/bin:/usr/bin:/bin"},
+                           capture_output=True, text=True)
+        return r.returncode, (log.read_text().split() if log.exists() else [])
+
+    def cancelled(self):
+        rc, ids = self.run_priority()
+        self.assertEqual(rc, 0)
+        return ids
 
     def test_only_non_slot_pr_branch_run_cancelled(self):
         # release push (1), release event (6), main push/schedule/PR (2,7,8), non-PR push (9) are kept;
         # the kept PR (4) and the slot PR (5) too; only 3 (pull_request) and 10 (workflow_dispatch) on the non-slot PR branch are cancelled; 11/12 main/release dispatch and 13 slot dispatch are kept.
         self.assertEqual(sorted(self.cancelled(), key=int), ["3", "10"])
+
+    def test_unreadable_ledger_cancels_nothing(self):
+        rc, ids = self.run_priority(ledger="exit 1\n")    # #18589: an incomplete kept list must never cancel
+        self.assertEqual((rc, ids), (2, []))
+
+    def test_failed_slot_holder_lookup_cancels_nothing(self):
+        rc, ids = self.run_priority(holder_lookup_ok=False)
+        self.assertEqual((rc, ids), (2, []))
 
 
 if __name__ == "__main__":

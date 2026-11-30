@@ -16,23 +16,28 @@ def stub(path, body):
 
 
 class CiGateRelease(unittest.TestCase):
-    def verdict(self, compare="ahead", main_runs=(("completed", "success"),), meta_state="success", base="release"):
+    def verdict(self, compare="ahead", main_runs=(("completed", "success"),), meta_state="success", base="release",
+                mergeable="MERGEABLE", check_pages=None, compare_cmd=None):
+        """check_pages: list of pages of (id, name, status, conclusion); the stub serves page 1 only unless gh is
+        called with --paginate, as the real API would."""
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(subprocess.run, ["rm", "-rf", str(tmp)])
         b, s = tmp / "bin", tmp / ".claude" / "scripts"
         b.mkdir(), s.mkdir(parents=True)
         runs = "".join(f"{st}\\t{c}\\n" for st, c in main_runs)
-        checks = "".join(f"{i}\\t{n}\\tcompleted\\t{meta_state}\\n" for i, n in enumerate(META, 1))
+        pages = check_pages or [[(i, n, "completed", meta_state) for i, n in enumerate(META, 1)]]
+        checks = "".join(f"{i}\\t{n}\\t{st}\\t{c}\\n" for pg in pages for i, n, st, c in pg)
+        one = "".join(f"{i}\t{n}\t{st}\t{c}\n" for i, n, st, c in pages[0])
         log = tmp / "gh.log"
         stub(b / "gh", f'''echo "$*" >> {log}
 case "$*" in
   "pr view"*headRefOid*) echo '{{"headRefOid":"{SHA}","state":"OPEN","isDraft":false,"baseRefName":"{base}"}}';;
-  "pr view"*mergeable*) echo MERGEABLE;;
-  *compare/*) echo {compare};;
+  "pr view"*mergeable*) echo {mergeable};;
+  *compare/*) {compare_cmd or f"echo {compare}"};;
   *workflows/ci.yml/runs*) printf '{runs}';;
   *branches/release/protection*) printf '%s\\n' "{META[0]}" "{META[1]}";;
   *required_status_checks*) printf '%s\\n' smoke-test;;
-  *check-runs*) printf '{checks}';;
+  *check-runs*) case "$*" in *--paginate*) printf '{checks}';; *) printf '{one}';; esac;;
   *) exit 0;;
 esac
 ''')
@@ -71,6 +76,41 @@ esac
 
     def test_red_when_a_release_metadata_check_failed(self):
         self.assertIn("RED release-checks", self.verdict(meta_state="failure"))
+
+    def test_check_runs_are_paginated_and_the_newest_run_on_page_2_counts(self):
+        filler = [(100 + i, f"filler-{i}", "completed", "success") for i in range(100)]
+        page1 = filler[:98] + [(5, META[0], "completed", "success"), (6, META[1], "completed", "failure")]
+        page2 = [(900, META[1], "completed", "success")]    # the re-run is newer and lives on page 2
+        v = self.verdict(check_pages=[page1, page2])
+        self.assertTrue(v.strip().endswith("GREEN"), v)
+        self.assertIn("--paginate", self.calls)
+        self.assertIn("RED release-checks", self.verdict(check_pages=[page1]))    # without page 2 it is the stale failure
+
+    def test_red_when_the_promotion_pr_conflicts_with_release(self):
+        self.assertIn("RED conflicts-with-release", self.verdict(mergeable="CONFLICTING"))
+
+    def test_rerun_metadata_check_newest_non_skipped_run_wins(self):
+        rows = [(1, META[0], "completed", "success"), (2, META[1], "completed", "failure"),
+                (10, META[1], "completed", "success"), (20, META[1], "completed", "skipped")]
+        self.assertTrue(self.verdict(check_pages=[rows]).strip().endswith("GREEN"))
+        rows[2] = (10, META[1], "completed", "failure")    # newest real run failed -> RED, the old success is stale
+        rows[0], rows[1] = (30, META[0], "completed", "success"), (2, META[1], "completed", "success")
+        self.assertIn("RED release-checks", self.verdict(check_pages=[rows]))
+
+    def test_compare_404_is_red_and_never_reads_main_ci(self):
+        v = self.verdict(compare_cmd='echo "gh: Not Found (HTTP 404)"; exit 1')
+        self.assertIn("RED head-not-on-main", v)
+        self.assertNotIn("workflows/ci.yml", self.calls)
+
+    def test_empty_compare_is_red(self):
+        v = self.verdict(compare="")
+        self.assertIn("RED head-not-on-main", v)
+        self.assertNotIn("workflows/ci.yml", self.calls)
+
+    def test_unreadable_compare_is_never_green(self):
+        v = self.verdict(compare_cmd='echo "gh: connection reset"; exit 1')
+        self.assertIn("WAIT compare-unreadable", v)    # transient: retried next tick, never merged
+        self.assertNotIn("GREEN", v)
 
     def test_non_release_base_still_uses_main_contexts(self):
         v = self.verdict(base="main")
@@ -132,6 +172,7 @@ class CoordinatorRelease(unittest.TestCase):
 
     class R:
         def exists(self, k): return False
+        def ttl(self, k): return 10**6
 
     def tick(self, p):
         log = []
@@ -166,10 +207,20 @@ class CoordinatorRelease(unittest.TestCase):
         self.tick(self.pr(isDraft=True))
         self.assertEqual(self.calls, [])
 
-    def test_no_slot_for_a_manual_hold_either(self):
-        p = self.pr(number=7)
-        self.assertTrue(self.PC.is_release_promotion(p))
-        self.assertFalse(self.PC.is_release_promotion(dict(p, baseRefName="main")))
+    def test_release_promotion_with_a_ci_slot_hold_gets_no_slot_and_is_released(self):
+        PC = self.PC
+        p, other = self.pr(number=7), self.pr(number=8, headRefName="issue-8-x", baseRefName="main")
+        self.assertTrue(PC.is_release_promotion(p))
+        self.assertFalse(PC.is_release_promotion(other))
+        self.assertGreater(PC.admission_key(p), PC.admission_key(other))    # promotions rank after everything
+        held = {7: {"by": PC.ME}, 8: {"by": PC.ME}}    # a ledger ci-slot hold on the promotion and on a normal PR
+        release = {n for n, q in ((7, p), (8, other)) if PC.is_release_promotion(q)}    # the slot-release set, as in main()
+        self.assertEqual(release, {7})
+        self.assertEqual(PC.kept_slots(held, {7, 8}, self.R(), release), [8])    # the promotion's hold gives its slot up
+        self.assertTrue(self.tick(p) is not None and not self.calls_with("ci.yml"))    # and it gets no CI dispatch
+
+    def calls_with(self, needle):
+        return [c for c in self.calls if needle in " ".join(map(str, c))]
 
 
 if __name__ == "__main__":

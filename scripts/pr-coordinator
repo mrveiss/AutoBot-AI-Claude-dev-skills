@@ -178,7 +178,10 @@ def milestone_rank(p):
 
 
 def is_release_promotion(p):
-    """A promotion is any PR whose base is `release`; its head is a main commit whose CI already passed on main."""
+    """A promotion is any PR whose base is `release`; its head is a main commit whose CI already passed on main.
+    It must be head=`main` (same repo), base=`release`: the product's pr-context admits only that, so a pinned
+    promote/* branch would fail its metadata checks. A moving main tip can produce WAIT or a cancelled run; the next
+    tick retries, and the merge is pinned by safe-merge's --match-head-commit."""
     return p.get("baseRefName") == RELEASE_BASE
 
 

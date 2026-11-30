@@ -17,8 +17,12 @@ done
 # cancel there costs a full rerun (owner, 2026-10-16: "patch both to skip branches whose PR
 # holds a ci-slot"). pr-coordinator keeps ci-slot pins; this tool did not, so a safe-merge of one
 # PR cancelled another session's train (#18589, 2026-10-16).
-for p in $("$HOME/.claude/scripts/ledger" holds 2>/dev/null | sed -n 's/^ci-slot:\([0-9][0-9]*\).*/\1/p'); do
-  b=$(gh pr view "$p" --repo $REPO --json headRefName,state -q 'select(.state=="OPEN")|.headRefName' 2>/dev/null)
+# Fail safe: if the ledger or any holder lookup cannot be read, the kept list would be incomplete and slot
+# holders' runs would be cancelled (#18589), so exit 2 and cancel nothing.
+holds=$("$HOME/.claude/scripts/ledger" holds 2>/dev/null) || { echo "ci-priority: ledger holds unreadable; cancelling nothing" >&2; exit 2; }
+for p in $(sed -n 's/^ci-slot:\([0-9][0-9]*\).*/\1/p' <<<"$holds"); do
+  b=$(gh pr view "$p" --repo $REPO --json headRefName,state -q 'select(.state=="OPEN")|.headRefName' 2>/dev/null) \
+    || { echo "ci-priority: lookup of ci-slot holder #$p failed; cancelling nothing" >&2; exit 2; }
   [ -n "$b" ] && { keep="$keep $b"; echo "kept: #$p ($b) holds ledger ci-slot:$p"; }
 done
 # Only PR-branch CI runs (pull_request, pull_request_target, or the coordinator's workflow_dispatch
