@@ -3,8 +3,8 @@
 # in-flight workflow run whose head branch is not one of theirs. GitHub has no "pause"; a
 # cancelled PR gets its fresh run when its turn comes (it has to update to main then anyway).
 # Owner rule 2026-09-19: "make sure that CI of pr that supposed to land first is running with
-# priority, pause the ones that will have to land later". Runs on main (post-merge verification)
-# are kept. Dry run with CI_PRIORITY_DRY=1.
+# priority, pause the ones that will have to land later". Runs on main and release, and all non-PR runs,
+# are never cancelled. Dry run with CI_PRIORITY_DRY=1.
 set -u
 REPO=mrveiss/AutoBot-AI
 [ $# -ge 1 ] || { echo "usage: ci-priority PR [PR...]" >&2; exit 2; }
@@ -21,13 +21,13 @@ for p in $("$HOME/.claude/scripts/ledger" holds 2>/dev/null | sed -n 's/^ci-slot
   b=$(gh pr view "$p" --repo $REPO --json headRefName,state -q 'select(.state=="OPEN")|.headRefName' 2>/dev/null)
   [ -n "$b" ] && { keep="$keep $b"; echo "kept: #$p ($b) holds ledger ci-slot:$p"; }
 done
-# Keep main for push (post-merge verification, own lane keys) and for workflow_dispatch/schedule:
-# maintenance runs on main (test-durations refresh, 2026-10-26) are what a train waits on.
-# Otherwise main is not kept. A pull_request run whose head
-# is main (the release-promotion PR) shares the PR shard lanes and lands later: it gets paused too.
+# Only pull_request-event runs of PR head branches may be cancelled (#90). Never cancelled: any
+# run on main or release, any push/schedule/workflow_dispatch/release run (post-merge verification,
+# the release build+tag+publish: a priority sweep cancelled the v0.11.0 Release run, 2026-11-30),
+# and any branch kept above.
 ids=$(gh run list --repo $REPO --limit 300 --json databaseId,status,headBranch,event,workflowName \
   -q '.[]|select(.status!="completed" and .workflowName!="Dispatch Preboard Guards")|"\(.databaseId) \(.headBranch) \(.event)"' \
-  | awk -v k=" $keep " '!($2=="main" && ($3=="push" || $3=="workflow_dispatch" || $3=="schedule")) && !($2!="main" && index(k, " "$2" ")>0) {print $1}')
+  | awk -v k=" $keep " '($3=="pull_request" || $3=="pull_request_target") && $2!="main" && $2!="release" && $2!="" && index(k, " "$2" ")==0 {print $1}')
 n=$(grep -c . <<<"$ids")
 echo "priority to: $*  (branches kept: $keep); cancelling $n other in-flight run(s)"
 [ "${CI_PRIORITY_DRY:-}" = 1 ] && exit 0

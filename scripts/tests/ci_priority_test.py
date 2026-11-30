@@ -1,0 +1,46 @@
+"""ci-priority (dev-skills #90): never cancel release/main runs or non-pull_request runs; cancel only non-slot PR-branch runs."""
+import stat, subprocess, tempfile, unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "ci-priority"
+RUNS = [  # id, branch, event
+    (1, "release", "push"), (2, "main", "push"), (3, "issue-9-other", "pull_request"),
+    (4, "issue-7-next", "pull_request"), (5, "issue-8-slot", "pull_request"),
+    (6, "release", "release"), (7, "main", "schedule"), (8, "main", "pull_request"),
+    (9, "issue-9-other", "push"),
+]
+
+
+def stub(path, body):
+    path.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+
+
+class CiPriority(unittest.TestCase):
+    def cancelled(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(tmp)])
+        s = tmp / ".claude" / "scripts"
+        s.mkdir(parents=True), (tmp / "bin").mkdir()
+        log = tmp / "cancel.log"
+        listing = "".join(f"{i} {b} {e}\\n" for i, b, e in RUNS)
+        stub(tmp / "bin" / "gh", f'''case "$*" in
+  "run list"*) printf "{listing}";;
+  "pr view 7"*) echo issue-7-next;;
+  "pr view 8"*) echo issue-8-slot;;
+esac
+''')
+        stub(s / "ledger", 'echo "ci-slot:8 x"\n')
+        stub(s / "ci-cancel", f'echo "$1" >> {log}\n')
+        subprocess.run(["bash", str(SCRIPT), "7"], env={"HOME": str(tmp), "PATH": f"{tmp}/bin:/usr/bin:/bin"},
+                       check=True, capture_output=True, text=True)
+        return log.read_text().split() if log.exists() else []
+
+    def test_only_non_slot_pr_branch_run_cancelled(self):
+        # release push (1), release event (6), main push/schedule/PR (2,7,8), non-PR push (9) are kept;
+        # the kept PR (4) and the slot PR (5) too; only 3 is cancelled.
+        self.assertEqual(self.cancelled(), ["3"])
+
+
+if __name__ == "__main__":
+    unittest.main()
