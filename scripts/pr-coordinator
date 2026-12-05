@@ -7,8 +7,10 @@
     Approval of an external PR (ledger approve; --fork-approved for forks) is recorded by an OWNER-side session after a reviewer pass; this tool's own identity never approves.
     A release promotion (any PR with base `release`; owner 2026-11-30) is always last, takes no CI slot and no CI dispatch. External (fork) PRs are slotted like own PRs (owner 2026-11-27:
     "we are owners, we do not need approval, we do the approval"); every landing gate still applies.
-    ~/.claude/state/pr-coordinator/order.json (JSON array of PR numbers, owner 2026-12-05 "stick strictly this order"):
-    listed PRs land first in that order; an unlisted PR waits while a listed one is eligible or pin-waiting. Empty = FIFO.
+    ~/.claude/state/pr-coordinator/order.json (JSON PR-number array, owner 2026-12-05 "stick strictly this order"):
+    listed PRs land first in that order (unblocker lane ahead of it, never dropped). Empty = FIFO.
+    A red/draft/held listed PR yields to the next eligible one; unlisted PRs are admitted only when no listed PR is
+    eligible or pin-waiting; a slot holder is never pre-empted. Invalid file = page, no admission this tick.
   2 At most WIDTH PRs hold CI (env PR_COORDINATOR_WIDTH, integer >=1, default 1: owner 2026-12-05 "no other pr ci runs before previous is finished"). Slots are ledger holds `ci-slot:N` (other sessions' holds count).
     A granted slot is kept through red and conflict until the PR merges, closes or gets a ledger hold
     (owner 2026-11-28: finish one landing before taking the next); a red slot PR is reported, never replaced.
@@ -1684,9 +1686,10 @@ def release_promotion_phase(prs, r, seen, log, attention):
                 log.append(sh(str(S / "safe-merge"), str(n)))
 
 
-def land_order(slots):
-    """Arrival order: when several slot PRs are green in one tick the lower PR number merges first."""
-    return sorted(slots)
+def land_order(slots, order=()):
+    """When several slot PRs are green in one tick: order.json position first (unlisted last), then lower PR number."""
+    pos = {n: i for i, n in enumerate(order)}
+    return sorted(slots, key=lambda n: (pos.get(n, len(pos)), n))
 
 
 def is_parked(p):
@@ -1823,30 +1826,67 @@ def unblocker_first(eligible, unblock):
 
 
 def load_order(path):
-    """order.json: a JSON array of PR numbers = the explicit landing order ([] / absent = arrival FIFO)."""
+    """order.json: a JSON array of PR numbers = the explicit landing order ([] / absent = arrival FIFO).
+    Raises ValueError (json.JSONDecodeError is one) on a bad file; order_phase() turns that into a page."""
     if not path.exists():
         return []
     order = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(order, list) or not all(isinstance(n, int) and not isinstance(n, bool) for n in order):
-        raise SystemExit(f"{path}: must be a JSON array of PR numbers")
+        raise ValueError(f"{path.name}: must be a JSON array of PR numbers")
     return order
 
 
-def apply_order(eligible, order, waiting=()):
-    """The ONE ordering of eligible PRs (admission AND claude:landing-order). Listed PRs first, in `order`; unlisted
-    after, in arrival order, but only once no listed PR is eligible or `waiting` (on a pin). No `order` = unchanged."""
+def _place(n, deps, open_set, seq, visiting):
+    """Append open pin-dependencies of `n` (transitively) to `seq` before `n` itself."""
+    if n in seq or n in visiting:
+        return
+    visiting.add(n)
+    for d in deps.get(str(n), []):
+        if d in open_set:
+            _place(d, deps, open_set, seq, visiting)
+    seq.append(n)
+
+
+def apply_order(eligible, order, waiting=(), deps=None, open_now=(), unblock=()):
+    """The ONE ordering of eligible PRs (admission AND claude:landing-order). Unblocker-lane PRs first, never dropped;
+    then listed PRs in `order`, each preceded by its open pin-dependencies (treated as listed); unlisted PRs after,
+    in arrival order, only once no listed PR is eligible or pin-waiting. A red/draft/held listed PR yields to the
+    next listed one; a slot holder is never pre-empted. No `order` = unchanged."""
     if not order:
         return list(eligible)
-    listed = [n for n in order if n in eligible]
-    if listed or any(n in order for n in waiting):
-        return listed
-    return list(eligible)
+    open_set = set(open_now) | set(eligible) | set(waiting)
+    seq = []
+    for n in order:
+        if n in eligible or n in waiting:
+            _place(n, deps or {}, open_set, seq, set())
+    listed = [n for n in seq if n in eligible]
+    result = listed if listed or any(n in waiting for n in seq) else list(eligible)
+    return [n for n in eligible if n in unblock] + [n for n in result if n not in unblock]
 
 
 def order_held_back(eligible, ordered, order, waiting=()):
     """Why each eligible PR that apply_order() held back waits: the listed PRs ahead of it."""
     ahead = ", #".join(str(n) for n in order if n in eligible or n in waiting)
     return {n: f"waits for landing order: not in order.json (ahead: #{ahead})" for n in eligible if n not in ordered}
+
+
+def order_phase(prs, eligible, path, deps, unblock, log, attention, seen):
+    """Apply order.json to `eligible`; returns (eligible, order). An invalid file pages and admits NO new PR
+    this tick (no FIFO fallback); kept slots, landing, paging and release still run."""
+    try:
+        order = load_order(path)
+    except ValueError as e:
+        log.append(f"order.json invalid: {e}: no new PR admitted")
+        if f"order-invalid:{e}" not in seen:
+            seen[f"order-invalid:{e}"] = int(time.time())
+            attention.append({"pr": None, "kind": "order-invalid", "owner": None, "detail": str(e)[:200]})
+        return [], []
+    open_now = [p["number"] for p in prs]
+    pending = [p["number"] for p in prs if p["why"].startswith("waits for #")]
+    ordered = apply_order(eligible, order, pending, deps, open_now, unblock)
+    for n, why in order_held_back(eligible, ordered, order, pending).items():
+        next(p for p in prs if p["number"] == n)["why"] = why
+    return ordered, order
 
 
 PROOF_WHY = "proof table missing/invalid: no slot until fixed"
@@ -1945,7 +1985,6 @@ def main():
     rate_snapshot(log)
     deps_path = STATE / "deps.json"                # {"<pr>": [<pr it must land after>, ...]}, set by the coordinator
     deps = json.loads(deps_path.read_text(encoding="utf-8")) if deps_path.exists() else {}
-    order = load_order(STATE / "order.json")        # [<pr>, ...] explicit landing order; absent/empty = arrival FIFO
     open_now = {p["number"] for p in prs}
     pr_claims = {int(k.rsplit(":", 1)[1]): r.hget(k, "owner") or "?" for k in r.scan_iter("lg:claim:pr:*")}
     log.extend(stale_pr_claims(pr_claims, open_now))
@@ -2006,11 +2045,7 @@ def main():
     # Marked with `ledger set <pr> --batch unblocker`.
     unblock = {n for n in eligible if r.hget(f"lg:pr:{n}", "batch") == "unblocker"}
     eligible = unblocker_first(eligible, unblock)
-    pending = [p["number"] for p in prs if p["why"].startswith("waits for #")]
-    ordered = apply_order(eligible, order, pending)
-    for n, why in order_held_back(eligible, ordered, order, pending).items():
-        next(p for p in prs if p["number"] == n)["why"] = why
-    eligible = ordered
+    eligible, order = order_phase(prs, eligible, STATE / "order.json", deps, unblock, log, attention, seen)
     admit_fifo(slots, eligible)
     unpark_failed = unpark_phase(prs, slots, log, seen, attention)   # unpark BEFORE `land-next` is added below
     stuck_slot_pages(prs, slots, seen, log, attention)
@@ -2041,7 +2076,7 @@ def main():
     # owner 2026-11-28: a green slot PR that passes every gate merges now, never held for the other slot (the
     # second merger re-syncs and re-runs anyway). Both green in one tick: lower PR number (arrival order) first.
     # The unblocker lane affects ADMISSION only.
-    for n in land_order(slots):
+    for n in land_order(slots, order):
         p = pmap[n]
         if n in held and held[n].get("by") != ME:
             continue                              # another session drives its own slot
