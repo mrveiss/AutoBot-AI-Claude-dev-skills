@@ -7,7 +7,7 @@
     Approval of an external PR (ledger approve; --fork-approved for forks) is recorded by an OWNER-side session after a reviewer pass; this tool's own identity never approves.
     A release promotion (any PR with base `release`; owner 2026-11-30) is always last, takes no CI slot and no CI dispatch. External (fork) PRs are slotted like own PRs (owner 2026-11-27:
     "we are owners, we do not need approval, we do the approval"); every landing gate still applies.
-  2 At most WIDTH (2) PRs hold CI. Slots are ledger holds `ci-slot:N` (other sessions' holds count).
+  2 At most WIDTH PRs hold CI (env PR_COORDINATOR_WIDTH, integer >=1, default 1: owner 2026-12-05 "no other pr ci runs before previous is finished"). Slots are ledger holds `ci-slot:N` (other sessions' holds count).
     A granted slot is kept through red and conflict until the PR merges, closes or gets a ledger hold
     (owner 2026-11-28: finish one landing before taking the next); a red slot PR is reported, never replaced.
     CI is DISPATCHED by this tool for slot PRs (workflow_dispatch; dual mode with the legacy path until main's ci.yml
@@ -30,7 +30,21 @@ State: ~/.claude/state/pr-coordinator/ (notified keys, queue.md).
 import datetime, fcntl, hashlib, importlib.machinery, importlib.util, json, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 
-REPO, WIDTH = "mrveiss/AutoBot-AI", 2
+REPO = "mrveiss/AutoBot-AI"
+
+
+def slot_width(raw):
+    """CI slot count from PR_COORDINATOR_WIDTH: an integer >= 1, anything else is a loud error (no silent fallback)."""
+    try:
+        w = int(raw)
+    except (TypeError, ValueError):
+        raise SystemExit(f"pr-coordinator: PR_COORDINATOR_WIDTH={raw!r} is not an integer >= 1")
+    if w < 1:
+        raise SystemExit(f"pr-coordinator: PR_COORDINATOR_WIDTH={raw!r} is not an integer >= 1")
+    return w
+
+
+WIDTH = slot_width(os.environ.get("PR_COORDINATOR_WIDTH", "1"))   # owner 2026-12-05: ONE PR holds CI at a time
 RELEASE_BASE = "release"   # a PR into this base is a release promotion: last in order, no CI slot/dispatch (owner 2026-11-30)
 ME = "pr-coordinator"
 STUCK_SLOT_SECS = int(os.environ.get("PR_COORDINATOR_STUCK_SLOT_SECS", 6 * 3600))   # red/conflicting slot PR: page after this
@@ -1677,6 +1691,17 @@ def is_parked(p):
     return any(l["name"] == PARK_LABEL for l in (p.get("labels") or {}).get("nodes", []))
 
 
+def admit_fifo(slots, eligible, width=None):
+    """Fill the FREE slots (up to WIDTH) from `eligible` in order; a full pool admits nothing."""
+    width = WIDTH if width is None else width
+    for n in eligible:
+        if len(slots) >= width:
+            break
+        if n not in slots:
+            slots.append(n)
+    return slots
+
+
 def kept_slots(held, open_nums, r, release=()):
     """Slots this tool granted stay until the PR merges, closes or gets a ledger hold (owner 2026-11-28: "go till it's
     finished"). Red, merge conflict and fork CI awaiting approval keep the slot. Only the PRs in `release` (empty
@@ -1951,11 +1976,7 @@ def main():
     # Marked with `ledger set <pr> --batch unblocker`.
     unblock = {n for n in eligible if r.hget(f"lg:pr:{n}", "batch") == "unblocker"}
     eligible = unblocker_first(eligible, unblock)
-    for n in eligible:
-        if len(slots) >= WIDTH:
-            break
-        if n not in slots:
-            slots.append(n)
+    admit_fifo(slots, eligible)
     unpark_failed = unpark_phase(prs, slots, log, seen, attention)   # unpark BEFORE `land-next` is added below
     stuck_slot_pages(prs, slots, seen, log, attention)
     for n, h in held.items():

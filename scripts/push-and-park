@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # push-and-park -- push, then show where the pushed PR stands in the CI queue.
 #
-# pr-coordinator owns CI slots and cancellation (owner rules 2026-11-18: FIFO, 2 slots,
+# pr-coordinator owns CI slots and cancellation (owner rules 2026-11-18: FIFO, PR_COORDINATOR_WIDTH slots (default 1),
 # rule 2 cancels every non-slot PR's runs through ci-cancel). A second canceller here
 # (the retired pr-queue-gate --park) ranked its own slots, could admit a PR the coordinator had not,
 # and printed nothing on some runs (Claude-Dev-Skills#11). So this script no longer parks:
