@@ -250,6 +250,7 @@ class Main(Base):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         PC.STATE = Path(self.tmp.name)
+        PC.WIDTH = 2   # these tests exercise two slots; the production default is 1
         self.heads = {n: chr(96 + n) * 40 for n in (1, 2, 3)}
         prs = [{"number": n, "title": f"t{n}", "createdAt": f"2026-11-0{n}T00:00:00Z", "updatedAt": "", "isDraft": False, "body": "",
                 "changedFiles": 1, "headRefName": f"issue-{n}", "headRefOid": self.heads[n], "mergeable": "MERGEABLE",
