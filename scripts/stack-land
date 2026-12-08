@@ -7,6 +7,10 @@
   stack-land --build [--max 8] [--dry-run] N.. build the stack (no-ff merge commits on origin/main), push
                                                stack/<id>, dispatch ci.yml
   stack-land --status ID                       stack run status + failing jobs (+ which PRs touch what, when red)
+  stack-land --split ID                        red stack: bisect by prefix sub-stacks (one CI run per probe, one step
+                                               per call), land the green prefix, label the culprit `ci-red`, name
+                                               the rest to re-stack; `--land` on a red stack does the same
+  --preflight                                  per-PR gate = pre-flight tier only (or PR_COORDINATOR_PREFLIGHT=1)
   stack-land --land ID                         re-verify everything live, then merge the PRs in order (--admin, see
                                                land_one); a refusal names its gate, `land-next` stays on unmerged PRs
 
