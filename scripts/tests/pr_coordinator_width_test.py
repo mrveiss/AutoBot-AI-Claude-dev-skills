@@ -127,9 +127,9 @@ class PreflightMode(unittest.TestCase):
     def setUp(self):
         PC._TIER_DECLARED.clear()
 
-    def test_defaults_on_and_width_four(self):
+    def test_defaults_on_and_width_twelve(self):
         self.assertTrue(PC.PREFLIGHT)
-        self.assertEqual(PC.PREFLIGHT_WIDTH, 4)
+        self.assertEqual(PC.PREFLIGHT_WIDTH, 12)
 
     def test_env_zero_turns_preflight_off(self):
         with mock.patch.dict("os.environ", {"PR_COORDINATOR_PREFLIGHT": "0"}):

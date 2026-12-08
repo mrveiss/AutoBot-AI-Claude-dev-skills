@@ -61,7 +61,9 @@ WIDTH = slot_width(os.environ.get("PR_COORDINATOR_WIDTH", "4"))
 # owner 2026-12-08 (stack-only full suite): with PR_COORDINATOR_PREFLIGHT=1 a slot PR is dispatched at the cheap
 # pre-flight tier only (when ci.yml declares the `tier` input): the slot pool is PREFLIGHT_WIDTH wide, not WIDTH
 PREFLIGHT = os.environ.get("PR_COORDINATOR_PREFLIGHT", "1") == "1"
-PREFLIGHT_WIDTH = slot_width(os.environ.get("PR_COORDINATOR_PREFLIGHT_WIDTH", "4"))
+# owner 2026-12-08: "we limit only the whole prs but not ci" - landing stays capped by the stack, pre-flight CI
+# fans out wide; hosted-runner concurrency, not this number, is the real ceiling
+PREFLIGHT_WIDTH = slot_width(os.environ.get("PR_COORDINATOR_PREFLIGHT_WIDTH", "12"))
 _PF_JOBS = os.environ.get("PR_COORDINATOR_PREFLIGHT_JOBS", "short-check,code-quality")
 PREFLIGHT_JOBS = tuple(j for j in _PF_JOBS.split(",") if j)
 # owner 2026-12-08 via #22911: under tier=preflight the 8 required gate contexts FAIL CLOSED (red, by design), so a
