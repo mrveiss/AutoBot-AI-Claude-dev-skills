@@ -48,10 +48,17 @@ class Targets(FakeGit):
         self.changed = ["a/x.py", "a/y.py", "d/one_test.py"]
         self.assertEqual(ST.resolve_targets(".", [], 25), ["a/x_test.py", "d/one_test.py"])
 
-    def test_repo_tests_refused_even_inside_a_dir_target(self):
-        for arg in ("repo_tests/r_test.py", "repo_tests"):
-            with self.assertRaisesRegex(ST.Refused, "repo_tests"):
+    def test_explicit_repo_tests_file_is_allowed(self):
+        self.assertEqual(ST.resolve_targets(".", ["repo_tests/r_test.py"], 25), ["repo_tests/r_test.py"])
+
+    def test_repo_tests_directory_is_refused(self):
+        for arg in ("repo_tests", "repo_tests/"):
+            with self.assertRaisesRegex(ST.Refused, "directory target"):
                 ST.resolve_targets(".", [arg], 25)
+
+    def test_repo_tests_files_still_count_against_the_cap(self):
+        with self.assertRaisesRegex(ST.Refused, "exceed"):
+            ST.resolve_targets(".", ["repo_tests/r_test.py", "d/one_test.py"], 1)
 
     def test_directory_above_the_cap_is_refused(self):
         with self.assertRaisesRegex(ST.Refused, "exceed"):

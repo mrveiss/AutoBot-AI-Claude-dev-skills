@@ -7,8 +7,9 @@ Without test paths: the test files the branch changes vs origin/main, plus `<mod
 module. It pushes nothing: the worktree's tracked files at HEAD are copied with `git archive | ssh tar` into a
 per-branch directory on the sidepiece, tests run there in a venv cached by the hash of the requirements files.
 
-Refuses: a full suite (no targets resolved), `repo_tests/`, a target set above SIDE_TEST_MAX_FILES test files, and
-any branch with a commit not authored by the repo owner (external code never executes on the sidepiece).
+Refuses: a full suite (no targets resolved), `repo_tests/` as a directory target (single files are fine),
+a target set above SIDE_TEST_MAX_FILES test files, and any branch with a commit not authored by the
+repo owner (external code never executes on the sidepiece).
 
 Environment (nothing about the host lives in this repo):
   SIDE_TEST_HOST, SIDE_TEST_USER, SIDE_TEST_KEY   required: ssh target and identity file
@@ -97,17 +98,16 @@ def expand(wt, target, tracked):
 
 
 def resolve_targets(wt, args, limit):
-    if any(is_repo_tests(a) for a in args):
-        raise Refused("repo_tests/ is CI-only: refusing")
     targets = args or default_targets(wt)
     if not targets:
         raise Refused("no test paths given and the branch changes no tests: refusing to run a full suite")
     tracked = set(git(wt, "ls-files", "*.py").splitlines())
+    for t in targets:    # an explicit repo_tests/*_test.py file is fine; a DIRECTORY that sweeps repo_tests/ is not
+        if t.rstrip("/") not in tracked and any(is_repo_tests(f) for f in expand(wt, t, tracked)):
+            raise Refused(f"repo_tests/ as a directory target ({t}): name the individual test files")
     files = sorted({f for t in targets for f in expand(wt, t, tracked)})
     if not files:
         raise Refused(f"no tracked test files match {targets}")
-    if any(is_repo_tests(f) for f in files):
-        raise Refused("repo_tests/ is CI-only: refusing")
     if len(files) > limit:
         raise Refused(f"{len(files)} test files exceed SIDE_TEST_MAX_FILES={limit}: name fewer targets")
     return files
