@@ -1,5 +1,5 @@
-"""Start-CI paths use the canonical ci.yml dispatch, never the sync workflow's removed start input; `--dispatch` on a
-cancelled-only head opens a new generation (dev-skills #100)."""
+"""dispatch_ci is the one start path (the sync workflow takes no start input); legacy callers only page;
+`--dispatch` on a cancelled-only head opens a new generation (dev-skills #100)."""
 import os
 import unittest
 
@@ -8,50 +8,45 @@ from pr_coordinator_dispatch_test import BASE, HEAD, PC, Base, mkpr
 CANCELLED = [{"id": 1, "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "cancelled"}]
 
 
-class StartSuiteDispatch(Base):
-    def test_start_suite_posts_ci_yml_with_canonical_inputs(self):
-        seen, log = {}, []
-        PC.start_suite_dispatch(7, mkpr(), seen, log, [])
-        inputs = {"inputs[pr_number]": "7", "inputs[head_sha]": HEAD, "inputs[base_sha]": BASE}
-        self.assertEqual(self.posts, [("ci.yml", "issue-7-x", inputs), ("no-commit-trailers.yml", "issue-7-x", inputs)])
-        self.assertTrue(any(isinstance(v, dict) for v in seen.values()))
-
-    def test_unreadable_merge_base_dispatches_nothing(self):
-        self.base, log = "", []
-        PC.start_suite_dispatch(7, mkpr(), {}, log, [])
-        self.assertEqual(self.posts, [])
-        self.assertTrue(any("merge base unreadable" in l for l in log))
-
-    def test_skip_ci_head_start_uses_dispatch_not_the_sync_workflow(self):
+class LegacyStartPaths(Base):
+    """start_suite_dispatch is gone: dispatch_ci is the one path; the legacy callers only page."""
+    def skip_ci(self):
         PC.sh = lambda *a, **k: ("[skip ci] x" if "/commits/" in " ".join(a) else self.sh(*a, **k))
-        PC.start_ci_or_report(7, {**mkpr(), "total": 1}, "#7 " + HEAD[:9] + " WAIT", {}, [], [])
-        self.assertEqual(self.dispatched(), list(PC.SUITE_WORKFLOWS))
+
+    def test_dispatchable_skip_ci_head_is_started_by_dispatch_ci(self):
+        self.assertTrue(PC.dispatch_ci(7, mkpr(), {}, [], []))
+        self.assertEqual(self.dispatched(), list(PC.SUITE_WORKFLOWS) + [w for w in PC.META_WORKFLOWS])
+        self.assertFalse(hasattr(PC, "start_suite_dispatch"))
+
+    def test_skip_ci_head_after_dispatch_declined_pages_once_posts_nothing(self):
+        self.skip_ci()
+        os.environ["PR_COORDINATOR_DISPATCH"] = "0"
+        seen, att = {}, []
+        self.assertFalse(PC.dispatch_ci(7, mkpr(), seen, [], att))
+        for _ in range(2):
+            PC.start_ci_or_report(7, {**mkpr(), "total": 1}, "#7 " + HEAD[:9] + " WAIT", seen, [], att)
+        self.assertEqual(self.posts, [])
+        self.assertEqual([a["kind"] for a in att], ["no-ci"])
         self.assertFalse([c for c in self.calls if "sync-branches-with-main.yml" in " ".join(c)])
 
-    def test_recheck_start_uses_dispatch_not_the_sync_workflow(self):
-        PC.RECHECK[str(7)] = HEAD[:9]
-        self.addCleanup(PC.RECHECK.pop, "7", None)
-        PC._recheck_step(7, mkpr(), ["1\tcompleted\tfailure"], False, {}, [])
-        self.assertEqual(self.dispatched(), list(PC.SUITE_WORKFLOWS))
-
-    def test_kill_switch_dispatches_nothing(self):
-        os.environ["PR_COORDINATOR_DISPATCH"] = "0"
-        PC.start_suite_dispatch(7, mkpr(), {}, [], [])
-        self.assertEqual(self.posts, [])
-
-    def test_unavailable_marker_and_undispatchable_ref_dispatch_nothing(self):
-        PC.start_suite_dispatch(7, mkpr(), {f"7:dispatch-unavailable:{HEAD}": 1}, [], [])
-        self.dispatchable = False
-        PC.start_suite_dispatch(7, mkpr(), {}, [], [])
-        self.assertEqual(self.posts, [])
-
-    def test_422_pages_attention_and_recheck_passes_the_real_list(self):
-        self.post_result = (1, "", "HTTP 422 Unprocessable")
-        att = []
+    def test_recheck_legacy_pages_once_and_posts_nothing(self):
         PC.RECHECK["7"] = HEAD[:9]
         self.addCleanup(PC.RECHECK.pop, "7", None)
-        PC._recheck_step(7, mkpr(), ["1\tcompleted\tfailure"], False, {}, [], False, att)
-        self.assertTrue(att and att[0]["kind"] == "no-ci")
+        seen, att = {}, []
+        for _ in range(2):
+            PC._recheck_step(7, mkpr(), ["1\tcompleted\tfailure"], False, seen, [], False, att)
+        self.assertEqual(self.posts, [])
+        self.assertEqual([a["kind"] for a in att], ["no-ci"])
+
+    def test_kill_switch_starts_nothing(self):
+        os.environ["PR_COORDINATOR_DISPATCH"] = "0"
+        self.assertFalse(PC.dispatch_ci(7, mkpr(), {}, [], []))
+        self.assertEqual(self.posts, [])
+
+    def test_unreadable_merge_base_posts_nothing(self):
+        self.base = ""
+        self.assertTrue(PC.dispatch_ci(7, mkpr(), {}, [], []))
+        self.assertEqual(self.posts, [])
 
 
 class CancelledOnlyHead(Base):
@@ -69,6 +64,8 @@ class CancelledOnlyHead(Base):
     def test_red_or_conflicting_head_is_not_bumped(self):
         self.runs, seen = CANCELLED, {}
         self.assertTrue(PC._bump_barred(7, mkpr(mergeStateStatus="DIRTY"), seen))
+        self.assertTrue(PC._bump_barred(7, mkpr(mergeStateStatus="UNKNOWN"), seen))
+        self.assertTrue(PC._bump_barred(7, mkpr(mergeable="CONFLICTING"), seen))
         PC.ci_gate_text = lambda *a: "RED x"
         self.addCleanup(setattr, PC, "ci_gate_text", self._gate)
         self.assertTrue(PC._bump_barred(7, mkpr(), seen))

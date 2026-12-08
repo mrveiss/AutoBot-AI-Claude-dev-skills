@@ -640,26 +640,6 @@ def preboard_advisory(n, p, seen, log, attention):
         preboard_note(n, p, seen, log, detail)
 
 
-def start_suite_dispatch(n, p, seen, log, attention, generation=0):
-    """Start every SUITE_WORKFLOWS entry for one head through the canonical dispatch_workflow (the sync workflow takes
-    no start request any more: it declares only dry_run, so its old start input answered HTTP 422). Honours the kill
-    switch, the dispatch-unavailable marker and ref_dispatchable exactly as dispatch_ci does."""
-    sha = p["headRefOid"]
-    if not dispatch_enabled() or f"{n}:dispatch-unavailable:{sha}" in seen or not ref_dispatchable(n, p, seen):
-        log.append(f"start-ci #{n}: dispatch disabled or unavailable at {sha[:9]}")
-        return
-    ref = dispatch_ref(n, p, seen, log, attention)
-    base = merge_base(p) if ref else ""
-    if not base:
-        log.append(f"start-ci #{n}: {'no dispatch ref' if not ref else 'merge base unreadable'}, retry next tick")
-        return
-    for wf in SUITE_WORKFLOWS:
-        key = dispatch_key(n, wf, sha, "", generation)
-        if dispatch_workflow(n, p, wf, ref, key, base, "", seen, log, attention) != "ok":
-            log.append(f"ATTENTION #{n} start-ci dispatch of {wf} not accepted at {sha[:9]}")
-            _page_once(n, p, "no-ci", f"start-ci:{wf}:{sha}", seen, attention, workflow=wf)
-
-
 def start_ci_or_report(n, p, gate, seen, log, attention):
     """A `[skip ci]` sync head never gets its required checks: ask the sync to start CI once per head (#21577)."""
     parts = gate.split()
@@ -672,12 +652,15 @@ def start_ci_or_report(n, p, gate, seen, log, attention):
         return
     k = f"{n}:start-ci:{p['headRefOid']}"
     msg = sh("gh", "api", f"repos/{REPO}/commits/{p['headRefOid']}", "--jq", ".commit.message")
-    if "[skip ci]" in msg and not p.get("isCrossRepository"):   # the sync cannot push to or dispatch for a fork head
+    if "[skip ci]" in msg and not p.get("isCrossRepository"):
+        # The sync workflow cannot start CI (it takes no start input). Every dispatchable head is already started by
+        # dispatch_ci (the one dispatch path); this legacy branch runs only where dispatch_ci declined (kill switch,
+        # dispatch-unavailable, head ci.yml not cut over), so nothing can start CI here: page once per head.
         if k not in seen:
+            log.append(f"start-ci #{n} (head is a [skip ci] sync merge; dispatch path declined, no event can start CI)")
+            _page_once(n, p, "no-ci", f"skip-ci-head:{p['headRefOid']}", seen, attention,
+                       reason="[skip ci] head, dispatch declined")
             seen[k] = int(time.time())
-            log.append(f"start-ci #{n} (head is a [skip ci] sync merge)")
-            if not DRY:
-                start_suite_dispatch(n, p, seen, log, attention)
         return
     log.append(f"#{n} slot idle, ci-gate: {gate or 'no answer (rate limit?)'}")
     if not p["total"] and k not in seen:
@@ -689,7 +672,7 @@ def start_ci_or_report(n, p, gate, seen, log, attention):
 # ---------------------------------------------------------------------------------------------------------------
 # CI dispatch (AutoBot-AI#20825, plan ci-dispatch-plan-2026-11-28): the coordinator STARTS CI for slot PRs with
 # workflow_dispatch. DUAL MODE: until main's ci.yml loses `pull_request`, a 422 from the dispatch falls back to the
-# legacy path (start_ci_or_report -> start_suite_dispatch). PR_COORDINATOR_DISPATCH=0 is the kill switch.
+# legacy path (start_ci_or_report pages: no event can start CI). PR_COORDINATOR_DISPATCH=0 is the kill switch.
 # ---------------------------------------------------------------------------------------------------------------
 SUITE_WORKFLOWS = ("ci.yml", "no-commit-trailers.yml")            # key: head SHA
 META_WORKFLOWS = ("pr-blocking-findings.yml", "pr-template-check.yml",
@@ -1143,7 +1126,9 @@ def _cancelled_only_generation(n, p, seen):
 
 def _bump_barred(n, p, seen):
     """A hand-cancelled red or conflicting head is not re-dispatched by the cancelled-only bump."""
-    return p.get("mergeStateStatus") in ("DIRTY", "CONFLICTING") or ci_gate_text(n, p, seen).startswith("RED")
+    if p.get("mergeStateStatus") in ("DIRTY", "UNKNOWN") or p.get("mergeable") == "CONFLICTING":
+        return True
+    return ci_gate_text(n, p, seen).startswith("RED")
 
 
 def _dispatch_checked(n, p, seen, seen_path, log, attention):
@@ -1907,10 +1892,9 @@ def _recheck_step(n, p, runs_here, blocked, seen, log, dispatching=False, attent
     k = f"{n}:recheck-start-ci:{p['headRefOid']}"
     if k not in seen and not blocked and not p.get("isCrossRepository"):
         seen[k] = int(time.time())
-        log.append(f"start-ci #{n} (stale red at a recheck head: fresh event needed)")
-        if not DRY:
-            gen = seen.get(f"{n}:dispatch-gen:{p['headRefOid']}", 0)
-            start_suite_dispatch(n, p, seen, log, [] if attention is None else attention, gen)
+        log.append(f"start-ci #{n} (stale red at a recheck head: dispatch path declined, no fresh event can start CI)")
+        _page_once(n, p, "no-ci", f"recheck:{p['headRefOid']}", seen, [] if attention is None else attention,
+                   reason="stale red at a recheck head, dispatch declined")
     return True
 
 
