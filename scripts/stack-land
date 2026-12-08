@@ -7,6 +7,10 @@
   stack-land --build [--max 8] [--dry-run] N.. build the stack (no-ff merge commits on origin/main), push
                                                stack/<id>, dispatch ci.yml
   stack-land --status ID                       stack run status + failing jobs (+ which PRs touch what, when red)
+  stack-land --split ID                        red stack: bisect by prefix sub-stacks (one CI run per probe, one step
+                                               per call), land the green prefix, label the culprit `ci-red`, name
+                                               the rest to re-stack; `--land` on a red stack does the same
+  --preflight                                  per-PR gate = pre-flight tier only (or PR_COORDINATOR_PREFLIGHT=1)
   stack-land --land ID                         re-verify everything live, then merge the PRs in order (--admin, see
                                                land_one); a refusal names its gate, `land-next` stays on unmerged PRs
 
@@ -29,6 +33,8 @@ SCRATCH = STATE / "_scratch" / "repo"
 MAIN_CHECKOUT = Path(os.environ.get("STACK_LAND_MAIN_CHECKOUT", str(Path.home() / "AutoBot-Ai/AutoBot-AI")))
 MUST_RUN = {"smoke-test", "python-suite"}   # all-skipped is RED for these (same rule as ci-gate)
 SLOT_LABEL = "land-next"
+RED_LABEL = os.environ.get("STACK_LAND_RED_LABEL", "ci-red")
+STACK_MAX = int(os.environ.get("STACK_LAND_MAX", "8"))   # stack size, separate from the pre-flight slot width
 _PC = []
 
 
@@ -171,10 +177,34 @@ def check_pr(n, facts=None):
         why.append(f"no ledger approve at head {head[:9]}")
     if pc().sh_rc(str(S / "pr-coordinator"), "--proof-check", str(n))[0]:
         why.append("pr-coordinator --proof-check failed")
+    why += red_label_problems(n, f)
+    if pc().PREFLIGHT:    # owner 2026-12-08: the full suite runs once, on the stack; a PR needs only the cheap tier
+        bad = preflight_problems(head)
+        return why + ([f"pre-flight jobs at head: {', '.join(bad)}"] if bad else [])
     if not ci_run_ok(head):
         why.append(f"no completed+success ci.yml run at head {head[:9]}")
     bad = context_problems(head)
     return why + ([f"required contexts at head: {', '.join(bad)}"] if bad else [])
+
+
+def red_label_problems(n, f):
+    """A PR carrying `ci-red` is refused while its ejection record is at this head, or missing (an unrecorded label is
+    never read as cleared): only a new head, once pr-coordinator has removed the label, makes it eligible again."""
+    if RED_LABEL not in [l["name"] for l in f.get("labels") or []]:
+        return []
+    rec = pc().ci_red_read().get(str(n))
+    if rec is None:
+        return [f"{RED_LABEL} label with no ejection record: not re-stacked"]
+    if rec == f["headRefOid"]:
+        return [f"{RED_LABEL}: ejected at this head {rec[:9]}, no re-stack until a new head"]
+    return []
+
+
+def preflight_problems(head):
+    """Pre-flight allowlist (pr-coordinator PREFLIGHT_ALLOW: the pre-flight jobs + the two metadata contexts) not green
+    at this head. ONE implementation, pr-coordinator's preflight_failures; the fail-closed full-suite gate contexts and
+    the (red by design) ci.yml run are never read (owner 2026-12-08, AutoBot-AI#22911)."""
+    return pc().preflight_failures(check_rows(head), pc().PREFLIGHT_ALLOW)
 
 
 # ---------------------------------------------------------------- --plan
@@ -217,11 +247,12 @@ def new_id():
     return sid + datetime.datetime.now().strftime("%S") if taken else sid
 
 
-def dispatch_stack(sid, tip, base):
+def dispatch_stack(sid, tip, base, branch=None):
     """ci.yml on the stack branch: pr_number EMPTY (pr-context then reports is-pr=false and the run is judged like a
     merge-group/push run); base_sha = recorded main tip so change detection diffs the UNION of the PRs (ci.yml dorny
     steps)."""
-    rc, out, err = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/dispatches", "-X", "POST", "-f", f"ref=stack/{sid}",
+    ref = branch or f"stack/{sid}"
+    rc, out, err = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/dispatches", "-X", "POST", "-f", f"ref={ref}",
                           "-f", "inputs[pr_number]=", "-f", f"inputs[head_sha]={tip}", "-f", f"inputs[base_sha]={base}")
     if rc:
         die(f"dispatch refused: {err[:300]}\n(if this says a required input is not provided, ci.yml needs "
@@ -232,7 +263,7 @@ def dispatch_stack(sid, tip, base):
         rid = None
     for _ in range(0 if rid else 12):
         time.sleep(5)
-        _, ids, _ = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?branch=stack/{sid}"
+        _, ids, _ = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?branch={ref}"
                            f"&event=workflow_dispatch&head_sha={tip}", "--jq", ".workflow_runs[0].id")
         if ids and ids != "null":
             rid = int(ids)
@@ -435,6 +466,10 @@ def land_cleanup(st, warn):
 def cmd_land(sid):
     st = load(sid)
     ensure_scratch()
+    status, concl, _, _ = run_info(st)
+    if status == "completed" and concl in RED_CONCLUSIONS:
+        print(f"stack {sid} run is {concl}: bisecting (--split), nothing lands from a red combined tree")
+        return cmd_split(sid)
     had = land_preconditions(st)
     for n in had:   # first, so the sync workflow cannot move heads; restored below for every PR that does not merge
         pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--remove-label", SLOT_LABEL)
@@ -452,6 +487,234 @@ def cmd_land(sid):
     return land_report(st, problem, restored, failed, warn)
 
 
+# ---------------------------------------------------------------- --split (bisect a red stack)
+RED_CONCLUSIONS = ("failure", "timed_out", "startup_failure")
+RED_LABEL_COLOR, RED_LABEL_DESC = "B60205", "Ejected from a landing stack as the failing PR"
+
+
+def probe_branch(st, m):
+    return f"{st['branch']}-p{m}"
+
+
+def probe_start(st, m):
+    """Sub-stack = the first m PRs of the recorded chain (their merge commits already exist in the scratch repo): push
+    it as stack/<id>-p<m> and dispatch the full suite once on it. One probe = one CI run."""
+    tip = st["prs"][m - 1]["merge_sha"]
+    branch = probe_branch(st, m)
+    git("push", "-f", "origin", f"{tip}:refs/heads/{branch}", check=True)
+    rid = dispatch_stack(st["id"], tip, st["base"], branch)
+    st["bisect"]["probes"][str(m)] = {"run_id": rid, "tip": tip, "branch": branch}
+    save(st)
+    print(f"probe prefix {m} (PRs {[s['pr'] for s in st['prs'][:m]]}) dispatched on {branch}, run {rid}")
+
+
+def rerun_run(rid):
+    """Re-run the failed jobs of a red run and wait until GitHub shows it restarted. A refusal is fatal."""
+    rc, _, err = pc().sh_rc("gh", "run", "rerun", str(rid), "--failed", "--repo", REPO)
+    if rc:
+        die(f"gh run rerun {rid} failed: {err[:200]}")
+    for _ in range(12):
+        if gh_api(f"repos/{REPO}/actions/runs/{rid}", "--jq", ".status")[1] != "completed":
+            return
+        time.sleep(5)
+    die(f"run {rid}: rerun requested but it never left `completed`: read it again before counting it red")
+
+
+def probe_read(st, m, pr):
+    """Fold a finished probe into the bisect bounds; True when finished. A red probe is re-run ONCE first: only a
+    probe that is red twice is counted red (a flaky test must not blame a PR)."""
+    b = st["bisect"]
+    status, concl, _, _ = run_info({"run_id": pr["run_id"]})
+    if status != "completed":
+        return False
+    if concl in RED_CONCLUSIONS and not pr.get("rerun"):
+        rerun_run(pr["run_id"])
+        pr["rerun"] = True
+        print(f"probe {m} run {pr['run_id']} red: re-running once before counting it red")
+        return False
+    if concl == "success":
+        b["green"] = max(b["green"], m)
+    elif concl in RED_CONCLUSIONS:
+        b["red"] = min(b["red"], m)
+        b["failing"][str(m)] = failing_jobs(pr["run_id"])
+    else:
+        die(f"probe {m} run {pr['run_id']} ended {concl}: re-run it by deleting it from the state, not guessing")
+    pr["done"] = concl
+    return True
+
+
+def ensure_red_label():
+    """Create the red label in the repo when missing (idempotent). Returns an error text or ''."""
+    rc, out, err = pc().sh_rc("gh", "label", "list", "--repo", REPO, "--search", RED_LABEL, "--limit", "100",
+                              "--json", "name", "--jq", ".[].name")
+    if rc:
+        return f"cannot list labels: {err[:120]}"
+    if RED_LABEL in out.splitlines():
+        return ""
+    rc, _, err = pc().sh_rc("gh", "label", "create", RED_LABEL, "--repo", REPO, "--color", RED_LABEL_COLOR,
+                            "--description", RED_LABEL_DESC)
+    return f"cannot create label {RED_LABEL}: {err[:120]}" if rc else ""
+
+
+def record_red_head(n, head):
+    """pr-coordinator keeps the PR out of the slots until its head differs from this record (ci_red_why). The write is
+    pr-coordinator's own locked read-modify-write: the one implementation both tools share."""
+    pc().ci_red_record(n, head)
+
+
+def eject_red(st, culprit, jobs):
+    """Label + comment the culprit and record its head. Returns the list of failed steps (empty = ejected)."""
+    n, bad = culprit["pr"], [e for e in [ensure_red_label()] if e]
+    if not bad:
+        rc, _, err = pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", RED_LABEL)
+        bad += [f"add label {RED_LABEL} to #{n}: {err[:120]}"] if rc else []
+    body = (f"Red in the combined-tree run of stack {st['id']} (first PR whose inclusion turned the stack red, in "
+            f"landing order; re-run once to rule out a flake). Failing jobs: {', '.join(jobs) or 'see the run'}.")
+    rc, _, err = pc().sh_rc("gh", "pr", "comment", str(n), "--repo", REPO, "--body", body)
+    bad += [f"comment on #{n}: {err[:120]}"] if rc else []
+    if not bad:
+        record_red_head(n, culprit["head"])
+    return bad
+
+
+def delete_branches(names):
+    """Delete scratch branches on origin; an already-gone ref is fine, any other failure is returned."""
+    bad = []
+    for br in names:
+        rc, _, err = git("push", "origin", "--delete", br)
+        if rc and "does not exist" not in err and "unable to delete" not in err:
+            bad.append(f"{br}: {err[:120]}")
+    return bad
+
+
+def scratch_branches(st):
+    return [st["branch"]] + [pr["branch"] for pr in st.get("bisect", {}).get("probes", {}).values()]
+
+
+def land_prefix(st, k):
+    """Land the first k PRs through a sub-stack state riding on probe k's green run. Returns (rc, landed numbers)."""
+    b = st["bisect"]
+    sub = {**st, "id": f"{st['id']}-p{k}", "prs": st["prs"][:k], "tip": st["prs"][k - 1]["merge_sha"],
+           "tip_tree": st["prs"][k - 1]["tree"], "run_id": b["probes"][str(k)]["run_id"], "landed": [],
+           "branch": probe_branch(st, k)}
+    save(sub)
+    rc = cmd_land(sub["id"])
+    return rc, list(load(sub["id"])["landed"])
+
+
+def scratch_after(st, done):
+    """Delete the stack and probe branches only once the split succeeded (prefix landed AND culprit ejected). Otherwise
+    they are the evidence a rebuild or a re-run needs: keep them and print the recovery path. Returns an rc."""
+    if not done:
+        print(f"KEPT scratch branches {scratch_branches(st)}: the split did not finish; fix it (or rebuild a stack of "
+              f"the remaining PRs), then `stack-land --split {st['id']} --cleanup` deletes them")
+        return 0
+    bad = delete_branches(scratch_branches(st))
+    for e in bad:
+        print(f"WARNING: scratch branch not deleted ({e}): re-run --split {st['id']} --cleanup")
+    return 1 if bad else 0
+
+
+def split_finish(st):
+    """red - green == 1: PRs before the culprit land (their own sub-stack run was green), the culprit is labelled red,
+    everything after it must be re-stacked on the new main. The culprit is ejected only once EVERY PR before it is in
+    `landed` (strict order); a partial landing is reported and nothing is ejected."""
+    b, k = st["bisect"], st["bisect"]["green"]
+    culprit, prefix, rc, done = st["prs"][b["red"] - 1], [s["pr"] for s in st["prs"][:k]], 0, False
+    try:
+        if b.get("landed") and set(prefix) - set(b["landed"]):
+            die(f"partial landing {b['landed']} of {prefix}: main moved, rebuild a stack of the rest")
+        if prefix and not b.get("landed"):
+            rc, b["landed"] = land_prefix(st, k)
+        if set(prefix) <= set(b.get("landed", [])):
+            failed = eject_red(st, culprit, b["failing"].get(str(b["red"]), []))
+            rc = rc or (1 if failed else 0)
+            b["ejected"] = None if failed else culprit["pr"]
+            print("\n".join(f"EJECT FAILED: {f}" for f in failed), end="\n" if failed else "")
+        else:
+            rc = rc or 1
+            print(f"PARTIAL: landed {b['landed']} of {prefix}: #{culprit['pr']} is NOT ejected, rebuild the rest")
+        done = rc == 0 and bool(b.get("ejected"))
+    finally:
+        st["landed"] = list(b.get("landed", []))
+        save(st)
+        rc = rc or scratch_after(st, done)
+    print(f"SPLIT DONE: landed {b.get('landed', [])}  red {culprit['pr']}  re-stack on new main: "
+          f"{[s['pr'] for s in st['prs'][b['red']:]]}")
+    return rc
+
+
+def main_ci_why(sha):
+    """"" when main's LATEST ci.yml run at `sha` is completed+success, else the reason a stack failure proves nothing:
+    the lookup failed, there is no completed run at all, or the latest run is not a success."""
+    rc, out, err = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?head_sha={sha}&per_page=100", "--paginate",
+                          "--jq", '[.workflow_runs[]|select(.head_sha=="%s")]|sort_by(.created_at)|last'
+                                  '|select(.!=null)|[.status,(.conclusion//"")]|@tsv' % sha)
+    last = out.splitlines()[-1:] if not rc else []
+    if rc:
+        return f"cannot read the ci.yml runs at base {sha[:9]}: {err[:120]}"
+    if not last or not last[0].strip():
+        return f"no completed ci.yml run at base {sha[:9]}"
+    if last == ["completed\tsuccess"]:
+        return ""
+    status, _, concl = last[0].partition("\t")
+    return f"no completed ci.yml run at base {sha[:9]} (latest is {status})" if status != "completed" else \
+        f"main red at {sha[:9]} (latest ci.yml run: {concl})"
+
+
+def main_ci_ok(sha):
+    return not main_ci_why(sha)
+
+
+def split_gate(st):
+    """Preconditions for bisecting, in order: run completed (else wait, rc 2), red conclusion (else refuse), red twice
+    (re-run once), main green at the stack base. Returns an rc to stop with, or None to go on."""
+    status, concl, _, _ = run_info(st)
+    if status != "completed":
+        print(f"stack run is {status}: waiting before bisecting")
+        return 2
+    if concl == "success":
+        die("stack is green: use --land")
+    if concl not in RED_CONCLUSIONS:
+        die(f"stack run ended {concl}: not a red verdict, nothing to bisect")
+    if not st.get("rerun"):
+        rerun_run(st["run_id"])
+        st["rerun"] = True
+        save(st)
+        print(f"stack run {st['run_id']} red: re-running once before counting it red")
+        return 2
+    if "main_ok" not in st and (why := main_ci_why(st["base"])):
+        die(f"refused: {why}: fix main before bisecting")
+    st["main_ok"] = True
+    return None
+
+
+def cmd_split(sid):
+    st = load(sid)
+    if st.get("bisect", {}).get("ejected"):
+        die(f"already split: ejected #{st['bisect']['ejected']}, landed {st['bisect'].get('landed', [])}")
+    if "bisect" not in st and (stop := split_gate(st)) is not None:
+        return stop
+    b = st.setdefault("bisect", {"green": 0, "red": len(st["prs"]), "probes": {}, "failing": {}})
+    b["failing"].setdefault(str(b["red"]), failing_jobs(st["run_id"]))
+    pending = [m for m, pr in b["probes"].items() if not pr.get("done") and not probe_read(st, int(m), pr)]
+    save(st)
+    if pending:
+        print(f"waiting for probe run(s) of prefix {pending}; bounds green={b['green']} red={b['red']}")
+        return 2
+    if b["red"] - b["green"] == 1:
+        return split_finish(st)
+    probe_start(st, (b["green"] + b["red"]) // 2)
+    return 2
+
+
+def cmd_split_cleanup(sid):
+    """Delete every scratch branch of a split (stack + probes); rc 1 when any delete failed."""
+    bad = delete_branches(scratch_branches(load(sid)))
+    print("\n".join(f"NOT deleted: {e}" for e in bad) or "scratch branches deleted")
+    return 1 if bad else 0
+
+
 def main():
     ap = argparse.ArgumentParser(prog="stack-land", description=__doc__.split("\n\n")[0])
     g = ap.add_mutually_exclusive_group(required=True)
@@ -459,17 +722,25 @@ def main():
     g.add_argument("--build", action="store_true")
     g.add_argument("--status", metavar="ID")
     g.add_argument("--land", metavar="ID")
-    ap.add_argument("--max", type=int, default=8)  # owner 2026-12-08: stacks of up to 8
+    g.add_argument("--split", metavar="ID", help="bisect a red stack, one step per call")
+    ap.add_argument("--cleanup", action="store_true", help="with --split: delete the stack and probe branches")
+    ap.add_argument("--preflight", action="store_true", help="per-PR gate = pre-flight tier only (else env "
+                    "PR_COORDINATOR_PREFLIGHT=1)")
+    ap.add_argument("--max", type=int, default=STACK_MAX)  # owner 2026-12-08: stacks of up to 8 (env STACK_LAND_MAX)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("prs", nargs="*", type=int)
     a = ap.parse_args()
+    if a.preflight:
+        pc().PREFLIGHT = True
     STATE.mkdir(parents=True, exist_ok=True)
     lock = open(STATE / ".lock", "w")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB) if (a.build or a.land) else None
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB) if (a.build or a.land or a.split) else None
     if a.plan or a.build:
         if not a.prs:
             die("give PR numbers in landing order")
         return cmd_plan(a.prs, a.max) if a.plan else cmd_build(a.prs, a.max, a.dry_run)
+    if a.split:
+        return cmd_split_cleanup(a.split) if a.cleanup else cmd_split(a.split)
     return cmd_status(a.status) if a.status else cmd_land(a.land)
 
 

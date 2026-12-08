@@ -99,3 +99,71 @@ class LandingOrder(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PreflightMode(unittest.TestCase):
+    """Owner 2026-12-08 (stack-only full suite): pre-flight slot width is separate from the stack size; the tier input
+    is passed only when ci.yml declares it; default behaviour is unchanged."""
+    CI_WITH = "on:\n  workflow_dispatch:\n    inputs:\n      tier:\n        required: false\n"
+    CI_WITHOUT = "on:\n  workflow_dispatch:\n    inputs:\n      head_sha:\n        required: true\n"
+
+    def setUp(self):
+        PC._TIER_DECLARED.clear()
+
+    def test_defaults_off_and_width_eight(self):
+        self.assertFalse(PC.PREFLIGHT)
+        self.assertEqual(PC.PREFLIGHT_WIDTH, 8)
+        self.assertEqual(PC.slot_cap(), PC.WIDTH)
+
+    def test_preflight_mode_widens_the_pool_and_admission(self):
+        with mock.patch.object(PC, "PREFLIGHT", True), mock.patch.object(PC, "PREFLIGHT_WIDTH", 3), \
+                mock.patch.object(PC, "sh_rc", return_value=(0, self.CI_WITH, "")):
+            self.assertEqual(PC.slot_cap(), 3)
+            self.assertEqual(PC.admit_fifo([], [1, 2, 3, 4, 5]), [1, 2, 3])
+
+    def test_pool_stays_at_width_when_ci_yml_declares_no_tier_input(self):
+        with mock.patch.object(PC, "PREFLIGHT", True), mock.patch.object(PC, "PREFLIGHT_WIDTH", 8), \
+                mock.patch.object(PC, "sh_rc", return_value=(0, self.CI_WITHOUT, "")):
+            self.assertEqual(PC.slot_cap(), PC.WIDTH)
+            self.assertEqual(PC.admit_fifo([], list(range(1, 12))), [1, 2, 3, 4])
+
+    def test_unreadable_ci_yml_keeps_the_current_width(self):
+        with mock.patch.object(PC, "PREFLIGHT", True), mock.patch.object(PC, "sh_rc", return_value=(1, "", "x")):
+            self.assertEqual(PC.slot_cap(), PC.WIDTH)
+
+    def test_a_failed_or_empty_read_is_never_cached(self):
+        for first in ((1, "", "x"), (0, "", ""), (0, "  \n", "")):
+            PC._TIER_DECLARED.clear()
+            with mock.patch.object(PC, "sh_rc", return_value=first):
+                self.assertFalse(PC.tier_declared("br"))
+            self.assertNotIn("br", PC._TIER_DECLARED)
+            with mock.patch.object(PC, "sh_rc", return_value=(0, self.CI_WITH, "")):
+                self.assertTrue(PC.tier_declared("br"))      # the next ask re-reads and now sees the input
+
+    def test_preflight_marker_is_pruned_when_old_and_kept_when_fresh(self):
+        now = 10_000_000
+        old, new = now - PC.SEEN_MAX_AGE_SECS - 5, now - 10
+        seen = {f"7:preflight:{'a' * 40}": old, f"8:preflight:{'b' * 40}": new, "7:red:x": old}
+        PC.prune_seen(seen, now)
+        self.assertEqual(sorted(seen), sorted([f"8:preflight:{'b' * 40}", "7:red:x"]))
+
+    def test_a_good_read_is_cached_per_ref(self):
+        with mock.patch.object(PC, "sh_rc", return_value=(0, self.CI_WITH, "")) as m:
+            PC.tier_declared("a"), PC.tier_declared("a"), PC.tier_declared("b")
+        self.assertEqual(m.call_count, 2)
+
+    def test_tier_arg_only_when_declared(self):
+        log = []
+        with mock.patch.object(PC, "PREFLIGHT", True):
+            with mock.patch.object(PC, "sh_rc", return_value=(0, self.CI_WITH, "")):
+                self.assertEqual(PC.tier_args("ci.yml", "br", log), ["-f", "inputs[tier]=preflight"])
+            PC._TIER_DECLARED.clear()
+            with mock.patch.object(PC, "sh_rc", return_value=(0, self.CI_WITHOUT, "")):
+                self.assertEqual(PC.tier_args("ci.yml", "br", log), [])
+        self.assertIn("full suite", log[0])
+
+    def test_no_tier_arg_when_off_or_other_workflow(self):
+        with mock.patch.object(PC, "sh_rc", side_effect=AssertionError("must not read ci.yml")):
+            self.assertEqual(PC.tier_args("ci.yml", "br", []), [])
+            with mock.patch.object(PC, "PREFLIGHT", True):
+                self.assertEqual(PC.tier_args("no-commit-trailers.yml", "br", []), [])

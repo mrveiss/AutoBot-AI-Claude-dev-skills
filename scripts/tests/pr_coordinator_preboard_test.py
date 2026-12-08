@@ -261,7 +261,7 @@ class Main(Base):
                 "changedFiles": 1, "headRefName": f"issue-{n}", "headRefOid": self.heads[n], "mergeable": "MERGEABLE",
                 "author": {"login": "mrveiss"}, "reviewThreads": {"nodes": []}, "commits": {"nodes": []}} for n in (1, 2, 3)]
         PC.fetch_prs = lambda: [dict(p) for p in prs]
-        PC.ledger_mod, PC.ci_state = FakeLedger, lambda p: ([], 0, 0)
+        PC.ledger_mod, PC.ci_state = FakeLedger, lambda p, allow=None: ([], 0, 0)
         PC.infra_rerun, PC.owner_of = lambda p, seen, log: p["red"], lambda r, lg, p: ("o", "alive")
         PC.rabbit_threads, PC.actions_runs = lambda p: [], lambda: []
         PC.stale_pr_claims, PC.proof_blocked, PC.proof_status = lambda c, o: [], lambda *a: False, lambda *a: ""
