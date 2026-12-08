@@ -1,0 +1,17 @@
+{
+ "scripts/backlog-next.py": {
+  "main": 39
+ },
+ "scripts/ledger": {
+  "_hold_fifo": 33,
+  "main": 36
+ },
+ "scripts/pr-coordinator": {
+  "dispatch_ci": 32,
+  "fetch_prs": 40,
+  "main": 140
+ },
+ "scripts/verify-citations": {
+  "main": 36
+ }
+}

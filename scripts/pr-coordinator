@@ -64,6 +64,10 @@ PREFLIGHT = os.environ.get("PR_COORDINATOR_PREFLIGHT", "0") == "1"
 PREFLIGHT_WIDTH = slot_width(os.environ.get("PR_COORDINATOR_PREFLIGHT_WIDTH", "8"))
 _PF_JOBS = os.environ.get("PR_COORDINATOR_PREFLIGHT_JOBS", "short-check,code-quality")
 PREFLIGHT_JOBS = tuple(j for j in _PF_JOBS.split(",") if j)
+# owner 2026-12-08 via #22911: under tier=preflight the 8 required gate contexts FAIL CLOSED (red, by design), so a
+# pre-flight PR is judged on this allowlist only: the pre-flight jobs plus the two cheap metadata contexts
+PREFLIGHT_EXTRA = ("No commit trailers", "No open blocks-merge issues reference this PR")
+PREFLIGHT_ALLOW = PREFLIGHT_JOBS + PREFLIGHT_EXTRA
 TIER_INPUT = "tier"        # ci.yml workflow_dispatch input selecting the tier; value PREFLIGHT_TIER
 PREFLIGHT_TIER = "preflight"
 RELEASE_BASE = "release"   # a PR into this base is a release promotion: last in order, no CI slot/dispatch (owner 2026-11-30)
@@ -285,8 +289,14 @@ def _advisory_run(c):
     return wf in EXEMPT_WORKFLOWS - REQUIRED_CONTEXT_PUBLISHERS
 
 
-def ci_state(pr):
-    """Latest attempt per context: (red names, active count, total contexts)."""
+def preflight_allow(pr, seen):
+    """The context allowlist to judge `pr` by when its head's run was dispatched at the pre-flight tier, else None."""
+    return PREFLIGHT_ALLOW if preflight_on(pr, seen) else None
+
+
+def ci_state(pr, allow=None):
+    """Latest attempt per context: (red names, active count, total contexts). With `allow` (a pre-flight run) only
+    allowlisted contexts can be red: the fail-closed full-suite gates are red by design and are not evidence."""
     nodes = pr["commits"]["nodes"]
     ctx = (nodes[0]["commit"]["statusCheckRollup"] or {}).get("contexts", {}).get("nodes", []) if nodes else []
     latest, ids = {}, {}
@@ -301,6 +311,7 @@ def ci_state(pr):
     active = sum(1 for n, (_, concl, st) in latest.items() if n not in PARKING_ARTIFACTS
                  and (st in ACTIVE or concl in ACTIVE or (st is None and concl is None)))
     red = sorted(n for n, (_, concl, _) in latest.items() if concl in RED and n not in PARKING_ARTIFACTS)
+    red = [n for n in red if allow is None or n in allow]
     pr["red_ids"] = {n: ids.get(n) for n in red}
     if red and set(red) <= set(BASE_DEFECTS) and not any(contains_fix(pr["headRefOid"], BASE_DEFECTS[n]) for n in red):
         red = []                                  # red only on a main defect whose fix this head predates
@@ -810,14 +821,27 @@ def _decide(n, wf, sha, digest, generation, runs, seen, now):
     return "go" if ent.get("tries", 1) < DISPATCH_MAX_TRIES else "page"
 
 
+_TIER_DECLARED = {}
+
+
+def tier_declared(ref):
+    """True when ci.yml AT `ref` declares the `tier` dispatch input (an undeclared input is HTTP 422). Cached per ref
+    for the process; an unreadable file is not cached and reads as undeclared."""
+    if ref not in _TIER_DECLARED:
+        rc, src, _ = sh_rc("gh", "api", "-H", "Accept: application/vnd.github.raw",
+                           f"repos/{REPO}/contents/.github/workflows/ci.yml?ref={ref}")
+        if rc:
+            return False
+        _TIER_DECLARED[ref] = declares_dispatch_input(src, TIER_INPUT)
+    return _TIER_DECLARED[ref]
+
+
 def tier_args(wf, ref, log):
     """`-f inputs[tier]=preflight` for ci.yml in pre-flight mode, only when ci.yml ON THE DISPATCH REF declares the
-    `tier` input (an undeclared input is HTTP 422). Otherwise [] = the full suite, i.e. the current behaviour."""
+    `tier` input. Otherwise [] = the full suite, i.e. the current behaviour."""
     if not PREFLIGHT or wf != "ci.yml":
         return []
-    rc, src, _ = sh_rc("gh", "api", "-H", "Accept: application/vnd.github.raw",
-                       f"repos/{REPO}/contents/.github/workflows/ci.yml?ref={ref}")
-    if not rc and declares_dispatch_input(src, TIER_INPUT):
+    if tier_declared(ref):
         return ["-f", f"inputs[{TIER_INPUT}]={PREFLIGHT_TIER}"]
     log.append(f"preflight: ci.yml at {ref} declares no `{TIER_INPUT}` input, dispatching the full suite")
     return []
@@ -829,9 +853,10 @@ def dispatch_workflow(n, p, wf, ref, key, base, digest, seen, log, attention):
     log.append(f"dispatch #{n} {wf} @ {ref} ({sha[:9]})")
     if DRY:
         return "ok"
+    targs = tier_args(wf, ref, log)
     rc, out, err = sh_rc("gh", "api", "-X", "POST", f"repos/{REPO}/actions/workflows/{wf}/dispatches", "-f", f"ref={ref}",
                          "-f", f"inputs[pr_number]={n}", "-f", f"inputs[head_sha]={sha}",
-                         "-f", f"inputs[base_sha]={base}", *tier_args(wf, ref, log))
+                         "-f", f"inputs[base_sha]={base}", *targs)
     if rc:
         if DISPATCH_UNAVAILABLE.search(err):
             return "unavailable"
@@ -843,6 +868,8 @@ def dispatch_workflow(n, p, wf, ref, key, base, digest, seen, log, attention):
         run_id = None
     prev = seen.get(key) if isinstance(seen.get(key), dict) else {}
     seen[key] = {"ts": int(time.time()), "run_id": run_id, "ref": ref, "tries": prev.get("tries", 0) + 1}
+    if targs:
+        seen[f"{n}:preflight:{sha}"] = int(time.time())   # this head's ci.yml run is the pre-flight tier
     return "ok"
 
 
@@ -1654,14 +1681,19 @@ CODE_FAILURE = re.compile(r"^FAILED \S+::|\b\d+ failed\b|AssertionError|No expor
 LOG_TAIL_LINES = 200
 
 
-def clean_log(raw):
-    """Last LOG_TAIL_LINES lines of a job log, without ANSI escapes or the per-line timestamp prefix."""
-    lines = [re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ", "", re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", x)) for x in raw.splitlines()]
-    return "\n".join(lines[-LOG_TAIL_LINES:])
+def clean_log(raw, keep=LOG_TAIL_LINES):
+    """Last `keep` lines of a job log (all of it when keep is None), without ANSI escapes or the timestamp prefix."""
+    lines = [re.sub(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ", "", re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", x))
+             for x in raw.splitlines()]
+    return "\n".join(lines[-keep:] if keep else lines)
+
+
+def job_log(job_id, keep=None):
+    return clean_log(sh("gh", "api", "--allow-escape-sequences", f"repos/{REPO}/actions/jobs/{job_id}/logs"), keep)
 
 
 def log_tail(job_id):
-    return clean_log(sh("gh", "api", "--allow-escape-sequences", f"repos/{REPO}/actions/jobs/{job_id}/logs"))
+    return job_log(job_id, LOG_TAIL_LINES)
 
 
 def is_infra_failure(tail):
@@ -1690,13 +1722,17 @@ def infra_rerun(p, seen, log):
 
 
 SHARD_JOB = re.compile(r"shard\s*\d+\s*/\s*\d+", re.I)
-FAILED_TEST = re.compile(r"^FAILED (\S+?)::(\S+)", re.M)
+GATE_CONTEXT = "python-suite"      # derived aggregate of the `python-suite shard N/M` jobs: red whenever a shard is
+FAILURES_HDR = re.compile(r"^=+ (?:FAILURES|ERRORS) =+$")
+SECTION_HDR = re.compile(r"^=+ .+ =+$")
+CASE_HDR = re.compile(r"^_+ (.+?) _+$")
+CASE_LOC = re.compile(r"^(\S+?\.py):\d+: ")
 
 
 def pr_files(n):
-    """Paths the PR changes (empty on a gh failure, which makes callers refuse to act)."""
-    out = sh("gh", "api", f"repos/{REPO}/pulls/{n}/files", "--paginate", "--jq", ".[].filename")
-    return set(out.split())
+    """Paths the PR changes, or None when gh failed (callers then refuse to act: no rerun on unknown files)."""
+    rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/pulls/{n}/files", "--paginate", "--jq", ".[].filename")
+    return None if rc else set(out.split())
 
 
 def run_of_job(job_id):
@@ -1706,27 +1742,55 @@ def run_of_job(job_id):
     return out or None, path
 
 
+def failed_tests(text):
+    """[(file, test)] from the pytest FAILURES block of a job log. The suite runs `-rs`, so there are no `FAILED ...`
+    lines: each failure is a `_ test_name _` header followed by its first `path.py:LINE: ...` traceback location."""
+    found, inside, name = [], False, None
+    for line in text.splitlines():
+        if FAILURES_HDR.match(line):
+            inside, name = True, None
+        elif inside and SECTION_HDR.match(line):
+            inside = False
+        elif inside and (m := CASE_HDR.match(line)):
+            name = m.group(1)
+        elif inside and name and (m := CASE_LOC.match(line)):
+            found.append((m.group(1), name))
+            name = None
+    return found
+
+
 def untouched_failures(red_ids, touched):
     """Failing tests (`file::name`) across the red shard jobs when every failure is outside `touched`; None when any
-    job shows no FAILED line or any failing file is one the PR changes."""
+    job shows no parsable failure, any failing file is one the PR changes, or the PR's files are unknown (None)."""
+    if touched is None:
+        return None
     found = []
     for job in red_ids.values():
-        hits = FAILED_TEST.findall(log_tail(job))
+        hits = failed_tests(job_log(job))
         if not hits or any(f in touched for f, _ in hits):
             return None
         found += [f"{f}::{t}" for f, t in hits]
     return found
 
 
+def shard_only_red(red):
+    """The shard jobs of `red` when every red is a `python-suite shard N/M` job (the derived `python-suite` gate is
+    ignored while a shard is red), else []."""
+    shards = [c for c in red if SHARD_JOB.search(c)]
+    return shards if shards and all(c in shards or c == GATE_CONTEXT for c in red) else []
+
+
 def flake_rerun(p, seen, log, attention):
-    """Red == only python-suite shard jobs of ci.yml whose failing tests the PR does not touch: re-run the failed jobs
-    once per head, remember it, and raise a `flake` ATTENTION naming the tests so the flake still gets fixed."""
+    """Red == only python-suite shard jobs of ci.yml (plus their derived gate) whose failing tests the PR does not
+    touch: re-run the failed jobs once per head, remember it, and raise a `flake` ATTENTION naming the tests so the
+    flake still gets fixed. The once-per-head key is consumed before `gh run rerun`: if that call itself fails, a
+    real regression in an untouched test gets one wasted rerun and stays red until the next head."""
     n, head, red = p["number"], p["headRefOid"], p["red"]
-    key = f"{n}:flake-rerun:{head}"
-    if not red or key in seen or not all(SHARD_JOB.search(c) and p["red_ids"].get(c) for c in red):
+    key, shards = f"{n}:flake-rerun:{head}", shard_only_red(red)
+    if not shards or key in seen or not all(p["red_ids"].get(c) for c in shards):
         return red
-    tests = untouched_failures({c: p["red_ids"][c] for c in red}, pr_files(n))
-    run, path = run_of_job(p["red_ids"][red[0]])
+    tests = untouched_failures({c: p["red_ids"][c] for c in shards}, pr_files(n))
+    run, path = run_of_job(p["red_ids"][shards[0]])
     if not tests or not run or not path.endswith("/ci.yml") or proof_status(p, seen):
         return red
     log.append(f"FLAKE-RERUN #{n} (run {run}): shard failures outside the PR ({', '.join(tests[:3])}), re-running once")
@@ -1772,6 +1836,42 @@ def _recheck_step(n, p, runs_here, blocked, seen, log, dispatching=False):
     return True
 
 
+def preflight_on(p, seen):
+    """True when pre-flight mode is on and this head's ci.yml run was dispatched at the pre-flight tier."""
+    return PREFLIGHT and f"{p['number']}:preflight:{p['headRefOid']}" in seen
+
+
+def preflight_failures(rows, allow=PREFLIGHT_ALLOW):
+    """Allowlisted contexts not green: latest non-skipped check-run decides; a context with no run, or only skipped
+    runs, is missing. rows = (id, name, status, conclusion). The ONE pre-flight rule (stack-land imports it); it
+    never reads the fail-closed gate contexts."""
+    bad = []
+    for name in allow:
+        mine = sorted((r for r in rows if r[1] == name), reverse=True)
+        real = next((r for r in mine if r[3] != "skipped"), None)
+        if any(r[2] != "completed" for r in mine):
+            bad.append(f"{name}:pending")
+        elif real is None:
+            bad.append(f"{name}:missing")
+        elif real[3] != "success":
+            bad.append(f"{name}:{real[3]}")
+    return bad
+
+
+def head_check_rows(head):
+    out = sh("gh", "api", f"repos/{REPO}/commits/{head}/check-runs?per_page=100", "--paginate",
+             "--jq", '.check_runs[]|[.id,.name,.status,(.conclusion//"")]|@tsv')
+    return [(int(i), nm, st, c) for i, nm, st, c in (l.split("\t") for l in out.splitlines())]
+
+
+def ci_gate_text(n, p, seen):
+    """`ci-gate` output; for a pre-flight head GREEN iff every allowlisted context is green at the head."""
+    if not preflight_on(p, seen):
+        return sh(str(S / "ci-gate"), str(n))
+    bad = preflight_failures(head_check_rows(p["headRefOid"]))
+    return "GREEN" if not bad else "PREFLIGHT " + ", ".join(bad)
+
+
 def slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=False):
     """CI starters for one slot PR. Returns True when the tick for this PR ends here. `blocked` bars only the
     starters (recheck start-ci, cancelled-run rerun, start_ci_or_report, update-branch of a non-green PR)."""
@@ -1795,7 +1895,7 @@ def slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=False):
             for rid in cancelled:
                 sh("gh", "run", "rerun", rid, "--repo", REPO)
         return True
-    gate = sh(str(S / "ci-gate"), str(n))
+    gate = ci_gate_text(n, p, seen)
     if gate.endswith("GREEN"):
         return False
     if not blocked and not dispatching and not p.get("unparked"):   # legacy only: an unparked PR's ready_for_review event starts its own suite
@@ -1865,6 +1965,15 @@ def _land_wait(n, p, ahead, seen, log):
     return True
 
 
+def ready_for_stack(n, p, seen, log):
+    """A pre-flight-green PR never merges through safe-merge: the full suite runs once, on the stack, and stack-land
+    lands it. The slot is kept until the merge (kept_slots), and it is not red, so it is never paged as stuck."""
+    k = f"{n}:ready-for-stack:{p['headRefOid']}"
+    if k not in seen:
+        seen[k] = int(time.time())
+        log.append(f"#{n} pre-flight green: ready for the stack (stack-land lands it, no safe-merge here)")
+
+
 def _land_slot(n, p, ahead, unpark_failed, r, seen, log, attention):
     if p["awaiting"] and (not dispatch_enabled() or cutover_state() is False):
         approve_fork_runs(n, p, seen, log, attention)   # legacy, secretless event runs (dropped in PR-B)
@@ -1874,7 +1983,11 @@ def _land_slot(n, p, ahead, unpark_failed, r, seen, log, attention):
         preboard_advisory(n, p, seen, log, attention)  # advisory only: never changes what happens next (#49)
     if slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=n in unpark_failed):
         return
-    if not _land_wait(n, p, ahead, seen, log):
+    if _land_wait(n, p, ahead, seen, log):
+        return
+    if preflight_on(p, seen):
+        ready_for_stack(n, p, seen, log)
+    else:
         slot_land_phase(n, p, r, seen, log, attention)
 
 
@@ -1941,8 +2054,9 @@ def is_parked(p):
 
 
 def slot_cap():
-    """Slot pool size: PREFLIGHT_WIDTH in pre-flight mode (per-PR runs are cheap), else WIDTH."""
-    return PREFLIGHT_WIDTH if PREFLIGHT else WIDTH
+    """Slot pool size: PREFLIGHT_WIDTH in pre-flight mode (per-PR runs are cheap) AND only when ci.yml on main (the
+    default dispatch ref) declares the `tier` input, i.e. the dispatch really is cheap; otherwise WIDTH."""
+    return PREFLIGHT_WIDTH if PREFLIGHT and tier_declared("main") else WIDTH
 
 
 def admit_fifo(slots, eligible, width=None):
@@ -2161,12 +2275,38 @@ PROOF_WHY = "proof table missing/invalid: no slot until fixed"
 LOW_FORK_WHY = "fork PR not admitted in a DEGRADED (low API quota) tick: its approval state cannot be checked"
 
 
+RED_LABEL = os.environ.get("STACK_LAND_RED_LABEL", "ci-red")   # stack-land ejects the culprit of a red stack with it
+
+
+def ci_red_why(p, path=None):
+    """A PR labelled `ci-red` (stack-land ejected it as the failing PR) is not re-admitted or re-stacked until its head
+    changes. STATE/ci-red.json {pr: head at ejection} is written by stack-land; a label with no record is recorded at
+    the head first seen. A new head removes the label and the record, and the PR is eligible again."""
+    n, head, path = str(p["number"]), p["headRefOid"], path or STATE / "ci-red.json"
+    if not any(l["name"] == RED_LABEL for l in (p.get("labels") or {}).get("nodes", [])):
+        return ""
+    rec = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if rec.setdefault(n, head) == head:
+        if not DRY:
+            write_atomic(path, json.dumps(rec))
+        return f"ci-red: ejected from a landing stack at {head[:9]}, no slot until a new head"
+    if DRY:
+        return ""
+    if sh_rc("gh", "pr", "edit", n, "--repo", REPO, "--remove-label", RED_LABEL)[0]:
+        return "ci-red: new head but the label could not be removed, retry next tick"
+    rec.pop(n)
+    write_atomic(path, json.dumps(rec))
+    return ""
+
+
 def _status_why(p, r, rvb, parked):
     """Hold-type reasons: blocked review, ledger hold, draft, release promotion, old train."""
     n = p["number"]
     if rvb.get("review_verdict") == "blocked" and p["headRefOid"].startswith(rvb.get("review_sha", "-")) \
             and SIGNAL_RUN.get(str(n)) != rvb.get("review_sha", "")[:9]:
         return "review BLOCKED at this head: changes requested, so no slot until a new head"
+    if (why := ci_red_why(p)):
+        return why
     if r.exists(f"lg:hold:pr:{n}"):       # a session's `ledger hold pr:<n>` parks it: no slot, no merge
         return "held: " + (r.hget(f"lg:hold:pr:{n}", "reason") or "")[:60]
     if p["isDraft"] and not parked:         # a parked draft is ours: it can still be admitted
@@ -2288,7 +2428,7 @@ def main():
     runaway_page(prs, seen, attention)
 
     for p in prs:
-        n, red, active, total = p["number"], *ci_state(p)
+        n, red, active, total = p["number"], *ci_state(p, preflight_allow(p, seen))
         p["red"], p["active"], p["total"] = red, active, total
         if not LOW_QUOTA:
             p["red"] = red = infra_rerun(p, seen, log)

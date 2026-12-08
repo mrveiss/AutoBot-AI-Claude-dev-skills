@@ -1,5 +1,6 @@
 """scripts/side-test (#98): argument and refusal logic with ssh/git mocked."""
-import importlib.machinery, importlib.util, os, unittest
+import importlib.machinery, importlib.util, json, os, subprocess, unittest
+from unittest import mock
 from pathlib import Path
 
 PATH = str(Path(__file__).resolve().parents[1] / "side-test")
@@ -20,7 +21,9 @@ BOT = ST.BOT_EMAIL
 class FakeGit(unittest.TestCase):
     def setUp(self):
         self.changed, self.log, self.ssh = [], [], []
+        self.unowned, self.origin, self.gh_prs, self.gh_rc = [], "git@github.com:mrveiss/AutoBot-AI.git", [], 0
         ST.git = self.git
+        self.addCleanup(setattr, ST.subprocess, "run", subprocess.run)
         ST.subprocess.run = self.run_ssh
         os.environ.update(SIDE_TEST_HOST="h", SIDE_TEST_USER="u", SIDE_TEST_KEY="k", SIDE_TEST_OWNER_EMAIL="me@x")
 
@@ -31,9 +34,15 @@ class FakeGit(unittest.TestCase):
             return "\n".join(TRACKED)
         if a[0] == "log":
             return "\n".join(self.log)
+        if a[0] == "rev-list":
+            return "\n".join(self.unowned)
+        if a[:2] == ("remote", "get-url"):
+            return self.origin
         return "main"
 
     def run_ssh(self, *a, **k):
+        if a[0][0] == "gh":
+            return type("R", (), {"returncode": self.gh_rc, "stdout": json.dumps(self.gh_prs)})()
         self.ssh.append(a)
         return type("R", (), {"returncode": 0})()
 
@@ -87,6 +96,43 @@ class Authors(FakeGit):
         with self.assertRaises(ST.Refused):
             ST.check_authors(".")
 
+    def test_forged_owner_email_on_a_cross_repo_pr_is_refused(self):
+        """The author email is spoofable: a fork PR whose commits claim the owner's email is still a fork."""
+        self.log = ["a1|me@x|p1"]
+        self.gh_prs = [{"isCrossRepository": True, "headRepositoryOwner": {"login": "evil"}}]
+        with self.assertRaisesRegex(ST.Refused, "fork pull request"):
+            ST.check_authors(".")
+
+    def test_forged_email_reachable_only_from_a_pull_ref_is_refused(self):
+        self.log = ["a1|me@x|p1"]
+        self.unowned = ["a1" * 20]
+        with self.assertRaisesRegex(ST.Refused, "pull-request or fork ref"):
+            ST.check_authors(".")
+
+    def test_same_repo_pr_branch_passes(self):
+        self.log = ["a1|me@x|p1"]
+        self.gh_prs = [{"isCrossRepository": False, "headRepositoryOwner": {"login": "mrveiss"}}]
+        ST.check_authors(".")
+
+    def test_unreadable_pr_list_fails_closed(self):
+        self.gh_rc = 1
+        with self.assertRaisesRegex(ST.Refused, "cannot read"):
+            ST.check_authors(".")
+
+    def test_origin_must_be_the_owner_repo(self):
+        for url in ("git@github.com:evil/AutoBot-AI.git", "https://github.com/mrveiss/AutoBot-AI-fork"):
+            self.origin = url
+            with self.assertRaisesRegex(ST.Refused, "origin is not"):
+                ST.check_authors(".")
+        self.origin = "https://github.com/mrveiss/AutoBot-AI"
+        ST.check_authors(".")
+
+    def test_rev_list_asks_for_owner_controlled_refs_only(self):
+        seen = []
+        ST.git = lambda wt, *a, **k: (seen.append(a), "")[1]
+        ST.unowned_commits(".")
+        self.assertEqual(seen[0], ("rev-list", "HEAD", "--not", "origin/main", "--branches", "--remotes=origin"))
+
 
 class Config(FakeGit):
     def test_missing_ssh_env_is_refused(self):
@@ -99,6 +145,18 @@ class Config(FakeGit):
         self.assertIn("timeout 60", s)
         self.assertIn("-m pytest -q", s)
         self.assertIn("a/x_test.py", s)
+        self.assertIn("trap cleanup EXIT", s)
+
+    def test_remote_script_quotes_every_value_and_keeps_home_outside_the_quotes(self):
+        s = ST.remote_script("r o'ot", "b;rm -rf ~", "k$(x)", ["d ir/req.txt"], ["a b/x_test.py; id"], 60)
+        self.assertIn("\"$HOME\"/'r o'\"'\"'ot'/venvs/'k$(x)'", s)
+        self.assertIn("'b;rm -rf ~'", s)
+        self.assertIn("'a b/x_test.py; id'", s)
+        self.assertIn("cd \"$HOME\"/'r o'\"'\"'ot'/work/'b;rm -rf ~'/'d ir'", s)
+        self.assertNotIn("\"$HOME/", s)                 # never `$HOME/<unquoted value>` inside double quotes
+
+    def test_ssh_uses_only_the_named_identity(self):
+        self.assertEqual(ST.ssh_base()[:5], ["ssh", "-i", "k", "-o", "IdentitiesOnly=yes"])
 
     def test_dry_run_never_calls_ssh(self):
         self.log, self.changed = [], ["a/x.py"]
@@ -106,8 +164,21 @@ class Config(FakeGit):
         self.assertEqual(ST.run([".", "--dry"]), 0)
         self.assertEqual(self.ssh, [])
 
-    def test_branch_dir_is_sanitised(self):
-        self.assertEqual(ST.branch_dir("."), "main")
+    def test_branch_dir_is_sanitised_and_carries_a_hash_suffix(self):
+        self.assertRegex(ST.branch_dir("."), r"^main-[0-9a-f]{8}$")
+        ST.git = lambda wt, *a, **k: "a/b"
+        x = ST.branch_dir(".")
+        ST.git = lambda wt, *a, **k: "a_b"
+        self.assertNotEqual(x, ST.branch_dir("."))           # same sanitised name, different branch, different dir
+
+    def test_each_run_gets_its_own_work_dir(self):
+        dirs = []
+        with mock.patch.object(ST, "req_hash", lambda wt, reqs: "h"), \
+                mock.patch.object(ST, "upload", lambda *a: None), \
+                mock.patch.object(ST, "remote_script", lambda root, bdir, *a: dirs.append(bdir) or ""):
+            ST.run([".", "a/x_test.py"])
+            ST.run([".", "a/x_test.py"])
+        self.assertEqual(len(set(dirs)), 2)
 
 
 if __name__ == "__main__":

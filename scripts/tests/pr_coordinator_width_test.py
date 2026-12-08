@@ -107,21 +107,36 @@ class PreflightMode(unittest.TestCase):
     CI_WITH = "on:\n  workflow_dispatch:\n    inputs:\n      tier:\n        required: false\n"
     CI_WITHOUT = "on:\n  workflow_dispatch:\n    inputs:\n      head_sha:\n        required: true\n"
 
+    def setUp(self):
+        PC._TIER_DECLARED.clear()
+
     def test_defaults_off_and_width_eight(self):
         self.assertFalse(PC.PREFLIGHT)
         self.assertEqual(PC.PREFLIGHT_WIDTH, 8)
         self.assertEqual(PC.slot_cap(), PC.WIDTH)
 
     def test_preflight_mode_widens_the_pool_and_admission(self):
-        with mock.patch.object(PC, "PREFLIGHT", True), mock.patch.object(PC, "PREFLIGHT_WIDTH", 3):
+        with mock.patch.object(PC, "PREFLIGHT", True), mock.patch.object(PC, "PREFLIGHT_WIDTH", 3), \
+                mock.patch.object(PC, "sh_rc", return_value=(0, self.CI_WITH, "")):
             self.assertEqual(PC.slot_cap(), 3)
             self.assertEqual(PC.admit_fifo([], [1, 2, 3, 4, 5]), [1, 2, 3])
+
+    def test_pool_stays_at_width_when_ci_yml_declares_no_tier_input(self):
+        with mock.patch.object(PC, "PREFLIGHT", True), mock.patch.object(PC, "PREFLIGHT_WIDTH", 8), \
+                mock.patch.object(PC, "sh_rc", return_value=(0, self.CI_WITHOUT, "")):
+            self.assertEqual(PC.slot_cap(), PC.WIDTH)
+            self.assertEqual(PC.admit_fifo([], list(range(1, 12))), [1, 2, 3, 4])
+
+    def test_unreadable_ci_yml_keeps_the_current_width(self):
+        with mock.patch.object(PC, "PREFLIGHT", True), mock.patch.object(PC, "sh_rc", return_value=(1, "", "x")):
+            self.assertEqual(PC.slot_cap(), PC.WIDTH)
 
     def test_tier_arg_only_when_declared(self):
         log = []
         with mock.patch.object(PC, "PREFLIGHT", True):
             with mock.patch.object(PC, "sh_rc", return_value=(0, self.CI_WITH, "")):
                 self.assertEqual(PC.tier_args("ci.yml", "br", log), ["-f", "inputs[tier]=preflight"])
+            PC._TIER_DECLARED.clear()
             with mock.patch.object(PC, "sh_rc", return_value=(0, self.CI_WITHOUT, "")):
                 self.assertEqual(PC.tier_args("ci.yml", "br", log), [])
         self.assertIn("full suite", log[0])

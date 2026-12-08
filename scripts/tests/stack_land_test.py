@@ -177,33 +177,48 @@ if __name__ == "__main__":
 
 
 class Preflight(unittest.TestCase):
-    """Owner 2026-12-08 option B: per-PR gate is the pre-flight tier only; the full suite runs once, on the stack."""
+    """Owner 2026-12-08 option B: per-PR gate is the pre-flight allowlist only; the full suite runs once, on the stack.
+    AutoBot-AI#22911: under tier=preflight the full-suite gate contexts fail closed (red by design), never read."""
     def setUp(self):
         self.rows = []
         saved = {k: getattr(SL, k) for k in ("check_rows", "_PC")}
         self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
         self.addCleanup(SL._PC.__setitem__, slice(None), list(SL._PC))
-        fake = type("PC", (), {"PREFLIGHT": True, "PREFLIGHT_JOBS": ("short-check", "code-quality")})()
-        SL._PC[:] = [fake]
+        pc_loader = importlib.machinery.SourceFileLoader("pc_pf", str(Path(PATH).with_name("pr-coordinator")))
+        real = importlib.util.module_from_spec(importlib.util.spec_from_loader("pc_pf", pc_loader))
+        pc_loader.exec_module(real)
+        real.PREFLIGHT = True
+        SL._PC[:] = [real]
         SL.check_rows = lambda head: self.rows
 
-    def test_green_tier_passes(self):
-        self.rows = [(1, "short-check", "completed", "success"), (2, "code-quality", "completed", "success")]
+    def allow_green(self):
+        return [(i, n, "completed", "success") for i, n in enumerate(SL.pc().PREFLIGHT_ALLOW)]
+
+    def test_green_allowlist_passes_even_with_fail_closed_gates_red(self):
+        self.rows = self.allow_green() + [(90, "python-suite", "completed", "failure"),
+                                          (91, "smoke-test", "completed", "failure")]
         self.assertEqual(SL.preflight_problems("h"), [])
 
     def test_missing_pending_and_red_are_named(self):
         self.rows = [(1, "short-check", "in_progress", ""), (2, "code-quality", "completed", "failure")]
-        self.assertEqual(SL.preflight_problems("h"), ["short-check:pending", "code-quality:failure"])
+        self.assertEqual(SL.preflight_problems("h")[:2], ["short-check:pending", "code-quality:failure"])
         self.rows = [(2, "code-quality", "completed", "skipped")]
-        self.assertEqual(SL.preflight_problems("h"), ["short-check:missing", "code-quality:missing"])
+        self.assertEqual(len(SL.preflight_problems("h")), 4)       # all four allowlisted contexts missing
 
-    def test_check_pr_needs_no_full_run_in_preflight_mode(self):
-        self.rows = [(1, "short-check", "completed", "success"), (2, "code-quality", "completed", "success")]
+    def test_metadata_contexts_are_required(self):
+        self.rows = [r for r in self.allow_green() if r[1] != "No commit trailers"]
+        self.assertEqual(SL.preflight_problems("h"), ["No commit trailers:missing"])
+
+    def test_check_pr_needs_no_full_run_and_reads_no_required_contexts(self):
+        self.rows = self.allow_green()
         pcm = SL._PC[0]
         pcm.review_ok = lambda n, f: True
         pcm.sh_rc = lambda *a: (0, "", "")
         pcm._redis = lambda: type("R", (), {"exists": lambda self, k: 0})()
-        SL.ci_run_ok = lambda head: self.fail("full ci.yml run must not be required")
+        saved = (SL.ci_run_ok, SL.context_problems)
+        self.addCleanup(lambda: setattr(SL, "ci_run_ok", saved[0]) or setattr(SL, "context_problems", saved[1]))
+        SL.ci_run_ok = lambda head: self.fail("the ci.yml run is red by design under pre-flight: must not be required")
+        SL.context_problems = lambda head: self.fail("required gate contexts fail closed under pre-flight")
         f = {"state": "OPEN", "isDraft": False, "baseRefName": "main", "mergeable": "MERGEABLE", "headRefOid": "h"}
         self.assertEqual(SL.check_pr(5, f), [])
 
@@ -211,23 +226,42 @@ class Preflight(unittest.TestCase):
 class Split(unittest.TestCase):
     """Bisecting a red stack: probes are prefixes, strict order, the green prefix lands, the culprit is labelled."""
     def setUp(self):
-        self.calls, self.runs, self.landed_subs = [], {}, []
-        names = ("load", "save", "run_info", "failing_jobs", "git", "dispatch_stack", "cmd_land", "_PC")
+        self.calls, self.runs, self.landed_subs, self.reruns, self.deleted = [], {}, [], [], []
+        names = ("load", "save", "run_info", "failing_jobs", "git", "dispatch_stack", "cmd_land", "_PC", "rerun_run",
+                 "main_ci_ok", "record_red_head")
         saved = {k: getattr(SL, k) for k in names}
         self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
         self.addCleanup(SL._PC.__setitem__, slice(None), list(SL._PC))
-        self.states = {}
+        self.states, self.main_ok, self.land_only, self.fail_marker, self.git_rc = {}, True, None, None, {}
         self.st = {"id": "s", "base": "b", "branch": "stack/s", "run_id": 100, "landed": [], "tip": "t4",
-                   "prs": [{"pr": 10 + i, "head": f"h{i}", "merge_sha": f"m{i}", "tree": f"t{i}"} for i in range(4)]}
+                   "rerun": True, "prs": [{"pr": 10 + i, "head": f"h{i}", "merge_sha": f"m{i}", "tree": f"t{i}"}
+                                          for i in range(4)]}
         SL.load = lambda sid: self.states.get(sid, self.st)
         SL.save = lambda st: self.states.__setitem__(st["id"], st)
         SL.run_info = lambda st: self.runs[st["run_id"]]
         SL.failing_jobs = lambda rid: [f"job{rid}"]
-        SL.git = lambda *a, **k: (self.calls.append(("git",) + a), (0, "", ""))[1]
+        SL.git = self.fake_git
         SL.dispatch_stack = self.dispatch
         SL.cmd_land = self.cmd_land
-        SL._PC[:] = [type("PC", (), {"sh_rc": lambda s, *a: (self.calls.append(a), (0, "", ""))[1]})()]
+        SL.rerun_run = lambda rid: self.reruns.append(rid)
+        SL.main_ci_ok = lambda sha: self.main_ok
+        SL.record_red_head = lambda n, head: self.calls.append(("record", n, head))
+        SL._PC[:] = [type("PC", (), {"sh_rc": lambda s, *a: self.fake_rc(a)})()]
         self.runs[100] = ("completed", "failure", "t4", "")
+
+    def fake_rc(self, a):
+        self.calls.append(a)
+        if a[:3] == ("gh", "label", "list"):
+            return (0, "" if self.fail_marker != "labelexists" else "ci-red", "")
+        bad = self.fail_marker and self.fail_marker in " ".join(a)
+        return (1, "", "denied") if bad else (0, "", "")
+
+    def fake_git(self, *a, **k):
+        self.calls.append(("git",) + a)
+        if a[:2] == ("push", "origin") and "--delete" in a:
+            self.deleted.append(a[-1])
+            return self.git_rc.get(a[-1], (0, "", ""))
+        return (0, "", "")
 
     def dispatch(self, sid, tip, base, branch=None):
         self.calls.append(("dispatch", branch))
@@ -235,11 +269,24 @@ class Split(unittest.TestCase):
 
     def cmd_land(self, sid):
         self.landed_subs.append(sid)
-        self.states[sid]["landed"] = [s["pr"] for s in self.states[sid]["prs"]]
-        return 0
+        if self.land_only == "die":
+            raise SystemExit("refused by gate")
+        prs = [s["pr"] for s in self.states[sid]["prs"]]
+        self.states[sid]["landed"] = prs if self.land_only is None else prs[:self.land_only]
+        return 0 if self.land_only is None else 1
 
     def probe_runs(self):
         return {m: p["run_id"] for m, p in self.st["bisect"]["probes"].items()}
+
+    def finish_probe(self, m, concl, flaky=False):
+        """Complete probe m with `concl`; a red probe is re-run once first, so it needs a second red read."""
+        rid = self.probe_runs()[str(m)]
+        self.runs[rid] = ("completed", concl, "x", "")
+        if concl == "failure":
+            self.assertEqual(SL.cmd_split("s"), 2)                  # re-run once, not counted yet
+            self.assertEqual(self.reruns[-1], rid)
+            self.runs[rid] = ("completed", "success" if flaky else "failure", "x", "")
+        return SL.cmd_split("s")
 
     def test_first_step_probes_the_half_prefix(self):
         self.assertEqual(SL.cmd_split("s"), 2)
@@ -255,14 +302,15 @@ class Split(unittest.TestCase):
 
     def test_bisects_to_culprit_lands_prefix_labels_red(self):
         SL.cmd_split("s")                                    # probe 2
-        self.runs[self.probe_runs()["2"]] = ("completed", "success", "m1", "")
-        SL.cmd_split("s")                                    # green=2 -> probe 3
-        self.runs[self.probe_runs()["3"]] = ("completed", "failure", "m2", "")
-        rc = SL.cmd_split("s")                               # red=3: culprit is the 3rd PR (#12)
+        self.finish_probe(2, "success")                      # green=2 -> probe 3
+        rc = self.finish_probe(3, "failure")                 # red twice: culprit is the 3rd PR (#12)
         self.assertEqual(rc, 0)
         self.assertEqual(self.landed_subs, ["s-p2"])
         self.assertEqual([s["pr"] for s in self.states["s-p2"]["prs"]], [10, 11])
+        self.assertIn(("gh", "label", "create", "ci-red", "--repo", SL.REPO, "--color", "B60205", "--description",
+                       SL.RED_LABEL_DESC), self.calls)
         self.assertIn(("gh", "pr", "edit", "12", "--repo", SL.REPO, "--add-label", "ci-red"), self.calls)
+        self.assertIn(("record", 12, "h2"), self.calls)
         comment = next(c for c in self.calls if c[:3] == ("gh", "pr", "comment"))
         self.assertIn("job", comment[-1])
         self.assertEqual(self.st["bisect"]["ejected"], 12)
@@ -270,17 +318,115 @@ class Split(unittest.TestCase):
 
     def test_first_pr_red_lands_nothing(self):
         SL.cmd_split("s")                                    # probe 2
-        self.runs[self.probe_runs()["2"]] = ("completed", "failure", "m1", "")
-        SL.cmd_split("s")                                    # red=2 -> probe 1
-        self.runs[self.probe_runs()["1"]] = ("completed", "failure", "m0", "")
-        SL.cmd_split("s")
+        self.finish_probe(2, "failure")                      # red=2 -> probe 1
+        self.finish_probe(1, "failure")
         self.assertEqual(self.landed_subs, [])
         self.assertEqual(self.st["bisect"]["ejected"], 10)
+
+    def test_flaky_probe_that_is_green_on_rerun_is_not_blamed(self):
+        SL.cmd_split("s")                                    # probe 2
+        self.finish_probe(2, "failure", flaky=True)          # red once, green on the re-run: counts GREEN
+        self.assertEqual(self.st["bisect"]["green"], 2)
+        self.assertEqual(self.st["bisect"]["red"], 4)
+        self.assertEqual(list(self.st["bisect"]["probes"]), ["2", "3"])
 
     def test_green_stack_is_not_split(self):
         self.runs[100] = ("completed", "success", "t4", "")
         with self.assertRaises(SystemExit):
             SL.cmd_split("s")
+
+    def test_unfinished_stack_run_waits_without_probing(self):
+        self.runs[100] = ("in_progress", "", "t4", "")
+        self.assertEqual(SL.cmd_split("s"), 2)
+        self.assertEqual([c for c in self.calls if c[0] == "dispatch"], [])
+
+    def test_non_red_conclusion_is_refused(self):
+        self.runs[100] = ("completed", "cancelled", "t4", "")
+        with self.assertRaises(SystemExit):
+            SL.cmd_split("s")
+        self.assertEqual([c for c in self.calls if c[0] == "dispatch"], [])
+
+    def test_red_stack_run_is_re_run_once_before_bisecting(self):
+        self.st["rerun"] = False
+        self.assertEqual(SL.cmd_split("s"), 2)
+        self.assertEqual(self.reruns, [100])
+        self.assertNotIn("bisect", self.st)
+        self.assertEqual(SL.cmd_split("s"), 2)               # still red: now it is bisected, no second re-run
+        self.assertEqual(self.reruns, [100])
+        self.assertIn("bisect", self.st)
+
+    def test_main_red_at_the_base_refuses_to_bisect(self):
+        self.main_ok = False
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            SL.cmd_split("s")
+        self.assertIn("main red at b", err.getvalue())
+        self.assertEqual([c for c in self.calls if c[0] == "dispatch"], [])
+
+    def test_partial_landing_never_ejects(self):
+        self.land_only = 1                                   # only #10 of the prefix [10, 11] landed
+        SL.cmd_split("s")
+        self.finish_probe(2, "success")
+        rc = self.finish_probe(3, "failure")
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.st["bisect"]["landed"], [10])
+        self.assertFalse(self.st["bisect"].get("ejected"))
+        self.assertFalse([c for c in self.calls if c[:3] == ("gh", "pr", "edit")])
+        with self.assertRaises(SystemExit):                  # a re-run must not land or eject on a moved main
+            SL.cmd_split("s")
+        self.assertEqual(self.landed_subs, ["s-p2"])
+
+    def test_failed_label_leaves_the_pr_unejected_and_the_run_failing(self):
+        self.fail_marker = "--add-label"
+        SL.cmd_split("s")
+        self.finish_probe(2, "success")
+        rc = self.finish_probe(3, "failure")
+        self.assertEqual(rc, 1)
+        self.assertFalse(self.st["bisect"].get("ejected"))
+        self.assertNotIn(("record", 12, "h2"), self.calls)
+
+    def test_existing_label_is_not_created_again(self):
+        self.fail_marker = "labelexists"
+        self.assertEqual(SL.ensure_red_label(), "")
+        self.assertFalse([c for c in self.calls if c[:3] == ("gh", "label", "create")])
+
+    def test_label_create_failure_is_loud(self):
+        self.fail_marker = "label create"
+        self.assertIn("cannot create label", SL.ensure_red_label())
+
+    def test_probe_branches_are_deleted_even_when_the_landing_dies(self):
+        self.land_only = "die"
+        SL.cmd_split("s")
+        self.finish_probe(2, "success")
+        with self.assertRaises(SystemExit):
+            self.finish_probe(3, "failure")
+        self.assertEqual(sorted(self.deleted), ["stack/s", "stack/s-p2", "stack/s-p3"])
+
+    def test_delete_failure_is_reported_and_fails_the_run(self):
+        self.git_rc = {"stack/s-p2": (1, "", "permission denied")}
+        SL.cmd_split("s")
+        self.finish_probe(2, "success")
+        self.assertEqual(self.finish_probe(3, "failure"), 1)
+
+    def test_cleanup_deletes_every_scratch_branch_and_checks_rc(self):
+        SL.cmd_split("s")
+        self.deleted.clear()
+        self.assertEqual(SL.cmd_split_cleanup("s"), 0)
+        self.assertEqual(sorted(self.deleted), ["stack/s", "stack/s-p2"])
+        self.git_rc = {"stack/s": (1, "", "denied")}
+        self.assertEqual(SL.cmd_split_cleanup("s"), 1)
+
+    def test_main_ci_ok_reads_the_latest_run_only(self):
+        self.addCleanup(setattr, SL, "gh_api", SL.gh_api)
+        SL.main_ci_ok = self.saved_main_ci_ok
+        for out, want in (("completed\tsuccess", True), ("completed\tfailure", False), ("", False),
+                          ("in_progress\t", False)):
+            SL.gh_api = lambda *a, o=out: (0, o, "")
+            self.assertEqual(SL.main_ci_ok("abc"), want, out)
+        SL.gh_api = lambda *a: (1, "", "boom")
+        self.assertFalse(SL.main_ci_ok("abc"))
+
+    saved_main_ci_ok = staticmethod(SL.main_ci_ok)
 
 
 class LandRedRoutes(Land):

@@ -1,0 +1,37 @@
+# Excerpt of a real failed `python-suite shard` job log (pytest -rs: no FAILED lines); lines cut at 118 chars.
+........................................................................ [ 97%]
+.....................ssss..........ssss................................. [ 98%]
+........................................................................ [ 99%]
+........................................................................ [ 99%]
+.                                                                        [100%]
+=================================== FAILURES ===================================
+_ test_a_disable_on_one_worker_silences_hooks_and_tools_on_the_other_within_the_ttl _
+[gw1] linux -- Python 3.14.10 /home/runner/.venv-python-suite/bin/python
+autobot-backend/plugin_enable_state_test.py:154: in test_a_disable_on_one_worker_silences_hooks_and_tools_on_the_other
+    assert await _dispatch(tools) == (["ran"], True), "inside the TTL the worker still serves its last read"
+E   AssertionError: inside the TTL the worker still serves its last read
+E   assert ([], False) == (['ran'], True)
+E     
+E     At index 0 diff: [] != ['ran']
+E     
+E     Full diff: (-: missing in left side, +: extra in left side)
+E       (
+E     -     [
+E     -         'ran',
+E     -     ],
+E     +     [],
+E     ?     +
+E     -     True,
+E     +     False,
+E       )
+=============================== warnings summary ===============================
+../../../.venv-python-suite/lib/python3.14/site-packages/langsmith/_internal/_beta_decorator.py:70: 39 warnings
+  /home/runner/.venv-python-suite/lib/python3.14/site-packages/langsmith/_internal/_beta_decorator.py:70: DeprecationW
+    if asyncio.iscoroutinefunction(func):
+=========================== short test summary info ============================
+SKIPPED [1] autobot-backend/knowledge/pipeline/cognifiers/entity_extractor_test.py:18: could not import 'spacy': No mo
+SKIPPED [1] repo_tests/backup_embeddings_on_real_chroma_19647_test.py:27: chromadb is stubbed, not the real library
+SKIPPED [1] repo_tests/chromadb_missing_key_serving_where_18820_test.py:27: chromadb is stubbed, not the real library
+SKIPPED [1] autobot-backend/tests/migrations/test_company_move_lock_15907.py:91: AUTOBOT_MIGRATION_TEST_ADMIN_URL not 
+SKIPPED [1] autobot-backend/tests/migrations/test_company_move_lock_15907.py:103: AUTOBOT_MIGRATION_TEST_ADMIN_URL not
+==== 1 failed, 7778 passed, 73 skipped, 4587 warnings in 656.74s (0:10:56) =====

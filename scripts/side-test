@@ -8,18 +8,24 @@ module. It pushes nothing: the worktree's tracked files at HEAD are copied with 
 per-branch directory on the sidepiece, tests run there in a venv cached by the hash of the requirements files.
 
 Refuses: a full suite (no targets resolved), `repo_tests/` as a directory target (single files are fine),
-a target set above SIDE_TEST_MAX_FILES test files, and any branch with a commit not authored by the
-repo owner (external code never executes on the sidepiece).
+a target set above SIDE_TEST_MAX_FILES test files, and any code that is not provably the owner's.
+
+Trust boundary (external code never executes on the sidepiece). An author email is spoofable, so it is only the LAST
+layer. The checks, in order: (1) origin is the owner repo; (2) the branch has no pull request whose head repository is
+a fork (`gh pr list --head`: cross-repo -> refused; an unreadable answer is a refusal too); (3) every commit in
+origin/main..HEAD is reachable from a ref only the owner can write: a local branch or a branch of origin (a fork cannot
+push there), NOT merely from refs/pull/* or a fork remote; (4) every commit carries the owner's author email.
 
 Environment (nothing about the host lives in this repo):
   SIDE_TEST_HOST, SIDE_TEST_USER, SIDE_TEST_KEY   required: ssh target and identity file
   SIDE_TEST_OWNER_EMAIL   owner author email (default: `git config user.email` of the worktree)
+  SIDE_TEST_OWNER_REPO    owner/name of the repository origin must be (default mrveiss/AutoBot-AI)
   SIDE_TEST_MAX_FILES     test-file cap per run (default 25)
   SIDE_TEST_TIMEOUT       seconds before pytest is killed (default 900)
   SIDE_TEST_REQS          space-separated requirements files in the repo (default autobot-backend/requirements.txt)
   SIDE_TEST_ROOT          base dir on the sidepiece (default side-test, relative to the remote home)
 """
-import hashlib, os, re, shlex, subprocess, sys
+import hashlib, json, os, re, shlex, subprocess, sys, uuid
 from pathlib import Path
 
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"   # auto-sync merge commits only
@@ -65,10 +71,49 @@ def foreign_commits(log_lines, owner_email):
     return bad
 
 
+def current_branch(wt):
+    branch = git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    if branch == "HEAD":
+        raise Refused("detached HEAD: check out the branch so its pull-request origin can be checked")
+    return branch
+
+
+def check_origin(wt):
+    repo = env("SIDE_TEST_OWNER_REPO", "mrveiss/AutoBot-AI")
+    url = git(wt, "remote", "get-url", "origin").strip()
+    if not re.search(rf"[:/]{re.escape(repo)}(\.git)?/?$", url):
+        raise Refused(f"origin is not the owner repo {repo}: external code never runs here")
+
+
+def check_not_fork_pr(wt, branch):
+    """A branch that is the head of a cross-repository PR is a fork's code, whatever its commits say."""
+    repo = env("SIDE_TEST_OWNER_REPO", "mrveiss/AutoBot-AI")
+    r = subprocess.run(["gh", "pr", "list", "--repo", repo, "--head", branch, "--state", "all", "--json",
+                        "headRepositoryOwner,isCrossRepository"], capture_output=True, text=True, encoding="utf-8")
+    try:
+        prs = json.loads(r.stdout) if r.returncode == 0 else None
+    except ValueError:
+        prs = None
+    if prs is None:
+        raise Refused("cannot read the pull requests of this branch (gh failed): refusing")
+    if any(p.get("isCrossRepository") for p in prs):
+        raise Refused(f"branch {branch} is the head of a fork pull request: external code never runs here")
+
+
+def unowned_commits(wt):
+    """Commits of origin/main..HEAD reachable from no owner-controlled ref (local branches, origin/* branches)."""
+    out = git(wt, "rev-list", "HEAD", "--not", BASE, "--branches", "--remotes=origin")
+    return [c[:9] for c in out.split()]
+
+
 def check_authors(wt):
+    check_origin(wt)
+    check_not_fork_pr(wt, current_branch(wt))
+    bad = unowned_commits(wt)
+    if bad:
+        raise Refused(f"commits only reachable from a pull-request or fork ref ({', '.join(bad[:5])}): refusing")
     owner = env("SIDE_TEST_OWNER_EMAIL", git(wt, "config", "user.email").strip())
-    log = git(wt, "log", "--format=%H|%ae|%P", f"{BASE}..HEAD").splitlines()
-    bad = foreign_commits(log, owner)
+    bad = foreign_commits(git(wt, "log", "--format=%H|%ae|%P", f"{BASE}..HEAD").splitlines(), owner)
     if bad:
         raise Refused(f"commits not authored by the owner ({', '.join(bad[:5])}): external code never runs here")
 
@@ -121,36 +166,43 @@ def req_hash(wt, reqs):
 
 
 def branch_dir(wt):
+    """Sanitised branch name + a short hash of the exact name (two branches that sanitise alike never share a dir)."""
     branch = git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip()
-    return re.sub(r"[^A-Za-z0-9._-]", "_", branch)[:80]
+    return re.sub(r"[^A-Za-z0-9._-]", "_", branch)[:70] + "-" + hashlib.sha256(branch.encode()).hexdigest()[:8]
 
 
 def ssh_base():
     target = f"{env('SIDE_TEST_USER')}@{env('SIDE_TEST_HOST')}"
-    return ["ssh", "-i", env("SIDE_TEST_KEY"), "-o", "BatchMode=yes", target]
+    return ["ssh", "-i", env("SIDE_TEST_KEY"), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", target]
+
+
+def rpath(*parts):
+    """Remote path under the remote home: `$HOME` stays outside the quotes, every other part is shlex-quoted."""
+    return '"$HOME"/' + "/".join(shlex.quote(p) for p in parts)
 
 
 def remote_script(root, bdir, venv_key, reqs, files, timeout):
-    venv = f"$HOME/{root}/venvs/{venv_key}"
-    work = f"$HOME/{root}/work/{bdir}"
-    pip = f'"{venv}.tmp/bin/pip" install -q'
+    """The remote script, built only from shlex-quoted values. `bdir` is this run's own work dir (removed on exit)."""
+    venv, tmp, work = rpath(root, "venvs", venv_key), rpath(root, "venvs", venv_key + ".tmp"), rpath(root, "work", bdir)
+    pip = f"{tmp}/bin/pip install -q"
     installs = " && ".join(   # relative paths in a requirements file (-e ../pkg) resolve from its own directory
-        f'(cd "{work}/{shlex.quote(str(Path(r).parent))}" && {pip} -r {shlex.quote(Path(r).name)})' for r in reqs)
+        f"(cd {work}/{shlex.quote(str(Path(r).parent))} && {pip} -r {shlex.quote(Path(r).name)})" for r in reqs)
     return "\n".join([
         "set -eu",
-        f'[ -x "{venv}/bin/python" ] || {{ rm -rf "{venv}.tmp" && python3 -m venv "{venv}.tmp" && '
-        f'{pip} pytest pytest-asyncio && {installs} && '
-        f'mv "{venv}.tmp" "{venv}"; }}',   # a failed install never leaves a half-built cached venv
-        f'cd "{work}"',
-        f'timeout {int(timeout)} "{venv}/bin/python" -m pytest -q -p no:cacheprovider '
+        f"cleanup() {{ rm -rf {work}; }}; trap cleanup EXIT",
+        f"[ -x {venv}/bin/python ] || {{ rm -rf {tmp} && python3 -m venv {tmp} && "
+        f"{pip} pytest pytest-asyncio && {installs} && mv {tmp} {venv}; }}",   # no half-built cached venv
+        f"cd {work}",
+        f"timeout {int(timeout)} {venv}/bin/python -m pytest -q -p no:cacheprovider "
         f'{" ".join(shlex.quote(f) for f in files)} 2>&1 | tail -n {SUMMARY_LINES}; exit "${{PIPESTATUS[0]}}"',
     ])
 
 
 def upload(wt, root, bdir):
-    """Copy tracked files at HEAD to the per-branch dir (replacing its contents). Nothing is pushed anywhere."""
-    work = f"$HOME/{root}/work/{bdir}"
-    prep = f'rm -rf "{work}" && mkdir -p "{work}" && tar -x -C "{work}"'
+    """Copy tracked files at HEAD to this run's own dir. Nothing is pushed anywhere; a failed upload removes it."""
+    work = rpath(root, "work", bdir)
+    prep = (f"cleanup() {{ rc=$?; [ $rc -eq 0 ] || rm -rf {work}; }}; trap cleanup EXIT; "
+            f"mkdir -p {work} && tar -x -C {work}")
     arc = subprocess.Popen(["git", "-C", str(wt), "archive", "HEAD"], stdout=subprocess.PIPE)
     rc = subprocess.run([*ssh_base(), prep], stdin=arc.stdout).returncode
     arc.stdout.close()
@@ -169,7 +221,7 @@ def run(argv):
     check_authors(wt)
     files = resolve_targets(wt, pos[1:], int(env("SIDE_TEST_MAX_FILES", "25")))
     reqs = env("SIDE_TEST_REQS", "autobot-backend/requirements.txt").split()
-    root, bdir = env("SIDE_TEST_ROOT", "side-test"), branch_dir(wt)
+    root, bdir = env("SIDE_TEST_ROOT", "side-test"), f"{branch_dir(wt)}-{uuid.uuid4().hex[:8]}"
     script = remote_script(root, bdir, req_hash(wt, reqs), reqs, files, int(env("SIDE_TEST_TIMEOUT", "900")))
     print(f"side-test: {len(files)} test file(s) from {bdir}", flush=True)
     if dry:

@@ -1,0 +1,57 @@
+"""scripts/precommit/check-added-lines.py (#98): shebang detection reads one line; the 30-line rule is a ratchet."""
+import importlib.util, tempfile, unittest
+from pathlib import Path
+
+PATH = Path(__file__).resolve().parents[1] / "precommit" / "check-added-lines.py"
+spec = importlib.util.spec_from_file_location("check_added_lines", PATH)
+CAL = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(CAL)
+
+
+def fn(name, body_lines):
+    return f"def {name}():\n" + "".join(f"    x{i} = {i}\n" for i in range(body_lines))
+
+
+class IsPython(unittest.TestCase):
+    def check(self, text):
+        f = Path(tempfile.mkdtemp()) / "tool"
+        f.write_text(text, encoding="utf-8")
+        return CAL.is_python(str(f))
+
+    def test_python_shebang_on_the_first_line(self):
+        self.assertTrue(self.check("#!/usr/bin/env python3\nprint(1)\n"))
+
+    def test_python_word_on_the_second_line_is_not_enough(self):
+        self.assertFalse(self.check("#!/bin/bash\n# python is mentioned here\n"))
+
+    def test_py_suffix(self):
+        self.assertTrue(CAL.is_python("anything.py"))
+
+
+class Ratchet(unittest.TestCase):
+    def long(self, name, extra, baseline):
+        src = fn(name, 30 + extra)
+        return CAL.long_functions("scripts/x", set(range(1, 100)), baseline, src)
+
+    def test_new_over_length_function_fails(self):
+        self.assertEqual(len(self.long("f", 5, {})), 1)
+
+    def test_baselined_function_may_stay_but_not_grow(self):
+        size = 31 + 5                                  # def line + 35 body lines
+        self.assertEqual(self.long("f", 5, {"scripts/x": {"f": size}}), [])
+        self.assertEqual(len(self.long("f", 6, {"scripts/x": {"f": size}})), 1)
+
+    def test_untouched_over_length_function_is_not_reported(self):
+        self.assertEqual(CAL.long_functions("scripts/x", {999}, {}, fn("f", 40)), [])
+
+    def test_short_function_passes(self):
+        self.assertEqual(self.long("f", -5, {}), [])
+
+    def test_committed_baseline_covers_the_known_long_functions(self):
+        base = CAL.load_baseline()
+        self.assertIn("main", base["scripts/pr-coordinator"])
+        self.assertTrue(all(isinstance(v, int) for fns in base.values() for v in fns.values()))
+
+
+if __name__ == "__main__":
+    unittest.main()

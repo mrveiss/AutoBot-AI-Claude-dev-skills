@@ -187,19 +187,10 @@ def check_pr(n, facts=None):
 
 
 def preflight_problems(head):
-    """Pre-flight tier (pr-coordinator PREFLIGHT_JOBS) not green at this head. Same rule as context_problems: latest
-    non-skipped check-run decides; a job with no run, or only skipped runs, counts as missing."""
-    rows, bad = check_rows(head), []
-    for job in pc().PREFLIGHT_JOBS:
-        mine = sorted((r for r in rows if r[1] == job), reverse=True)
-        real = next((r for r in mine if r[3] != "skipped"), None)
-        if any(r[2] != "completed" for r in mine):
-            bad.append(f"{job}:pending")
-        elif real is None:
-            bad.append(f"{job}:missing")
-        elif real[3] != "success":
-            bad.append(f"{job}:{real[3]}")
-    return bad
+    """Pre-flight allowlist (pr-coordinator PREFLIGHT_ALLOW: the pre-flight jobs + the two metadata contexts) not green
+    at this head. ONE implementation, pr-coordinator's preflight_failures; the fail-closed full-suite gate contexts and
+    the (red by design) ci.yml run are never read (owner 2026-12-08, AutoBot-AI#22911)."""
+    return pc().preflight_failures(check_rows(head), pc().PREFLIGHT_ALLOW)
 
 
 # ---------------------------------------------------------------- --plan
@@ -484,6 +475,7 @@ def cmd_land(sid):
 
 # ---------------------------------------------------------------- --split (bisect a red stack)
 RED_CONCLUSIONS = ("failure", "timed_out", "startup_failure")
+RED_LABEL_COLOR, RED_LABEL_DESC = "B60205", "Ejected from a landing stack as the failing PR"
 
 
 def probe_branch(st, m):
@@ -502,11 +494,29 @@ def probe_start(st, m):
     print(f"probe prefix {m} (PRs {[s['pr'] for s in st['prs'][:m]]}) dispatched on {branch}, run {rid}")
 
 
+def rerun_run(rid):
+    """Re-run the failed jobs of a red run and wait until GitHub shows it restarted. A refusal is fatal."""
+    rc, _, err = pc().sh_rc("gh", "run", "rerun", str(rid), "--failed", "--repo", REPO)
+    if rc:
+        die(f"gh run rerun {rid} failed: {err[:200]}")
+    for _ in range(12):
+        if gh_api(f"repos/{REPO}/actions/runs/{rid}", "--jq", ".status")[1] != "completed":
+            return
+        time.sleep(5)
+    die(f"run {rid}: rerun requested but it never left `completed`: read it again before counting it red")
+
+
 def probe_read(st, m, pr):
-    """Fold a finished probe into the bisect bounds. Returns True when it was finished."""
+    """Fold a finished probe into the bisect bounds; True when finished. A red probe is re-run ONCE first: only a
+    probe that is red twice is counted red (a flaky test must not blame a PR)."""
     b = st["bisect"]
     status, concl, _, _ = run_info({"run_id": pr["run_id"]})
     if status != "completed":
+        return False
+    if concl in RED_CONCLUSIONS and not pr.get("rerun"):
+        rerun_run(pr["run_id"])
+        pr["rerun"] = True
+        print(f"probe {m} run {pr['run_id']} red: re-running once before counting it red")
         return False
     if concl == "success":
         b["green"] = max(b["green"], m)
@@ -519,49 +529,136 @@ def probe_read(st, m, pr):
     return True
 
 
+def ensure_red_label():
+    """Create the red label in the repo when missing (idempotent). Returns an error text or ''."""
+    rc, out, err = pc().sh_rc("gh", "label", "list", "--repo", REPO, "--search", RED_LABEL, "--limit", "100",
+                              "--json", "name", "--jq", ".[].name")
+    if rc:
+        return f"cannot list labels: {err[:120]}"
+    if RED_LABEL in out.splitlines():
+        return ""
+    rc, _, err = pc().sh_rc("gh", "label", "create", RED_LABEL, "--repo", REPO, "--color", RED_LABEL_COLOR,
+                            "--description", RED_LABEL_DESC)
+    return f"cannot create label {RED_LABEL}: {err[:120]}" if rc else ""
+
+
+def record_red_head(n, head):
+    """pr-coordinator keeps the PR out of the slots until its head differs from this record (ci_red_why)."""
+    path = pc().STATE / "ci-red.json"
+    rec = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    rec[str(n)] = head
+    pc().write_atomic(path, json.dumps(rec))
+
+
 def eject_red(st, culprit, jobs):
-    n = culprit["pr"]
-    pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", RED_LABEL)
+    """Label + comment the culprit and record its head. Returns the list of failed steps (empty = ejected)."""
+    n, bad = culprit["pr"], [e for e in [ensure_red_label()] if e]
+    if not bad:
+        rc, _, err = pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", RED_LABEL)
+        bad += [f"add label {RED_LABEL} to #{n}: {err[:120]}"] if rc else []
     body = (f"Red in the combined-tree run of stack {st['id']} (first PR whose inclusion turned the stack red, in "
-            f"landing order). Failing jobs: {', '.join(jobs) or 'see the run'}.")
-    pc().sh_rc("gh", "pr", "comment", str(n), "--repo", REPO, "--body", body)
+            f"landing order; re-run once to rule out a flake). Failing jobs: {', '.join(jobs) or 'see the run'}.")
+    rc, _, err = pc().sh_rc("gh", "pr", "comment", str(n), "--repo", REPO, "--body", body)
+    bad += [f"comment on #{n}: {err[:120]}"] if rc else []
+    if not bad:
+        record_red_head(n, culprit["head"])
+    return bad
+
+
+def delete_branches(names):
+    """Delete scratch branches on origin; an already-gone ref is fine, any other failure is returned."""
+    bad = []
+    for br in names:
+        rc, _, err = git("push", "origin", "--delete", br)
+        if rc and "does not exist" not in err and "unable to delete" not in err:
+            bad.append(f"{br}: {err[:120]}")
+    return bad
+
+
+def scratch_branches(st):
+    return [st["branch"]] + [pr["branch"] for pr in st.get("bisect", {}).get("probes", {}).values()]
+
+
+def land_prefix(st, k):
+    """Land the first k PRs through a sub-stack state riding on probe k's green run. Returns (rc, landed numbers)."""
+    b = st["bisect"]
+    sub = {**st, "id": f"{st['id']}-p{k}", "prs": st["prs"][:k], "tip": st["prs"][k - 1]["merge_sha"],
+           "tip_tree": st["prs"][k - 1]["tree"], "run_id": b["probes"][str(k)]["run_id"], "landed": [],
+           "branch": probe_branch(st, k)}
+    save(sub)
+    rc = cmd_land(sub["id"])
+    return rc, list(load(sub["id"])["landed"])
 
 
 def split_finish(st):
     """red - green == 1: PRs before the culprit land (their own sub-stack run was green), the culprit is labelled red,
-    everything after it must be re-stacked on the new main (strict arrival order: it may land only after the
-    earlier PRs landed or were ejected)."""
+    everything after it must be re-stacked on the new main. The culprit is ejected only once EVERY PR before it is in
+    `landed` (strict order); a partial landing is reported and nothing is ejected."""
     b, k = st["bisect"], st["bisect"]["green"]
-    culprit = st["prs"][b["red"] - 1]
-    rc = 0
-    if k and not b.get("landed"):
-        sub = {**st, "id": f"{st['id']}-p{k}", "prs": st["prs"][:k], "tip": st["prs"][k - 1]["merge_sha"],
-               "tip_tree": st["prs"][k - 1]["tree"], "run_id": b["probes"][str(k)]["run_id"], "landed": [],
-               "branch": probe_branch(st, k)}
-        save(sub)
-        rc = cmd_land(sub["id"])
-        b["landed"] = list(load(sub["id"])["landed"])
-    if rc == 0:
-        eject_red(st, culprit, b["failing"].get(str(b["red"]), []))
-        b["ejected"] = culprit["pr"]
-    st["landed"] = list(b.get("landed", []))
-    save(st)
-    for br in [st["branch"]] + [pr["branch"] for pr in b["probes"].values() if pr["branch"] != probe_branch(st, k)]:
-        git("push", "origin", "--delete", br)    # probe/stack branches are scratch: the state file keeps the record
-    rest = [s["pr"] for s in st["prs"][b["red"]:]]
-    print(f"SPLIT DONE: landed {b.get('landed', [])}  red {culprit['pr']}  re-stack on new main: {rest}")
+    culprit, prefix, rc = st["prs"][b["red"] - 1], [s["pr"] for s in st["prs"][:k]], 0
+    try:
+        if b.get("landed") and set(prefix) - set(b["landed"]):
+            die(f"partial landing {b['landed']} of {prefix}: main moved, rebuild a stack of the rest")
+        if prefix and not b.get("landed"):
+            rc, b["landed"] = land_prefix(st, k)
+        if set(prefix) <= set(b.get("landed", [])):
+            failed = eject_red(st, culprit, b["failing"].get(str(b["red"]), []))
+            rc = rc or (1 if failed else 0)
+            b["ejected"] = None if failed else culprit["pr"]
+            print("\n".join(f"EJECT FAILED: {f}" for f in failed), end="\n" if failed else "")
+        else:
+            rc = rc or 1
+            print(f"PARTIAL: landed {b['landed']} of {prefix}: #{culprit['pr']} is NOT ejected, rebuild the rest")
+    finally:
+        st["landed"] = list(b.get("landed", []))
+        save(st)
+        for e in delete_branches(scratch_branches(st)):
+            print(f"WARNING: scratch branch not deleted ({e}): re-run --split ID --cleanup")
+            rc = rc or 1
+    print(f"SPLIT DONE: landed {b.get('landed', [])}  red {culprit['pr']}  re-stack on new main: "
+          f"{[s['pr'] for s in st['prs'][b['red']:]]}")
     return rc
+
+
+def main_ci_ok(sha):
+    """main's LATEST ci.yml run at `sha` is completed+success (else a stack failure proves nothing)."""
+    rc, out, _ = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?head_sha={sha}&per_page=100", "--paginate",
+                        "--jq", '[.workflow_runs[]|select(.head_sha=="%s")]|sort_by(.created_at)|last'
+                                '|select(.!=null)|[.status,(.conclusion//"")]|@tsv' % sha)
+    return not rc and out.splitlines()[-1:] == ["completed\tsuccess"]
+
+
+def split_gate(st):
+    """Preconditions for bisecting, in order: run completed (else wait, rc 2), red conclusion (else refuse), red twice
+    (re-run once), main green at the stack base. Returns an rc to stop with, or None to go on."""
+    status, concl, _, _ = run_info(st)
+    if status != "completed":
+        print(f"stack run is {status}: waiting before bisecting")
+        return 2
+    if concl == "success":
+        die("stack is green: use --land")
+    if concl not in RED_CONCLUSIONS:
+        die(f"stack run ended {concl}: not a red verdict, nothing to bisect")
+    if not st.get("rerun"):
+        rerun_run(st["run_id"])
+        st["rerun"] = True
+        save(st)
+        print(f"stack run {st['run_id']} red: re-running once before counting it red")
+        return 2
+    if "main_ok" not in st and not main_ci_ok(st["base"]):
+        die(f"refused: main red at {st['base'][:9]} (no completed+success ci.yml run): fix main before bisecting")
+    st["main_ok"] = True
+    return None
 
 
 def cmd_split(sid):
     st = load(sid)
-    status, concl, _, _ = run_info(st)
-    if (status, concl) == ("completed", "success"):
-        die("stack is green: use --land")
+    if st.get("bisect", {}).get("ejected"):
+        die(f"already split: ejected #{st['bisect']['ejected']}, landed {st['bisect'].get('landed', [])}")
+    if "bisect" not in st and (stop := split_gate(st)) is not None:
+        return stop
     b = st.setdefault("bisect", {"green": 0, "red": len(st["prs"]), "probes": {}, "failing": {}})
     b["failing"].setdefault(str(b["red"]), failing_jobs(st["run_id"]))
-    if b.get("ejected"):
-        die(f"already split: ejected #{b['ejected']}, landed {b.get('landed', [])}")
     pending = [m for m, pr in b["probes"].items() if not pr.get("done") and not probe_read(st, int(m), pr)]
     save(st)
     if pending:
@@ -573,6 +670,13 @@ def cmd_split(sid):
     return 2
 
 
+def cmd_split_cleanup(sid):
+    """Delete every scratch branch of a split (stack + probes); rc 1 when any delete failed."""
+    bad = delete_branches(scratch_branches(load(sid)))
+    print("\n".join(f"NOT deleted: {e}" for e in bad) or "scratch branches deleted")
+    return 1 if bad else 0
+
+
 def main():
     ap = argparse.ArgumentParser(prog="stack-land", description=__doc__.split("\n\n")[0])
     g = ap.add_mutually_exclusive_group(required=True)
@@ -581,6 +685,7 @@ def main():
     g.add_argument("--status", metavar="ID")
     g.add_argument("--land", metavar="ID")
     g.add_argument("--split", metavar="ID", help="bisect a red stack, one step per call")
+    ap.add_argument("--cleanup", action="store_true", help="with --split: delete the stack and probe branches")
     ap.add_argument("--preflight", action="store_true", help="per-PR gate = pre-flight tier only (else env "
                     "PR_COORDINATOR_PREFLIGHT=1)")
     ap.add_argument("--max", type=int, default=STACK_MAX)  # owner 2026-12-08: stacks of up to 8 (env STACK_LAND_MAX)
@@ -597,7 +702,7 @@ def main():
             die("give PR numbers in landing order")
         return cmd_plan(a.prs, a.max) if a.plan else cmd_build(a.prs, a.max, a.dry_run)
     if a.split:
-        return cmd_split(a.split)
+        return cmd_split_cleanup(a.split) if a.cleanup else cmd_split(a.split)
     return cmd_status(a.status) if a.status else cmd_land(a.land)
 
 
