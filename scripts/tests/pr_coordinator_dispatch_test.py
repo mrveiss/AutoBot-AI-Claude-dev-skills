@@ -19,6 +19,7 @@ def mkpr(n=7, head=HEAD, **extra):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        PC.TICK.clear()
         self.posts, self.calls, self.runs, self.ahead, self.live, self.base = [], [], [], 0, None, BASE
         self.post_result = (0, "", "")          # or a dict wf -> (rc, out, err)
         self.cut, self.approved, self.dispatchable = False, set(), True
@@ -58,6 +59,7 @@ class Base(unittest.TestCase):
         return ""
 
     def tick(self, p, seen, gen=0):
+        PC.TICK.clear()                         # one call = one tick: per-tick memos start empty
         log, att = [], []
         owned = PC.dispatch_ci(p["number"], p, seen, log, att, gen)
         return owned, log, att
