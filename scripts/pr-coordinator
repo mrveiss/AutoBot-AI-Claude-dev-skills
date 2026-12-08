@@ -20,7 +20,12 @@
   2 Pre-flight CI is UNCAPPED by default (PR_COORDINATOR_PREFLIGHT_WIDTH="all"; owner 2026-12-08 "do not limit ci
     limit pr count": every eligible PR holds a slot); landing is capped by stack-land's STACK_MAX and strictly in
     order. Without pre-flight (or when main's ci.yml has no `tier` input) at most WIDTH PRs hold CI (env
-    PR_COORDINATOR_WIDTH, integer >=1, default 4: owner 2026-12-06). Per-tick cost follows what CHANGED: a slot PR
+    PR_COORDINATOR_WIDTH, integer >=1, default 4: owner 2026-12-06).
+    LANDING PRIORITY (owner 2026-12-09 "the pr next in line
+    for landing gets all the compute of runners"): while a stack/* run or a land-next PR's full run is active, no new
+    pre-flight is dispatched and QUEUED pre-flights yield via ci-cancel; landing run first, pre-flights fill the rest.
+    Not a cap: width stays "all", yielded runs are re-run the moment no landing run is active.
+    Per-tick cost follows what CHANGED: a slot PR
     with a running run and an unchanged (head, main) that is not next to land is skipped (slot_unchanged).
     Slots are ledger holds `ci-slot:N` (other sessions' holds count).
     A granted slot is kept through red and conflict until the PR merges, closes or gets a ledger hold
@@ -833,6 +838,63 @@ def dispatched_runs(sha):
     return TICK[("runs", sha)]
 
 
+LANDING_STATES = {"queued", "in_progress", "waiting", "pending"}
+YIELD_REASON = "yield to landing run (owner 2026-12-09)"
+_RUN_TITLE = re.compile(r"^PR #(\d+) @ ([0-9a-f]+)")
+
+
+def ci_runs():
+    """ci.yml runs from ONE `gh run list` call, memoised for the tick (TICK is cleared by rate_snapshot). An unreadable
+    list is [] (no landing run seen: pre-flights proceed as before)."""
+    if "ci_runs" not in TICK:
+        rc, out, _ = sh_rc("gh", "run", "list", "--repo", REPO, "--workflow", "ci.yml", "--limit", "300",
+                           "--json", "databaseId,status,event,headBranch,displayTitle")
+        try:
+            TICK["ci_runs"] = json.loads(out) if rc == 0 and out.strip() else []
+        except ValueError:
+            TICK["ci_runs"] = []
+    return TICK["ci_runs"]
+
+
+def is_preflight_run(run, seen):
+    """A workflow_dispatch run titled `PR #N @ <sha>` whose (N, head) carries the pre-flight dispatch marker."""
+    m = _RUN_TITLE.match(run.get("displayTitle") or "")
+    return bool(m) and run.get("event") == "workflow_dispatch" and any(
+        k.startswith(f"{m[1]}:preflight:") and k.split(":", 2)[2].startswith(m[2]) for k in seen)
+
+
+def _is_landing_run(run, land_next, seen):
+    if (run.get("headBranch") or "").startswith("stack/"):
+        return True                                   # stack-land builds these
+    m = _RUN_TITLE.match(run.get("displayTitle") or "")
+    return bool(m) and int(m[1]) in land_next and not is_preflight_run(run, seen)
+
+
+def landing_run_active(prs, seen):
+    """Owner 2026-12-09 "the pr next in line for landing gets all the compute of runners": True while a ci.yml run is
+    queued/in_progress/waiting/pending on a stack/* branch or is a non-pre-flight run of a `land-next` PR. Memoised
+    per tick; read from the single ci_runs() call."""
+    if "landing" not in TICK:
+        land_next = {p["number"] for p in prs
+                     if any(l["name"] == SLOT_LABEL for l in (p.get("labels") or {}).get("nodes", []))}
+        TICK["landing"] = any(r.get("status") in LANDING_STATES and _is_landing_run(r, land_next, seen)
+                              for r in ci_runs())
+    return TICK["landing"]
+
+
+def yield_queued_preflights(prs, seen, log):
+    """Landing priority: while a landing run is active every pre-flight run still QUEUED (never started) is cancelled
+    through ci-cancel. in_progress runs, stack/push/main runs and land-next full runs are never touched. The head's
+    cancelled pre-flight is re-run by the tick's cancelled-run rerun as soon as no landing run is active."""
+    if not landing_run_active(prs, seen):
+        return 0
+    queued = [r for r in ci_runs() if r.get("status") == "queued" and is_preflight_run(r, seen)]
+    for r in queued:
+        n = int(_RUN_TITLE.match(r["displayTitle"])[1])
+        cancel(str(r["databaseId"]), r.get("headBranch") or "", n, YIELD_REASON, log, r.get("event") or "")
+    return len(queued)
+
+
 def _dispatched_runs(sha):
     rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/actions/runs?head_sha={sha}&event=workflow_dispatch&per_page=100", "--paginate", "--jq",
                        ".workflow_runs[]|{id,path,status,conclusion,created_at,head_branch}|tojson")
@@ -931,6 +993,8 @@ def tier_args(wf, ref, log):
 def dispatch_workflow(n, p, wf, ref, key, base, digest, seen, log, attention):
     """One POST .../dispatches. Returns 'ok' | 'unavailable' (422/404) | 'error'. Key written only on success."""
     sha = p["headRefOid"]
+    if TICK.get("landing") and PREFLIGHT and wf == "ci.yml" and tier_declared(ref):
+        return "deferred"                             # landing priority: no key written, the next free tick dispatches
     log.append(f"dispatch #{n} {wf} @ {ref} ({sha[:9]})")
     if DRY:
         return "ok"
@@ -2025,6 +2089,18 @@ def ci_gate_text(n, p, seen):
     return "GREEN" if not bad else "PREFLIGHT " + ", ".join(bad)
 
 
+def _rerun_cancelled(n, p, cancelled, live, blocked, seen, log):
+    """Re-run the cancelled runs of this head; judged by Actions runs only (outside apps like semgrep are not CI).
+    A pre-flight yielded to a landing run waits: it is re-run on the first tick with no landing run active."""
+    if not cancelled or live or blocked or (TICK.get("landing") and preflight_on(p, seen)):
+        return False
+    log.append(f"rerun {len(cancelled)} cancelled run(s) #{n}")
+    if not DRY:
+        for rid in cancelled:
+            sh("gh", "run", "rerun", rid, "--repo", REPO)
+    return True
+
+
 def slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=False):
     """CI starters for one slot PR. Returns True when the tick for this PR ends here. `blocked` bars only the
     starters (recheck start-ci, cancelled-run rerun, start_ci_or_report, update-branch of a non-green PR)."""
@@ -2042,11 +2118,7 @@ def slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=False):
         return True
     cancelled = [r.split("\t")[0] for r in runs_here if r.endswith("\tcancelled")]
     live = any(r.split("\t")[1] != "completed" for r in runs_here if r) or _suite_just_dispatched(n, p, seen)
-    if cancelled and not live and not blocked:    # judge by Actions runs only: outside apps (semgrep) are not CI
-        log.append(f"rerun {len(cancelled)} cancelled run(s) #{n}")
-        if not DRY:
-            for rid in cancelled:
-                sh("gh", "run", "rerun", rid, "--repo", REPO)
+    if _rerun_cancelled(n, p, cancelled, live, blocked, seen, log):
         return True
     gate = ci_gate_text(n, p, seen)
     if gate.endswith("GREEN"):
@@ -2242,7 +2314,9 @@ def is_parked(p):
 
 def slot_cap():
     """Slot pool size: PREFLIGHT_WIDTH in pre-flight mode (per-PR runs are cheap) AND only when ci.yml on main (the
-    default dispatch ref) declares the `tier` input, i.e. the dispatch really is cheap; otherwise WIDTH."""
+    default dispatch ref) declares the `tier` input, i.e. the dispatch really is cheap; otherwise WIDTH. The pool is
+    never shrunk for a landing run (owner 2026-12-09): "landing run first, pre-flights fill the rest" is priority
+    routing in dispatch (landing_priority_phase): slots stay held, width stays "all"; it does not supersede #113."""
     return PREFLIGHT_WIDTH if PREFLIGHT and tier_declared("main") else WIDTH
 
 
@@ -2640,6 +2714,15 @@ def admission_pages(p, seen, log, attention):
         proof_blocked(p, seen, log, attention)   # the owner session or coordinator fixes the body
 
 
+def landing_priority_phase(prs, seen, log):
+    """Landing run first, pre-flights fill the rest (pre-flight stays uncapped: it only waits its turn)."""
+    if not PREFLIGHT or not landing_run_active(prs, seen):
+        return
+    n = yield_queued_preflights(prs, seen, log)
+    log.append(f"landing priority: a landing run is active, no new pre-flight dispatched, {n} queued pre-flight(s) "
+               "yielded (re-dispatched when it ends)")
+
+
 def rate_snapshot(log):
     """ONE `gh api rate_limit` call per tick (not counted against the quota): record core + graphql remaining and
     reset to STATE/rate-limit.log, and set LOW_QUOTA when core remaining is under RATE_LOW (#90). An unreadable
@@ -2686,7 +2769,7 @@ def main():
     held = {int(k.rsplit(":", 1)[1]): r.hgetall(k) for k in r.scan_iter("lg:hold:ci-slot:*")}
     open_nums = {p["number"] for p in prs}
     log, attention, rows, eligible = [], [], [], []
-    rate_snapshot(log)
+    rate_snapshot(log); landing_priority_phase(prs, seen, log)   # TICK memos start empty, then landing priority
     deps_path = STATE / "deps.json"                # {"<pr>": [<pr it must land after>, ...]}, set by the coordinator
     deps = json.loads(deps_path.read_text(encoding="utf-8")) if deps_path.exists() else {}
     open_now = {p["number"] for p in prs}
