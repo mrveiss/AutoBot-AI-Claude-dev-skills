@@ -60,8 +60,8 @@ def slot_width(raw):
 WIDTH = slot_width(os.environ.get("PR_COORDINATOR_WIDTH", "4"))
 # owner 2026-12-08 (stack-only full suite): with PR_COORDINATOR_PREFLIGHT=1 a slot PR is dispatched at the cheap
 # pre-flight tier only (when ci.yml declares the `tier` input): the slot pool is PREFLIGHT_WIDTH wide, not WIDTH
-PREFLIGHT = os.environ.get("PR_COORDINATOR_PREFLIGHT", "0") == "1"
-PREFLIGHT_WIDTH = slot_width(os.environ.get("PR_COORDINATOR_PREFLIGHT_WIDTH", "8"))
+PREFLIGHT = os.environ.get("PR_COORDINATOR_PREFLIGHT", "1") == "1"
+PREFLIGHT_WIDTH = slot_width(os.environ.get("PR_COORDINATOR_PREFLIGHT_WIDTH", "4"))
 _PF_JOBS = os.environ.get("PR_COORDINATOR_PREFLIGHT_JOBS", "short-check,code-quality")
 PREFLIGHT_JOBS = tuple(j for j in _PF_JOBS.split(",") if j)
 # owner 2026-12-08 via #22911: under tier=preflight the 8 required gate contexts FAIL CLOSED (red, by design), so a
@@ -629,6 +629,12 @@ def preboard_advisory(n, p, seen, log, attention):
     if p.get("isCrossRepository"):
         return                                    # a fork's headRefName is not a ref of this repo: no lane
     if f"{n}:preboard-unavailable:{head}" in seen:
+        return
+    if PREFLIGHT:                                 # the stack run is the gate; the lane would starve required checks
+        k = f"{n}:preboard-skipped:{head}"
+        if k not in seen:
+            seen[k] = int(time.time())
+            log.append(f"#{n} preboard lane skipped: pre-flight mode (the stack run is the gate)")
         return
     runs = lane_runs(head)
     if not runs and f"{n}:preboard-dispatch:{head}" not in seen and seen.get(f"{n}:preboard-tries:{head}", 0) < PREBOARD_MAX_TRIES:

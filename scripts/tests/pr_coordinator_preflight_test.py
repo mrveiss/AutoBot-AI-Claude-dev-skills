@@ -112,7 +112,8 @@ class Marker(unittest.TestCase):
         self.assertIn("inputs[tier]=preflight", m.call_args[0])
         with mock.patch.object(PC, "PREFLIGHT", True):
             self.assertTrue(PC.preflight_on({"number": 7, "headRefOid": HEAD}, seen))
-        self.assertFalse(PC.preflight_on({"number": 7, "headRefOid": HEAD}, seen))   # mode off: marker is inert
+        with mock.patch.object(PC, "PREFLIGHT", False):
+            self.assertFalse(PC.preflight_on({"number": 7, "headRefOid": HEAD}, seen))   # mode off: marker is inert
 
     def test_full_suite_dispatch_records_no_marker(self):
         seen = {}
