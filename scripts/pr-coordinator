@@ -805,12 +805,27 @@ def _ent_started(ent, runs, wf):
     return any((r.get("conclusion") or "") not in NOT_STARTED for r in cand)
 
 
+def dispatched_within_grace(n, wf, sha, digest, seen, now=None):
+    """True when a dispatch record (`seen[dispatch_key]`, same digest, any generation) for this workflow at this head is
+    younger than DISPATCH_GRACE_SECS: the new run may not be listed yet, so the head counts as live (#100)."""
+    now, pre = now or time.time(), f"{n}:dispatch:{wf}:{sha}:{digest}:"
+    return any(now - v.get("ts", 0) < DISPATCH_GRACE_SECS
+               for k, v in seen.items() if k.startswith(pre) and isinstance(v, dict))
+
+
+def _suite_just_dispatched(n, p, seen):
+    """The head's ci.yml was dispatched within the grace window: its run may not be listed yet, so the head is live."""
+    return dispatched_within_grace(n, SUITE_WORKFLOWS[0], p["headRefOid"], "", seen)
+
+
 def _decide(n, wf, sha, digest, generation, runs, seen, now):
     """'go' | 'skip' | 'page' for one workflow at one head."""
     key = dispatch_key(n, wf, sha, digest, generation)
     mine = _runs_of(runs, wf) if generation == 0 else []
     if any((r.get("conclusion") or "") == "cancelled" for r in mine) and not suite_started(runs, wf):
         return "skip"                                 # a cancelled run is the rerun path's, not a lost dispatch
+    if dispatched_within_grace(n, wf, sha, digest, seen, now):
+        return "skip"                                 # a just-dispatched run is not listed yet: never start it twice
     ent = seen.get(key)
     if not isinstance(ent, dict):
         other = any(k.startswith(f"{n}:dispatch:{wf}:{sha}:") and k != key for k in seen)
@@ -1952,7 +1967,7 @@ def slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=False):
     if _recheck_step(n, p, runs_here, blocked, seen, log, dispatching, attention):
         return True
     cancelled = [r.split("\t")[0] for r in runs_here if r.endswith("\tcancelled")]
-    live = any(r.split("\t")[1] != "completed" for r in runs_here if r)
+    live = any(r.split("\t")[1] != "completed" for r in runs_here if r) or _suite_just_dispatched(n, p, seen)
     if cancelled and not live and not blocked:    # judge by Actions runs only: outside apps (semgrep) are not CI
         log.append(f"rerun {len(cancelled)} cancelled run(s) #{n}")
         if not DRY:
