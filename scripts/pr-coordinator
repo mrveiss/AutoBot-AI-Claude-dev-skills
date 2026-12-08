@@ -1057,6 +1057,7 @@ def prune_seen(seen, now=None):
 
 def housekeeping(seen, open_numbers):
     """Once per tick: drop expired notified.json keys and the ci-red records of PRs that are no longer open."""
+    # open_numbers must be the FULL open set: a partial list would prune the records of PRs that are still open.
     prune_seen(seen)
     ci_red_prune(open_numbers)
 
@@ -1754,7 +1755,7 @@ def run_of_job(job_id):
     return out or None, path
 
 
-SUMMARY_LINE = re.compile(r"^=+ (.*\b(?:passed|failed|errors?|skipped)\b.*) in [\d.]+s\b.*=+$", re.M)
+SUMMARY_LINE = re.compile(r"^(?:=+ )?(\d+ (?:passed|failed|errors?|skipped)\b.*?) in [\d.]+s\b", re.M)
 
 
 def summary_failures(text):
@@ -1766,13 +1767,13 @@ def summary_failures(text):
 
 
 def failed_tests(text):
-    """[(file, test)] from the pytest FAILURES block of a job log, or None when the number parsed differs from the
-    summary line's failed+error total (a partly parsed log is never trusted: the caller then refuses the rerun).
+    """[(file, test)] from the pytest FAILURES block of a red job's log, or None when the number parsed differs from
+    the summary line's failed+error total, or when the log has no summary line (a truncated log is never trusted).
     The suite runs `-rs`, so there are no `FAILED ...` lines: each failure is a `_ test_name _` header followed by its
     first `path.py:LINE: ...` traceback location."""
     found = _failure_blocks(text)
     total = summary_failures(text)
-    return None if total is not None and total != len(found) else found
+    return None if total is None or total != len(found) else found
 
 
 def _failure_blocks(text):
@@ -2347,6 +2348,7 @@ def ci_red_record(n, head, path=None):
 
 def ci_red_prune(open_numbers, path=None):
     """Drop the records of PRs that are no longer open (merged or closed: their entry can never matter again)."""
+    # open_numbers must be the FULL open set of the repo: a partial list would drop live PRs' records.
     keep = {str(n) for n in open_numbers}
     return ci_red_update(lambda rec: [rec.pop(k) for k in list(rec) if k not in keep], path)
 

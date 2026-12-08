@@ -196,18 +196,51 @@ class Provenance(unittest.TestCase):
         self.owner_branch()
         self.check("topic")
 
-    def test_unpushed_local_commits_on_a_pushed_branch_pass(self):
+    def test_unpushed_local_commits_are_refused_until_pushed(self):
         self.owner_branch()
         self.commit("more")
-        self.sh("commit", "-q", "--amend", "-m", "more2", cwd=self.wt)
+        with self.assertRaisesRegex(ST.Refused, "push first"):
+            self.check("topic")
+        self.sh("push", "-q", "origin", "topic", cwd=self.wt)
+        self.sh("fetch", "-q", "origin", cwd=self.wt)
         self.check("topic")
 
-    def test_local_merge_of_main_passes(self):
+    def fork_to_fetch_head(self):
+        self.owner_branch()
+        self.fork_commit()
+        self.sh("fetch", "-q", str(self.fork), "feature", cwd=self.wt)       # FETCH_HEAD only, no ref
+
+    def test_cherry_pick_of_a_fork_commit_is_refused(self):
+        self.fork_to_fetch_head()
+        self.sh("cherry-pick", "FETCH_HEAD", cwd=self.wt)
+        with self.assertRaisesRegex(ST.Refused, "push first"):
+            self.check("topic")
+
+    def test_fork_branch_rebased_onto_topic_then_forced_over_it_is_refused(self):
+        self.fork_to_fetch_head()
+        self.sh("checkout", "-q", "-b", "tmp", "FETCH_HEAD", cwd=self.wt)
+        self.sh("rebase", "-q", "topic", cwd=self.wt)
+        self.sh("branch", "-q", "-f", "topic", "tmp", cwd=self.wt)
+        self.sh("checkout", "-q", "topic", cwd=self.wt)
+        with self.assertRaisesRegex(ST.Refused, "push first"):
+            self.check("topic")
+
+    def test_ff_merge_of_a_fork_commit_then_amend_is_refused(self):
+        self.fork_to_fetch_head()
+        self.sh("reset", "-q", "--hard", "main", cwd=self.wt)
+        self.sh("merge", "-q", "--ff-only", "FETCH_HEAD", cwd=self.wt)
+        self.sh("commit", "-q", "--amend", "--no-edit", cwd=self.wt)
+        with self.assertRaisesRegex(ST.Refused, "push first"):
+            self.check("topic")
+
+    def test_local_merge_of_main_passes_once_pushed(self):
         self.owner_branch()
         self.sh("checkout", "-q", "main", cwd=self.wt)
         self.commit("main2")
         self.sh("checkout", "-q", "topic", cwd=self.wt)
         self.sh("merge", "-q", "--no-edit", "main", cwd=self.wt)
+        self.sh("push", "-q", "origin", "topic", cwd=self.wt)
+        self.sh("fetch", "-q", "origin", cwd=self.wt)
         self.check("topic")
 
     def test_fork_fetched_into_a_new_local_name_is_refused(self):
@@ -223,7 +256,7 @@ class Provenance(unittest.TestCase):
         self.sh("checkout", "-q", "main", cwd=self.wt)
         self.sh("fetch", "-q", str(self.fork), "+feature:topic", cwd=self.wt)  # by URL: (b) alone
         self.sh("checkout", "-q", "topic", cwd=self.wt)
-        with self.assertRaisesRegex(ST.Refused, "not created on this machine"):
+        with self.assertRaisesRegex(ST.Refused, "push first"):
             self.check("topic")
 
     def test_fast_forward_merge_of_a_fork_branch_is_refused(self):
@@ -234,7 +267,7 @@ class Provenance(unittest.TestCase):
         self.sh("push", "-q", "origin", "ff", cwd=self.wt)
         self.sh("fetch", "-q", "origin", cwd=self.wt)
         self.sh("merge", "-q", "--ff-only", "foreign", cwd=self.wt)
-        with self.assertRaisesRegex(ST.Refused, "not created on this machine"):
+        with self.assertRaisesRegex(ST.Refused, "push first"):
             self.check("ff")
 
     def test_reset_to_a_fork_commit_is_refused(self):
@@ -242,12 +275,14 @@ class Provenance(unittest.TestCase):
         self.fork_commit()
         self.sh("fetch", "-q", str(self.fork), "feature:foreign", cwd=self.wt)  # by URL: (b) alone
         self.sh("reset", "-q", "--hard", "foreign", cwd=self.wt)
-        with self.assertRaisesRegex(ST.Refused, "not created on this machine"):
+        with self.assertRaisesRegex(ST.Refused, "push first"):
             self.check("topic")
 
     def test_commit_reachable_from_a_pull_ref_is_refused(self):
         self.owner_branch()
         self.commit("unpushed")
+        self.sh("push", "-q", "origin", "topic", cwd=self.wt)
+        self.sh("fetch", "-q", "origin", cwd=self.wt)
         self.sh("update-ref", "refs/pull/9/head", "HEAD", cwd=self.wt)
         with self.assertRaisesRegex(ST.Refused, "refs/pull/9/head"):
             self.check("topic")
@@ -263,6 +298,8 @@ class Provenance(unittest.TestCase):
     def test_commit_reachable_from_a_fork_remote_ref_is_refused(self):
         self.owner_branch()
         self.commit("unpushed")
+        self.sh("push", "-q", "origin", "topic", cwd=self.wt)
+        self.sh("fetch", "-q", "origin", cwd=self.wt)
         self.sh("update-ref", "refs/remotes/fork/feature", "HEAD", cwd=self.wt)
         with self.assertRaisesRegex(ST.Refused, "refs/remotes/fork/feature"):
             self.check("topic")

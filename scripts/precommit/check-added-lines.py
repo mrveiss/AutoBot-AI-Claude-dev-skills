@@ -5,7 +5,11 @@ The function rule is a RATCHET: function-length-baseline.json ({path: {function 
 were already over 30 lines when the rule was introduced. A listed function may be touched but must not grow past its
 baseline length; every other function must be <= 30. Never raise a number in the baseline: shrink the function, then
 lower or delete its entry. The ratchet is enforced: a staged baseline whose value exceeds the HEAD blob's, or that adds
-an entry HEAD does not have, is refused. The staged blob (`git show :path`) is measured, not the working tree."""
+an entry HEAD does not have, is refused.
+The staged blob (`git show :path`) is measured, not the working tree; the baseline itself is read from the index
+(fallback HEAD), so an unstaged raise bypasses nothing. The baseline is keyed by bare function name per file: two
+functions sharing a name share one allowance, which can only over-permit that listed name, never a new one
+(fails safe)."""
 import ast, json, re, subprocess, sys
 from pathlib import Path
 
@@ -53,6 +57,11 @@ def staged_source(path):
 
 
 def load_baseline():
+    """The ratchet baseline from the index (an unstaged working-tree raise must not count), else HEAD, else the file."""
+    for spec in (f":{BASELINE_REL}", f"HEAD:{BASELINE_REL}"):
+        r = subprocess.run(["git", "show", spec], capture_output=True, text=True, encoding="utf-8")
+        if r.returncode == 0:
+            return json.loads(r.stdout)
     return json.loads(BASELINE.read_text(encoding="utf-8")) if BASELINE.exists() else {}
 
 

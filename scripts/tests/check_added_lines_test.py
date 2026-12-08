@@ -81,5 +81,26 @@ class BaselineRatchet(unittest.TestCase):
         self.assertEqual(CAL.load_baseline()["scripts/pr-coordinator"]["main"], 139)
 
 
+class IndexBaseline(unittest.TestCase):
+    """An unstaged working-tree raise of the baseline must not loosen the ratchet: the index is what is read."""
+    def test_unstaged_baseline_raise_is_ignored(self):
+        import os, subprocess
+        rel = CAL.BASELINE_REL
+        with tempfile.TemporaryDirectory() as d:
+            run = lambda *a: subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            run("init", "-q")
+            os.makedirs(os.path.join(d, "scripts/precommit"))
+            f = os.path.join(d, rel)
+            Path(f).write_text('{"scripts/x": {"f": 40}}', encoding="utf-8")
+            run("add", rel)
+            Path(f).write_text('{"scripts/x": {"f": 400}}', encoding="utf-8")      # unstaged raise
+            cwd = os.getcwd()
+            os.chdir(d)
+            try:
+                self.assertEqual(CAL.load_baseline(), {"scripts/x": {"f": 40}})
+            finally:
+                os.chdir(cwd)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -39,17 +39,26 @@ class ParseFailures(unittest.TestCase):
 
     def test_failure_block_beyond_the_last_200_lines_is_still_found(self):
         log = REAL + "\n" + "\n".join(f"line {i}" for i in range(500))
-        self.assertEqual(PC.failed_tests(PC.clean_log(log)), [])             # the old 200-line tail loses it
+        self.assertIsNone(PC.failed_tests(PC.clean_log(log)))                # the 200-line tail loses it: refused
         self.assertEqual(len(PC.failed_tests(PC.clean_log(log, None))), 1)   # the whole log keeps it
 
     def test_no_failures_block_is_empty(self):
-        self.assertEqual(PC.failed_tests("Process completed with exit code 1."), [])
+        self.assertIsNone(PC.failed_tests("Process completed with exit code 1."))   # no summary line: refused
 
     def test_two_failures_each_take_their_own_first_location(self):
         log = ("=== FAILURES ===\n___ test_a ___\na/x_test.py:3: in test_a\nE boom\n"
                "___ TestK.test_b[1] ___\nb/y_test.py:9: in test_b\nb/z.py:1: in helper\n"
-               "=== short test summary info ===")
+               "=== short test summary info ===\n=== 2 failed, 3 passed in 1.20s ===")
         self.assertEqual(PC.failed_tests(log), [("a/x_test.py", "test_a"), ("b/y_test.py", "TestK.test_b[1]")])
+
+    def test_truncated_log_without_a_summary_line_is_refused(self):
+        cut = REAL[:REAL.index("=== short test summary info")]
+        self.assertIsNone(PC.summary_failures(cut))
+        self.assertIsNone(PC.failed_tests(cut))
+
+    def test_quiet_summary_without_borders_is_parsed(self):
+        self.assertEqual(PC.summary_failures("1 failed, 5 passed in 3.21s"), 1)
+        self.assertEqual(PC.summary_failures("2 failed, 1 error, 5 passed in 3.21s (0:00:03)"), 3)
 
     def test_fixture_summary_total_matches_the_parsed_failures(self):
         self.assertEqual(PC.summary_failures(REAL), 1)
