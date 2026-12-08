@@ -69,7 +69,7 @@ class StrictLandingOrder(unittest.TestCase):
         self.assertTrue(PC.landing_blocked(2, [1]))
         self.assertTrue(PC.landing_blocked(3, [1, 2]))
 
-    def run_pass(self, slots, order=(), held=None, red_front=False, merged_front=False):
+    def run_pass(self, slots, order=(), held=None, red_front=False, live=True, expired=False):
         """landing_pass over fake slot PRs; returns (ci-phase PRs, landed PRs, log)."""
         ci, landed, log = [], [], []
         pmap = {n: {"number": n, "headRefOid": f"{n:040d}", "awaiting": False} for n in slots}
@@ -87,7 +87,11 @@ class StrictLandingOrder(unittest.TestCase):
         for m in patches:
             m.start()
             self.addCleanup(m.stop)
-        PC.landing_pass(slots, list(order), pmap, held or {}, set(), None, {}, log, [])
+        fake_r = mock.Mock(ttl=lambda k: -2 if expired else 3600)
+        patches_r = mock.patch.object(PC, "ledger_mod", lambda: mock.Mock(alive=lambda r, n: "alive" if live else "no beat"))
+        patches_r.start()
+        self.addCleanup(patches_r.stop)
+        PC.landing_pass(slots, list(order), pmap, held or {}, set(), fake_r, {}, log, [])
         return ci, landed, log
 
     def test_green_slots_land_one_per_tick_front_only(self):
@@ -105,9 +109,22 @@ class StrictLandingOrder(unittest.TestCase):
         _, landed, _ = self.run_pass([11, 12, 13], order=[13, 12])
         self.assertEqual(landed, [13])
 
-    def test_slot_held_by_another_session_is_skipped_and_not_ahead(self):
+    def test_live_foreign_earlier_slot_blocks_later_landing(self):
         ci, landed, _ = self.run_pass([11, 12], held={11: {"by": "someone-else"}})
-        self.assertEqual((ci, landed), ([12], [12]))      # 11 is driven by its own session: 12 is the front for us
+        self.assertEqual((ci, landed), ([12], []))        # 11 is not driven by us, but it is ahead of 12
+
+    def test_expired_foreign_hold_does_not_block(self):
+        ci, landed, _ = self.run_pass([11, 12], held={11: {"by": "someone-else"}}, expired=True)
+        self.assertEqual((ci, landed), ([12], [12]))
+
+    def test_foreign_holder_session_gone_does_not_block(self):
+        ci, landed, _ = self.run_pass([11, 12], held={11: {"by": "someone-else"}}, live=False)
+        self.assertEqual((ci, landed), ([12], [12]))
+
+    def test_foreign_slot_later_in_order_never_blocks(self):
+        ci, landed, _ = self.run_pass([11, 12], held={12: {"by": "someone-else"}})
+        self.assertEqual((ci, landed), ([11], [11]))
+
 
     def test_wait_is_logged_once_per_head_and_blocker(self):
         seen, log = {}, []

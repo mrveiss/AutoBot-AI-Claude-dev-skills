@@ -13,8 +13,9 @@
     when no listed PR is eligible or pin-waiting; a slot holder is never pre-empted. Invalid file = page, no admission
     this tick. LANDING never yields (owner 2026-12-05 strict defined order, one by one): only the first slot PR in
     landing order may merge, so a red/blocked front slot PR holds every later one back until it merges or leaves its
-    slot (landing_blocked). A slot driven by another session (hold not ours) is skipped: it lands itself and does not
-    count as "ahead" of ours. Approved PRs of EVERY owner join the order after order.json's, by arrival (ledger_order).
+    slot (landing_blocked). A slot driven by another session (hold not ours) is never driven by us (it lands itself),
+    but while its holder is LIVE (ledger alive beat) and the hold unexpired it COUNTS AS AHEAD and blocks every later
+    landing (owner 2026-12-08, strict arrival order); only a stale hold (expired, or holder session gone) is skipped. Approved PRs of EVERY owner join the order after order.json's, by arrival (ledger_order).
   2 At most WIDTH PRs hold CI (env PR_COORDINATOR_WIDTH, integer >=1, default 4: owner 2026-12-06 early CI on the
     next READY PRs, landing strictly in order). Slots are ledger holds `ci-slot:N` (other sessions' holds count).
     A granted slot is kept through red and conflict until the PR merges, closes or gets a ledger hold
@@ -1802,13 +1803,24 @@ def _land_slot(n, p, ahead, unpark_failed, r, seen, log, attention):
         slot_land_phase(n, p, r, seen, log, attention)
 
 
+def foreign_slot_live(n, hold, r):
+    """Owner 2026-12-08: a slot held by another session blocks later landings only while that hold is live: the
+    ledger hold key still exists (redis ttl -2 = expired) and the holder's ledger beat is `alive` (ledger.alive)."""
+    if r.ttl(f"lg:hold:ci-slot:{n}") == -2:
+        return False
+    return ledger_mod().alive(r, hold.get("by", "")) == "alive"
+
+
 def landing_pass(slots, order, pmap, held, unpark_failed, r, seen, log, attention):
     """Strict landing order, one merge head (owner 2026-12-05). Every slot PR this coordinator drives gets its CI
     phase, but only the first in land_order may merge; a red or still-running front PR blocks the rest. A slot held
-    by another session is skipped entirely (it drives its own landing) and is not counted as ahead."""
+    by another session is never driven by us (it drives its own landing), but while its holder is live and the hold
+    unexpired it counts as ahead and blocks later landings (owner 2026-12-08); a stale hold is skipped."""
     earlier = []
     for n in land_order(slots, order):
         if n in held and held[n].get("by") != ME:
+            if foreign_slot_live(n, held[n], r):
+                earlier.append(n)
             continue
         ahead, earlier = list(earlier), earlier + [n]
         _land_slot(n, pmap[n], ahead, unpark_failed, r, seen, log, attention)
@@ -1843,7 +1855,8 @@ def land_order(slots, order=()):
 def landing_blocked(n, earlier):
     """Owner 2026-12-06: CI runs early on up to WIDTH slot PRs but only the first in land_order may merge.
     `earlier` = slot PRs ahead of n this tick that this coordinator drives (red or green: a red front slot PR blocks
-    everything behind it by design; slots held by another session are skipped by the loop, not counted here)."""
+    everything behind it by design). A live foreign-held earlier slot is in `earlier` too (owner 2026-12-08: it blocks
+    later landings while its holder is live and the hold unexpired; a stale one is left out by landing_pass)."""
     return bool(earlier)
 
 
