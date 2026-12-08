@@ -55,6 +55,8 @@ class Base(unittest.TestCase):
             if self.artifact is not None:
                 (Path(a[a.index("-D") + 1]) / "result.json").write_text(json.dumps(self.artifact), encoding="utf-8")
             return ""
+        if "merge_base_commit" in s:
+            return "b" * 40
         if "/commits/" in s:
             return "[skip ci] sync"
         return ""
@@ -63,7 +65,7 @@ class Base(unittest.TestCase):
         return PC.slot_ci_phase(7, self.p, False, seen, log, att)
 
     def suite_started(self):
-        return any(c[:4] == ("gh", "workflow", "run", "sync-branches-with-main.yml") for c in self.calls)
+        return any("actions/workflows/ci.yml/dispatches" in " ".join(c) for c in self.dispatched)
 
     def kinds(self, att):
         return [a["kind"] for a in att]
@@ -200,7 +202,9 @@ class NeverGates(Base):
         self.runs = "11\tcompleted\tfailure"
         self.artifact = RED_ARTIFACT
         PC.RECHECK = {"7": HEAD[:9]}
-        PC.sh = lambda *a, **k: (self.calls.append(a), "5\tcompleted\tfailure" if "/actions/runs?head_sha" in " ".join(a) else "")[1]
+        runs = "5\tcompleted\tfailure"
+        PC.sh = lambda *a, **k: (self.calls.append(a), runs if "/actions/runs?head_sha" in " ".join(a)
+                                 else "b" * 40 if "merge_base_commit" in " ".join(a) else "")[1]
         self.assertTrue(PC.slot_ci_phase(7, self.p, False, {}, [], []))
         self.assertTrue(self.suite_started())
         PC.RECHECK, self.calls[:] = {}, []
