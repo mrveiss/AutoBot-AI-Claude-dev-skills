@@ -1341,7 +1341,8 @@ def _commit_facts(sha):
     raw = sh("gh", "api", f"repos/{REPO}/commits/{sha}",
              "--jq", '[.sha, (.parents|map(.sha)|join(",")), .commit.committer.date, .commit.tree.sha, '
                      '(.commit.message|split("\n")[0])]|@tsv')
-    return raw.split("\t") if raw.count("\t") == 4 else None
+    rows = tsv_rows(raw, 5)
+    return rows[0] if len(rows) == 1 and raw.count("\t") >= 3 else None
 
 
 def _is_start_ci_commit(parents, tree, subject):
@@ -1540,7 +1541,7 @@ def _walk_carries(review_sha, head):
                  "--jq", '[.sha, (.parents|map(.sha)|join(",")), (.files|length), (.commit.message|split("\n")[0])]|@tsv')
         if not raw:
             return False
-        sha, parents, nfiles, subject = raw.split("\t", 3)
+        sha, parents, nfiles, subject = tsv_rows(raw, 4)[0]
         parents = parents.split(",")
         ok = (len(parents) >= 2 and merges_only_main(parents[1:])) or (len(parents) == 1 and nfiles == "0")
         if not ok:
