@@ -21,10 +21,10 @@
     limit pr count": every eligible PR holds a slot); landing is capped by stack-land's STACK_MAX and strictly in
     order. Without pre-flight (or when main's ci.yml has no `tier` input) at most WIDTH PRs hold CI (env
     PR_COORDINATOR_WIDTH, integer >=1, default 4: owner 2026-12-06).
-    LANDING PRIORITY (owner 2026-12-09 "the pr next in line
-    for landing gets all the compute of runners"): while a stack/* run or a land-next PR's full run is active, no new
-    pre-flight is dispatched and QUEUED pre-flights yield via ci-cancel; landing run first, pre-flights fill the rest.
-    Not a cap: width stays "all", yielded runs are re-run the moment no landing run is active.
+    LANDING PRIORITY (owner 2026-12-09, routing not a limit): runner compute goes 1 the PR/stack run that is landing,
+    2 the next PR to land (land-next, queue order), 3 every other pre-flight. While a tier 1 or 2 run is queued or
+    running, tier-3 queued pre-flights yield via ci-cancel and get no new dispatch; they are re-run the first tick no
+    tier 1/2 run is active. Tier 2 dispatches normally beside tier 1. Width stays "all"; nothing is dropped.
     Per-tick cost follows what CHANGED: a slot PR
     with a running run and an unchanged (head, main) that is not next to land is skipped (slot_unchanged).
     Slots are ledger holds `ci-slot:N` (other sessions' holds count).
@@ -863,35 +863,66 @@ def is_preflight_run(run, seen):
         k.startswith(f"{m[1]}:preflight:") and k.split(":", 2)[2].startswith(m[2]) for k in seen)
 
 
-def _is_landing_run(run, land_next, seen):
-    if (run.get("headBranch") or "").startswith("stack/"):
-        return True                                   # stack-land builds these
+def _run_pr(run):
     m = _RUN_TITLE.match(run.get("displayTitle") or "")
-    return bool(m) and int(m[1]) in land_next and not is_preflight_run(run, seen)
+    return int(m[1]) if m else None
+
+
+def _active(run):
+    return run.get("status") in LANDING_STATES
+
+
+def landing_tiers(prs, seen):
+    """Runner-compute priority per PR number (owner 2026-12-09), memoised for the tick: 1 = the PR being landed (a
+    land-next PR with an active non-pre-flight run), 2 = the next PR to land (first remaining land-next PR in the
+    queue order), 3 = every other PR. A routing order, not a limit: CI stays uncapped."""
+    if "tiers" not in TICK:
+        nxt = [p["number"] for p in prs
+               if any(l["name"] == SLOT_LABEL for l in (p.get("labels") or {}).get("nodes", []))]
+        full = {_run_pr(r) for r in ci_runs() if _active(r) and not is_preflight_run(r, seen)}
+        t1 = {n for n in nxt if n in full}
+        t2 = next((n for n in nxt if n not in t1), None)
+        TICK["tiers"] = {p["number"]: 1 if p["number"] in t1 else 2 if p["number"] == t2 else 3 for p in prs}
+    return TICK["tiers"]
+
+
+def landing_priority(n, prs, seen):
+    """1, 2 or 3: see landing_tiers."""
+    return landing_tiers(prs, seen).get(n, 3)
 
 
 def landing_run_active(prs, seen):
-    """Owner 2026-12-09 "the pr next in line for landing gets all the compute of runners": True while a ci.yml run is
-    queued/in_progress/waiting/pending on a stack/* branch or is a non-pre-flight run of a `land-next` PR. Memoised
-    per tick; read from the single ci_runs() call."""
+    """Tier 1 runs: a stack/* run (stack-land builds these) or a land-next PR's non-pre-flight run is queued,
+    in_progress, waiting or pending. Read from the single ci_runs() call."""
+    tiers = landing_tiers(prs, seen)
+    return any(_active(r) and ((r.get("headBranch") or "").startswith("stack/") or tiers.get(_run_pr(r)) == 1)
+               for r in ci_runs())
+
+
+def priority_runs_active(prs, seen):
+    """Tier 1 or tier 2 compute is queued/running: tier-3 pre-flights yield to it. Memoised per tick."""
     if "landing" not in TICK:
-        land_next = {p["number"] for p in prs
-                     if any(l["name"] == SLOT_LABEL for l in (p.get("labels") or {}).get("nodes", []))}
-        TICK["landing"] = any(r.get("status") in LANDING_STATES and _is_landing_run(r, land_next, seen)
-                              for r in ci_runs())
+        tiers = landing_tiers(prs, seen)
+        TICK["landing"] = landing_run_active(prs, seen) or any(
+            _active(r) and tiers.get(_run_pr(r)) == 2 for r in ci_runs())
     return TICK["landing"]
 
 
+def yields_to_priority(n):
+    """True when PR n is tier 3 and a tier 1/2 run is active: it gets no new pre-flight and no rerun this tick."""
+    return bool(TICK.get("landing")) and TICK.get("tiers", {}).get(n, 3) == 3
+
+
 def yield_queued_preflights(prs, seen, log):
-    """Landing priority: while a landing run is active every pre-flight run still QUEUED (never started) is cancelled
-    through ci-cancel. in_progress runs, stack/push/main runs and land-next full runs are never touched. The head's
-    cancelled pre-flight is re-run by the tick's cancelled-run rerun as soon as no landing run is active."""
-    if not landing_run_active(prs, seen):
+    """Tier-3 pre-flight runs still QUEUED (never started) are cancelled through ci-cancel while a tier 1/2 run is
+    active. in_progress runs, stack/push/main runs, land-next full runs and tier 1/2 pre-flights are never touched.
+    Each cancelled pre-flight is re-run by the tick's cancelled-run rerun the first tick no tier 1/2 run is active."""
+    if not priority_runs_active(prs, seen):
         return 0
-    queued = [r for r in ci_runs() if r.get("status") == "queued" and is_preflight_run(r, seen)]
+    queued = [r for r in ci_runs() if r.get("status") == "queued" and is_preflight_run(r, seen)
+              and landing_priority(_run_pr(r), prs, seen) == 3]
     for r in queued:
-        n = int(_RUN_TITLE.match(r["displayTitle"])[1])
-        cancel(str(r["databaseId"]), r.get("headBranch") or "", n, YIELD_REASON, log, r.get("event") or "")
+        cancel(str(r["databaseId"]), r.get("headBranch") or "", _run_pr(r), YIELD_REASON, log, r.get("event") or "")
     return len(queued)
 
 
@@ -993,7 +1024,7 @@ def tier_args(wf, ref, log):
 def dispatch_workflow(n, p, wf, ref, key, base, digest, seen, log, attention):
     """One POST .../dispatches. Returns 'ok' | 'unavailable' (422/404) | 'error'. Key written only on success."""
     sha = p["headRefOid"]
-    if TICK.get("landing") and PREFLIGHT and wf == "ci.yml" and tier_declared(ref):
+    if yields_to_priority(n) and PREFLIGHT and wf == "ci.yml" and tier_declared(ref):
         return "deferred"                             # landing priority: no key written, the next free tick dispatches
     log.append(f"dispatch #{n} {wf} @ {ref} ({sha[:9]})")
     if DRY:
@@ -2092,7 +2123,7 @@ def ci_gate_text(n, p, seen):
 def _rerun_cancelled(n, p, cancelled, live, blocked, seen, log):
     """Re-run the cancelled runs of this head; judged by Actions runs only (outside apps like semgrep are not CI).
     A pre-flight yielded to a landing run waits: it is re-run on the first tick with no landing run active."""
-    if not cancelled or live or blocked or (TICK.get("landing") and preflight_on(p, seen)):
+    if not cancelled or live or blocked or (yields_to_priority(n) and preflight_on(p, seen)):
         return False
     log.append(f"rerun {len(cancelled)} cancelled run(s) #{n}")
     if not DRY:
@@ -2315,8 +2346,8 @@ def is_parked(p):
 def slot_cap():
     """Slot pool size: PREFLIGHT_WIDTH in pre-flight mode (per-PR runs are cheap) AND only when ci.yml on main (the
     default dispatch ref) declares the `tier` input, i.e. the dispatch really is cheap; otherwise WIDTH. The pool is
-    never shrunk for a landing run (owner 2026-12-09): "landing run first, pre-flights fill the rest" is priority
-    routing in dispatch (landing_priority_phase): slots stay held, width stays "all"; it does not supersede #113."""
+    never shrunk for a landing run (owner 2026-12-09): "landing run first, pre-flights fill the rest" is
+    priority routing in dispatch (landing_priority_phase): slots stay held, width stays "all"; #113 stands."""
     return PREFLIGHT_WIDTH if PREFLIGHT and tier_declared("main") else WIDTH
 
 
@@ -2716,11 +2747,11 @@ def admission_pages(p, seen, log, attention):
 
 def landing_priority_phase(prs, seen, log):
     """Landing run first, pre-flights fill the rest (pre-flight stays uncapped: it only waits its turn)."""
-    if not PREFLIGHT or not landing_run_active(prs, seen):
+    if not PREFLIGHT or not priority_runs_active(prs, seen):
         return
     n = yield_queued_preflights(prs, seen, log)
-    log.append(f"landing priority: a landing run is active, no new pre-flight dispatched, {n} queued pre-flight(s) "
-               "yielded (re-dispatched when it ends)")
+    log.append(f"landing priority: landing run first, pre-flights fill the rest: no new tier-3 pre-flight, {n} queued "
+               "yielded (re-dispatched when the tier 1/2 runs finish)")
 
 
 def rate_snapshot(log):
