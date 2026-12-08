@@ -510,6 +510,8 @@ def update_pr(r, p) -> None:
             new.update(req_ok=head, fails="")
     if ci == "red":
         new["fails"] = failing(n)  # every poll while red: failures can arrive after the first red
+        if not new["fails"]:       # owner 2026-12-06: only cancelled checks = no verdict, not red
+            ci = new["ci"] = "none"
     r.hset(key, mapping=new)
     r.persist(key)
     if not old.get("head"):

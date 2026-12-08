@@ -34,6 +34,9 @@ if [ -n "${merged:-}" ]; then
   for nxt in $(redis-cli --no-auth-warning -n 15 LRANGE claude:landing-order 0 -1 2>/dev/null); do
     st=$(gh pr view "$nxt" --repo $REPO --json state -q .state 2>/dev/null)
     [ "$st" = OPEN ] || { redis-cli --no-auth-warning -n 15 LREM claude:landing-order 0 "$nxt" >/dev/null; continue; }
+    # A ledger-held PR (`ledger hold pr:N`, e.g. red and in rework) is parked: never hand it the pool or
+    # restart its cancelled runs -- the next PR in order takes it (2026-12-06: #22354 restarted twice while held).
+    "$HOME/.claude/scripts/ledger" holds 2>/dev/null | grep -q "^pr:$nxt " && { echo "#$nxt: held, skipped"; continue; }
     $S/ci-priority "$nxt"
     # Handing it the pool is not enough: its own runs were CANCELLED by an earlier
     # priority sweep, and a cancelled run never restarts by itself. Worse, `gh pr checks`
