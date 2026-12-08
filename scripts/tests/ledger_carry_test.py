@@ -192,6 +192,7 @@ class StaleCi(Base):
     def test_no_approve_no_stale(self):
         self.assertEqual(LG.ci_label(self.d(review_verdict="blocked")), "red")
 
+
 class RealLoader(unittest.TestCase):
     """The real SourceFileLoader load of pr-coordinator; only its gh/git helpers are patched."""
     def setUp(self):

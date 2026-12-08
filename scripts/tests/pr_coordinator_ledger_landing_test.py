@@ -126,7 +126,6 @@ class StrictLandingOrder(unittest.TestCase):
         ci, landed, _ = self.run_pass([11, 12], held={12: {"by": "someone-else"}})
         self.assertEqual((ci, landed), ([11], [11]))
 
-
     def test_wait_is_logged_once_per_head_and_blocker(self):
         seen, log = {}, []
         p = {"headRefOid": "h" * 40}

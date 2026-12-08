@@ -38,7 +38,8 @@ No active trainmaster is assumed; when one is active (ledger hold `trainmaster`)
 Prints the queue + an ATTENTION block (JSON lines) the coordinator session relays to owners.
 State: ~/.claude/state/pr-coordinator/ (notified keys, queue.md).
 """
-import datetime, fcntl, hashlib, importlib.machinery, importlib.util, json, os, re, subprocess, sys, tempfile, time
+import datetime, fcntl, functools, hashlib, importlib.machinery, importlib.util, json, os, re, subprocess, sys
+import tempfile, time
 from pathlib import Path
 
 REPO = "mrveiss/AutoBot-AI"
@@ -180,7 +181,9 @@ def sh(*cmd, check=False):
     return p.stdout.strip()
 
 
+@functools.lru_cache(maxsize=None)
 def ledger_mod():
+    """The ledger script as a module, loaded once per process (it is re-read only by a new tick)."""
     path = str(S / "ledger")
     loader = importlib.machinery.SourceFileLoader("ledger", path)
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ledger", loader))
@@ -1806,7 +1809,8 @@ def _land_slot(n, p, ahead, unpark_failed, r, seen, log, attention):
 
 def foreign_slot_live(n, hold, r):
     """Owner 2026-12-08: a slot held by another session blocks later landings only while that hold is live: the
-    ledger hold key still exists (redis ttl -2 = expired) and the holder's ledger beat is `alive` (ledger.alive)."""
+    ledger hold key still exists (redis ttl -2 = expired) and the holder's ledger beat is `alive` (ledger.alive).
+    A holder silent for longer than the ledger's ALIVE_TTL (900s default) reads as stale even mid-CI-wait."""
     if r.ttl(f"lg:hold:ci-slot:{n}") == -2:
         return False
     return ledger_mod().alive(r, hold.get("by", "")) == "alive"
