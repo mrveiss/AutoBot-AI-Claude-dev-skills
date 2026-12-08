@@ -15,7 +15,8 @@
     landing order may merge, so a red/blocked front slot PR holds every later one back until it merges or leaves its
     slot (landing_blocked). A slot driven by another session (hold not ours) is never driven by us (it lands itself),
     but while its holder is LIVE (ledger alive beat) and the hold unexpired it COUNTS AS AHEAD and blocks every later
-    landing (owner 2026-12-08, strict arrival order); only a stale hold (expired, or holder session gone) is skipped. Approved PRs of EVERY owner join the order after order.json's, by arrival (ledger_order).
+    landing (owner 2026-12-08, strict arrival order); only a stale hold (expired, or holder session gone) is
+    skipped. Approved PRs of EVERY owner join the order after order.json's, by arrival (ledger_order).
   2 At most WIDTH PRs hold CI (env PR_COORDINATOR_WIDTH, integer >=1, default 4: owner 2026-12-06 early CI on the
     next READY PRs, landing strictly in order). Slots are ledger holds `ci-slot:N` (other sessions' holds count).
     A granted slot is kept through red and conflict until the PR merges, closes or gets a ledger hold

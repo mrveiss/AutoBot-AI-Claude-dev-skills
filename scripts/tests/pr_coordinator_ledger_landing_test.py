@@ -88,7 +88,8 @@ class StrictLandingOrder(unittest.TestCase):
             m.start()
             self.addCleanup(m.stop)
         fake_r = mock.Mock(ttl=lambda k: -2 if expired else 3600)
-        patches_r = mock.patch.object(PC, "ledger_mod", lambda: mock.Mock(alive=lambda r, n: "alive" if live else "no beat"))
+        beat = "alive" if live else "no beat"
+        patches_r = mock.patch.object(PC, "ledger_mod", lambda: mock.Mock(alive=lambda r, n: beat))
         patches_r.start()
         self.addCleanup(patches_r.stop)
         PC.landing_pass(slots, list(order), pmap, held or {}, set(), fake_r, {}, log, [])
