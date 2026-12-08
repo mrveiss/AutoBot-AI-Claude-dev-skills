@@ -2175,6 +2175,27 @@ def kept_slots(held, open_nums, r, release=()):
     return keep
 
 
+CI_PROCESS_LABELS = {"ci", "infrastructure"}
+
+
+def slot_trim_key(p, hold, seen):
+    """Over-cap trim order (lower = kept first): CI-process PR, then a hold with an explicit non-FIFO reason (owner
+    priority), then a PR whose pre-flight run is in progress, then arrival order (admission_key)."""
+    reason = (hold or {}).get("reason") or ""
+    labels = {l["name"] for l in (p.get("labels") or {}).get("nodes", [])}
+    ci = bool(labels & CI_PROCESS_LABELS) or "CI" in reason
+    owner = bool(reason) and "FIFO slot" not in reason
+    return (not ci, not owner, not preflight_on(p, seen), admission_key(p))
+
+
+def trim_slots(keep, room, prs, held, seen, have=()):
+    """At most `room` of `keep` (minus `have`), chosen in landing priority (slot_trim_key), not dict order."""
+    pm = {p["number"]: p for p in prs}
+    ranked = sorted((n for n in keep if n in pm and n not in have),
+                    key=lambda n: slot_trim_key(pm[n], held.get(n), seen))
+    return ranked[:max(0, room)]
+
+
 def stuck_slot_pages(prs, slots, seen, log, attention, now=None):
     """A re-armed TTL can hold a red or conflicting slot forever: page once per head when a slot PR has been red
     or conflicting for more than STUCK_SLOT_SECS (deduped through notified.json)."""
@@ -2601,7 +2622,7 @@ def main():
                or any(d in open_now for d in deps.get(str(p["number"]), []))
                or (p.get("isCrossRepository") and dispatch_enabled() and cutover_done()
                    and not fork_approved(p["number"], p["headRefOid"]))}   # no CI path for an unapproved fork: do not hold the slot
-    slots += [n for n in kept_slots(held, open_nums, r, release) if n not in slots][:max(0, slot_cap() - len(slots))]
+    slots += trim_slots(kept_slots(held, open_nums, r, release), slot_cap() - len(slots), prs, held, seen, slots)
     # unblocker lane (owner 2026-11-18): a PR that fixes main itself or stops data loss takes the next
     # FREE slot ahead of FIFO and may land ahead of older slot PRs; it never pre-empts a running slot.
     # Marked with `ledger set <pr> --batch unblocker`.
