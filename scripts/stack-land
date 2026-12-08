@@ -10,7 +10,7 @@
   stack-land --split ID                        red stack: bisect by prefix sub-stacks (one CI run per probe, one step
                                                per call), land the green prefix, label the culprit `ci-red`, name
                                                the rest to re-stack; `--land` on a red stack does the same
-  --preflight                                  per-PR gate = pre-flight tier only (or PR_COORDINATOR_PREFLIGHT=1)
+  --preflight                                  per-PR gate = pre-flight tier only (default; env =0: legacy)
   stack-land --land ID                         re-verify everything live, then merge the PRs in order (--admin, see
                                                land_one); a refusal names its gate, `land-next` stays on unmerged PRs
 
@@ -724,8 +724,8 @@ def main():
     g.add_argument("--land", metavar="ID")
     g.add_argument("--split", metavar="ID", help="bisect a red stack, one step per call")
     ap.add_argument("--cleanup", action="store_true", help="with --split: delete the stack and probe branches")
-    ap.add_argument("--preflight", action="store_true", help="per-PR gate = pre-flight tier only (else env "
-                    "PR_COORDINATOR_PREFLIGHT=1)")
+    ap.add_argument("--preflight", action="store_true", help="per-PR gate = pre-flight tier only (the default, "
+                    "a no-op; PR_COORDINATOR_PREFLIGHT=0 restores the legacy gate)")
     ap.add_argument("--max", type=int, default=STACK_MAX)  # owner 2026-12-08: stacks of up to 8 (env STACK_LAND_MAX)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("prs", nargs="*", type=int)
