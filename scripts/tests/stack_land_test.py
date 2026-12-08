@@ -174,3 +174,122 @@ class LandOne(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Preflight(unittest.TestCase):
+    """Owner 2026-12-08 option B: per-PR gate is the pre-flight tier only; the full suite runs once, on the stack."""
+    def setUp(self):
+        self.rows = []
+        saved = {k: getattr(SL, k) for k in ("check_rows", "_PC")}
+        self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
+        self.addCleanup(SL._PC.__setitem__, slice(None), list(SL._PC))
+        fake = type("PC", (), {"PREFLIGHT": True, "PREFLIGHT_JOBS": ("short-check", "code-quality")})()
+        SL._PC[:] = [fake]
+        SL.check_rows = lambda head: self.rows
+
+    def test_green_tier_passes(self):
+        self.rows = [(1, "short-check", "completed", "success"), (2, "code-quality", "completed", "success")]
+        self.assertEqual(SL.preflight_problems("h"), [])
+
+    def test_missing_pending_and_red_are_named(self):
+        self.rows = [(1, "short-check", "in_progress", ""), (2, "code-quality", "completed", "failure")]
+        self.assertEqual(SL.preflight_problems("h"), ["short-check:pending", "code-quality:failure"])
+        self.rows = [(2, "code-quality", "completed", "skipped")]
+        self.assertEqual(SL.preflight_problems("h"), ["short-check:missing", "code-quality:missing"])
+
+    def test_check_pr_needs_no_full_run_in_preflight_mode(self):
+        self.rows = [(1, "short-check", "completed", "success"), (2, "code-quality", "completed", "success")]
+        pcm = SL._PC[0]
+        pcm.review_ok = lambda n, f: True
+        pcm.sh_rc = lambda *a: (0, "", "")
+        pcm._redis = lambda: type("R", (), {"exists": lambda self, k: 0})()
+        SL.ci_run_ok = lambda head: self.fail("full ci.yml run must not be required")
+        f = {"state": "OPEN", "isDraft": False, "baseRefName": "main", "mergeable": "MERGEABLE", "headRefOid": "h"}
+        self.assertEqual(SL.check_pr(5, f), [])
+
+
+class Split(unittest.TestCase):
+    """Bisecting a red stack: probes are prefixes, strict order, the green prefix lands, the culprit is labelled."""
+    def setUp(self):
+        self.calls, self.runs, self.landed_subs = [], {}, []
+        names = ("load", "save", "run_info", "failing_jobs", "git", "dispatch_stack", "cmd_land", "_PC")
+        saved = {k: getattr(SL, k) for k in names}
+        self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
+        self.addCleanup(SL._PC.__setitem__, slice(None), list(SL._PC))
+        self.states = {}
+        self.st = {"id": "s", "base": "b", "branch": "stack/s", "run_id": 100, "landed": [], "tip": "t4",
+                   "prs": [{"pr": 10 + i, "head": f"h{i}", "merge_sha": f"m{i}", "tree": f"t{i}"} for i in range(4)]}
+        SL.load = lambda sid: self.states.get(sid, self.st)
+        SL.save = lambda st: self.states.__setitem__(st["id"], st)
+        SL.run_info = lambda st: self.runs[st["run_id"]]
+        SL.failing_jobs = lambda rid: [f"job{rid}"]
+        SL.git = lambda *a, **k: (self.calls.append(("git",) + a), (0, "", ""))[1]
+        SL.dispatch_stack = self.dispatch
+        SL.cmd_land = self.cmd_land
+        SL._PC[:] = [type("PC", (), {"sh_rc": lambda s, *a: (self.calls.append(a), (0, "", ""))[1]})()]
+        self.runs[100] = ("completed", "failure", "t4", "")
+
+    def dispatch(self, sid, tip, base, branch=None):
+        self.calls.append(("dispatch", branch))
+        return 200 + len(self.calls)
+
+    def cmd_land(self, sid):
+        self.landed_subs.append(sid)
+        self.states[sid]["landed"] = [s["pr"] for s in self.states[sid]["prs"]]
+        return 0
+
+    def probe_runs(self):
+        return {m: p["run_id"] for m, p in self.st["bisect"]["probes"].items()}
+
+    def test_first_step_probes_the_half_prefix(self):
+        self.assertEqual(SL.cmd_split("s"), 2)
+        self.assertEqual(list(self.st["bisect"]["probes"]), ["2"])
+        self.assertIn(("dispatch", "stack/s-p2"), self.calls)
+
+    def test_waits_while_a_probe_runs(self):
+        SL.cmd_split("s")
+        self.runs[self.probe_runs()["2"]] = ("in_progress", "", "m1", "")
+        n = len(self.calls)
+        self.assertEqual(SL.cmd_split("s"), 2)
+        self.assertEqual(len(self.calls), n)    # no second probe while one is in flight
+
+    def test_bisects_to_culprit_lands_prefix_labels_red(self):
+        SL.cmd_split("s")                                    # probe 2
+        self.runs[self.probe_runs()["2"]] = ("completed", "success", "m1", "")
+        SL.cmd_split("s")                                    # green=2 -> probe 3
+        self.runs[self.probe_runs()["3"]] = ("completed", "failure", "m2", "")
+        rc = SL.cmd_split("s")                               # red=3: culprit is the 3rd PR (#12)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.landed_subs, ["s-p2"])
+        self.assertEqual([s["pr"] for s in self.states["s-p2"]["prs"]], [10, 11])
+        self.assertIn(("gh", "pr", "edit", "12", "--repo", SL.REPO, "--add-label", "ci-red"), self.calls)
+        comment = next(c for c in self.calls if c[:3] == ("gh", "pr", "comment"))
+        self.assertIn("job", comment[-1])
+        self.assertEqual(self.st["bisect"]["ejected"], 12)
+        self.assertEqual(self.st["landed"], [10, 11])        # #13 (after the culprit) is NOT landed
+
+    def test_first_pr_red_lands_nothing(self):
+        SL.cmd_split("s")                                    # probe 2
+        self.runs[self.probe_runs()["2"]] = ("completed", "failure", "m1", "")
+        SL.cmd_split("s")                                    # red=2 -> probe 1
+        self.runs[self.probe_runs()["1"]] = ("completed", "failure", "m0", "")
+        SL.cmd_split("s")
+        self.assertEqual(self.landed_subs, [])
+        self.assertEqual(self.st["bisect"]["ejected"], 10)
+
+    def test_green_stack_is_not_split(self):
+        self.runs[100] = ("completed", "success", "t4", "")
+        with self.assertRaises(SystemExit):
+            SL.cmd_split("s")
+
+
+class LandRedRoutes(Land):
+    def test_red_stack_land_bisects_instead_of_landing(self):
+        SL.run_info = lambda st: ("completed", "failure", "tip", "")
+        seen = []
+        saved = SL.cmd_split
+        self.addCleanup(setattr, SL, "cmd_split", saved)
+        SL.cmd_split = lambda sid: seen.append(sid) or 2
+        self.assertEqual(SL.cmd_land("s1"), 2)
+        self.assertEqual(seen, ["s1"])
+        self.assertEqual(self.edits("--remove-label"), [])

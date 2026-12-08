@@ -29,6 +29,8 @@ SCRATCH = STATE / "_scratch" / "repo"
 MAIN_CHECKOUT = Path(os.environ.get("STACK_LAND_MAIN_CHECKOUT", str(Path.home() / "AutoBot-Ai/AutoBot-AI")))
 MUST_RUN = {"smoke-test", "python-suite"}   # all-skipped is RED for these (same rule as ci-gate)
 SLOT_LABEL = "land-next"
+RED_LABEL = os.environ.get("STACK_LAND_RED_LABEL", "ci-red")
+STACK_MAX = int(os.environ.get("STACK_LAND_MAX", "8"))   # stack size, separate from the pre-flight slot width
 _PC = []
 
 
@@ -171,10 +173,29 @@ def check_pr(n, facts=None):
         why.append(f"no ledger approve at head {head[:9]}")
     if pc().sh_rc(str(S / "pr-coordinator"), "--proof-check", str(n))[0]:
         why.append("pr-coordinator --proof-check failed")
+    if pc().PREFLIGHT:    # owner 2026-12-08: the full suite runs once, on the stack; a PR needs only the cheap tier
+        bad = preflight_problems(head)
+        return why + ([f"pre-flight jobs at head: {', '.join(bad)}"] if bad else [])
     if not ci_run_ok(head):
         why.append(f"no completed+success ci.yml run at head {head[:9]}")
     bad = context_problems(head)
     return why + ([f"required contexts at head: {', '.join(bad)}"] if bad else [])
+
+
+def preflight_problems(head):
+    """Pre-flight tier (pr-coordinator PREFLIGHT_JOBS) not green at this head. Same rule as context_problems: latest
+    non-skipped check-run decides; a job with no run, or only skipped runs, counts as missing."""
+    rows, bad = check_rows(head), []
+    for job in pc().PREFLIGHT_JOBS:
+        mine = sorted((r for r in rows if r[1] == job), reverse=True)
+        real = next((r for r in mine if r[3] != "skipped"), None)
+        if any(r[2] != "completed" for r in mine):
+            bad.append(f"{job}:pending")
+        elif real is None:
+            bad.append(f"{job}:missing")
+        elif real[3] != "success":
+            bad.append(f"{job}:{real[3]}")
+    return bad
 
 
 # ---------------------------------------------------------------- --plan
@@ -217,11 +238,12 @@ def new_id():
     return sid + datetime.datetime.now().strftime("%S") if taken else sid
 
 
-def dispatch_stack(sid, tip, base):
+def dispatch_stack(sid, tip, base, branch=None):
     """ci.yml on the stack branch: pr_number EMPTY (pr-context then reports is-pr=false and the run is judged like a
     merge-group/push run); base_sha = recorded main tip so change detection diffs the UNION of the PRs (ci.yml dorny
     steps)."""
-    rc, out, err = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/dispatches", "-X", "POST", "-f", f"ref=stack/{sid}",
+    ref = branch or f"stack/{sid}"
+    rc, out, err = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/dispatches", "-X", "POST", "-f", f"ref={ref}",
                           "-f", "inputs[pr_number]=", "-f", f"inputs[head_sha]={tip}", "-f", f"inputs[base_sha]={base}")
     if rc:
         die(f"dispatch refused: {err[:300]}\n(if this says a required input is not provided, ci.yml needs "
@@ -232,7 +254,7 @@ def dispatch_stack(sid, tip, base):
         rid = None
     for _ in range(0 if rid else 12):
         time.sleep(5)
-        _, ids, _ = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?branch=stack/{sid}"
+        _, ids, _ = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?branch={ref}"
                            f"&event=workflow_dispatch&head_sha={tip}", "--jq", ".workflow_runs[0].id")
         if ids and ids != "null":
             rid = int(ids)
@@ -435,6 +457,10 @@ def land_cleanup(st, warn):
 def cmd_land(sid):
     st = load(sid)
     ensure_scratch()
+    status, concl, _, _ = run_info(st)
+    if status == "completed" and concl in RED_CONCLUSIONS:
+        print(f"stack {sid} run is {concl}: bisecting (--split), nothing lands from a red combined tree")
+        return cmd_split(sid)
     had = land_preconditions(st)
     for n in had:   # first, so the sync workflow cannot move heads; restored below for every PR that does not merge
         pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--remove-label", SLOT_LABEL)
@@ -452,6 +478,97 @@ def cmd_land(sid):
     return land_report(st, problem, restored, failed, warn)
 
 
+# ---------------------------------------------------------------- --split (bisect a red stack)
+RED_CONCLUSIONS = ("failure", "timed_out", "startup_failure")
+
+
+def probe_branch(st, m):
+    return f"{st['branch']}-p{m}"
+
+
+def probe_start(st, m):
+    """Sub-stack = the first m PRs of the recorded chain (their merge commits already exist in the scratch repo): push
+    it as stack/<id>-p<m> and dispatch the full suite once on it. One probe = one CI run."""
+    tip = st["prs"][m - 1]["merge_sha"]
+    branch = probe_branch(st, m)
+    git("push", "-f", "origin", f"{tip}:refs/heads/{branch}", check=True)
+    rid = dispatch_stack(st["id"], tip, st["base"], branch)
+    st["bisect"]["probes"][str(m)] = {"run_id": rid, "tip": tip, "branch": branch}
+    save(st)
+    print(f"probe prefix {m} (PRs {[s['pr'] for s in st['prs'][:m]]}) dispatched on {branch}, run {rid}")
+
+
+def probe_read(st, m, pr):
+    """Fold a finished probe into the bisect bounds. Returns True when it was finished."""
+    b = st["bisect"]
+    status, concl, _, _ = run_info({"run_id": pr["run_id"]})
+    if status != "completed":
+        return False
+    if concl == "success":
+        b["green"] = max(b["green"], m)
+    elif concl in RED_CONCLUSIONS:
+        b["red"] = min(b["red"], m)
+        b["failing"][str(m)] = failing_jobs(pr["run_id"])
+    else:
+        die(f"probe {m} run {pr['run_id']} ended {concl}: re-run it by deleting it from the state, not guessing")
+    pr["done"] = concl
+    return True
+
+
+def eject_red(st, culprit, jobs):
+    n = culprit["pr"]
+    pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", RED_LABEL)
+    body = (f"Red in the combined-tree run of stack {st['id']} (first PR whose inclusion turned the stack red, in "
+            f"landing order). Failing jobs: {', '.join(jobs) or 'see the run'}.")
+    pc().sh_rc("gh", "pr", "comment", str(n), "--repo", REPO, "--body", body)
+
+
+def split_finish(st):
+    """red - green == 1: PRs before the culprit land (their own sub-stack run was green), the culprit is labelled red,
+    everything after it must be re-stacked on the new main (strict arrival order: it may land only after the
+    earlier PRs landed or were ejected)."""
+    b, k = st["bisect"], st["bisect"]["green"]
+    culprit = st["prs"][b["red"] - 1]
+    rc = 0
+    if k and not b.get("landed"):
+        sub = {**st, "id": f"{st['id']}-p{k}", "prs": st["prs"][:k], "tip": st["prs"][k - 1]["merge_sha"],
+               "tip_tree": st["prs"][k - 1]["tree"], "run_id": b["probes"][str(k)]["run_id"], "landed": [],
+               "branch": probe_branch(st, k)}
+        save(sub)
+        rc = cmd_land(sub["id"])
+        b["landed"] = list(load(sub["id"])["landed"])
+    if rc == 0:
+        eject_red(st, culprit, b["failing"].get(str(b["red"]), []))
+        b["ejected"] = culprit["pr"]
+    st["landed"] = list(b.get("landed", []))
+    save(st)
+    for br in [st["branch"]] + [pr["branch"] for pr in b["probes"].values() if pr["branch"] != probe_branch(st, k)]:
+        git("push", "origin", "--delete", br)    # probe/stack branches are scratch: the state file keeps the record
+    rest = [s["pr"] for s in st["prs"][b["red"]:]]
+    print(f"SPLIT DONE: landed {b.get('landed', [])}  red {culprit['pr']}  re-stack on new main: {rest}")
+    return rc
+
+
+def cmd_split(sid):
+    st = load(sid)
+    status, concl, _, _ = run_info(st)
+    if (status, concl) == ("completed", "success"):
+        die("stack is green: use --land")
+    b = st.setdefault("bisect", {"green": 0, "red": len(st["prs"]), "probes": {}, "failing": {}})
+    b["failing"].setdefault(str(b["red"]), failing_jobs(st["run_id"]))
+    if b.get("ejected"):
+        die(f"already split: ejected #{b['ejected']}, landed {b.get('landed', [])}")
+    pending = [m for m, pr in b["probes"].items() if not pr.get("done") and not probe_read(st, int(m), pr)]
+    save(st)
+    if pending:
+        print(f"waiting for probe run(s) of prefix {pending}; bounds green={b['green']} red={b['red']}")
+        return 2
+    if b["red"] - b["green"] == 1:
+        return split_finish(st)
+    probe_start(st, (b["green"] + b["red"]) // 2)
+    return 2
+
+
 def main():
     ap = argparse.ArgumentParser(prog="stack-land", description=__doc__.split("\n\n")[0])
     g = ap.add_mutually_exclusive_group(required=True)
@@ -459,17 +576,24 @@ def main():
     g.add_argument("--build", action="store_true")
     g.add_argument("--status", metavar="ID")
     g.add_argument("--land", metavar="ID")
-    ap.add_argument("--max", type=int, default=8)  # owner 2026-12-08: stacks of up to 8
+    g.add_argument("--split", metavar="ID", help="bisect a red stack, one step per call")
+    ap.add_argument("--preflight", action="store_true", help="per-PR gate = pre-flight tier only (else env "
+                    "PR_COORDINATOR_PREFLIGHT=1)")
+    ap.add_argument("--max", type=int, default=STACK_MAX)  # owner 2026-12-08: stacks of up to 8 (env STACK_LAND_MAX)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("prs", nargs="*", type=int)
     a = ap.parse_args()
+    if a.preflight:
+        pc().PREFLIGHT = True
     STATE.mkdir(parents=True, exist_ok=True)
     lock = open(STATE / ".lock", "w")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB) if (a.build or a.land) else None
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB) if (a.build or a.land or a.split) else None
     if a.plan or a.build:
         if not a.prs:
             die("give PR numbers in landing order")
         return cmd_plan(a.prs, a.max) if a.plan else cmd_build(a.prs, a.max, a.dry_run)
+    if a.split:
+        return cmd_split(a.split)
     return cmd_status(a.status) if a.status else cmd_land(a.land)
 
 
