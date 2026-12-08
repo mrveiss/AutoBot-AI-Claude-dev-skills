@@ -177,13 +177,18 @@ if __name__ == "__main__":
 
 
 class TsvRows(unittest.TestCase):
-    """dev-skills#103: an in-progress check run's empty conclusion is the last field; stripping drops its tab."""
+    """dev-skills#103: an in-progress run's empty conclusion is the last field; stripping drops its tab."""
+    def setUp(self):
+        loader = importlib.machinery.SourceFileLoader("pc_tsv", str(Path(PATH).with_name("pr-coordinator")))
+        self.pc = importlib.util.module_from_spec(importlib.util.spec_from_loader("pc_tsv", loader))
+        loader.exec_module(self.pc)       # this branch's pr-coordinator, not the installed one SL.pc() loads
+
     def test_trailing_empty_field_is_padded(self):
-        self.assertEqual(SL._tsv_rows("1\ta\tcompleted\tsuccess\n2\tb\tin_progress", 4),
+        self.assertEqual(self.pc.tsv_rows("1\ta\tcompleted\tsuccess\n2\tb\tin_progress", 4),
                          [["1", "a", "completed", "success"], ["2", "b", "in_progress", ""]])
 
     def test_tab_free_name_keeps_four_fields(self):
-        self.assertEqual(SL._tsv_rows("3\tc\tqueued\t", 4), [["3", "c", "queued", ""]])
+        self.assertEqual(self.pc.tsv_rows("3\tc\tqueued\t", 4), [["3", "c", "queued", ""]])
 
 
 class Preflight(unittest.TestCase):
