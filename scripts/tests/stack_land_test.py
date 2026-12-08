@@ -170,3 +170,7 @@ class LandOne(unittest.TestCase):
         self.assertEqual(self.st["expected_main"], "m1")
         self.assertIn("gate main-moved", SL.land_one(self.st, {"pr": 6, "head": "h6", "tree": "t1"}))
         self.assertEqual(self.st["landed"], [5])
+
+
+if __name__ == "__main__":
+    unittest.main()

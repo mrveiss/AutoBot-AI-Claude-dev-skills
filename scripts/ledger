@@ -294,14 +294,22 @@ def cmd_review(r, a):
     return 0
 
 
+def _load_pr_coordinator():
+    """The real pr-coordinator module, loaded from beside this script. Fails closed with a clear message."""
+    path = str(Path(__file__).resolve().parent / "pr-coordinator")
+    try:
+        loader = importlib.machinery.SourceFileLoader("pr_coordinator_for_carry", path)
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_coordinator_for_carry", loader))
+        loader.exec_module(mod)
+    except (Exception, SystemExit) as e:      # a bad PR_COORDINATOR_WIDTH makes slot_width raise SystemExit at import
+        sys.exit(f"ledger carry: cannot load pr-coordinator: {e}")
+    return mod
+
+
 def clean_merge_carry(approved, head, pr) -> str:
     """The main-side parent when `head` is a clean merge of main into `approved` (parents + diff), else "". The check
     lives in pr-coordinator (its patch clone and gh helpers); loaded here so a carry never rests on caller arguments."""
-    path = str(Path(__file__).resolve().parent / "pr-coordinator")
-    loader = importlib.machinery.SourceFileLoader("pr_coordinator_for_carry", path)
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_coordinator_for_carry", loader))
-    loader.exec_module(mod)
-    return mod.clean_merge_carry(approved, head, pr)
+    return _load_pr_coordinator().clean_merge_carry(approved, head, pr)
 
 
 def record_carry(r, pr, approved, head, main_parent) -> str:
@@ -325,6 +333,8 @@ def record_carry(r, pr, approved, head, main_parent) -> str:
 
 
 def cmd_carry(r, a):
+    # The identity check is nominal (`--as` is free to set): the real guard is record_carry's re-verification of the
+    # merge (parents + diff) and of the recorded approve, never the caller's arguments or claimed identity.
     if me(r) != "pr-coordinator":
         sys.exit("ledger carry: only the pr-coordinator identity records a carry (it verifies the merge); "
                  "other sessions record a fresh `review`")

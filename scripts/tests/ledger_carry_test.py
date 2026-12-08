@@ -192,6 +192,45 @@ class StaleCi(Base):
     def test_no_approve_no_stale(self):
         self.assertEqual(LG.ci_label(self.d(review_verdict="blocked")), "red")
 
+class RealLoader(unittest.TestCase):
+    """The real SourceFileLoader load of pr-coordinator; only its gh/git helpers are patched."""
+    def setUp(self):
+        self.mod = LG._load_pr_coordinator()
+        self.parents, self.merged_ok, self.main_diff, self.side_diff = f"{A},{M}", True, b"d", b"d"
+        self.mod.sh = self.fake_sh
+        self.mod.merges_only_main = lambda others: self.merged_ok
+        self.mod._fetch_commit = lambda sha, pr=None: True
+        self.mod._merge_diff = lambda args: self.main_diff if len(args) == 2 else self.side_diff
+        orig = LG._load_pr_coordinator
+        LG._load_pr_coordinator = lambda: self.mod
+        self.addCleanup(setattr, LG, "_load_pr_coordinator", orig)
+
+    def fake_sh(self, *cmd, check=False):
+        return A if cmd[2].endswith(A) else self.parents
+
+    def test_clean_merge_returns_main_parent(self):
+        self.assertEqual(LG.clean_merge_carry(A, B, "7"), M)
+
+    def test_extra_change_or_foreign_parent_is_not_clean(self):
+        self.main_diff = b"extra"
+        self.assertEqual(LG.clean_merge_carry(A, B, "7"), "")
+        self.main_diff, self.merged_ok = b"d", False
+        self.assertEqual(LG.clean_merge_carry(A, B, "7"), "")
+        self.merged_ok, self.parents = True, f"{M},{A}"
+        self.assertEqual(LG.clean_merge_carry(A, B, "7"), "")
+
+
+class LoaderFailure(unittest.TestCase):
+    def test_load_exception_fails_closed_with_clear_message(self):
+        import os
+        old = os.environ.get("PR_COORDINATOR_WIDTH")
+        os.environ["PR_COORDINATOR_WIDTH"] = "not-a-number"
+        self.addCleanup(lambda: os.environ.pop("PR_COORDINATOR_WIDTH") if old is None
+                        else os.environ.__setitem__("PR_COORDINATOR_WIDTH", old))
+        with self.assertRaises(SystemExit) as cm:
+            LG._load_pr_coordinator()
+        self.assertTrue(str(cm.exception.code).startswith("ledger carry: cannot load pr-coordinator: "))
+
 
 if __name__ == "__main__":
     unittest.main()

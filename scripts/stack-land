@@ -357,10 +357,10 @@ def land_preconditions(st):
     return [n for n, has in had.items() if has]
 
 
-def merge_refusal(st, s, expected):
+def merge_refusal(s, expected):
     """Why PR s may not merge now ("" = go): live main must be exactly where our last step left it (the recorded
     stack base for the first PR, then the commit the previous merge produced)."""
-    live = live_main()
+    live = live_main()     # not atomic with the merge that follows: the post-merge tree check is the backstop
     if live != expected:
         return (f"#{s['pr']} refused by gate main-moved: live main {live[:9]} != expected {expected[:9]} "
                 "(something else landed in between)")
@@ -370,7 +370,7 @@ def merge_refusal(st, s, expected):
 def land_one(st, s):
     n = s["pr"]
     expected = st.get("expected_main") or st["base"]
-    why = merge_refusal(st, s, expected)
+    why = merge_refusal(s, expected)
     if why:
         return why
     # --admin = the owner's bypass of the external-contributor review ruleset, as safe-merge merges (owner 2026-12-07);
