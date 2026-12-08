@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """stack-land -- batch landing: ONE integration CI run over a stack of PRs, then merge them in order (owner 2026-12-07).
 
-  stack-land --plan  [--max 8] N1 N2 ...       read-only: which of the PRs (in the given order) may be stacked
-  stack-land --build [--max 8] [--dry-run] N.. build the stack (no-ff merge commits on origin/main), push stack/<id>, dispatch ci.yml
+  stack-land --plan  [--max 8] N1 N2 ...       which of the PRs (in the given order) may be stacked. Changes nothing on
+                                               GitHub or main, but the review check (review_ok) may record a carried
+                                               approve in the ledger when a PR head is a clean merge of main
+  stack-land --build [--max 8] [--dry-run] N.. build the stack (no-ff merge commits on origin/main), push
+                                               stack/<id>, dispatch ci.yml
   stack-land --status ID                       stack run status + failing jobs (+ which PRs touch what, when red)
   stack-land --land ID                         re-verify everything live, then merge the PRs in order (--admin, see
                                                land_one); a refusal names its gate, `land-next` stays on unmerged PRs
@@ -10,7 +13,8 @@
 Reuses from ~/.claude/scripts/pr-coordinator (loaded as a module, nothing copied): sh_rc, sh, write_atomic, review_ok
 (ledger approve at the CURRENT head, incl. its carry rules), _redis (ledger connection). Shells out to
 `pr-coordinator --proof-check` and `--findings-gate`, `ledger --as pr-coordinator unhold`, `conflict-scan` exactly as
-safe-merge / pr-coordinator do. Not reused from safe-merge (a bash script): its --admin merge and 0-behind rule are what this replaces.
+safe-merge / pr-coordinator do. Not reused from safe-merge (a bash script): its --admin merge and 0-behind rule are
+what this replaces.
 git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a private scratch clone
 (STATE/_scratch/repo, objects borrowed from the main checkout read-only); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
@@ -48,9 +52,10 @@ def die(msg, rc=1):
     raise SystemExit(rc)
 
 
-# ---------------------------------------------------------------- scratch repo (merge computation, no worktree of the main checkout)
+# ------------------------------------------------ scratch repo (merge computation, no worktree of the main checkout)
 def git(*a, check=False):
-    ident = ["-c", "user.name=mrveiss", "-c", "user.email=mrveiss@users.noreply.github.com", "-c", "core.hooksPath=/dev/null"]
+    ident = ["-c", "user.name=mrveiss", "-c", "user.email=mrveiss@users.noreply.github.com",
+             "-c", "core.hooksPath=/dev/null"]
     rc, out, err = pc().sh_rc("git", "-C", str(SCRATCH), *ident, *a)
     if check and rc:
         die(f"git {' '.join(a[:3])} failed: {err[:300]}")
@@ -61,7 +66,8 @@ def ensure_scratch():
     if not (SCRATCH / ".git").exists():
         SCRATCH.parent.mkdir(parents=True, exist_ok=True)
         url = pc().sh("git", "-C", str(MAIN_CHECKOUT), "remote", "get-url", "origin")
-        rc, _, err = pc().sh_rc("git", "clone", "-q", "--no-checkout", "--reference", str(MAIN_CHECKOUT), url, str(SCRATCH))
+        rc, _, err = pc().sh_rc("git", "clone", "-q", "--no-checkout", "--reference", str(MAIN_CHECKOUT), url,
+                                str(SCRATCH))
         if rc:
             die(f"scratch clone failed: {err[:300]}")
     git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True)
@@ -91,14 +97,16 @@ def merge_chain(base, prs):
             return steps, (n, (out + " " + err).strip()[:300])
         if git("rev-parse", "HEAD")[1] == before:
             return steps, (n, "head is already contained in the running tip (nothing to merge)")
-        steps.append({"pr": n, "head": head, "merge_sha": git("rev-parse", "HEAD")[1], "tree": git("rev-parse", "HEAD^{tree}")[1]})
+        steps.append({"pr": n, "head": head, "merge_sha": git("rev-parse", "HEAD")[1],
+                      "tree": git("rev-parse", "HEAD^{tree}")[1]})
     return steps, None
 
 
 # ---------------------------------------------------------------- per-PR checks
 def pr_facts(n):
     rc, out, err = pc().sh_rc("gh", "pr", "view", str(n), "--repo", REPO, "--json",
-                              "state,isDraft,mergeable,headRefOid,baseRefName,title,headRefName,headRepositoryOwner,labels")
+                              "state,isDraft,mergeable,headRefOid,baseRefName,title,headRefName,"
+                              "headRepositoryOwner,labels")
     if rc:
         die(f"#{n}: gh pr view failed: {err[:200]}")
     return json.loads(out)
@@ -118,13 +126,14 @@ def check_rows(head):
 
 
 def status_rows(head):
-    rc, out, _ = gh_api(f"repos/{REPO}/commits/{head}/status?per_page=100", "--jq", ".statuses[]|[.context,.state]|@tsv")
+    rc, out, _ = gh_api(f"repos/{REPO}/commits/{head}/status?per_page=100", "--jq",
+                        ".statuses[]|[.context,.state]|@tsv")
     return dict(l.split("\t") for l in out.splitlines()) if not rc and out else {}
 
 
 def context_problems(head):
-    """Required contexts not success on this head. Same rule as ci-gate: latest NON-skipped check-run decides; all-skipped is
-    N/A except MUST_RUN; any unfinished run is pending."""
+    """Required contexts not success on this head. Same rule as ci-gate: latest NON-skipped check-run decides;
+    all-skipped is N/A except MUST_RUN; any unfinished run is pending."""
     rows, stat, bad = check_rows(head), status_rows(head), []
     for ctx in required_contexts():
         mine = sorted((r for r in rows if r[1] == ctx), reverse=True)
@@ -142,7 +151,8 @@ def context_problems(head):
 
 def ci_run_ok(head):
     rc, out, _ = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?head_sha={head}&per_page=100", "--paginate",
-                        "--jq", '.workflow_runs[]|select(.head_sha=="%s" and .status=="completed" and .conclusion=="success")|.id' % head)
+                        "--jq", '.workflow_runs[]|select(.head_sha=="%s" and .status=="completed" '
+                                'and .conclusion=="success")|.id' % head)
     return bool(not rc and out)
 
 
@@ -151,7 +161,8 @@ def check_pr(n, facts=None):
     f, why = facts or pr_facts(n), []
     head = f["headRefOid"]
     if f["state"] != "OPEN" or f["isDraft"] or f["baseRefName"] != "main":
-        why.append(f"not an open non-draft PR into main (state={f['state']} draft={f['isDraft']} base={f['baseRefName']})")
+        why.append(f"not an open non-draft PR into main "
+                   f"(state={f['state']} draft={f['isDraft']} base={f['baseRefName']})")
     if f["mergeable"] != "MERGEABLE":
         why.append(f"mergeable={f['mergeable']}")
     if pc()._redis().exists(f"lg:hold:pr:{n}"):
@@ -193,31 +204,36 @@ def cmd_plan(nums, mx):
         if conflict:
             print(f"#{conflict[0]} STOP: does not merge cleanly in order on origin/main {base[:9]}: {conflict[1]}")
             ok, stop = ok[:len(steps)], f"#{conflict[0]} conflicts"
-    print(f"PLAN ({'complete' if not stop else 'truncated: ' + stop}): " + (" ".join(f"#{n}" for n, _ in ok) or "nothing landable"))
+    verdict = "complete" if not stop else "truncated: " + stop
+    print(f"PLAN ({verdict}): " + (" ".join(f"#{n}" for n, _ in ok) or "nothing landable"))
     return 0 if ok and not stop else 1
 
 
 # ---------------------------------------------------------------- --build
 def new_id():
     sid = datetime.datetime.now().strftime("%Y%m%d-%H%M")
-    taken = (STATE / f"{sid}.json").exists() or pc().sh("git", "-C", str(SCRATCH), "ls-remote", "--heads", "origin", f"stack/{sid}")
+    taken = (STATE / f"{sid}.json").exists() or pc().sh("git", "-C", str(SCRATCH), "ls-remote", "--heads", "origin",
+                                                        f"stack/{sid}")
     return sid + datetime.datetime.now().strftime("%S") if taken else sid
 
 
 def dispatch_stack(sid, tip, base):
     """ci.yml on the stack branch: pr_number EMPTY (pr-context then reports is-pr=false and the run is judged like a
-    merge-group/push run); base_sha = recorded main tip so change detection diffs the UNION of the PRs (ci.yml dorny steps)."""
+    merge-group/push run); base_sha = recorded main tip so change detection diffs the UNION of the PRs (ci.yml dorny
+    steps)."""
     rc, out, err = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/dispatches", "-X", "POST", "-f", f"ref=stack/{sid}",
                           "-f", "inputs[pr_number]=", "-f", f"inputs[head_sha]={tip}", "-f", f"inputs[base_sha]={base}")
     if rc:
-        die(f"dispatch refused: {err[:300]}\n(if this says a required input is not provided, ci.yml needs `pr_number` optional: see --help notes)")
+        die(f"dispatch refused: {err[:300]}\n(if this says a required input is not provided, ci.yml needs "
+            "`pr_number` optional: see --help notes)")
     try:
         rid = json.loads(out).get("workflow_run_id") if out else None
     except ValueError:
         rid = None
     for _ in range(0 if rid else 12):
         time.sleep(5)
-        _, ids, _ = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?branch=stack/{sid}&event=workflow_dispatch&head_sha={tip}", "--jq", ".workflow_runs[0].id")
+        _, ids, _ = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?branch=stack/{sid}"
+                           f"&event=workflow_dispatch&head_sha={tip}", "--jq", ".workflow_runs[0].id")
         if ids and ids != "null":
             rid = int(ids)
             break
@@ -243,10 +259,12 @@ def cmd_build(nums, mx, dry):
 
 
 def finish_build(st, dry):
-    print(json.dumps({k: v for k, v in st.items() if k != "prs"} | {"prs": [(s['pr'], s['head'][:9], s['merge_sha'][:9], s['tree'][:9]) for s in st["prs"]]}))
+    steps = [(s['pr'], s['head'][:9], s['merge_sha'][:9], s['tree'][:9]) for s in st["prs"]]
+    print(json.dumps({k: v for k, v in st.items() if k != "prs"} | {"prs": steps}))
     if dry:
-        print(f"DRY-RUN: would push {st['tip'][:9]} to origin refs/heads/{st['branch']} (plain push) and dispatch ci.yml ref={st['branch']} "
-              f"inputs pr_number='' head_sha={st['tip'][:9]} base_sha={st['base'][:9]}; state -> {STATE}/{st['id']}.json")
+        print(f"DRY-RUN: would push {st['tip'][:9]} to origin refs/heads/{st['branch']} (plain push) and dispatch "
+              f"ci.yml ref={st['branch']} inputs pr_number='' head_sha={st['tip'][:9]} base_sha={st['base'][:9]}; "
+              f"state -> {STATE}/{st['id']}.json")
         return 0
     STATE.mkdir(parents=True, exist_ok=True)
     git("push", "origin", f"{st['tip']}:refs/heads/{st['branch']}", check=True)
@@ -270,7 +288,8 @@ def load(sid):
 
 # ---------------------------------------------------------------- --status
 def run_info(st):
-    rc, out, err = gh_api(f"repos/{REPO}/actions/runs/{st['run_id']}", "--jq", '[.status,(.conclusion//""),.head_sha,.html_url]|@tsv')
+    rc, out, err = gh_api(f"repos/{REPO}/actions/runs/{st['run_id']}", "--jq",
+                          '[.status,(.conclusion//""),.head_sha,.html_url]|@tsv')
     if rc or not out:
         die(f"run {st['run_id']} unreadable: {err[:200]}")
     return out.split("\t")
@@ -278,17 +297,20 @@ def run_info(st):
 
 def failing_jobs(rid):
     _, out, _ = gh_api(f"repos/{REPO}/actions/runs/{rid}/jobs?per_page=100", "--paginate",
-                       "--jq", '.jobs[]|select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled")|"\\(.name) [\\(.conclusion)]"')
+                       "--jq", '.jobs[]|select(.conclusion=="failure" or .conclusion=="timed_out" '
+                               'or .conclusion=="cancelled")|"\\(.name) [\\(.conclusion)]"')
     return out.splitlines()
 
 
 def red_hints(st):
-    """Per PR: top-level dirs it touches. Which job covers which path is decided by dorny filters in .github/filters/ at run time,
-    so it is NOT derivable here beyond 'a PR touching .github/ forces every gate (gate-paths `self`)'."""
+    """Per PR: top-level dirs it touches. Which job covers which path is decided by dorny filters in
+    .github/filters/ at run time, so it is NOT derivable here beyond 'a PR touching .github/ forces every gate
+    (gate-paths `self`)'."""
     for s in st["prs"]:
         _, out, _ = gh_api(f"repos/{REPO}/pulls/{s['pr']}/files?per_page=100", "--paginate", "--jq", ".[].filename")
         dirs = sorted({f.split("/")[0] for f in out.splitlines()})
-        print(f"  #{s['pr']}: {len(out.splitlines())} files in {', '.join(dirs)}" + ("  [touches .github: forces all gates]" if ".github" in dirs else ""))
+        note = "  [touches .github: forces all gates]" if ".github" in dirs else ""
+        print(f"  #{s['pr']}: {len(out.splitlines())} files in {', '.join(dirs)}" + note)
 
 
 def cmd_status(sid):
@@ -296,7 +318,9 @@ def cmd_status(sid):
     if not st.get("run_id"):
         die("stack has no recorded run id")
     status, concl, sha, url = run_info(st)
-    print(f"stack {sid}: run {st['run_id']} {status}/{concl or '-'} at {sha[:9]} ({'tip' if sha == st['tip'] else 'NOT the recorded tip ' + st['tip'][:9]}) PRs {[s['pr'] for s in st['prs']]}")
+    tip = "tip" if sha == st["tip"] else "NOT the recorded tip " + st["tip"][:9]
+    print(f"stack {sid}: run {st['run_id']} {status}/{concl or '-'} at {sha[:9]} ({tip}) "
+          f"PRs {[s['pr'] for s in st['prs']]}")
     jobs = failing_jobs(st["run_id"])
     for j in jobs:
         print("  FAILING:", j)
@@ -333,49 +357,78 @@ def land_preconditions(st):
     return [n for n, has in had.items() if has]
 
 
+def merge_refusal(st, s, expected):
+    """Why PR s may not merge now ("" = go): live main must be exactly where our last step left it (the recorded
+    stack base for the first PR, then the commit the previous merge produced)."""
+    live = live_main()
+    if live != expected:
+        return (f"#{s['pr']} refused by gate main-moved: live main {live[:9]} != expected {expected[:9]} "
+                "(something else landed in between)")
+    return ""
+
+
 def land_one(st, s):
     n = s["pr"]
+    expected = st.get("expected_main") or st["base"]
+    why = merge_refusal(st, s, expected)
+    if why:
+        return why
     # --admin = the owner's bypass of the external-contributor review ruleset, as safe-merge merges (owner 2026-12-07);
     # CI is not bypassed: the stack run is green, the findings gate passed, and the tree check follows.
     rc, _, err = pc().sh_rc("gh", "pr", "merge", str(n), "--repo", REPO, "--admin", "--merge",
                             "--match-head-commit", s["head"])
     if rc:
         return f"#{n} refused by gate merge (gh pr merge): {err[:200]}"
+    st["landed"].append(n)                  # merged on GitHub NOW: nothing after this may re-label it as unmerged
+    st["expected_main"] = live_main()
+    save(st)
     git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True)
     tree = git("rev-parse", "origin/main^{tree}")[1]
-    st["landed"].append(n)
-    save(st)
     if tree == s["tree"]:
         return None
     return f"#{n} merged, then refused by gate tree-check: main's tree {tree[:9]} != recorded step tree {s['tree'][:9]}"
 
 
-def land_report(st, problem, restored=()):
+def land_report(st, problem, restored=(), failed=(), warn=()):
     todo = [s["pr"] for s in st["prs"] if s["pr"] not in st["landed"]]
     print(f"LANDED: {st['landed']}  NOT landed: {todo}")
+    if failed:
+        print(f"WARNING: label `{SLOT_LABEL}` could NOT be restored on {list(failed)}: re-add it by hand")
+    for w in warn:
+        print(f"WARNING: cleanup step failed: {w}")
     if problem:
-        print(f"STOPPED: {problem}\nlabel `{SLOT_LABEL}` kept/restored on {list(restored)}; merged PRs lose it by "
+        print(f"STOPPED: {problem}\nlabel `{SLOT_LABEL}` restored on {list(restored)}; merged PRs lose it by "
               "merging. Fix the refusal, then re-run --land (rebuild if main moved).")
         return 1
-    return 0
+    return 1 if failed or warn else 0
 
 
 def restore_labels(st, had):
-    """The label is only taken off to freeze head syncs while merging: put it back on every PR that did not merge."""
-    todo = [n for n in had if n not in st["landed"]]
-    for n in todo:
-        pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", SLOT_LABEL)
-    return todo
+    """The label is only taken off to freeze head syncs while merging: put it back on every PR that did not merge.
+    Returns (restored, failed): `failed` are the PRs where the re-add did not succeed."""
+    restored, failed = [], []
+    for n in (n for n in had if n not in st["landed"]):
+        rc, _, _ = pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", SLOT_LABEL)
+        (failed if rc else restored).append(n)
+    return restored, failed
 
 
-def land_cleanup(st):
+def land_cleanup(st, warn):
+    """After the last merge: tree check, unhold the merged PRs' slots, delete the stack branch, scan for conflicts.
+    A failed step is appended to `warn` (named), never ignored."""
     git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True)
     if git("rev-parse", "origin/main^{tree}")[1] != st["tip_tree"]:
         return "refused by gate cleanup-tree-check: main's tree != stack tip tree after the last merge"
-    for n in st["landed"]:
-        pc().sh_rc(str(S / "ledger"), "--as", "pr-coordinator", "unhold", f"ci-slot:{n}")   # same call pr-coordinator makes for a merged PR
-    git("push", "origin", "--delete", st["branch"])
-    pc().sh_rc("nice", "-n", "19", str(S / "conflict-scan"))   # safe-merge: main moved, surface new conflicts everywhere
+    for n in st["landed"]:   # same call pr-coordinator makes for a merged PR
+        rc, _, err = pc().sh_rc(str(S / "ledger"), "--as", "pr-coordinator", "unhold", f"ci-slot:{n}")
+        if rc:
+            warn.append(f"unhold ci-slot:{n}: {err[:120]}")
+    rc, _, err = git("push", "origin", "--delete", st["branch"])
+    if rc:
+        warn.append(f"git push --delete {st['branch']}: {err[:120]}")
+    rc, _, err = pc().sh_rc("nice", "-n", "19", str(S / "conflict-scan"))   # safe-merge: main moved, surface conflicts
+    if rc:
+        warn.append(f"conflict-scan: {err[:120]}")
     return None
 
 
@@ -385,17 +438,18 @@ def cmd_land(sid):
     had = land_preconditions(st)
     for n in had:   # first, so the sync workflow cannot move heads; restored below for every PR that does not merge
         pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--remove-label", SLOT_LABEL)
-    problem = None
+    problem, warn, restored, failed = None, [], [], []
+    st["expected_main"] = st["base"]
     try:
         for s in st["prs"]:
             problem = land_one(st, s)
             if problem:
                 break
         else:
-            problem = land_cleanup(st)
+            problem = land_cleanup(st, warn)
     finally:
-        restored = restore_labels(st, had)
-    return land_report(st, problem, restored)
+        restored, failed = restore_labels(st, had)
+    return land_report(st, problem, restored, failed, warn)
 
 
 def main():

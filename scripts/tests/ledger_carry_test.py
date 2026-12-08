@@ -1,5 +1,6 @@
-"""ledger: carried approve (`record_carry`, `current`, `cmd_review` clearing it) and the `stale` CI label (#96). No redis, no gh."""
-import importlib.machinery, importlib.util, unittest
+"""ledger (#96): carried approve (`record_carry`, `current`, `cmd_review` clearing it), the `stale` CI label, the red
+rollup refresh and the `holds` row format safe-merge parses. No redis, no gh."""
+import contextlib, importlib.machinery, importlib.util, io, subprocess, unittest
 from pathlib import Path
 
 PATH = str(Path(__file__).resolve().parents[1] / "ledger")
@@ -15,6 +16,11 @@ class FakeR:
     def hget(self, k, f): return self.h.get(k, {}).get(f)
     def hset(self, k, mapping): self.h.setdefault(k, {}).update(mapping)
     def hdel(self, k, *fields): [self.h.get(k, {}).pop(f, None) for f in fields]
+    def persist(self, k): pass
+    def scan_iter(self, pat):
+        return [k for k in self.h if k.startswith(pat.rstrip("*"))]
+    def ttl(self, k): return 3600
+    def zrange(self, k, a, b): return []
     def xadd(self, stream, body, **kw): self.events.append(body)
 
 
@@ -23,6 +29,10 @@ class Base(unittest.TestCase):
         self._as = LG.AS
         LG.AS = "pr-coordinator"
         self.addCleanup(setattr, LG, "AS", self._as)
+        self.verified = M                      # what the merge re-verification answers; "" = not a clean merge
+        self._cmc = LG.clean_merge_carry
+        LG.clean_merge_carry = lambda approved, head, pr: self.verified
+        self.addCleanup(setattr, LG, "clean_merge_carry", self._cmc)
 
 
 class Carry(Base):
@@ -50,9 +60,111 @@ class Carry(Base):
     def test_new_review_clears_the_carry(self):
         r = FakeR(review_verdict="approve", review_sha=A, head=B)
         LG.record_carry(r, "7", A, B, M)
+        self.addCleanup(setattr, LG, "gh", LG.gh)
         LG.gh = lambda *a, **k: type("P", (), {"returncode": 0, "stdout": B})()
         LG.cmd_review(r, type("A", (), {"pr": "7", "sha": B, "verdict": "blocked", "note": ""})())
         self.assertNotIn("carried_sha", r.hgetall("lg:pr:7"))
+
+
+    def test_head_that_is_not_a_clean_merge_is_refused_whatever_the_arguments_say(self):
+        r = FakeR(review_verdict="approve", review_sha=A, head=B)
+        self.verified = ""
+        self.assertIn("not a clean merge", LG.record_carry(r, "7", A, B, M))
+        self.verified = "d" * 40                              # clean, but onto a different main parent than claimed
+        self.assertIn("not a clean merge", LG.record_carry(r, "7", A, B, M))
+        self.assertNotIn("carried_sha", r.hgetall("lg:pr:7"))
+
+    def carry_cmd(self, identity, r):
+        LG.AS = identity
+        a = type("A", (), {"pr": "7", "approved": A, "head": B, "main_parent": M})()
+        with contextlib.redirect_stdout(io.StringIO()):
+            return LG.cmd_carry(r, a)
+
+    def test_only_the_coordinator_identity_may_carry(self):
+        r = FakeR(review_verdict="approve", review_sha=A, head=B)
+        for who in ("autobot-ai-d0", "poller", "session-abc"):
+            with self.assertRaises(SystemExit) as e:
+                self.carry_cmd(who, r)
+            self.assertIn("only the pr-coordinator identity", str(e.exception))
+        self.assertNotIn("carried_sha", r.hgetall("lg:pr:7"))
+        self.assertEqual(self.carry_cmd("pr-coordinator", r), 0)
+        self.assertEqual(r.hgetall("lg:pr:7")["carried_sha"], B)
+
+    def test_coordinator_carry_of_a_non_clean_head_exits_nonzero(self):
+        self.verified = ""
+        with self.assertRaises(SystemExit) as e:
+            self.carry_cmd("pr-coordinator", FakeR(review_verdict="approve", review_sha=A, head=B))
+        self.assertIn("not a clean merge", str(e.exception))
+
+
+class RedRefresh(Base):
+    """gh answers are faked per query: the failures query and the only-cancelled query."""
+    def fake_gh(self, fails, cancelled):
+        P = lambda rc, out="": type("P", (), {"returncode": rc, "stdout": out})()
+        def gh(*a, **k):
+            q = a[a.index("-q") + 1]
+            res = cancelled if 'then "yes"' in q else fails
+            return P(*res)
+        self.addCleanup(setattr, LG, "gh", LG.gh)
+        LG.gh = gh
+
+    def refresh(self, old_fails="smoke-test"):
+        new = {"ci": "red"}
+        ci = LG.refresh_red("7", {"fails": old_fails}, new)
+        return ci, new
+
+    def test_gh_error_keeps_red_and_the_known_failures(self):
+        self.fake_gh((1, ""), (0, "yes"))
+        self.assertEqual(LG.failing("7"), None)
+        self.assertEqual(self.refresh(), ("red", {"ci": "red", "fails": "smoke-test"}))
+
+    def test_startup_failure_and_action_required_are_failures_not_cancelled(self):
+        self.fake_gh((0, "ci-gate,deploy"), (0, "no"))
+        self.assertEqual(self.refresh(), ("red", {"ci": "red", "fails": "ci-gate,deploy"}))
+        self.assertTrue(all(c in LG.FAIL_STATES for c in ("STARTUP_FAILURE", "ACTION_REQUIRED")))
+
+    def test_only_cancelled_checks_downgrade_to_none(self):
+        self.fake_gh((0, ""), (0, "yes"))
+        self.assertEqual(self.refresh(), ("none", {"ci": "none", "fails": ""}))
+
+    def test_empty_failures_without_a_positive_cancelled_only_rollup_stay_red(self):
+        for cancelled in ((0, "no"), (1, ""), (0, "")):
+            self.fake_gh((0, ""), cancelled)
+            self.assertEqual(self.refresh()[0], "red", cancelled)
+
+    def test_update_pr_persists_the_refreshed_ci(self):
+        self.fake_gh((1, ""), (0, "yes"))
+        r = FakeR()
+        r.h["lg:pr:7"] = {}
+        p = {"number": 7, "title": "t", "headRefOid": B,
+             "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]}}
+        LG.update_pr(r, p)
+        self.assertEqual(r.hgetall("lg:pr:7")["ci"], "red")
+
+
+class HoldsFormat(Base):
+    """safe-merge skips a held PR with `grep -q "^pr:N "` over `ledger holds`: pin that row shape."""
+    def holds(self, r):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            LG.cmd_holds(r, None)
+        return buf.getvalue()
+
+    def grep(self, text, n):
+        pipeline = f'grep -v "^pr:{n} *QUEUE:" | grep -q "^pr:{n} "'
+        return subprocess.run(["bash", "-c", pipeline], input=text, text=True).returncode == 0
+
+    def test_pr_hold_row_matches_the_safe_merge_grep_exactly(self):
+        r = FakeR()
+        r.h["lg:hold:pr:123"] = {"reason": "red, in rework", "by": "someone", "since": "1"}
+        out = self.holds(r)
+        self.assertTrue(out.startswith("pr:123 "), out)
+        self.assertTrue(self.grep(out, 123))
+        self.assertFalse(self.grep(out, 12))               # prefix of another number is not a hold
+        self.assertFalse(self.grep(out, 1234))
+
+    def test_a_queue_row_alone_is_not_a_hold(self):
+        self.assertFalse(self.grep("pr:5          QUEUE: 1. a → 2. b\n", 5))
 
 
 class StaleCi(Base):

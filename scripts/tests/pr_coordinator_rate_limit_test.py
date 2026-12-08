@@ -60,8 +60,10 @@ class RateSnapshot(unittest.TestCase):
             self.assertEqual(PC.admission_why(p, r, [], {}, {7}, {}), PC.LOW_FORK_WHY)
             p["isCrossRepository"] = False
             self.assertEqual(PC.admission_why(p, r, [], {}, {7}, {}), "")
-        with mock.patch.object(PC, "LOW_QUOTA", False), mock.patch.object(PC, "fork_stuck_behind", return_value=False), \
-                mock.patch.object(PC, "proof_status", return_value=None), mock.patch.object(PC, "review_ok", return_value=True):
+        with mock.patch.object(PC, "LOW_QUOTA", False), \
+                mock.patch.object(PC, "fork_stuck_behind", return_value=False), \
+                mock.patch.object(PC, "proof_status", return_value=None), \
+                mock.patch.object(PC, "review_ok", return_value=True):
             p["isCrossRepository"] = True
             self.assertEqual(PC.admission_why(p, r, [], {}, {7}, {}), "")
 

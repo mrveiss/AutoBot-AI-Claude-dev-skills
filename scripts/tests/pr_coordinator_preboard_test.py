@@ -252,7 +252,8 @@ class Main(Base):
         self.addCleanup(self.tmp.cleanup)
         PC.STATE = Path(self.tmp.name)
         PC.WIDTH = 2   # these tests exercise two slots; the production default is 4
-        _ro = mock.patch.object(PC, "review_ok", lambda n, p, rv=None: True)   # review gate (owner 2026-12-06) is not under test here
+        # the review gate (owner 2026-12-06) is not under test here
+        _ro = mock.patch.object(PC, "review_ok", lambda n, p, rv=None: True)
         _ro.start()
         self.addCleanup(_ro.stop)
         self.heads = {n: chr(96 + n) * 40 for n in (1, 2, 3)}

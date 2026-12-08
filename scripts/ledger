@@ -9,7 +9,8 @@ Usage:  ledger iam <name> [--takeover OLD]              register this session's 
         ledger heartbeat <kind> <id> | ledger orphan <kind> <id> --snapshot DIR [--owner N]   reaper liveness + orphan event (#19452)
         ledger review <pr> <sha> approve|blocked [--note T]  a verdict for THAT head; a head move makes it stale
         ledger carry <pr> <approved-sha> <head-sha> <main-parent-sha>   carry an approve to a clean merge-from-main
-        head (the coordinator verifies the merge first); recorded naming both parents; a new `review` clears it
+        head; pr-coordinator identity only, re-verifies parents + diff itself; names both parents;
+        a new `review` clears it
         ledger set <pr> [--batch B] [--merger NAME] [--owner NAME] [--fork-approved SHA]
         (--fork-approved is a HUMAN action: it records the caller as fork_approved_by and is refused for pr-coordinator)
         ledger pr <n> | ledger prs [--batch B] [--owner NAME] [--all] | ledger ready
@@ -293,23 +294,40 @@ def cmd_review(r, a):
     return 0
 
 
+def clean_merge_carry(approved, head, pr) -> str:
+    """The main-side parent when `head` is a clean merge of main into `approved` (parents + diff), else "". The check
+    lives in pr-coordinator (its patch clone and gh helpers); loaded here so a carry never rests on caller arguments."""
+    path = str(Path(__file__).resolve().parent / "pr-coordinator")
+    loader = importlib.machinery.SourceFileLoader("pr_coordinator_for_carry", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_coordinator_for_carry", loader))
+    loader.exec_module(mod)
+    return mod.clean_merge_carry(approved, head, pr)
+
+
 def record_carry(r, pr, approved, head, main_parent) -> str:
-    """Record that the approve at `approved` carries to `head`, a clean merge of `main_parent` (a main commit). The
-    caller (pr-coordinator) has verified the merge; here only the approve itself is checked. Returns "" or why not."""
+    """Record that the approve at `approved` carries to `head`, a clean merge of `main_parent` (a main commit).
+    Re-verifies the merge itself (clean_merge_carry: parents + diff) instead of trusting the arguments, and that an
+    approve at `approved` exists. Returns "" or why not."""
     key = f"lg:pr:{pr}"
     d = r.hgetall(key)
     covered = [x for x in (d.get("review_sha"), d.get("carried_sha")) if x]
     if d.get("review_verdict") != "approve" or not any(x.startswith(approved) or approved.startswith(x)
                                                        for x in covered):
         return f"no approve at {approved[:9]} to carry"
-    r.hset(key, mapping={"carried_sha": head, "carried_from": approved, "carried_main_parent": main_parent,
+    verified = clean_merge_carry(approved, head, pr)
+    if not verified or not (verified.startswith(main_parent) or main_parent.startswith(verified)):
+        return f"{head[:9]} is not a clean merge of main into {approved[:9]} (parents/diff check failed)"
+    r.hset(key, mapping={"carried_sha": head, "carried_from": approved, "carried_main_parent": verified,
                          "carried_by": me(r), "carried_ts": now()})
-    ev(r, "review.carried", pr=pr, sha=head[:9], approved=approved[:9], main_parent=main_parent[:9],
+    ev(r, "review.carried", pr=pr, sha=head[:9], approved=approved[:9], main_parent=verified[:9],
        owner=pr_owner(r, pr))
     return ""
 
 
 def cmd_carry(r, a):
+    if me(r) != "pr-coordinator":
+        sys.exit("ledger carry: only the pr-coordinator identity records a carry (it verifies the merge); "
+                 "other sessions record a fresh `review`")
     if not all(SHA.match(x) for x in (a.approved, a.head, a.main_parent)):
         sys.exit("ledger carry: approved, head and main-parent must be 7-40 hex shas")
     why = record_carry(r, a.pr, a.approved, a.head, a.main_parent)
@@ -529,10 +547,29 @@ def gh(*args, timeout=180):
     return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout)
 
 
-def failing(n) -> str:
-    q = '[.statusCheckRollup[]|select(.conclusion=="FAILURE" or .conclusion=="TIMED_OUT" or .state=="FAILURE" or .state=="ERROR")|(.name // .context)]|join(",")'
+FAIL_STATES = ("FAILURE", "TIMED_OUT", "ERROR", "STARTUP_FAILURE", "ACTION_REQUIRED")
+NO_VERDICT_STATES = ("SUCCESS", "SKIPPED", "NEUTRAL", "CANCELLED")
+
+
+def _rollup(n, q):
+    """gh's stdout for query `q` over the PR's check rollup, or None when gh failed (a non-answer, not an empty one)."""
     out = gh("pr", "view", str(n), "-R", REPO, "--json", "statusCheckRollup", "-q", q, timeout=60)
-    return out.stdout.strip()[:300]
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def failing(n):
+    """Comma-joined names of failed checks, "" when none failed, None when gh could not answer."""
+    names = " or ".join(f'(.conclusion // .state)=="{c}"' for c in FAIL_STATES)
+    out = _rollup(n, f'[.statusCheckRollup[]|select({names})|(.name // .context)]|join(",")')
+    return None if out is None else out[:300]
+
+
+def only_cancelled(n) -> bool:
+    """True only when the rollup positively shows at least one CANCELLED check and nothing else but passes/skips."""
+    known = ",".join(f'"{c}"' for c in NO_VERDICT_STATES)
+    out = _rollup(n, f'[.statusCheckRollup[]|(.conclusion // .state)]|if (map(select(. == "CANCELLED"))|length) > 0 '
+                     f'and (map(select(IN({known})|not))|length) == 0 then "yes" else "no" end')
+    return out == "yes"
 
 
 def required_gap(n) -> str:
@@ -543,6 +580,20 @@ def required_gap(n) -> str:
         return "lookup failed"
     ok = set(out.stdout.splitlines())
     return ",".join(x for x in REQUIRED if x not in ok)
+
+
+def refresh_red(n, old, new) -> str:
+    """Re-read why a red PR is red (every poll: failures can arrive after the first red); returns the ci to record.
+    gh failing to answer keeps red and the failures already known; only a rollup that positively shows nothing but
+    cancelled checks downgrades to "none" (owner 2026-12-06: cancelled = no verdict, not red)."""
+    fails = failing(n)
+    if fails is None:
+        new["fails"] = old.get("fails", "")
+    else:
+        new["fails"] = fails
+        if not fails and only_cancelled(n):
+            new["ci"] = "none"
+    return new["ci"]
 
 
 def update_pr(r, p) -> None:
@@ -560,9 +611,7 @@ def update_pr(r, p) -> None:
         else:
             new.update(req_ok=head, fails="")
     if ci == "red":
-        new["fails"] = failing(n)  # every poll while red: failures can arrive after the first red
-        if not new["fails"]:       # owner 2026-12-06: only cancelled checks = no verdict, not red
-            ci = new["ci"] = "none"
+        ci = refresh_red(n, old, new)
     r.hset(key, mapping=new)
     r.persist(key)
     if not old.get("head"):
