@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""side-test — run TARGETED tests of an AutoBot-AI worktree on the sidepiece machine (never on this workstation).
+
+Usage: side-test <worktree-path> [test paths...] [--dry]
+
+Without test paths: the test files the branch changes vs origin/main, plus `<module>_test.py` beside each changed
+module. It pushes nothing: the worktree's tracked files at HEAD are copied with `git archive | ssh tar` into a
+per-branch directory on the sidepiece, tests run there in a venv cached by the hash of the requirements files.
+
+Refuses: a full suite (no targets resolved), `repo_tests/`, a target set above SIDE_TEST_MAX_FILES test files, and
+any branch with a commit not authored by the repo owner (external code never executes on the sidepiece).
+
+Environment (nothing about the host lives in this repo):
+  SIDE_TEST_HOST, SIDE_TEST_USER, SIDE_TEST_KEY   required: ssh target and identity file
+  SIDE_TEST_OWNER_EMAIL   owner author email (default: `git config user.email` of the worktree)
+  SIDE_TEST_MAX_FILES     test-file cap per run (default 25)
+  SIDE_TEST_TIMEOUT       seconds before pytest is killed (default 900)
+  SIDE_TEST_REQS          space-separated requirements files in the repo (default autobot-backend/requirements.txt)
+  SIDE_TEST_ROOT          base dir on the sidepiece (default side-test, relative to the remote home)
+"""
+import hashlib, os, re, shlex, subprocess, sys
+from pathlib import Path
+
+BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"   # auto-sync merge commits only
+BASE = "origin/main"
+TEST_RE = re.compile(r"(^|/)(test_[^/]+|[^/]+_test)\.py$")
+SUMMARY_LINES = 40
+
+
+class Refused(Exception):
+    pass
+
+
+def env(name, default=None):
+    v = os.environ.get(name, default)
+    if v is None:
+        raise Refused(f"{name} is not set (see the header of this script)")
+    return v
+
+
+def git(wt, *args, check=True):
+    r = subprocess.run(["git", "-C", str(wt), *args], capture_output=True, text=True, encoding="utf-8")
+    if check and r.returncode:
+        raise Refused(f"git {' '.join(args)} failed: {r.stderr.strip()[:200]}")
+    return r.stdout
+
+
+def is_test(path):
+    return bool(TEST_RE.search(path))
+
+
+def is_repo_tests(path):
+    return "repo_tests" in Path(path).parts
+
+
+def foreign_commits(log_lines, owner_email):
+    """`sha|email|is_merge` lines -> shas not authored by the owner (the bot may author merge commits only)."""
+    bad = []
+    for line in log_lines:
+        sha, email, parents = line.split("|")
+        merge = len(parents.split()) > 1
+        if email.lower() != owner_email.lower() and not (merge and email == BOT_EMAIL):
+            bad.append(sha[:9])
+    return bad
+
+
+def check_authors(wt):
+    owner = env("SIDE_TEST_OWNER_EMAIL", git(wt, "config", "user.email").strip())
+    log = git(wt, "log", "--format=%H|%ae|%P", f"{BASE}..HEAD").splitlines()
+    bad = foreign_commits(log, owner)
+    if bad:
+        raise Refused(f"commits not authored by the owner ({', '.join(bad[:5])}): external code never runs here")
+
+
+def sibling_test(path, tracked):
+    stem = path[:-3] if path.endswith(".py") else path
+    cand = f"{stem}_test.py"
+    return [cand] if not is_test(path) and cand in tracked else []
+
+
+def default_targets(wt):
+    changed = [p for p in git(wt, "diff", "--name-only", "--diff-filter=d", f"{BASE}...HEAD").splitlines() if p]
+    tracked = set(git(wt, "ls-files", "*.py").splitlines())
+    found = []
+    for p in changed:
+        if p.endswith(".py") and p in tracked:
+            found += [p] if is_test(p) else sibling_test(p, tracked)
+    return sorted(set(found))
+
+
+def expand(wt, target, tracked):
+    """A target is a tracked test file or a directory; a directory expands to the tracked test files under it."""
+    t = target.rstrip("/")
+    if t in tracked:
+        return [t]
+    return [f for f in tracked if f.startswith(t + "/") and is_test(f)]
+
+
+def resolve_targets(wt, args, limit):
+    if any(is_repo_tests(a) for a in args):
+        raise Refused("repo_tests/ is CI-only: refusing")
+    targets = args or default_targets(wt)
+    if not targets:
+        raise Refused("no test paths given and the branch changes no tests: refusing to run a full suite")
+    tracked = set(git(wt, "ls-files", "*.py").splitlines())
+    files = sorted({f for t in targets for f in expand(wt, t, tracked)})
+    if not files:
+        raise Refused(f"no tracked test files match {targets}")
+    if any(is_repo_tests(f) for f in files):
+        raise Refused("repo_tests/ is CI-only: refusing")
+    if len(files) > limit:
+        raise Refused(f"{len(files)} test files exceed SIDE_TEST_MAX_FILES={limit}: name fewer targets")
+    return files
+
+
+def req_hash(wt, reqs):
+    h = hashlib.sha256()
+    for r in reqs:
+        h.update(r.encode() + b"\0" + git(wt, "show", f"HEAD:{r}").encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def branch_dir(wt):
+    branch = git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    return re.sub(r"[^A-Za-z0-9._-]", "_", branch)[:80]
+
+
+def ssh_base():
+    return ["ssh", "-i", env("SIDE_TEST_KEY"), "-o", "BatchMode=yes", f"{env('SIDE_TEST_USER')}@{env('SIDE_TEST_HOST')}"]
+
+
+def remote_script(root, bdir, venv_key, reqs, files, timeout):
+    venv = f"$HOME/{root}/venvs/{venv_key}"
+    work = f"$HOME/{root}/work/{bdir}"
+    pip = f'"{venv}.tmp/bin/pip" install -q'
+    installs = " && ".join(   # relative paths in a requirements file (-e ../pkg) resolve from its own directory
+        f'(cd "{work}/{shlex.quote(str(Path(r).parent))}" && {pip} -r {shlex.quote(Path(r).name)})' for r in reqs)
+    return "\n".join([
+        "set -eu",
+        f'[ -x "{venv}/bin/python" ] || {{ rm -rf "{venv}.tmp" && python3 -m venv "{venv}.tmp" && '
+        f'{pip} pytest pytest-asyncio && {installs} && '
+        f'mv "{venv}.tmp" "{venv}"; }}',   # a failed install never leaves a half-built cached venv
+        f'cd "{work}"',
+        f'timeout {int(timeout)} "{venv}/bin/python" -m pytest -q -p no:cacheprovider '
+        f'{" ".join(shlex.quote(f) for f in files)} 2>&1 | tail -n {SUMMARY_LINES}; exit "${{PIPESTATUS[0]}}"',
+    ])
+
+
+def upload(wt, root, bdir):
+    """Copy tracked files at HEAD to the per-branch dir (replacing its contents). Nothing is pushed anywhere."""
+    work = f"$HOME/{root}/work/{bdir}"
+    prep = f'rm -rf "{work}" && mkdir -p "{work}" && tar -x -C "{work}"'
+    arc = subprocess.Popen(["git", "-C", str(wt), "archive", "HEAD"], stdout=subprocess.PIPE)
+    rc = subprocess.run([*ssh_base(), prep], stdin=arc.stdout).returncode
+    arc.stdout.close()
+    if rc or arc.wait():
+        raise Refused(f"upload failed (ssh rc={rc})")
+
+
+def run(argv):
+    dry = "--dry" in argv
+    pos = [a for a in argv if a != "--dry"]
+    if not pos:
+        raise Refused("usage: side-test <worktree-path> [test paths...] [--dry]")
+    for name in ("SIDE_TEST_HOST", "SIDE_TEST_USER", "SIDE_TEST_KEY"):
+        env(name)
+    wt = Path(pos[0]).resolve()
+    check_authors(wt)
+    files = resolve_targets(wt, pos[1:], int(env("SIDE_TEST_MAX_FILES", "25")))
+    reqs = env("SIDE_TEST_REQS", "autobot-backend/requirements.txt").split()
+    root, bdir = env("SIDE_TEST_ROOT", "side-test"), branch_dir(wt)
+    script = remote_script(root, bdir, req_hash(wt, reqs), reqs, files, int(env("SIDE_TEST_TIMEOUT", "900")))
+    print(f"side-test: {len(files)} test file(s) from {bdir}", flush=True)
+    if dry:
+        print("\n".join(files))
+        return 0
+    upload(wt, root, bdir)
+    return subprocess.run([*ssh_base(), "bash -s"], input=script, text=True).returncode
+
+
+def main():
+    try:
+        return run(sys.argv[1:])
+    except Refused as e:
+        print(f"side-test: REFUSED: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

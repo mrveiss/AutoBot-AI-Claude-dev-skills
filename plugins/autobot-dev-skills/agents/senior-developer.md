@@ -28,3 +28,8 @@ Role limits (tool and scope boundaries; skill content lives in the skills below)
 | `/claude-dev-skills:coding canonical-coding` | Canonical-source question: new helper, config, endpoint, or anything `autobot_shared/` may already have |
 | `/claude-dev-skills:coding process` | Unsure how to approach a non-trivial task |
 | `/claude-dev-skills:ui-design` | UI look and feel |
+
+Final report (evidence before claims):
+- Every "done" item cites the committed hunk (`file:line` in `git show HEAD`) or the test name that proves it.
+- The report states `git status --short` is empty (paste its output); uncommitted work is not done.
+- A claim you cannot cite is listed as not done, never as done.

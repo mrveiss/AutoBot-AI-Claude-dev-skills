@@ -1667,6 +1667,55 @@ def infra_rerun(p, seen, log):
     return []
 
 
+SHARD_JOB = re.compile(r"shard\s*\d+\s*/\s*\d+", re.I)
+FAILED_TEST = re.compile(r"^FAILED (\S+?)::(\S+)", re.M)
+
+
+def pr_files(n):
+    """Paths the PR changes (empty on a gh failure, which makes callers refuse to act)."""
+    out = sh("gh", "api", f"repos/{REPO}/pulls/{n}/files", "--paginate", "--jq", ".[].filename")
+    return set(out.split())
+
+
+def run_of_job(job_id):
+    """(run id, workflow file path) of an Actions job, or (None, None)."""
+    out = sh("gh", "api", f"repos/{REPO}/actions/jobs/{job_id}", "--jq", ".run_id").strip()
+    path = sh("gh", "api", f"repos/{REPO}/actions/runs/{out}", "--jq", ".path").strip() if out else ""
+    return out or None, path
+
+
+def untouched_failures(red_ids, touched):
+    """Failing tests (`file::name`) across the red shard jobs when every failure is outside `touched`; None when any
+    job shows no FAILED line or any failing file is one the PR changes."""
+    found = []
+    for job in red_ids.values():
+        hits = FAILED_TEST.findall(log_tail(job))
+        if not hits or any(f in touched for f, _ in hits):
+            return None
+        found += [f"{f}::{t}" for f, t in hits]
+    return found
+
+
+def flake_rerun(p, seen, log, attention):
+    """Red == only python-suite shard jobs of ci.yml whose failing tests the PR does not touch: re-run the failed jobs
+    once per head, remember it, and raise a `flake` ATTENTION naming the tests so the flake still gets fixed."""
+    n, head, red = p["number"], p["headRefOid"], p["red"]
+    key = f"{n}:flake-rerun:{head}"
+    if not red or key in seen or not all(SHARD_JOB.search(c) and p["red_ids"].get(c) for c in red):
+        return red
+    tests = untouched_failures({c: p["red_ids"][c] for c in red}, pr_files(n))
+    run, path = run_of_job(p["red_ids"][red[0]])
+    if not tests or not run or not path.endswith("/ci.yml") or proof_status(p, seen):
+        return red
+    log.append(f"FLAKE-RERUN #{n} (run {run}): shard failures outside the PR ({', '.join(tests[:3])}), re-running once")
+    if not DRY:
+        seen[key] = int(time.time())
+        sh("gh", "run", "rerun", run, "--failed", "--repo", REPO)
+        attention.append({"pr": n, "kind": "flake", "owner": p.get("owner"), "owner_state": p.get("alive"),
+                          "head": head[:9], "tests": tests[:10], "title": p["title"][:70]})
+    return []
+
+
 def _update_step(n, p, blocked, seen, log, attention):
     """update-branch makes a plain merge commit that DOES trigger CI (it is not the `[skip ci]` sync head), so a
     barred PR is not updated unless it is already green. A fork head whose author disallows maintainer edits cannot
@@ -2215,6 +2264,7 @@ def main():
         p["red"], p["active"], p["total"] = red, active, total
         if not LOW_QUOTA:
             p["red"] = red = infra_rerun(p, seen, log)
+            p["red"] = red = flake_rerun(p, seen, log, attention)
         p["awaiting"] = fork_awaiting_approval(p, red)
         if not LOW_QUOTA and not p["awaiting"] and p.get("isCrossRepository") and not p["total"] and not p["isDraft"] \
                 and p["mergeable"] != "CONFLICTING":

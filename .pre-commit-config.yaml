@@ -1,0 +1,16 @@
+# Local hooks only (#98). Install once per clone: `pre-commit install` (hooks are never bypassed with --no-verify).
+repos:
+  - repo: local
+    hooks:
+      - id: added-lines
+        name: added lines <= 120 chars, new/changed script functions <= 30 lines
+        entry: python3 scripts/precommit/check-added-lines.py
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: scripts-tests
+        name: scripts/tests unit suite
+        entry: python3 -m pytest -q scripts/tests
+        language: system
+        pass_filenames: false
+        always_run: true
