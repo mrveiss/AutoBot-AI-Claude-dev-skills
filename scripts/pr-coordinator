@@ -1086,7 +1086,9 @@ def fetch_pr_rest(n):
              'headRepository:{nameWithOwner:(.head.repo.full_name // "")},isCrossRepository:(.head.repo.full_name != .base.repo.full_name),'
              'maintainerCanModify:.maintainer_can_modify,milestone:(if .milestone then {title:.milestone.title} else null end),'
              'author:{login:.user.login},labels:{nodes:[.labels[]|{name}]},state,'
-             'mergeStateStatus:((.mergeable_state // "")|ascii_upcase)}')
+             'mergeStateStatus:((.mergeable_state // "")|ascii_upcase),'
+             'mergeable:(if .mergeable == false then "CONFLICTING" elif .mergeable then "MERGEABLE" '
+             'else "UNKNOWN" end)}')
     try:
         p = json.loads(out)
     except ValueError:
@@ -1882,7 +1884,7 @@ def _update_step(n, p, blocked, seen, log, attention):
     return True
 
 
-def _recheck_step(n, p, runs_here, blocked, seen, log, dispatching=False, attention=None):
+def _recheck_step(n, p, runs_here, blocked, seen, log, dispatching, attention):
     if not (RECHECK.get(str(n)) == p["headRefOid"][:9] and any(r.endswith("\tfailure") for r in runs_here)):
         return False
     if dispatching:
@@ -1893,7 +1895,7 @@ def _recheck_step(n, p, runs_here, blocked, seen, log, dispatching=False, attent
     if k not in seen and not blocked and not p.get("isCrossRepository"):
         seen[k] = int(time.time())
         log.append(f"start-ci #{n} (stale red at a recheck head: dispatch path declined, no fresh event can start CI)")
-        _page_once(n, p, "no-ci", f"recheck:{p['headRefOid']}", seen, [] if attention is None else attention,
+        _page_once(n, p, "no-ci", f"recheck:{p['headRefOid']}", seen, attention,
                    reason="stale red at a recheck head, dispatch declined")
     return True
 
