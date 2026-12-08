@@ -538,11 +538,16 @@ def read_preboard(run_id, head):
     return ("green", "") if res["overall"] in PREBOARD_OK else ("red", preboard_failures(res))
 
 
+def tsv_rows(out, width):
+    """@tsv rows padded to `width`: stripped output drops the last row's trailing empty field (dev-skills#103)."""
+    return [(row + [""] * width)[:width] for row in (ln.split("\t", width - 1) for ln in out.splitlines() if ln)]
+
+
 def lane_runs(head):
     """Lane runs for exactly this head, newest first: [(id, status, conclusion)]."""
     out = sh("gh", "api", f"repos/{REPO}/actions/workflows/{PREBOARD_WORKFLOW}/runs?head_sha={head}&event=workflow_dispatch&per_page=5",
              "--jq", '.workflow_runs[]|[.id, .status, (.conclusion // "")]|@tsv')
-    return [tuple((ln.split("\t") + ["", ""])[:3]) for ln in out.splitlines() if ln]
+    return [tuple(row) for row in tsv_rows(out, 3)]
 
 
 def lane_result(runs, head):
@@ -1336,7 +1341,8 @@ def _commit_facts(sha):
     raw = sh("gh", "api", f"repos/{REPO}/commits/{sha}",
              "--jq", '[.sha, (.parents|map(.sha)|join(",")), .commit.committer.date, .commit.tree.sha, '
                      '(.commit.message|split("\n")[0])]|@tsv')
-    return raw.split("\t") if raw.count("\t") == 4 else None
+    rows = tsv_rows(raw, 5)
+    return rows[0] if len(rows) == 1 and raw.count("\t") >= 3 else None
 
 
 def _is_start_ci_commit(parents, tree, subject):
@@ -1535,7 +1541,7 @@ def _walk_carries(review_sha, head):
                  "--jq", '[.sha, (.parents|map(.sha)|join(",")), (.files|length), (.commit.message|split("\n")[0])]|@tsv')
         if not raw:
             return False
-        sha, parents, nfiles, subject = raw.split("\t", 3)
+        sha, parents, nfiles, subject = tsv_rows(raw, 4)[0]
         parents = parents.split(",")
         ok = (len(parents) >= 2 and merges_only_main(parents[1:])) or (len(parents) == 1 and nfiles == "0")
         if not ok:
@@ -1940,7 +1946,7 @@ def preflight_failures(rows, allow=PREFLIGHT_ALLOW):
 def head_check_rows(head):
     out = sh("gh", "api", f"repos/{REPO}/commits/{head}/check-runs?per_page=100", "--paginate",
              "--jq", '.check_runs[]|[.id,.name,.status,(.conclusion//"")]|@tsv')
-    return [(int(i), nm, st, c) for i, nm, st, c in (l.split("\t") for l in out.splitlines())]
+    return [(int(i), nm, st, c) for i, nm, st, c in tsv_rows(out, 4)]
 
 
 def ci_gate_text(n, p, seen):
@@ -2670,7 +2676,7 @@ def degraded_tick(err):
     raw = sh("gh", "api", "--paginate", f"repos/{REPO}/pulls?state=open&per_page=100",
              "--jq", ".[]|[.number,.head.ref,.head.sha,(.head.repo.full_name // \"\")]|@tsv")
     prs = [{"number": int(f[0]), "headRefName": f[1], "headRefOid": f[2], "headRepository": {"nameWithOwner": f[3]}}
-           for f in (line.split("\t") for line in raw.splitlines() if line)]
+           for f in tsv_rows(raw, 4)]
     log = []
     sweep_runs(actions_runs(), prs, lambda p: "" if p["number"] in held else "rule2: no CI slot (FIFO, degraded tick)",
                set(), "rule2: no CI slot (FIFO, degraded tick)", log)

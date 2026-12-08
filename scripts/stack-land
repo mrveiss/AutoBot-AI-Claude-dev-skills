@@ -128,7 +128,7 @@ def required_contexts():
 def check_rows(head):
     rc, out, _ = gh_api(f"repos/{REPO}/commits/{head}/check-runs?per_page=100", "--paginate",
                         "--jq", '.check_runs[]|[.id,.name,.status,(.conclusion//"")]|@tsv')
-    return [(int(i), n, s, c) for i, n, s, c in (l.split("\t") for l in out.splitlines())] if not rc and out else []
+    return [(int(i), n, s, c) for i, n, s, c in pc().tsv_rows(out, 4)] if not rc and out else []
 
 
 def status_rows(head):
