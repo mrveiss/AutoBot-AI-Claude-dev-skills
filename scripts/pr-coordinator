@@ -1338,7 +1338,8 @@ def _merge_diff(args):
 def clean_merge_carry(approved, head, pr=None):
     """Owner 2026-12-08: the main-side parent sha when `head` is a merge whose parents are exactly (the approved head,
     a commit on main) and adds nothing beyond that merge: `git diff <main-parent> <head>` equals
-    `git diff <main-parent>...<approved>` (compared through _normalise_diff, as _same_patch does). "" for anything else: that head needs a fresh review."""
+    `git diff <main-parent>...<approved>` (compared through _normalise_diff, as _same_patch does).
+    "" for anything else: that head needs a fresh review."""
     try:
         parents = sh("gh", "api", f"repos/{REPO}/commits/{head}", "--jq", ".parents|map(.sha)|join(\",\")").split(",")
         full = sh("gh", "api", f"repos/{REPO}/commits/{approved}", "--jq", ".sha")   # the review sha may be abbreviated
@@ -1370,8 +1371,8 @@ def try_carry(n, rv, head):
 
 def review_ok(n, p, rv=None):
     """True when the ledger review is `approve` at the PR's current head. An approve carries (1) to a clean merge of
-    main into the approved head, recorded as a carried approve (owner 2026-12-08), (2) across auto-sync merges of main and
-    empty start-CI commits and (3) to unchanged-diff heads (review_carries; owner 2026-11-18/28). Memoised per
+    main into the approved head, recorded as a carried approve (owner 2026-12-08), (2) across auto-sync merges of main
+    and empty start-CI commits and (3) to unchanged-diff heads (review_carries; owner 2026-11-18/28). Memoised per
     (pr, head, review sha): the carry checks cost gh calls."""
     rv = rv if rv is not None else _redis().hgetall(f"lg:pr:{n}")
     sha, head = rv.get("review_sha", ""), p["headRefOid"]

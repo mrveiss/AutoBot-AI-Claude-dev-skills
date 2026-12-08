@@ -1,6 +1,7 @@
 """Pre-board guard lane of scripts/pr-coordinator (#49): ADVISORY only. It never gates the suite, a slot, a merge or landing."""
 import os, contextlib, importlib.machinery, importlib.util, io, json, tempfile, time, unittest
 from pathlib import Path
+from unittest import mock
 
 PATH = str(Path(__file__).resolve().parents[1] / "pr-coordinator")
 
@@ -250,7 +251,10 @@ class Main(Base):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         PC.STATE = Path(self.tmp.name)
-        PC.WIDTH = 2   # these tests exercise two slots; the production default is 1
+        PC.WIDTH = 2   # these tests exercise two slots; the production default is 4
+        _ro = mock.patch.object(PC, "review_ok", lambda n, p, rv=None: True)   # review gate (owner 2026-12-06) is not under test here
+        _ro.start()
+        self.addCleanup(_ro.stop)
         self.heads = {n: chr(96 + n) * 40 for n in (1, 2, 3)}
         prs = [{"number": n, "title": f"t{n}", "createdAt": f"2026-11-0{n}T00:00:00Z", "updatedAt": "", "isDraft": False, "body": "",
                 "changedFiles": 1, "headRefName": f"issue-{n}", "headRefOid": self.heads[n], "mergeable": "MERGEABLE",
