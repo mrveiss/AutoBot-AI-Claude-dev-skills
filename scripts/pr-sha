@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
-# pr-sha <N> — fetch PR #N's head and print its full SHA. Creates no ref (only FETCH_HEAD).
+# pr-sha <N> — fetch PR #N's head and print its full SHA. Creates no ref.
+# The SHA comes from ls-remote, never FETCH_HEAD: parallel agents in one checkout race on FETCH_HEAD.
 [[ "$1" =~ ^[0-9]+$ ]] || { echo "usage: pr-sha <pr-number>" >&2; exit 2; }
-git fetch -q origin "pull/$1/head" && git rev-parse FETCH_HEAD
+sha=$(git ls-remote origin "refs/pull/$1/head" | cut -f1)
+[[ -n "$sha" ]] || { echo "pr-sha: no head for PR #$1" >&2; exit 1; }
+git fetch -q origin "$sha" && echo "$sha"
