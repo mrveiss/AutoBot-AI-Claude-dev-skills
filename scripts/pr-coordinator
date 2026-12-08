@@ -808,9 +808,9 @@ def _ent_started(ent, runs, wf):
 def dispatched_within_grace(n, wf, sha, digest, seen, now=None):
     """True when a dispatch record (`seen[dispatch_key]`, same digest, any generation) for this workflow at this head is
     younger than DISPATCH_GRACE_SECS: the new run may not be listed yet, so the head counts as live (#100)."""
-    now, pre = now or time.time(), f"{n}:dispatch:{wf}:{sha}:{digest}:"
+    now, base = now or time.time(), f"{n}:dispatch:{wf}:{sha}:{digest}"
     return any(now - v.get("ts", 0) < DISPATCH_GRACE_SECS
-               for k, v in seen.items() if k.startswith(pre) and isinstance(v, dict))
+               for k, v in seen.items() if k.rsplit(":", 1)[0] == base and isinstance(v, dict))
 
 
 def _suite_just_dispatched(n, p, seen):

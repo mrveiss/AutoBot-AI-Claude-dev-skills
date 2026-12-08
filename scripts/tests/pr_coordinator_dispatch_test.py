@@ -222,6 +222,28 @@ class Dispatch(Base):
         self.assertEqual(self.posts, [])
 
 
+class GraceMatch(unittest.TestCase):
+    """#100: the grace window matches only the same PR, workflow, head and digest, at any generation."""
+    NOW = 1_000_000
+
+    def young(self, key):
+        return {key: {"ts": self.NOW - 10}}
+
+    def test_same_key_any_generation_is_within_grace(self):
+        for gen in ("0", "1"):
+            seen = self.young(f"7:dispatch:ci.yml:abc::{gen}")
+            self.assertTrue(PC.dispatched_within_grace(7, "ci.yml", "abc", "", seen, self.NOW))
+
+    def test_other_head_or_digest_or_prefix_digest_is_not(self):
+        for key in ("7:dispatch:ci.yml:def::0", "7:dispatch:ci.yml:abc:d1:0", "7:dispatch:ci.yml:abc:d12:0"):
+            self.assertFalse(PC.dispatched_within_grace(7, "ci.yml", "abc", "d1" if "d12" in key else "",
+                                                        self.young(key), self.NOW), key)
+
+    def test_old_record_is_not(self):
+        seen = {"7:dispatch:ci.yml:abc::0": {"ts": self.NOW - PC.DISPATCH_GRACE_SECS - 1}}
+        self.assertFalse(PC.dispatched_within_grace(7, "ci.yml", "abc", "", seen, self.NOW))
+
+
 class DispatchBumpThenTick(Base):
     """#100: after `--dispatch` re-dispatches a cancelled head, the tick must not rerun it while the run is unlisted."""
     CANCELLED = [{"id": 1, "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "cancelled"}]
