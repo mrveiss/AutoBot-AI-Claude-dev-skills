@@ -176,6 +176,16 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TsvRows(unittest.TestCase):
+    """dev-skills#103: an in-progress check run's empty conclusion is the last field; stripping drops its tab."""
+    def test_trailing_empty_field_is_padded(self):
+        self.assertEqual(SL._tsv_rows("1\ta\tcompleted\tsuccess\n2\tb\tin_progress", 4),
+                         [["1", "a", "completed", "success"], ["2", "b", "in_progress", ""]])
+
+    def test_tab_free_name_keeps_four_fields(self):
+        self.assertEqual(SL._tsv_rows("3\tc\tqueued\t", 4), [["3", "c", "queued", ""]])
+
+
 class Preflight(unittest.TestCase):
     """Owner 2026-12-08 option B: per-PR gate is the pre-flight allowlist only; the full suite runs once, on the stack.
     AutoBot-AI#22911: under tier=preflight the full-suite gate contexts fail closed (red by design), never read."""
