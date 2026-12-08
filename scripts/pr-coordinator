@@ -641,16 +641,23 @@ def preboard_advisory(n, p, seen, log, attention):
 
 
 def start_suite_dispatch(n, p, seen, log, attention, generation=0):
-    """Start ci.yml for one head through the canonical dispatch_workflow (the sync workflow takes no start request
-    any more: it declares only dry_run, so its old start input answered HTTP 422)."""
-    sha, ref = p["headRefOid"], dispatch_ref(n, p, seen, log, attention)
+    """Start every SUITE_WORKFLOWS entry for one head through the canonical dispatch_workflow (the sync workflow takes
+    no start request any more: it declares only dry_run, so its old start input answered HTTP 422). Honours the kill
+    switch, the dispatch-unavailable marker and ref_dispatchable exactly as dispatch_ci does."""
+    sha = p["headRefOid"]
+    if not dispatch_enabled() or f"{n}:dispatch-unavailable:{sha}" in seen or not ref_dispatchable(n, p, seen):
+        log.append(f"start-ci #{n}: dispatch disabled or unavailable at {sha[:9]}")
+        return
+    ref = dispatch_ref(n, p, seen, log, attention)
     base = merge_base(p) if ref else ""
     if not base:
         log.append(f"start-ci #{n}: {'no dispatch ref' if not ref else 'merge base unreadable'}, retry next tick")
         return
-    key = dispatch_key(n, SUITE_WORKFLOWS[0], sha, "", generation)
-    if dispatch_workflow(n, p, SUITE_WORKFLOWS[0], ref, key, base, "", seen, log, attention) != "ok":
-        log.append(f"ATTENTION #{n} start-ci dispatch of {SUITE_WORKFLOWS[0]} not accepted at {sha[:9]}")
+    for wf in SUITE_WORKFLOWS:
+        key = dispatch_key(n, wf, sha, "", generation)
+        if dispatch_workflow(n, p, wf, ref, key, base, "", seen, log, attention) != "ok":
+            log.append(f"ATTENTION #{n} start-ci dispatch of {wf} not accepted at {sha[:9]}")
+            _page_once(n, p, "no-ci", f"start-ci:{wf}:{sha}", seen, attention, workflow=wf)
 
 
 def start_ci_or_report(n, p, gate, seen, log, attention):
@@ -1095,7 +1102,8 @@ def fetch_pr_rest(n):
              '{number,title,body,isDraft:.draft,headRefName:.head.ref,headRefOid:.head.sha,baseRefName:.base.ref,'
              'headRepository:{nameWithOwner:(.head.repo.full_name // "")},isCrossRepository:(.head.repo.full_name != .base.repo.full_name),'
              'maintainerCanModify:.maintainer_can_modify,milestone:(if .milestone then {title:.milestone.title} else null end),'
-             'author:{login:.user.login},labels:{nodes:[.labels[]|{name}]},state}')
+             'author:{login:.user.login},labels:{nodes:[.labels[]|{name}]},state,'
+             'mergeStateStatus:((.mergeable_state // "")|ascii_upcase)}')
     try:
         p = json.loads(out)
     except ValueError:
@@ -1123,14 +1131,19 @@ def _flush_seen_attention(seen, seen_path, attention):
 
 
 def _cancelled_only_generation(n, p, seen):
-    """`--dispatch` is an explicit request: when every ci.yml run at this head was cancelled (ci-cancel) and
-    none started, no rerun path runs in this mode, so it opens a new dispatch generation instead of skipping (#100)."""
+    """`--dispatch` is an explicit request: when every ci.yml run at this head was cancelled (ci-cancel) and none
+    started, no rerun path runs in this mode, so it dispatches one generation above the recorded one (#100). The bump
+    is local to this call and never written to seen: the tick's own view of the generation is unchanged."""
     gen_k, runs = f"{n}:dispatch-gen:{p['headRefOid']}", dispatched_runs(p["headRefOid"]) or []
     mine = _runs_of(runs, SUITE_WORKFLOWS[0])
     all_cancelled = all((r.get("conclusion") or "") == "cancelled" for r in mine)
-    if mine and all_cancelled and not suite_started(runs, SUITE_WORKFLOWS[0]):
-        seen[gen_k] = seen.get(gen_k, 0) or 1   # once: a repeat call inside the grace window must not dispatch twice
-    return seen.get(gen_k, 0)
+    bump = 1 if mine and all_cancelled and not suite_started(runs, SUITE_WORKFLOWS[0]) else 0
+    return seen.get(gen_k, 0) + bump
+
+
+def _bump_barred(n, p, seen):
+    """A hand-cancelled red or conflicting head is not re-dispatched by the cancelled-only bump."""
+    return p.get("mergeStateStatus") in ("DIRTY", "CONFLICTING") or ci_gate_text(n, p, seen).startswith("RED")
 
 
 def _dispatch_checked(n, p, seen, seen_path, log, attention):
@@ -1143,7 +1156,9 @@ def _dispatch_checked(n, p, seen, seen_path, log, attention):
         print(f"#{n} review is not approve at head {p['headRefOid'][:9]}: nothing dispatched")
         _flush_seen_attention(seen, seen_path, attention)
         return 0
-    owned = dispatch_ci(n, p, seen, log, attention, _cancelled_only_generation(n, p, seen))
+    gen_k = f"{n}:dispatch-gen:{p['headRefOid']}"
+    gen = seen.get(gen_k, 0) if _bump_barred(n, p, seen) else _cancelled_only_generation(n, p, seen)
+    owned = dispatch_ci(n, p, seen, log, attention, gen)
     print("\n".join(f"ACTION {l}" for l in log) or f"#{n}: nothing to dispatch")
     print("dispatch path" if owned else "legacy path (dispatch unavailable)")
     prune_seen(seen)
@@ -1882,19 +1897,20 @@ def _update_step(n, p, blocked, seen, log, attention):
     return True
 
 
-def _recheck_step(n, p, runs_here, blocked, seen, log, dispatching=False):
+def _recheck_step(n, p, runs_here, blocked, seen, log, dispatching=False, attention=None):
     if not (RECHECK.get(str(n)) == p["headRefOid"][:9] and any(r.endswith("\tfailure") for r in runs_here)):
         return False
     if dispatching:
         return True       # the fresh evaluation is a new dispatch GENERATION at the same head (slot_ci_phase bumped it)
     # Legacy: a rerun replays the ORIGINAL event payload, so a metadata-only fix never clears by rerun. A fresh
-    # head does: ask the sync for its empty start-CI commit, once per head.
+    # head does: dispatch ci.yml afresh for this head, once per head.
     k = f"{n}:recheck-start-ci:{p['headRefOid']}"
     if k not in seen and not blocked and not p.get("isCrossRepository"):
         seen[k] = int(time.time())
         log.append(f"start-ci #{n} (stale red at a recheck head: fresh event needed)")
         if not DRY:
-            start_suite_dispatch(n, p, seen, log, [], seen.get(f"{n}:dispatch-gen:{p['headRefOid']}", 0))
+            gen = seen.get(f"{n}:dispatch-gen:{p['headRefOid']}", 0)
+            start_suite_dispatch(n, p, seen, log, [] if attention is None else attention, gen)
     return True
 
 
@@ -1947,7 +1963,7 @@ def slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=False):
     dispatching = not blocked and not skip_dispatch and dispatch_ci(n, p, seen, log, attention, seen.get(gen_k, 0))   # False = legacy
     runs_here = sh("gh", "api", f"repos/{REPO}/actions/runs?head_sha={p['headRefOid']}&per_page=100",
                    "--paginate", "--jq", '.workflow_runs[]|[.id, .status, (.conclusion // "")]|@tsv').splitlines()
-    if _recheck_step(n, p, runs_here, blocked, seen, log, dispatching):
+    if _recheck_step(n, p, runs_here, blocked, seen, log, dispatching, attention):
         return True
     cancelled = [r.split("\t")[0] for r in runs_here if r.endswith("\tcancelled")]
     live = any(r.split("\t")[1] != "completed" for r in runs_here if r)

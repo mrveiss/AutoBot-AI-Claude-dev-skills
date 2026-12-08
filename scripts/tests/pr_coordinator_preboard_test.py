@@ -39,6 +39,8 @@ class Base(unittest.TestCase):
     def fake_rc(self, *a):
         if "contents/.github/workflows/dispatch-preboard-guards.yml?ref=" in " ".join(a):
             return (self.wf_rc[0], self.wf_src, self.wf_rc[1])
+        if "contents/.github/workflows/ci.yml?ref=" in " ".join(a):
+            return 0, "on:\n  workflow_dispatch:\n", ""   # ref_dispatchable: the head's ci.yml is cut over
         self.dispatched.append(a)
         return self.dispatch_rc
 
@@ -181,12 +183,7 @@ class Advisory(Base):
 
 
 class NeverGates(Base):
-    """Whatever the lane says, the suite starter behaves exactly as before the lane existed (legacy path)."""
-
-    def setUp(self):
-        super().setUp()
-        os.environ["PR_COORDINATOR_DISPATCH"] = "0"
-        self.addCleanup(os.environ.pop, "PR_COORDINATOR_DISPATCH", None)
+    """Whatever the lane says, the suite starter behaves exactly as before the lane existed."""
 
     def test_suite_starts_whatever_the_lane_state(self):
         states = {"no result": ("", None), "pending": ("11\tin_progress\t", None), "cancelled": ("11\tcompleted\tcancelled", None),
