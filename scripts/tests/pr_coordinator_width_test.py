@@ -131,6 +131,27 @@ class PreflightMode(unittest.TestCase):
         with mock.patch.object(PC, "PREFLIGHT", True), mock.patch.object(PC, "sh_rc", return_value=(1, "", "x")):
             self.assertEqual(PC.slot_cap(), PC.WIDTH)
 
+    def test_a_failed_or_empty_read_is_never_cached(self):
+        for first in ((1, "", "x"), (0, "", ""), (0, "  \n", "")):
+            PC._TIER_DECLARED.clear()
+            with mock.patch.object(PC, "sh_rc", return_value=first):
+                self.assertFalse(PC.tier_declared("br"))
+            self.assertNotIn("br", PC._TIER_DECLARED)
+            with mock.patch.object(PC, "sh_rc", return_value=(0, self.CI_WITH, "")):
+                self.assertTrue(PC.tier_declared("br"))      # the next ask re-reads and now sees the input
+
+    def test_preflight_marker_is_pruned_when_old_and_kept_when_fresh(self):
+        now = 10_000_000
+        old, new = now - PC.SEEN_MAX_AGE_SECS - 5, now - 10
+        seen = {f"7:preflight:{'a' * 40}": old, f"8:preflight:{'b' * 40}": new, "7:red:x": old}
+        PC.prune_seen(seen, now)
+        self.assertEqual(sorted(seen), sorted([f"8:preflight:{'b' * 40}", "7:red:x"]))
+
+    def test_a_good_read_is_cached_per_ref(self):
+        with mock.patch.object(PC, "sh_rc", return_value=(0, self.CI_WITH, "")) as m:
+            PC.tier_declared("a"), PC.tier_declared("a"), PC.tier_declared("b")
+        self.assertEqual(m.call_count, 2)
+
     def test_tier_arg_only_when_declared(self):
         log = []
         with mock.patch.object(PC, "PREFLIGHT", True):

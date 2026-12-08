@@ -53,5 +53,33 @@ class Ratchet(unittest.TestCase):
         self.assertTrue(all(isinstance(v, int) for fns in base.values() for v in fns.values()))
 
 
+class BaselineRatchet(unittest.TestCase):
+    OLD = '{"scripts/x": {"f": 40, "g": 35}}'
+
+    def test_lowering_or_deleting_an_entry_is_fine(self):
+        self.assertEqual(CAL.baseline_problems('{"scripts/x": {"f": 39}}', self.OLD), [])
+
+    def test_unchanged_baseline_is_fine(self):
+        self.assertEqual(CAL.baseline_problems(self.OLD, self.OLD), [])
+
+    def test_raising_a_value_is_refused(self):
+        bad = CAL.baseline_problems('{"scripts/x": {"f": 41, "g": 35}}', self.OLD)
+        self.assertEqual(len(bad), 1)
+        self.assertIn("scripts/x::f raised to 41", bad[0])
+
+    def test_a_new_entry_is_refused(self):
+        self.assertIn("is new", CAL.baseline_problems('{"scripts/x": {"f": 40, "h": 31}}', self.OLD)[0])
+        self.assertIn("is new", CAL.baseline_problems('{"scripts/y": {"f": 1}, "scripts/x": {"f": 40}}', self.OLD)[0])
+
+    def test_a_brand_new_baseline_file_has_nothing_to_compare(self):
+        self.assertEqual(CAL.baseline_problems(self.OLD, None), [])
+
+    def test_garbage_is_refused(self):
+        self.assertEqual(len(CAL.baseline_problems("{", self.OLD)), 1)
+
+    def test_committed_pr_coordinator_main_stays_at_the_release_value(self):
+        self.assertEqual(CAL.load_baseline()["scripts/pr-coordinator"]["main"], 139)
+
+
 if __name__ == "__main__":
     unittest.main()

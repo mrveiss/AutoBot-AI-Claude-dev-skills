@@ -51,6 +51,23 @@ class ParseFailures(unittest.TestCase):
                "=== short test summary info ===")
         self.assertEqual(PC.failed_tests(log), [("a/x_test.py", "test_a"), ("b/y_test.py", "TestK.test_b[1]")])
 
+    def test_fixture_summary_total_matches_the_parsed_failures(self):
+        self.assertEqual(PC.summary_failures(REAL), 1)
+
+    def test_more_failures_in_the_summary_than_parsed_is_refused(self):
+        self.assertIsNone(PC.failed_tests(REAL.replace("1 failed,", "2 failed,")))
+
+    def test_errors_count_towards_the_summary_total(self):
+        self.assertIsNone(PC.failed_tests(REAL.replace("1 failed,", "1 failed, 1 error,")))
+        self.assertEqual(PC.summary_failures(REAL.replace("1 failed,", "3 failed, 2 errors,")), 5)
+
+    def test_a_failure_hidden_outside_the_failures_block_is_refused(self):
+        self.assertIsNone(PC.failed_tests(REAL.replace("=== FAILURES ===", "=== SOMETHING ===")))
+
+    def test_flake_rerun_refuses_when_the_counts_differ(self):
+        PC.job_log = lambda job, keep=None: REAL.replace("1 failed,", "2 failed,")
+        self.assertIsNone(PC.untouched_failures({"python-suite shard 1/2": 11}, {"src/a.py"}))
+
 
 class FlakeRerun(unittest.TestCase):
     def setUp(self):

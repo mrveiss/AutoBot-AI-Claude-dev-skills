@@ -4,12 +4,14 @@
 The function rule is a RATCHET: function-length-baseline.json ({path: {function name: length}}) lists the functions that
 were already over 30 lines when the rule was introduced. A listed function may be touched but must not grow past its
 baseline length; every other function must be <= 30. Never raise a number in the baseline: shrink the function, then
-lower or delete its entry. The staged blob (`git show :path`) is measured, not the working tree."""
+lower or delete its entry. The ratchet is enforced: a staged baseline whose value exceeds the HEAD blob's, or that adds
+an entry HEAD does not have, is refused. The staged blob (`git show :path`) is measured, not the working tree."""
 import ast, json, re, subprocess, sys
 from pathlib import Path
 
 MAX_LINE, MAX_FUNC = 120, 30
 BASELINE = Path(__file__).with_name("function-length-baseline.json")
+BASELINE_REL = "scripts/precommit/function-length-baseline.json"
 HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@")
 
 
@@ -72,9 +74,32 @@ def long_functions(path, touched, baseline=None, source=None):
     return bad
 
 
+def baseline_problems(staged, head):
+    """Entries of the staged baseline text that are new or larger than in the HEAD text (None head = file is new)."""
+    try:
+        new = json.loads(staged)
+    except ValueError:
+        return [f"{BASELINE_REL}: not valid JSON"]
+    if head is None:
+        return []
+    old = json.loads(head)
+    return [f"{BASELINE_REL}: {path}::{fn} {'is new' if fn not in old.get(path, {}) else 'raised to ' + str(n)}"
+            f" (a baseline only ratchets down: shrink the function)"
+            for path, fns in new.items() for fn, n in fns.items()
+            if n > old.get(path, {}).get(fn, 0)]
+
+
+def staged_baseline_problems():
+    staged = staged_source(BASELINE_REL)
+    if staged is None:
+        return []
+    r = subprocess.run(["git", "show", f"HEAD:{BASELINE_REL}"], capture_output=True, text=True, encoding="utf-8")
+    return baseline_problems(staged, r.stdout if r.returncode == 0 else None)
+
+
 def main():
     added = added_lines()
-    problems = long_lines(added)
+    problems = long_lines(added) + staged_baseline_problems()
     for path, lines in added.items():
         if path.startswith("scripts/") and "/tests/" not in path and is_python(path):
             problems += long_functions(path, set(lines))

@@ -177,6 +177,7 @@ def check_pr(n, facts=None):
         why.append(f"no ledger approve at head {head[:9]}")
     if pc().sh_rc(str(S / "pr-coordinator"), "--proof-check", str(n))[0]:
         why.append("pr-coordinator --proof-check failed")
+    why += red_label_problems(n, f)
     if pc().PREFLIGHT:    # owner 2026-12-08: the full suite runs once, on the stack; a PR needs only the cheap tier
         bad = preflight_problems(head)
         return why + ([f"pre-flight jobs at head: {', '.join(bad)}"] if bad else [])
@@ -184,6 +185,19 @@ def check_pr(n, facts=None):
         why.append(f"no completed+success ci.yml run at head {head[:9]}")
     bad = context_problems(head)
     return why + ([f"required contexts at head: {', '.join(bad)}"] if bad else [])
+
+
+def red_label_problems(n, f):
+    """A PR carrying `ci-red` is refused while its ejection record is at this head, or missing (an unrecorded label is
+    never read as cleared): only a new head, once pr-coordinator has removed the label, makes it eligible again."""
+    if RED_LABEL not in [l["name"] for l in f.get("labels") or []]:
+        return []
+    rec = pc().ci_red_read().get(str(n))
+    if rec is None:
+        return [f"{RED_LABEL} label with no ejection record: not re-stacked"]
+    if rec == f["headRefOid"]:
+        return [f"{RED_LABEL}: ejected at this head {rec[:9]}, no re-stack until a new head"]
+    return []
 
 
 def preflight_problems(head):
@@ -543,11 +557,9 @@ def ensure_red_label():
 
 
 def record_red_head(n, head):
-    """pr-coordinator keeps the PR out of the slots until its head differs from this record (ci_red_why)."""
-    path = pc().STATE / "ci-red.json"
-    rec = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    rec[str(n)] = head
-    pc().write_atomic(path, json.dumps(rec))
+    """pr-coordinator keeps the PR out of the slots until its head differs from this record (ci_red_why). The write is
+    pr-coordinator's own locked read-modify-write: the one implementation both tools share."""
+    pc().ci_red_record(n, head)
 
 
 def eject_red(st, culprit, jobs):
@@ -590,12 +602,25 @@ def land_prefix(st, k):
     return rc, list(load(sub["id"])["landed"])
 
 
+def scratch_after(st, done):
+    """Delete the stack and probe branches only once the split succeeded (prefix landed AND culprit ejected). Otherwise
+    they are the evidence a rebuild or a re-run needs: keep them and print the recovery path. Returns an rc."""
+    if not done:
+        print(f"KEPT scratch branches {scratch_branches(st)}: the split did not finish; fix it (or rebuild a stack of "
+              f"the remaining PRs), then `stack-land --split {st['id']} --cleanup` deletes them")
+        return 0
+    bad = delete_branches(scratch_branches(st))
+    for e in bad:
+        print(f"WARNING: scratch branch not deleted ({e}): re-run --split {st['id']} --cleanup")
+    return 1 if bad else 0
+
+
 def split_finish(st):
     """red - green == 1: PRs before the culprit land (their own sub-stack run was green), the culprit is labelled red,
     everything after it must be re-stacked on the new main. The culprit is ejected only once EVERY PR before it is in
     `landed` (strict order); a partial landing is reported and nothing is ejected."""
     b, k = st["bisect"], st["bisect"]["green"]
-    culprit, prefix, rc = st["prs"][b["red"] - 1], [s["pr"] for s in st["prs"][:k]], 0
+    culprit, prefix, rc, done = st["prs"][b["red"] - 1], [s["pr"] for s in st["prs"][:k]], 0, False
     try:
         if b.get("landed") and set(prefix) - set(b["landed"]):
             die(f"partial landing {b['landed']} of {prefix}: main moved, rebuild a stack of the rest")
@@ -609,23 +634,36 @@ def split_finish(st):
         else:
             rc = rc or 1
             print(f"PARTIAL: landed {b['landed']} of {prefix}: #{culprit['pr']} is NOT ejected, rebuild the rest")
+        done = rc == 0 and bool(b.get("ejected"))
     finally:
         st["landed"] = list(b.get("landed", []))
         save(st)
-        for e in delete_branches(scratch_branches(st)):
-            print(f"WARNING: scratch branch not deleted ({e}): re-run --split ID --cleanup")
-            rc = rc or 1
+        rc = rc or scratch_after(st, done)
     print(f"SPLIT DONE: landed {b.get('landed', [])}  red {culprit['pr']}  re-stack on new main: "
           f"{[s['pr'] for s in st['prs'][b['red']:]]}")
     return rc
 
 
+def main_ci_why(sha):
+    """"" when main's LATEST ci.yml run at `sha` is completed+success, else the reason a stack failure proves nothing:
+    the lookup failed, there is no completed run at all, or the latest run is not a success."""
+    rc, out, err = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?head_sha={sha}&per_page=100", "--paginate",
+                          "--jq", '[.workflow_runs[]|select(.head_sha=="%s")]|sort_by(.created_at)|last'
+                                  '|select(.!=null)|[.status,(.conclusion//"")]|@tsv' % sha)
+    last = out.splitlines()[-1:] if not rc else []
+    if rc:
+        return f"cannot read the ci.yml runs at base {sha[:9]}: {err[:120]}"
+    if not last or not last[0].strip():
+        return f"no completed ci.yml run at base {sha[:9]}"
+    if last == ["completed\tsuccess"]:
+        return ""
+    status, _, concl = last[0].partition("\t")
+    return f"no completed ci.yml run at base {sha[:9]} (latest is {status})" if status != "completed" else \
+        f"main red at {sha[:9]} (latest ci.yml run: {concl})"
+
+
 def main_ci_ok(sha):
-    """main's LATEST ci.yml run at `sha` is completed+success (else a stack failure proves nothing)."""
-    rc, out, _ = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?head_sha={sha}&per_page=100", "--paginate",
-                        "--jq", '[.workflow_runs[]|select(.head_sha=="%s")]|sort_by(.created_at)|last'
-                                '|select(.!=null)|[.status,(.conclusion//"")]|@tsv' % sha)
-    return not rc and out.splitlines()[-1:] == ["completed\tsuccess"]
+    return not main_ci_why(sha)
 
 
 def split_gate(st):
@@ -645,8 +683,8 @@ def split_gate(st):
         save(st)
         print(f"stack run {st['run_id']} red: re-running once before counting it red")
         return 2
-    if "main_ok" not in st and not main_ci_ok(st["base"]):
-        die(f"refused: main red at {st['base'][:9]} (no completed+success ci.yml run): fix main before bisecting")
+    if "main_ok" not in st and (why := main_ci_why(st["base"])):
+        die(f"refused: {why}: fix main before bisecting")
     st["main_ok"] = True
     return None
 

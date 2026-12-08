@@ -825,12 +825,14 @@ _TIER_DECLARED = {}
 
 
 def tier_declared(ref):
-    """True when ci.yml AT `ref` declares the `tier` dispatch input (an undeclared input is HTTP 422). Cached per ref
-    for the process; an unreadable file is not cached and reads as undeclared."""
+    """True when ci.yml AT `ref` declares the `tier` dispatch input (an undeclared input is HTTP 422). Only a READ file
+    is cached per ref: a failed or empty read is never cached (it would pin the narrow width / full-suite dispatch for
+    the rest of the tick) and reads as undeclared this once. Dispatch asks with its own ref (tier_args); the slot
+    width asks with `main`, which every slot head is synced to (owner 2026-11-18: slot PRs are kept synced)."""
     if ref not in _TIER_DECLARED:
         rc, src, _ = sh_rc("gh", "api", "-H", "Accept: application/vnd.github.raw",
                            f"repos/{REPO}/contents/.github/workflows/ci.yml?ref={ref}")
-        if rc:
+        if rc or not (src or "").strip():
             return False
         _TIER_DECLARED[ref] = declares_dispatch_input(src, TIER_INPUT)
     return _TIER_DECLARED[ref]
@@ -1037,16 +1039,26 @@ def mirror_cleanup(prs, slots, log, seen=None):
 
 
 def prune_seen(seen, now=None):
-    """Drop notified.json keys older than 14 days: dispatch records, ref-dispatchable memos and per-day keys."""
+    """Drop notified.json keys older than 14 days: dispatch records, ref-dispatchable memos, pre-flight markers and
+    per-day keys."""
     cut = int(now or time.time()) - SEEN_MAX_AGE_SECS
     for k, v in list(seen.items()):
         if ":dispatch:" in k or ":ref-dispatchable:" in k:
             ts = v.get("ts") if isinstance(v, dict) else None
             if not isinstance(ts, (int, float)) or ts < cut:
                 del seen[k]
+        elif re.match(r"^\d+:preflight:[0-9a-f]+$", k):        # the pre-flight dispatch marker (a plain timestamp)
+            if not isinstance(v, (int, float)) or v < cut:
+                del seen[k]
         elif re.match(r"^queue-runaway:\d{4}-\d{2}-\d{2}$", k):
             if not isinstance(v, (int, float)) or v < cut:
                 del seen[k]
+
+
+def housekeeping(seen, open_numbers):
+    """Once per tick: drop expired notified.json keys and the ci-red records of PRs that are no longer open."""
+    prune_seen(seen)
+    ci_red_prune(open_numbers)
 
 
 def runaway_page(prs, seen, attention):
@@ -1742,9 +1754,28 @@ def run_of_job(job_id):
     return out or None, path
 
 
+SUMMARY_LINE = re.compile(r"^=+ (.*\b(?:passed|failed|errors?|skipped)\b.*) in [\d.]+s\b.*=+$", re.M)
+
+
+def summary_failures(text):
+    """The `N failed` + `N error(s)` total of pytest's final summary line, or None when the log has no summary line."""
+    lines = SUMMARY_LINE.findall(text)
+    if not lines:
+        return None
+    return sum(int(m.group(1)) for m in re.finditer(r"(\d+) (?:failed|errors?)\b", lines[-1]))
+
+
 def failed_tests(text):
-    """[(file, test)] from the pytest FAILURES block of a job log. The suite runs `-rs`, so there are no `FAILED ...`
-    lines: each failure is a `_ test_name _` header followed by its first `path.py:LINE: ...` traceback location."""
+    """[(file, test)] from the pytest FAILURES block of a job log, or None when the number parsed differs from the
+    summary line's failed+error total (a partly parsed log is never trusted: the caller then refuses the rerun).
+    The suite runs `-rs`, so there are no `FAILED ...` lines: each failure is a `_ test_name _` header followed by its
+    first `path.py:LINE: ...` traceback location."""
+    found = _failure_blocks(text)
+    total = summary_failures(text)
+    return None if total is not None and total != len(found) else found
+
+
+def _failure_blocks(text):
     found, inside, name = [], False, None
     for line in text.splitlines():
         if FAILURES_HDR.match(line):
@@ -1800,6 +1831,12 @@ def flake_rerun(p, seen, log, attention):
         attention.append({"pr": n, "kind": "flake", "owner": p.get("owner"), "owner_state": p.get("alive"),
                           "head": head[:9], "tests": tests[:10], "title": p["title"][:70]})
     return []
+
+
+def auto_rerun(p, seen, log, attention):
+    """The red names left after the once-per-head reruns: runner-infrastructure failures, then untouched flakes."""
+    p["red"] = infra_rerun(p, seen, log)
+    return flake_rerun(p, seen, log, attention)
 
 
 def _update_step(n, p, blocked, seen, log, attention):
@@ -2278,24 +2315,60 @@ LOW_FORK_WHY = "fork PR not admitted in a DEGRADED (low API quota) tick: its app
 RED_LABEL = os.environ.get("STACK_LAND_RED_LABEL", "ci-red")   # stack-land ejects the culprit of a red stack with it
 
 
+def ci_red_read(path=None):
+    """STATE/ci-red.json as {pr: head}; a missing, unreadable, non-dict or non-string entry reads as empty/absent."""
+    path = path or STATE / "ci-red.json"
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {str(k): v for k, v in rec.items() if isinstance(v, str)} if isinstance(rec, dict) else {}
+
+
+def ci_red_update(mutate, path=None):
+    """THE one writer of ci-red.json (this tool and stack-land both call it): read, `mutate(rec)` in place and write
+    back under one flock, so two tools never lose each other's update. Returns the record as written."""
+    path = path or STATE / "ci-red.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rec = ci_red_read(path)
+        before = dict(rec)
+        mutate(rec)
+        if rec != before or not path.exists():
+            write_atomic(path, json.dumps(rec))
+        return rec
+
+
+def ci_red_record(n, head, path=None):
+    """Record that PR n was ejected at `head`."""
+    return ci_red_update(lambda rec: rec.__setitem__(str(n), head), path)
+
+
+def ci_red_prune(open_numbers, path=None):
+    """Drop the records of PRs that are no longer open (merged or closed: their entry can never matter again)."""
+    keep = {str(n) for n in open_numbers}
+    return ci_red_update(lambda rec: [rec.pop(k) for k in list(rec) if k not in keep], path)
+
+
 def ci_red_why(p, path=None):
     """A PR labelled `ci-red` (stack-land ejected it as the failing PR) is not re-admitted or re-stacked until its head
     changes. STATE/ci-red.json {pr: head at ejection} is written by stack-land; a label with no record is recorded at
     the head first seen. A new head removes the label and the record, and the PR is eligible again."""
-    n, head, path = str(p["number"]), p["headRefOid"], path or STATE / "ci-red.json"
+    n, head = str(p["number"]), p["headRefOid"]
     if not any(l["name"] == RED_LABEL for l in (p.get("labels") or {}).get("nodes", [])):
         return ""
-    rec = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    if rec.setdefault(n, head) == head:
-        if not DRY:
-            write_atomic(path, json.dumps(rec))
+    if DRY:
+        recorded = ci_red_read(path).get(n, head)
+    else:
+        recorded = ci_red_update(lambda rec: rec.setdefault(n, head), path)[n]
+    if recorded == head:
         return f"ci-red: ejected from a landing stack at {head[:9]}, no slot until a new head"
     if DRY:
         return ""
     if sh_rc("gh", "pr", "edit", n, "--repo", REPO, "--remove-label", RED_LABEL)[0]:
         return "ci-red: new head but the label could not be removed, retry next tick"
-    rec.pop(n)
-    write_atomic(path, json.dumps(rec))
+    ci_red_update(lambda rec: rec.pop(n, None), path)
     return ""
 
 
@@ -2431,8 +2504,7 @@ def main():
         n, red, active, total = p["number"], *ci_state(p, preflight_allow(p, seen))
         p["red"], p["active"], p["total"] = red, active, total
         if not LOW_QUOTA:
-            p["red"] = red = infra_rerun(p, seen, log)
-            p["red"] = red = flake_rerun(p, seen, log, attention)
+            p["red"] = red = auto_rerun(p, seen, log, attention)
         p["awaiting"] = fork_awaiting_approval(p, red)
         if not LOW_QUOTA and not p["awaiting"] and p.get("isCrossRepository") and not p["total"] and not p["isDraft"] \
                 and p["mergeable"] != "CONFLICTING":
@@ -2516,7 +2588,7 @@ def main():
 
     release_promotion_phase(prs, r, seen, log, attention)
     if not DRY:
-        prune_seen(seen)
+        housekeeping(seen, open_nums)
         write_atomic(seen_path, json.dumps(seen))
         write_atomic(recent_path, json.dumps(RECENT))
         sh("redis-cli", "--no-auth-warning", "-n", "15", "DEL", "claude:landing-order")

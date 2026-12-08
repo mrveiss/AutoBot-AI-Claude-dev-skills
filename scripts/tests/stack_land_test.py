@@ -223,12 +223,56 @@ class Preflight(unittest.TestCase):
         self.assertEqual(SL.check_pr(5, f), [])
 
 
+class RedLabel(unittest.TestCase):
+    """check_pr refuses a `ci-red` PR while its ejection record is at the head, or missing."""
+    HEAD = "a" * 40
+
+    def setUp(self):
+        self.rec = {}
+        self.addCleanup(SL._PC.__setitem__, slice(None), list(SL._PC))
+        SL._PC[:] = [type("PC", (), {"ci_red_read": lambda s: self.rec})()]
+
+    def facts(self, label=True, head=None):
+        return {"headRefOid": head or self.HEAD, "labels": [{"name": "ci-red"}] if label else []}
+
+    def test_unlabelled_pr_is_fine(self):
+        self.assertEqual(SL.red_label_problems(5, self.facts(False)), [])
+
+    def test_label_at_the_recorded_head_is_refused(self):
+        self.rec = {"5": self.HEAD}
+        self.assertIn("no re-stack until a new head", SL.red_label_problems(5, self.facts())[0])
+
+    def test_label_with_no_record_is_refused(self):
+        self.assertIn("no ejection record", SL.red_label_problems(5, self.facts())[0])
+
+    def test_label_at_a_new_head_is_not_refused_here(self):
+        self.rec = {"5": "b" * 40}
+        self.assertEqual(SL.red_label_problems(5, self.facts()), [])
+
+    def test_check_pr_carries_the_refusal(self):
+        names = ("pr_facts", "ci_run_ok", "context_problems", "preflight_problems")
+        saved = {k: getattr(SL, k) for k in names}
+        self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
+        f = {**self.facts(), "state": "OPEN", "isDraft": False, "baseRefName": "main", "mergeable": "MERGEABLE"}
+        SL._PC[0] = type("PC", (), {"ci_red_read": lambda s: {"5": self.HEAD}, "PREFLIGHT": False,
+                                    "_redis": lambda s: type("R", (), {"exists": lambda s, k: False})(),
+                                    "review_ok": lambda s, n, f: True, "sh_rc": lambda s, *a: (0, "", "")})()
+        SL.ci_run_ok, SL.context_problems = lambda h: True, lambda h: []
+        self.assertTrue(any("ci-red" in w for w in SL.check_pr(5, f)))
+
+    def test_record_red_head_uses_the_shared_writer(self):
+        calls = []
+        SL._PC[0] = type("PC", (), {"ci_red_record": lambda s, n, h: calls.append((n, h))})()
+        SL.record_red_head(5, self.HEAD)
+        self.assertEqual(calls, [(5, self.HEAD)])
+
+
 class Split(unittest.TestCase):
     """Bisecting a red stack: probes are prefixes, strict order, the green prefix lands, the culprit is labelled."""
     def setUp(self):
         self.calls, self.runs, self.landed_subs, self.reruns, self.deleted = [], {}, [], [], []
         names = ("load", "save", "run_info", "failing_jobs", "git", "dispatch_stack", "cmd_land", "_PC", "rerun_run",
-                 "main_ci_ok", "record_red_head")
+                 "main_ci_why", "record_red_head")
         saved = {k: getattr(SL, k) for k in names}
         self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
         self.addCleanup(SL._PC.__setitem__, slice(None), list(SL._PC))
@@ -244,7 +288,7 @@ class Split(unittest.TestCase):
         SL.dispatch_stack = self.dispatch
         SL.cmd_land = self.cmd_land
         SL.rerun_run = lambda rid: self.reruns.append(rid)
-        SL.main_ci_ok = lambda sha: self.main_ok
+        SL.main_ci_why = lambda sha: "" if self.main_ok else "main red at b (latest ci.yml run: failure)"
         SL.record_red_head = lambda n, head: self.calls.append(("record", n, head))
         SL._PC[:] = [type("PC", (), {"sh_rc": lambda s, *a: self.fake_rc(a)})()]
         self.runs[100] = ("completed", "failure", "t4", "")
@@ -363,6 +407,13 @@ class Split(unittest.TestCase):
         self.assertIn("main red at b", err.getvalue())
         self.assertEqual([c for c in self.calls if c[0] == "dispatch"], [])
 
+    def test_no_run_at_the_base_is_refused_with_its_own_message(self):
+        SL.main_ci_why = lambda sha: f"no completed ci.yml run at base {sha[:9]}"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            SL.cmd_split("s")
+        self.assertIn("refused: no completed ci.yml run at base b: fix main", err.getvalue())
+
     def test_partial_landing_never_ejects(self):
         self.land_only = 1                                   # only #10 of the prefix [10, 11] landed
         SL.cmd_split("s")
@@ -394,12 +445,42 @@ class Split(unittest.TestCase):
         self.fail_marker = "label create"
         self.assertIn("cannot create label", SL.ensure_red_label())
 
-    def test_probe_branches_are_deleted_even_when_the_landing_dies(self):
+    def test_probe_branches_are_kept_with_the_recovery_path_when_the_landing_dies(self):
         self.land_only = "die"
         SL.cmd_split("s")
         self.finish_probe(2, "success")
-        with self.assertRaises(SystemExit):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
             self.finish_probe(3, "failure")
+        self.assertEqual(self.deleted, [])
+        self.assertIn("KEPT scratch branches", out.getvalue())
+        self.assertIn("--split s --cleanup", out.getvalue())
+
+    def test_branches_are_kept_after_a_partial_landing_or_a_failed_eject(self):
+        for marker, land_only in (("--add-label", None), (None, 1)):
+            self.setUp()
+            self.fail_marker, self.land_only = marker, land_only
+            SL.cmd_split("s")
+            self.finish_probe(2, "success")
+            self.assertEqual(self.finish_probe(3, "failure"), 1)
+            self.assertEqual(self.deleted, [], marker)
+
+    def test_branches_are_deleted_once_the_split_succeeded(self):
+        SL.cmd_split("s")
+        self.finish_probe(2, "success")
+        self.assertEqual(self.finish_probe(3, "failure"), 0)
+        self.assertEqual(sorted(self.deleted), ["stack/s", "stack/s-p2", "stack/s-p3"])
+
+    def test_a_second_split_after_a_full_landing_never_lands_again(self):
+        self.fail_marker = "--add-label"
+        SL.cmd_split("s")
+        self.finish_probe(2, "success")
+        self.assertEqual(self.finish_probe(3, "failure"), 1)     # prefix [10, 11] landed, the eject failed
+        self.assertEqual(self.landed_subs, ["s-p2"])
+        self.fail_marker = None
+        self.assertEqual(SL.cmd_split("s"), 0)                   # the retry only ejects
+        self.assertEqual(self.landed_subs, ["s-p2"])
+        self.assertEqual(self.st["bisect"]["ejected"], 12)
         self.assertEqual(sorted(self.deleted), ["stack/s", "stack/s-p2", "stack/s-p3"])
 
     def test_delete_failure_is_reported_and_fails_the_run(self):
@@ -418,7 +499,9 @@ class Split(unittest.TestCase):
 
     def test_main_ci_ok_reads_the_latest_run_only(self):
         self.addCleanup(setattr, SL, "gh_api", SL.gh_api)
-        SL.main_ci_ok = self.saved_main_ci_ok
+        self.addCleanup(setattr, SL, "main_ci_ok", SL.main_ci_ok)
+        SL.main_ci_why = self.saved_main_ci_why
+        SL.main_ci_ok = lambda sha: not SL.main_ci_why(sha)
         for out, want in (("completed\tsuccess", True), ("completed\tfailure", False), ("", False),
                           ("in_progress\t", False)):
             SL.gh_api = lambda *a, o=out: (0, o, "")
@@ -426,7 +509,19 @@ class Split(unittest.TestCase):
         SL.gh_api = lambda *a: (1, "", "boom")
         self.assertFalse(SL.main_ci_ok("abc"))
 
-    saved_main_ci_ok = staticmethod(SL.main_ci_ok)
+    saved_main_ci_why = staticmethod(SL.main_ci_why)
+
+    def test_main_ci_why_distinguishes_no_run_from_a_red_run(self):
+        self.addCleanup(setattr, SL, "gh_api", SL.gh_api)
+        SL.main_ci_why = self.saved_main_ci_why
+        none = "no completed ci.yml run at base abcdef123"
+        want = {"": none, "in_progress\t": none + " (latest is in_progress)",
+                "completed\tfailure": "main red at abcdef123 (latest ci.yml run: failure)", "completed\tsuccess": ""}
+        for out, msg in want.items():
+            SL.gh_api = lambda *a, o=out: (0, o, "")
+            self.assertEqual(SL.main_ci_why("abcdef1234567"), msg, out)
+        SL.gh_api = lambda *a: (1, "", "boom")
+        self.assertIn("cannot read the ci.yml runs", SL.main_ci_why("abcdef1234567"))
 
 
 class LandRedRoutes(Land):

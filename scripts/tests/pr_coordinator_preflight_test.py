@@ -157,6 +157,43 @@ class CiRed(unittest.TestCase):
         with mock.patch.object(PC, "sh_rc", return_value=(1, "", "denied")):
             self.assertIn("could not be removed", PC.ci_red_why(self.p("f" * 13), self.path))
 
+    def test_garbage_record_reads_as_empty(self):
+        for text in ("{", "[1, 2]", '"x"', "null", '{"7": 5, "8": null}'):
+            self.path.write_text(text, encoding="utf-8")
+            self.assertEqual(PC.ci_red_read(self.path), {}, text)
+        self.assertEqual(PC.ci_red_read(self.path.with_name("absent.json")), {})
+
+    def test_garbage_record_is_rewritten_by_the_next_update(self):
+        self.path.write_text("[1]", encoding="utf-8")
+        PC.ci_red_record(7, HEAD, self.path)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"7": HEAD})
+
+    def test_concurrent_writers_never_lose_an_update(self):
+        import threading
+        ts = [threading.Thread(target=lambda i=i: [PC.ci_red_record(i * 100 + j, HEAD, self.path) for j in range(15)])
+              for i in range(6)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(len(json.loads(self.path.read_text(encoding="utf-8"))), 90)
+
+    def test_prune_drops_the_records_of_prs_that_are_not_open(self):
+        self.path.write_text(json.dumps({"7": HEAD, "8": HEAD, "x": HEAD}), encoding="utf-8")
+        self.assertEqual(PC.ci_red_prune({7, 9}, self.path), {"7": HEAD})
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"7": HEAD})
+
+    def test_housekeeping_prunes_seen_and_the_record_in_one_call(self):
+        self.addCleanup(setattr, PC, "STATE", PC.STATE)
+        PC.STATE = self.path.parent
+        self.path.write_text(json.dumps({"7": HEAD, "8": HEAD}), encoding="utf-8")
+        seen = {"7:dispatch:x": {"ts": 1}}
+        PC.housekeeping(seen, {7})
+        self.assertEqual((seen, PC.ci_red_read(self.path)), ({}, {"7": HEAD}))
+
+    def test_dry_tick_never_writes_the_record(self):
+        PC.DRY = True
+        self.assertIn("ci-red", PC.ci_red_why(self.p(HEAD), self.path))
+        self.assertFalse(self.path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

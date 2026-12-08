@@ -10,11 +10,15 @@ per-branch directory on the sidepiece, tests run there in a venv cached by the h
 Refuses: a full suite (no targets resolved), `repo_tests/` as a directory target (single files are fine),
 a target set above SIDE_TEST_MAX_FILES test files, and any code that is not provably the owner's.
 
-Trust boundary (external code never executes on the sidepiece). An author email is spoofable, so it is only the LAST
-layer. The checks, in order: (1) origin is the owner repo; (2) the branch has no pull request whose head repository is
-a fork (`gh pr list --head`: cross-repo -> refused; an unreadable answer is a refusal too); (3) every commit in
-origin/main..HEAD is reachable from a ref only the owner can write: a local branch or a branch of origin (a fork cannot
-push there), NOT merely from refs/pull/* or a fork remote; (4) every commit carries the owner's author email.
+Trust boundary (external code never executes on the sidepiece). An author email is spoofable and a local branch name
+is attacker-chosen, so neither is trusted: only origin is, because only the owner can push to it. The checks, in order:
+(1) origin is github.com/<owner repo>; (2) the branch has no pull request whose head repository is a fork (`gh pr list
+--head`: cross-repo -> refused; an unreadable answer is a refusal too); (3) PROVENANCE: (a) `origin/<branch>` exists;
+(b) every commit of origin/<branch>..HEAD (the local, unpushed ones) is in the reflog of the branch or HEAD with a
+locally-created action (commit, commit (amend|merge), merge, rebase pick/continue, cherry-pick) - a fetch, a pull, a
+`branch: Created from`, a reset to a foreign sha or a fast-forward merge is not; (c) no commit of origin/main..HEAD is
+reachable from refs/remotes/<non-origin>/* or refs/pull/*; (4) every commit carries the owner's author email (last
+layer only). Known limit: a local attacker who forges the reflog itself is out of scope.
 
 Environment (nothing about the host lives in this repo):
   SIDE_TEST_HOST, SIDE_TEST_USER, SIDE_TEST_KEY   required: ssh target and identity file
@@ -81,7 +85,7 @@ def current_branch(wt):
 def check_origin(wt):
     repo = env("SIDE_TEST_OWNER_REPO", "mrveiss/AutoBot-AI")
     url = git(wt, "remote", "get-url", "origin").strip()
-    if not re.search(rf"[:/]{re.escape(repo)}(\.git)?/?$", url):
+    if not re.search(rf"^(?:[a-z+]+://)?(?:[^@/]+@)?github\.com[:/]{re.escape(repo)}(\.git)?/?$", url, re.I):
         raise Refused(f"origin is not the owner repo {repo}: external code never runs here")
 
 
@@ -100,18 +104,52 @@ def check_not_fork_pr(wt, branch):
         raise Refused(f"branch {branch} is the head of a fork pull request: external code never runs here")
 
 
-def unowned_commits(wt):
-    """Commits of origin/main..HEAD reachable from no owner-controlled ref (local branches, origin/* branches)."""
-    out = git(wt, "rev-list", "HEAD", "--not", BASE, "--branches", "--remotes=origin")
-    return [c[:9] for c in out.split()]
+LOCAL_ACTION = re.compile(r"^(commit( \((amend|merge|initial)\))?:|merge |cherry-pick"
+                          r"|rebase \((pick|continue|squash|fixup|reword|edit)\))")
+
+
+def rev_set(wt, *args):
+    return set(git(wt, "rev-list", *args).split())
+
+
+def locally_created(wt, branch):
+    """Shas the reflogs of the branch and HEAD record as made here (never fetched, reset or fast-forwarded)."""
+    made = set()
+    for ref in (f"refs/heads/{branch}", "HEAD"):
+        for line in git(wt, "reflog", "show", "--format=%H%x09%gs", ref, check=False).splitlines():
+            sha, _, msg = line.partition("\t")
+            if LOCAL_ACTION.match(msg) and "Fast-forward" not in msg:
+                made.add(sha)
+    return made
+
+
+def foreign_ref_names(wt):
+    refs = git(wt, "for-each-ref", "--format=%(refname)", "refs/remotes", "refs/pull").split()
+    return [r for r in refs if r.startswith("refs/pull/") or not r.startswith("refs/remotes/origin/")]
+
+
+def check_provenance(wt, branch):
+    """The trust boundary of the header: (a) origin has the branch, (b) the unpushed commits were made here, (c) none of
+    the branch's commits is reachable from a fork remote or a pull ref."""
+    if git(wt, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}", check=False).strip() == "":
+        raise Refused(f"origin/{branch} does not exist: only a branch the owner pushed to origin is trusted")
+    unpushed = rev_set(wt, "HEAD", "--not", f"refs/remotes/origin/{branch}")
+    alien = unpushed - locally_created(wt, branch)
+    if alien:
+        raise Refused(f"commits not created on this machine ({', '.join(sorted(c[:9] for c in alien)[:5])}): they came "
+                      "from a fetch/pull/reset, not from the owner's own commits: refusing")
+    mine = rev_set(wt, "HEAD", "--not", BASE)
+    for ref in foreign_ref_names(wt):
+        shared = mine & rev_set(wt, ref, "--not", BASE)
+        if shared:
+            raise Refused(f"commit {sorted(shared)[0][:9]} is reachable from {ref} (a fork or pull ref): refusing")
 
 
 def check_authors(wt):
     check_origin(wt)
-    check_not_fork_pr(wt, current_branch(wt))
-    bad = unowned_commits(wt)
-    if bad:
-        raise Refused(f"commits only reachable from a pull-request or fork ref ({', '.join(bad[:5])}): refusing")
+    branch = current_branch(wt)
+    check_not_fork_pr(wt, branch)
+    check_provenance(wt, branch)
     owner = env("SIDE_TEST_OWNER_EMAIL", git(wt, "config", "user.email").strip())
     bad = foreign_commits(git(wt, "log", "--format=%H|%ae|%P", f"{BASE}..HEAD").splitlines(), owner)
     if bad:
@@ -183,15 +221,17 @@ def rpath(*parts):
 
 def remote_script(root, bdir, venv_key, reqs, files, timeout):
     """The remote script, built only from shlex-quoted values. `bdir` is this run's own work dir (removed on exit)."""
-    venv, tmp, work = rpath(root, "venvs", venv_key), rpath(root, "venvs", venv_key + ".tmp"), rpath(root, "work", bdir)
+    venv, work = rpath(root, "venvs", venv_key), rpath(root, "work", bdir)
+    tmp = rpath(root, "venvs", f"{venv_key}.tmp-{bdir}")      # per run: two runs never build in one directory
     pip = f"{tmp}/bin/pip install -q"
     installs = " && ".join(   # relative paths in a requirements file (-e ../pkg) resolve from its own directory
         f"(cd {work}/{shlex.quote(str(Path(r).parent))} && {pip} -r {shlex.quote(Path(r).name)})" for r in reqs)
     return "\n".join([
         "set -eu",
-        f"cleanup() {{ rm -rf {work}; }}; trap cleanup EXIT",
+        f"cleanup() {{ rm -rf {work} {tmp}; }}; trap cleanup EXIT",
         f"[ -x {venv}/bin/python ] || {{ rm -rf {tmp} && python3 -m venv {tmp} && "
-        f"{pip} pytest pytest-asyncio && {installs} && mv {tmp} {venv}; }}",   # no half-built cached venv
+        f"{pip} pytest pytest-asyncio && {installs} && "
+        f"{{ mv -T {tmp} {venv} || [ -x {venv}/bin/python ]; }}; }}",   # no half-built venv; a racing run is fine
         f"cd {work}",
         f"timeout {int(timeout)} {venv}/bin/python -m pytest -q -p no:cacheprovider "
         f'{" ".join(shlex.quote(f) for f in files)} 2>&1 | tail -n {SUMMARY_LINES}; exit "${{PIPESTATUS[0]}}"',
