@@ -30,6 +30,7 @@ class Base(unittest.TestCase):
         saved = dict(vars(PC))   # tests monkeypatch PC freely (ci_state, sh, RECHECK ...): restore all of it so no test leaks into the next
         self.addCleanup(lambda: (PC.__dict__.clear(), PC.__dict__.update(saved)))
         PC.DRY = False
+        PC.PREFLIGHT = False   # legacy mode: the lane tests below exercise the dispatch path
         self.calls, self.dispatched = [], []
         self.runs, self.runs_by_head, self.artifact, self.dispatch_rc = "", {}, None, (0, "", "")
         self.wf_src, self.wf_rc = "", (0, "")
@@ -78,6 +79,14 @@ RED_ARTIFACT = {"overall": "red", "sha": HEAD, "checks": {"types": {"status": "f
 
 
 class Advisory(Base):
+    def test_preflight_mode_skips_the_lane_and_logs_once(self):
+        PC.PREFLIGHT = True
+        seen, log, att = {}, [], []
+        for _ in range(3):
+            self.adv(seen, log, att)
+        self.assertEqual(self.dispatched, [])
+        self.assertEqual(log, ["#7 preboard lane skipped: pre-flight mode (the stack run is the gate)"])
+
     def adv(self, seen, log, att):
         return PC.preboard_advisory(7, self.p, seen, log, att)
 

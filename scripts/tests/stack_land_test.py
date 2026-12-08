@@ -172,6 +172,26 @@ class LandOne(unittest.TestCase):
         self.assertEqual(self.st["landed"], [5])
 
 
+class PreflightDefault(unittest.TestCase):
+    """stack-land has no PREFLIGHT parse of its own: it reads pr-coordinator's, so the two can never disagree."""
+    def test_default_is_the_coordinators_and_is_on(self):
+        self.assertTrue(self.fresh().PREFLIGHT)
+        self.assertTrue(hasattr(SL.pc(), "PREFLIGHT"))   # the one flag stack-land reads
+
+    @staticmethod
+    def fresh(**env):
+        import os
+        from unittest import mock
+        ld = importlib.machinery.SourceFileLoader("pc_fresh_sl", str(Path(PATH).parent / "pr-coordinator"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pc_fresh_sl", ld))
+        with mock.patch.dict(os.environ, env):
+            ld.exec_module(mod)
+        return mod
+
+    def test_env_zero_restores_the_legacy_gate_via_the_coordinator(self):
+        self.assertFalse(self.fresh(PR_COORDINATOR_PREFLIGHT="0").PREFLIGHT)
+
+
 if __name__ == "__main__":
     unittest.main()
 

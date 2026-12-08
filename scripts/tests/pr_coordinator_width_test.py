@@ -9,7 +9,19 @@ PC = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_coordin
 loader.exec_module(PC)
 
 
+def load_fresh():
+    ld = importlib.machinery.SourceFileLoader("pr_coordinator_width_fresh", PATH)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_coordinator_width_fresh", ld))
+    ld.exec_module(mod)
+    return mod
+
+
 class Width(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.object(PC, "PREFLIGHT", False)   # legacy slot pool (WIDTH): pre-flight is the default now
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_default_is_four(self):
         """Owner 2026-12-06: up to 4 READY PRs run CI early; landing stays strictly in order (pr-coordinator WIDTH)."""
         self.assertEqual(PC.WIDTH, 4)
@@ -36,6 +48,11 @@ class Width(unittest.TestCase):
 
 
 class LandingOrder(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.object(PC, "PREFLIGHT", False)   # legacy slot pool (WIDTH): pre-flight is the default now
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_listed_first_and_unlisted_held_back(self):
         self.assertEqual(PC.apply_order([22375, 22400, 22380], [22380, 22400]), [22380, 22400])
         with mock.patch.object(PC, "WIDTH", 1):
@@ -110,10 +127,17 @@ class PreflightMode(unittest.TestCase):
     def setUp(self):
         PC._TIER_DECLARED.clear()
 
-    def test_defaults_off_and_width_eight(self):
-        self.assertFalse(PC.PREFLIGHT)
-        self.assertEqual(PC.PREFLIGHT_WIDTH, 8)
-        self.assertEqual(PC.slot_cap(), PC.WIDTH)
+    def test_defaults_on_and_width_four(self):
+        self.assertTrue(PC.PREFLIGHT)
+        self.assertEqual(PC.PREFLIGHT_WIDTH, 4)
+
+    def test_env_zero_turns_preflight_off(self):
+        with mock.patch.dict("os.environ", {"PR_COORDINATOR_PREFLIGHT": "0"}):
+            self.assertFalse(load_fresh().PREFLIGHT)
+
+    def test_preflight_off_slot_cap_is_width(self):
+        with mock.patch.object(PC, "PREFLIGHT", False):
+            self.assertEqual(PC.slot_cap(), PC.WIDTH)
 
     def test_preflight_mode_widens_the_pool_and_admission(self):
         with mock.patch.object(PC, "PREFLIGHT", True), mock.patch.object(PC, "PREFLIGHT_WIDTH", 3), \
@@ -164,6 +188,7 @@ class PreflightMode(unittest.TestCase):
 
     def test_no_tier_arg_when_off_or_other_workflow(self):
         with mock.patch.object(PC, "sh_rc", side_effect=AssertionError("must not read ci.yml")):
-            self.assertEqual(PC.tier_args("ci.yml", "br", []), [])
+            with mock.patch.object(PC, "PREFLIGHT", False):
+                self.assertEqual(PC.tier_args("ci.yml", "br", []), [])
             with mock.patch.object(PC, "PREFLIGHT", True):
                 self.assertEqual(PC.tier_args("no-commit-trailers.yml", "br", []), [])
