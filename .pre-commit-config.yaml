@@ -10,7 +10,8 @@ repos:
         always_run: true
       - id: scripts-tests
         name: scripts/tests unit suite
-        entry: python3 -m pytest -q scripts/tests
+        # git exports GIT_INDEX_FILE etc. during a commit; tests that build temp repos must not inherit them
+        entry: env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE -u GIT_PREFIX python3 -m pytest -q scripts/tests
         language: system
         pass_filenames: false
         always_run: true

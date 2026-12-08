@@ -23,7 +23,8 @@ def added_lines():
 
 
 def long_lines(added):
-    return [f"{p}:{n}: {len(t)} chars > {MAX_LINE}" for p, d in added.items() for n, t in d.items() if len(t) > MAX_LINE]
+    return [f"{p}:{n}: {len(t)} chars > {MAX_LINE}"
+            for p, d in added.items() for n, t in d.items() if len(t) > MAX_LINE]
 
 
 def is_python(path):
@@ -45,8 +46,9 @@ def long_functions(path, touched):
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             span = range(node.lineno, node.end_lineno + 1)
-            if node.end_lineno - node.lineno + 1 > MAX_FUNC and any(n in touched for n in span):
-                bad.append(f"{path}:{node.lineno}: {node.name} is {node.end_lineno - node.lineno + 1} lines > {MAX_FUNC}")
+            size = node.end_lineno - node.lineno + 1
+            if size > MAX_FUNC and any(n in touched for n in span):
+                bad.append(f"{path}:{node.lineno}: {node.name} is {size} lines > {MAX_FUNC}")
     return bad
 
 

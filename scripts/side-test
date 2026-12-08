@@ -126,7 +126,8 @@ def branch_dir(wt):
 
 
 def ssh_base():
-    return ["ssh", "-i", env("SIDE_TEST_KEY"), "-o", "BatchMode=yes", f"{env('SIDE_TEST_USER')}@{env('SIDE_TEST_HOST')}"]
+    target = f"{env('SIDE_TEST_USER')}@{env('SIDE_TEST_HOST')}"
+    return ["ssh", "-i", env("SIDE_TEST_KEY"), "-o", "BatchMode=yes", target]
 
 
 def remote_script(root, bdir, venv_key, reqs, files, timeout):
