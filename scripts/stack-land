@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""stack-land -- batch landing: ONE integration CI run over a stack of PRs, then merge them in order (owner 2026-12-07).
+
+  stack-land --plan  [--max 8] N1 N2 ...       which of the PRs (in the given order) may be stacked. Changes nothing on
+                                               GitHub or main, but the review check (review_ok) may record a carried
+                                               approve in the ledger when a PR head is a clean merge of main
+  stack-land --build [--max 8] [--dry-run] N.. build the stack (no-ff merge commits on origin/main), push
+                                               stack/<id>, dispatch ci.yml
+  stack-land --status ID                       stack run status + failing jobs (+ which PRs touch what, when red)
+  stack-land --land ID                         re-verify everything live, then merge the PRs in order (--admin, see
+                                               land_one); a refusal names its gate, `land-next` stays on unmerged PRs
+
+Reuses from ~/.claude/scripts/pr-coordinator (loaded as a module, nothing copied): sh_rc, sh, write_atomic, review_ok
+(ledger approve at the CURRENT head, incl. its carry rules), _redis (ledger connection). Shells out to
+`pr-coordinator --proof-check` and `--findings-gate`, `ledger --as pr-coordinator unhold`, `conflict-scan` exactly as
+safe-merge / pr-coordinator do. Not reused from safe-merge (a bash script): its --admin merge and 0-behind rule are
+what this replaces.
+git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a private scratch clone
+(STATE/_scratch/repo, objects borrowed from the main checkout read-only); the main checkout is never touched.
+State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
+"""
+import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, sys, time
+from pathlib import Path
+
+REPO = "mrveiss/AutoBot-AI"
+S = Path.home() / ".claude/scripts"
+STATE = Path.home() / ".claude/state/autobot-ai-d0/stacks"
+SCRATCH = STATE / "_scratch" / "repo"
+MAIN_CHECKOUT = Path(os.environ.get("STACK_LAND_MAIN_CHECKOUT", str(Path.home() / "AutoBot-Ai/AutoBot-AI")))
+MUST_RUN = {"smoke-test", "python-suite"}   # all-skipped is RED for these (same rule as ci-gate)
+SLOT_LABEL = "land-next"
+_PC = []
+
+
+def pc():
+    """pr-coordinator loaded once as a module (its file has no .py suffix, same loader trick it uses for ledger)."""
+    if not _PC:
+        path = str(S / "pr-coordinator")
+        loader = importlib.machinery.SourceFileLoader("pr_coordinator", path)
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_coordinator", loader))
+        loader.exec_module(mod)
+        _PC.append(mod)
+    return _PC[0]
+
+
+def gh_api(path, *extra):
+    return pc().sh_rc("gh", "api", path, *extra)
+
+
+def die(msg, rc=1):
+    print(msg, file=sys.stderr)
+    raise SystemExit(rc)
+
+
+# ------------------------------------------------ scratch repo (merge computation, no worktree of the main checkout)
+def git(*a, check=False):
+    ident = ["-c", "user.name=mrveiss", "-c", "user.email=mrveiss@users.noreply.github.com",
+             "-c", "core.hooksPath=/dev/null"]
+    rc, out, err = pc().sh_rc("git", "-C", str(SCRATCH), *ident, *a)
+    if check and rc:
+        die(f"git {' '.join(a[:3])} failed: {err[:300]}")
+    return rc, out, err
+
+
+def ensure_scratch():
+    if not (SCRATCH / ".git").exists():
+        SCRATCH.parent.mkdir(parents=True, exist_ok=True)
+        url = pc().sh("git", "-C", str(MAIN_CHECKOUT), "remote", "get-url", "origin")
+        rc, _, err = pc().sh_rc("git", "clone", "-q", "--no-checkout", "--reference", str(MAIN_CHECKOUT), url,
+                                str(SCRATCH))
+        if rc:
+            die(f"scratch clone failed: {err[:300]}")
+    git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True)
+
+
+def fetch_heads(prs):
+    refs = [f"+refs/pull/{n}/head:refs/stack-pr/{n}" for n, _ in prs]
+    git("fetch", "-q", "origin", *refs, check=True)
+    for n, head in prs:
+        got = git("rev-parse", f"refs/stack-pr/{n}")[1]
+        if got != head:
+            die(f"#{n}: fetched head {got[:9]} != expected {head[:9]} (head moved)")
+
+
+def merge_chain(base, prs):
+    """No-ff merge of each PR head into the running tip, as GitHub's 'Create a merge commit' does.
+    Returns (steps, conflict) where conflict is None or (pr, reason); steps cover the PRs that merged cleanly."""
+    git("checkout", "-q", "--detach", base, check=True)
+    steps = []
+    for n, head in prs:
+        f = pr_facts(n)
+        msg = f"Merge pull request #{n} from {f['headRepositoryOwner']['login']}/{f['headRefName']}\n\n{f['title']}"
+        before = git("rev-parse", "HEAD")[1]
+        rc, out, err = git("merge", "--no-ff", "-m", msg, head)
+        if rc:
+            git("merge", "--abort")
+            return steps, (n, (out + " " + err).strip()[:300])
+        if git("rev-parse", "HEAD")[1] == before:
+            return steps, (n, "head is already contained in the running tip (nothing to merge)")
+        steps.append({"pr": n, "head": head, "merge_sha": git("rev-parse", "HEAD")[1],
+                      "tree": git("rev-parse", "HEAD^{tree}")[1]})
+    return steps, None
+
+
+# ---------------------------------------------------------------- per-PR checks
+def pr_facts(n):
+    rc, out, err = pc().sh_rc("gh", "pr", "view", str(n), "--repo", REPO, "--json",
+                              "state,isDraft,mergeable,headRefOid,baseRefName,title,headRefName,"
+                              "headRepositoryOwner,labels")
+    if rc:
+        die(f"#{n}: gh pr view failed: {err[:200]}")
+    return json.loads(out)
+
+
+def required_contexts():
+    rc, out, err = gh_api(f"repos/{REPO}/branches/main/protection/required_status_checks", "--jq", ".contexts[]")
+    if rc or not out:
+        die(f"cannot read main's required contexts: {err[:200]}")
+    return out.splitlines()
+
+
+def check_rows(head):
+    rc, out, _ = gh_api(f"repos/{REPO}/commits/{head}/check-runs?per_page=100", "--paginate",
+                        "--jq", '.check_runs[]|[.id,.name,.status,(.conclusion//"")]|@tsv')
+    return [(int(i), n, s, c) for i, n, s, c in (l.split("\t") for l in out.splitlines())] if not rc and out else []
+
+
+def status_rows(head):
+    rc, out, _ = gh_api(f"repos/{REPO}/commits/{head}/status?per_page=100", "--jq",
+                        ".statuses[]|[.context,.state]|@tsv")
+    return dict(l.split("\t") for l in out.splitlines()) if not rc and out else {}
+
+
+def context_problems(head):
+    """Required contexts not success on this head. Same rule as ci-gate: latest NON-skipped check-run decides;
+    all-skipped is N/A except MUST_RUN; any unfinished run is pending."""
+    rows, stat, bad = check_rows(head), status_rows(head), []
+    for ctx in required_contexts():
+        mine = sorted((r for r in rows if r[1] == ctx), reverse=True)
+        if not mine:
+            if stat.get(ctx) != "success":
+                bad.append(f"{ctx}:missing")
+        elif any(r[2] != "completed" for r in mine):
+            bad.append(f"{ctx}:pending")
+        else:
+            real = next((r[3] for r in mine if r[3] != "skipped"), "")
+            if (real or ctx in MUST_RUN) and real != "success":
+                bad.append(f"{ctx}:{real or 'all-skipped'}")
+    return bad
+
+
+def ci_run_ok(head):
+    rc, out, _ = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?head_sha={head}&per_page=100", "--paginate",
+                        "--jq", '.workflow_runs[]|select(.head_sha=="%s" and .status=="completed" '
+                                'and .conclusion=="success")|.id' % head)
+    return bool(not rc and out)
+
+
+def check_pr(n, facts=None):
+    """Reasons PR n may not be stacked/landed (empty list = ok). Order of checks = cheap first."""
+    f, why = facts or pr_facts(n), []
+    head = f["headRefOid"]
+    if f["state"] != "OPEN" or f["isDraft"] or f["baseRefName"] != "main":
+        why.append(f"not an open non-draft PR into main "
+                   f"(state={f['state']} draft={f['isDraft']} base={f['baseRefName']})")
+    if f["mergeable"] != "MERGEABLE":
+        why.append(f"mergeable={f['mergeable']}")
+    if pc()._redis().exists(f"lg:hold:pr:{n}"):
+        why.append("ledger hold pr:%d is set" % n)
+    if not pc().review_ok(n, {"headRefOid": head}):
+        why.append(f"no ledger approve at head {head[:9]}")
+    if pc().sh_rc(str(S / "pr-coordinator"), "--proof-check", str(n))[0]:
+        why.append("pr-coordinator --proof-check failed")
+    if not ci_run_ok(head):
+        why.append(f"no completed+success ci.yml run at head {head[:9]}")
+    bad = context_problems(head)
+    return why + ([f"required contexts at head: {', '.join(bad)}"] if bad else [])
+
+
+# ---------------------------------------------------------------- --plan
+def plan_prs(nums, mx):
+    """(ok list of (n, head), stop reason or None). Strict order: first failing PR ends the plan."""
+    ok = []
+    for n in nums[:mx]:
+        f = pr_facts(n)
+        why = check_pr(n, f)
+        if why:
+            print(f"#{n} STOP: " + "; ".join(why))
+            return ok, f"#{n} failed a check"
+        print(f"#{n} ok  head {f['headRefOid'][:9]}")
+        ok.append((n, f["headRefOid"]))
+    if len(nums) > mx:
+        print(f"(--max {mx}: {', '.join('#%d' % n for n in nums[mx:])} not considered)")
+    return ok, None
+
+
+def cmd_plan(nums, mx):
+    ok, stop = plan_prs(nums, mx)
+    if ok:
+        ensure_scratch()
+        base = git("rev-parse", "origin/main")[1]
+        fetch_heads(ok)
+        steps, conflict = merge_chain(base, ok)
+        if conflict:
+            print(f"#{conflict[0]} STOP: does not merge cleanly in order on origin/main {base[:9]}: {conflict[1]}")
+            ok, stop = ok[:len(steps)], f"#{conflict[0]} conflicts"
+    verdict = "complete" if not stop else "truncated: " + stop
+    print(f"PLAN ({verdict}): " + (" ".join(f"#{n}" for n, _ in ok) or "nothing landable"))
+    return 0 if ok and not stop else 1
+
+
+# ---------------------------------------------------------------- --build
+def new_id():
+    sid = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+    taken = (STATE / f"{sid}.json").exists() or pc().sh("git", "-C", str(SCRATCH), "ls-remote", "--heads", "origin",
+                                                        f"stack/{sid}")
+    return sid + datetime.datetime.now().strftime("%S") if taken else sid
+
+
+def dispatch_stack(sid, tip, base):
+    """ci.yml on the stack branch: pr_number EMPTY (pr-context then reports is-pr=false and the run is judged like a
+    merge-group/push run); base_sha = recorded main tip so change detection diffs the UNION of the PRs (ci.yml dorny
+    steps)."""
+    rc, out, err = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/dispatches", "-X", "POST", "-f", f"ref=stack/{sid}",
+                          "-f", "inputs[pr_number]=", "-f", f"inputs[head_sha]={tip}", "-f", f"inputs[base_sha]={base}")
+    if rc:
+        die(f"dispatch refused: {err[:300]}\n(if this says a required input is not provided, ci.yml needs "
+            "`pr_number` optional: see --help notes)")
+    try:
+        rid = json.loads(out).get("workflow_run_id") if out else None
+    except ValueError:
+        rid = None
+    for _ in range(0 if rid else 12):
+        time.sleep(5)
+        _, ids, _ = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?branch=stack/{sid}"
+                           f"&event=workflow_dispatch&head_sha={tip}", "--jq", ".workflow_runs[0].id")
+        if ids and ids != "null":
+            rid = int(ids)
+            break
+    return rid
+
+
+def cmd_build(nums, mx, dry):
+    ok, stop = plan_prs(nums, mx)
+    if (stop or len(ok) != len(nums[:mx])) and not dry:
+        die(f"build refused: plan is not clean ({stop})")
+    ensure_scratch()
+    base = git("rev-parse", "origin/main")[1]
+    prs = ok if not dry else [(n, pr_facts(n)["headRefOid"]) for n in nums[:mx]]
+    fetch_heads(prs)
+    steps, conflict = merge_chain(base, prs)
+    if conflict or not steps:
+        die(f"build refused: {conflict}")
+    tip, tree = steps[-1]["merge_sha"], steps[-1]["tree"]
+    sid = new_id()
+    state = {"id": sid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "base": base, "prs": steps,
+             "tip": tip, "tip_tree": tree, "branch": f"stack/{sid}", "run_id": None, "landed": []}
+    return finish_build(state, dry)
+
+
+def finish_build(st, dry):
+    steps = [(s['pr'], s['head'][:9], s['merge_sha'][:9], s['tree'][:9]) for s in st["prs"]]
+    print(json.dumps({k: v for k, v in st.items() if k != "prs"} | {"prs": steps}))
+    if dry:
+        print(f"DRY-RUN: would push {st['tip'][:9]} to origin refs/heads/{st['branch']} (plain push) and dispatch "
+              f"ci.yml ref={st['branch']} inputs pr_number='' head_sha={st['tip'][:9]} base_sha={st['base'][:9]}; "
+              f"state -> {STATE}/{st['id']}.json")
+        return 0
+    STATE.mkdir(parents=True, exist_ok=True)
+    git("push", "origin", f"{st['tip']}:refs/heads/{st['branch']}", check=True)
+    save(st)
+    st["run_id"] = dispatch_stack(st["id"], st["tip"], st["base"])
+    save(st)
+    print(f"stack {st['id']} pushed and dispatched; run {st['run_id']}. Next: stack-land --status {st['id']}")
+    return 0
+
+
+def save(st):
+    pc().write_atomic(STATE / f"{st['id']}.json", json.dumps(st, indent=1))
+
+
+def load(sid):
+    p = STATE / f"{sid}.json"
+    if not p.exists():
+        die(f"no such stack: {sid}")
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------- --status
+def run_info(st):
+    rc, out, err = gh_api(f"repos/{REPO}/actions/runs/{st['run_id']}", "--jq",
+                          '[.status,(.conclusion//""),.head_sha,.html_url]|@tsv')
+    if rc or not out:
+        die(f"run {st['run_id']} unreadable: {err[:200]}")
+    return out.split("\t")
+
+
+def failing_jobs(rid):
+    _, out, _ = gh_api(f"repos/{REPO}/actions/runs/{rid}/jobs?per_page=100", "--paginate",
+                       "--jq", '.jobs[]|select(.conclusion=="failure" or .conclusion=="timed_out" '
+                               'or .conclusion=="cancelled")|"\\(.name) [\\(.conclusion)]"')
+    return out.splitlines()
+
+
+def red_hints(st):
+    """Per PR: top-level dirs it touches. Which job covers which path is decided by dorny filters in
+    .github/filters/ at run time, so it is NOT derivable here beyond 'a PR touching .github/ forces every gate
+    (gate-paths `self`)'."""
+    for s in st["prs"]:
+        _, out, _ = gh_api(f"repos/{REPO}/pulls/{s['pr']}/files?per_page=100", "--paginate", "--jq", ".[].filename")
+        dirs = sorted({f.split("/")[0] for f in out.splitlines()})
+        note = "  [touches .github: forces all gates]" if ".github" in dirs else ""
+        print(f"  #{s['pr']}: {len(out.splitlines())} files in {', '.join(dirs)}" + note)
+
+
+def cmd_status(sid):
+    st = load(sid)
+    if not st.get("run_id"):
+        die("stack has no recorded run id")
+    status, concl, sha, url = run_info(st)
+    tip = "tip" if sha == st["tip"] else "NOT the recorded tip " + st["tip"][:9]
+    print(f"stack {sid}: run {st['run_id']} {status}/{concl or '-'} at {sha[:9]} ({tip}) "
+          f"PRs {[s['pr'] for s in st['prs']]}")
+    jobs = failing_jobs(st["run_id"])
+    for j in jobs:
+        print("  FAILING:", j)
+    if concl and concl != "success":
+        print("RED: the tool only reports; the coordinator decides whom to drop. PR footprints:")
+        red_hints(st)
+    return 0 if concl == "success" else 2
+
+
+# ---------------------------------------------------------------- --land
+def live_main():
+    return gh_api(f"repos/{REPO}/git/ref/heads/main", "--jq", ".object.sha")[1]
+
+
+def land_preconditions(st):
+    status, concl, sha, _ = run_info(st)
+    if (status, concl, sha) != ("completed", "success", st["tip"]):
+        die(f"refused by gate stack-run: run is {status}/{concl} at {sha[:9]}, "
+            f"need completed/success at tip {st['tip'][:9]}")
+    if live_main() != st["base"]:
+        die("refused by gate main-moved: main is not at the stack base, rebuild")
+    had = {}
+    for s in st["prs"]:
+        f = pr_facts(s["pr"])
+        if f["headRefOid"] != s["head"]:
+            die(f"refused by gate head-moved: #{s['pr']} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}")
+        why = check_pr(s["pr"], f)
+        if why:
+            die(f"refused by gate pr-checks: #{s['pr']}: " + "; ".join(why))
+        rc, out, _ = pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(s["pr"]))
+        if rc not in (0, 3):
+            die(f"refused by gate findings-gate: #{s['pr']}: {out[:200]}")
+        had[s["pr"]] = SLOT_LABEL in [l["name"] for l in f.get("labels") or []]
+    return [n for n, has in had.items() if has]
+
+
+def merge_refusal(s, expected):
+    """Why PR s may not merge now ("" = go): live main must be exactly where our last step left it (the recorded
+    stack base for the first PR, then the commit the previous merge produced)."""
+    live = live_main()     # not atomic with the merge that follows: the post-merge tree check is the backstop
+    if live != expected:
+        return (f"#{s['pr']} refused by gate main-moved: live main {live[:9]} != expected {expected[:9]} "
+                "(something else landed in between)")
+    return ""
+
+
+def land_one(st, s):
+    n = s["pr"]
+    expected = st.get("expected_main") or st["base"]
+    why = merge_refusal(s, expected)
+    if why:
+        return why
+    # --admin = the owner's bypass of the external-contributor review ruleset, as safe-merge merges (owner 2026-12-07);
+    # CI is not bypassed: the stack run is green, the findings gate passed, and the tree check follows.
+    rc, _, err = pc().sh_rc("gh", "pr", "merge", str(n), "--repo", REPO, "--admin", "--merge",
+                            "--match-head-commit", s["head"])
+    if rc:
+        return f"#{n} refused by gate merge (gh pr merge): {err[:200]}"
+    st["landed"].append(n)                  # merged on GitHub NOW: nothing after this may re-label it as unmerged
+    st["expected_main"] = live_main()
+    save(st)
+    git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True)
+    tree = git("rev-parse", "origin/main^{tree}")[1]
+    if tree == s["tree"]:
+        return None
+    return f"#{n} merged, then refused by gate tree-check: main's tree {tree[:9]} != recorded step tree {s['tree'][:9]}"
+
+
+def land_report(st, problem, restored=(), failed=(), warn=()):
+    todo = [s["pr"] for s in st["prs"] if s["pr"] not in st["landed"]]
+    print(f"LANDED: {st['landed']}  NOT landed: {todo}")
+    if failed:
+        print(f"WARNING: label `{SLOT_LABEL}` could NOT be restored on {list(failed)}: re-add it by hand")
+    for w in warn:
+        print(f"WARNING: cleanup step failed: {w}")
+    if problem:
+        print(f"STOPPED: {problem}\nlabel `{SLOT_LABEL}` restored on {list(restored)}; merged PRs lose it by "
+              "merging. Fix the refusal, then re-run --land (rebuild if main moved).")
+        return 1
+    return 1 if failed or warn else 0
+
+
+def restore_labels(st, had):
+    """The label is only taken off to freeze head syncs while merging: put it back on every PR that did not merge.
+    Returns (restored, failed): `failed` are the PRs where the re-add did not succeed."""
+    restored, failed = [], []
+    for n in (n for n in had if n not in st["landed"]):
+        rc, _, _ = pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", SLOT_LABEL)
+        (failed if rc else restored).append(n)
+    return restored, failed
+
+
+def land_cleanup(st, warn):
+    """After the last merge: tree check, unhold the merged PRs' slots, delete the stack branch, scan for conflicts.
+    A failed step is appended to `warn` (named), never ignored."""
+    git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True)
+    if git("rev-parse", "origin/main^{tree}")[1] != st["tip_tree"]:
+        return "refused by gate cleanup-tree-check: main's tree != stack tip tree after the last merge"
+    for n in st["landed"]:   # same call pr-coordinator makes for a merged PR
+        rc, _, err = pc().sh_rc(str(S / "ledger"), "--as", "pr-coordinator", "unhold", f"ci-slot:{n}")
+        if rc:
+            warn.append(f"unhold ci-slot:{n}: {err[:120]}")
+    rc, _, err = git("push", "origin", "--delete", st["branch"])
+    if rc:
+        warn.append(f"git push --delete {st['branch']}: {err[:120]}")
+    rc, _, err = pc().sh_rc("nice", "-n", "19", str(S / "conflict-scan"))   # safe-merge: main moved, surface conflicts
+    if rc:
+        warn.append(f"conflict-scan: {err[:120]}")
+    return None
+
+
+def cmd_land(sid):
+    st = load(sid)
+    ensure_scratch()
+    had = land_preconditions(st)
+    for n in had:   # first, so the sync workflow cannot move heads; restored below for every PR that does not merge
+        pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--remove-label", SLOT_LABEL)
+    problem, warn, restored, failed = None, [], [], []
+    st["expected_main"] = st["base"]
+    try:
+        for s in st["prs"]:
+            problem = land_one(st, s)
+            if problem:
+                break
+        else:
+            problem = land_cleanup(st, warn)
+    finally:
+        restored, failed = restore_labels(st, had)
+    return land_report(st, problem, restored, failed, warn)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="stack-land", description=__doc__.split("\n\n")[0])
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--plan", action="store_true")
+    g.add_argument("--build", action="store_true")
+    g.add_argument("--status", metavar="ID")
+    g.add_argument("--land", metavar="ID")
+    ap.add_argument("--max", type=int, default=8)  # owner 2026-12-08: stacks of up to 8
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("prs", nargs="*", type=int)
+    a = ap.parse_args()
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = open(STATE / ".lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB) if (a.build or a.land) else None
+    if a.plan or a.build:
+        if not a.prs:
+            die("give PR numbers in landing order")
+        return cmd_plan(a.prs, a.max) if a.plan else cmd_build(a.prs, a.max, a.dry_run)
+    return cmd_status(a.status) if a.status else cmd_land(a.land)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

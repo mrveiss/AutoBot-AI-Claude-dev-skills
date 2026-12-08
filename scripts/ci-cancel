@@ -31,12 +31,22 @@ if [ -n "$prot" ]; then
 fi
 [ -n "$pr" ] || pr=$(gh pr list --repo $REPO --head "$branch" --state open --json number --jq '.[0].number // empty' 2>/dev/null)
 if ! out=$(gh api -X POST "repos/$REPO/actions/runs/$run/cancel" 2>&1); then
-  case $out in *"HTTP 409"*) st=$(gh api "repos/$REPO/actions/runs/$run" -q .status 2>/dev/null) ;; *) st= ;; esac
+  case $out in
+    *"HTTP 409"*) st=$(gh api "repos/$REPO/actions/runs/$run" -q '"\(.status) \(.updated_at)"' 2>/dev/null) ;;
+    *) st= ;;
+  esac
+  upd=${st#* }; st=${st%% *}
+  # Owner 2026-12-06: an in_progress run with no update for >24h is orphaned (runner gone); a plain cancel 409s on it.
+  ut=$(date -u -d "$upd" +%s 2>/dev/null || echo 0)   # unparseable timestamp → 0 → not stale (fail closed)
+  if [ "$st" = in_progress ] && [ "$ut" -gt 0 ] && [ $(( $(date -u +%s) - ut )) -gt 86400 ]; then
+    st=stale-in-progress
+  fi
   case $st in
-    queued|waiting|pending)
-      gh api -X POST "repos/$REPO/actions/runs/$run/force-cancel" >/dev/null 2>&1 || { echo fail; exit 1; }
+    queued|waiting|pending|stale-in-progress)
+      fo=$(gh api -X POST "repos/$REPO/actions/runs/$run/force-cancel" 2>&1) || {
+        echo "fail: force-cancel: ${fo##*$'\n'}" >&2; echo fail; exit 1; }
       reason="$reason method=force-cancel" ;;
-    *) echo fail; exit 1 ;;
+    *) echo "fail: ${out##*$'\n'}" >&2; echo fail; exit 1 ;;
   esac
 fi
 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$run" "${branch:--}" "${pr:--}" "$source" "$reason" "$event" >>"$LOG"

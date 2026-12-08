@@ -10,8 +10,9 @@ loader.exec_module(PC)
 
 
 class Width(unittest.TestCase):
-    def test_default_is_one(self):
-        self.assertEqual(PC.WIDTH, 1)
+    def test_default_is_four(self):
+        """Owner 2026-12-06: up to 4 READY PRs run CI early; landing stays strictly in order (pr-coordinator WIDTH)."""
+        self.assertEqual(PC.WIDTH, 4)
 
     def test_valid_values(self):
         self.assertEqual(PC.slot_width("1"), 1)

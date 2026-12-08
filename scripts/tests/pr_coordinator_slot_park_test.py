@@ -1,5 +1,6 @@
 """pr-coordinator: slot kept until merge (owner 2026-11-28), unpark only (AutoBot-AI#20825, owner 2026-11-28), start-CI vs advisory runs."""
 import importlib.machinery, importlib.util, json, os, shutil, subprocess, unittest
+from unittest import mock
 from pathlib import Path
 
 PATH = str(Path(__file__).resolve().parents[1] / "pr-coordinator")
@@ -318,8 +319,16 @@ class AdmissionOrder(unittest.TestCase):
                 "changedFiles": 1, "awaiting": False, "isCrossRepository": False, "author": {"login": author},
                 "labels": {"nodes": [{"name": "ci-parked"}] if parked else []}, "body": PROOF_BODY, "createdAt": "2026-11-28T00:00:00Z"}
 
+    approved = True
+
     def why(self, p, red=("python-suite",), seen=()):
-        return PC.admission_why(p, self.R(), list(red), {}, {p["number"]}, dict.fromkeys(seen, 1))
+        with mock.patch.object(PC, "review_ok", lambda n, p, rv=None: self.approved):
+            return PC.admission_why(p, self.R(), list(red), {}, {p["number"]}, dict.fromkeys(seen, 1))
+
+    def test_unapproved_head_gets_no_slot(self):
+        """Owner 2026-12-06: no slot (so no CI) before the ledger review approves this head."""
+        self.approved = False
+        self.assertEqual(self.why(self.mk(60), red=()), PC.REVIEW_STALE_WHY)
 
     def test_parked_draft_with_red_is_eligible_in_arrival_order(self):
         prs = sorted([self.mk(30), self.mk(10, parked=True), self.mk(20, parked=True)], key=PC.admission_key)
@@ -355,7 +364,7 @@ class AdmissionOrder(unittest.TestCase):
         for author, branch in (("mrveiss", "issue-x"), ("dependabot[bot]", "dependabot/npm/x")):
             p = self.mk(50, branch=branch, author=author); p["body"] = "no table"
             seen, log, att = {}, [], []
-            self.assertEqual(PC.admission_why(p, self.R(), [], {}, {50}, seen), PC.PROOF_WHY)
+            self.assertEqual(self.why(p, red=(), seen=seen), PC.PROOF_WHY)
             for _ in range(2):
                 PC.proof_blocked(p, seen, log, att)
             self.assertEqual([a["kind"] for a in att], ["proof-missing"])

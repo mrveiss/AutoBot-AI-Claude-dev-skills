@@ -9,9 +9,16 @@
     "we are owners, we do not need approval, we do the approval"); every landing gate still applies.
     ~/.claude/state/pr-coordinator/order.json (JSON PR-number array, owner 2026-12-05 "stick strictly this order"):
     listed PRs land first in that order (unblocker lane ahead of it, never dropped). Empty = FIFO.
-    A red/draft/held listed PR yields to the next eligible one; unlisted PRs are admitted only when no listed PR is
-    eligible or pin-waiting; a slot holder is never pre-empted. Invalid file = page, no admission this tick.
-  2 At most WIDTH PRs hold CI (env PR_COORDINATOR_WIDTH, integer >=1, default 1: owner 2026-12-05 "no other pr ci runs before previous is finished"). Slots are ledger holds `ci-slot:N` (other sessions' holds count).
+    ADMISSION (CI slots): a red/draft/held listed PR yields to the next eligible one; unlisted PRs are admitted only
+    when no listed PR is eligible or pin-waiting; a slot holder is never pre-empted. Invalid file = page, no admission
+    this tick. LANDING never yields (owner 2026-12-05 strict defined order, one by one): only the first slot PR in
+    landing order may merge, so a red/blocked front slot PR holds every later one back until it merges or leaves its
+    slot (landing_blocked). A slot driven by another session (hold not ours) is never driven by us (it lands itself),
+    but while its holder is LIVE (ledger alive beat) and the hold unexpired it COUNTS AS AHEAD and blocks every later
+    landing (owner 2026-12-08, strict arrival order); only a stale hold (expired, or holder session gone) is
+    skipped. Approved PRs of EVERY owner join the order after order.json's, by arrival (ledger_order).
+  2 At most WIDTH PRs hold CI (env PR_COORDINATOR_WIDTH, integer >=1, default 4: owner 2026-12-06 early CI on the
+    next READY PRs, landing strictly in order). Slots are ledger holds `ci-slot:N` (other sessions' holds count).
     A granted slot is kept through red and conflict until the PR merges, closes or gets a ledger hold
     (owner 2026-11-28: finish one landing before taking the next); a red slot PR is reported, never replaced.
     CI is DISPATCHED by this tool for slot PRs (workflow_dispatch; dual mode with the legacy path until main's ci.yml
@@ -31,7 +38,8 @@ No active trainmaster is assumed; when one is active (ledger hold `trainmaster`)
 Prints the queue + an ATTENTION block (JSON lines) the coordinator session relays to owners.
 State: ~/.claude/state/pr-coordinator/ (notified keys, queue.md).
 """
-import datetime, fcntl, hashlib, importlib.machinery, importlib.util, json, os, re, subprocess, sys, tempfile, time
+import datetime, fcntl, functools, hashlib, importlib.machinery, importlib.util, json, os, re, subprocess, sys
+import tempfile, time
 from pathlib import Path
 
 REPO = "mrveiss/AutoBot-AI"
@@ -48,7 +56,8 @@ def slot_width(raw):
     return w
 
 
-WIDTH = slot_width(os.environ.get("PR_COORDINATOR_WIDTH", "1"))   # owner 2026-12-05: ONE PR holds CI at a time
+# owner 2026-12-06: up to 4 queued READY PRs run CI early; LANDING stays strictly in order (landing_blocked)
+WIDTH = slot_width(os.environ.get("PR_COORDINATOR_WIDTH", "4"))
 RELEASE_BASE = "release"   # a PR into this base is a release promotion: last in order, no CI slot/dispatch (owner 2026-11-30)
 ME = "pr-coordinator"
 STUCK_SLOT_SECS = int(os.environ.get("PR_COORDINATOR_STUCK_SLOT_SECS", 6 * 3600))   # red/conflicting slot PR: page after this
@@ -172,7 +181,9 @@ def sh(*cmd, check=False):
     return p.stdout.strip()
 
 
+@functools.lru_cache(maxsize=None)
 def ledger_mod():
+    """The ledger script as a module, loaded once per process (it is re-read only by a new tick)."""
     path = str(S / "ledger")
     loader = importlib.machinery.SourceFileLoader("ledger", path)
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ledger", loader))
@@ -367,8 +378,9 @@ def pr_repo(p):
 
 
 def is_protected(branch, repo):
-    """main/release of THIS repo are protected; a fork's branch of the same name is an ordinary PR head."""
-    return branch in PROTECTED and repo in ("", REPO)
+    """main/release of THIS repo are protected; a fork's branch of the same name is an ordinary PR head. stack/*
+    branches of THIS repo belong to stack-land (owner 2026-12-07 batch landing): their run has no PR by design."""
+    return (branch in PROTECTED or branch.startswith("stack/")) and repo in ("", REPO)
 
 
 def attribute_run(branch, sha, repo, prs):
@@ -820,6 +832,15 @@ def _sync_head(n, p, log, attention, seen):
     log.append(f"update-branch #{n} (behind main: sync before dispatch)")
     if not DRY:
         sh("gh", "api", "-X", "PUT", f"repos/{REPO}/pulls/{n}/update-branch", "-f", f"expected_head_sha={p['headRefOid']}")
+        _carry_after_sync(n, p["headRefOid"])
+
+
+def _carry_after_sync(n, old_head):
+    """Best effort right after update-branch: when the merge commit is already there, carry the approve now (review_ok
+    records it); when GitHub has not moved the head yet, the next tick's review_ok does."""
+    new = sh("gh", "api", f"repos/{REPO}/pulls/{n}", "--jq", ".head.sha")
+    if new and new != old_head:
+        review_ok(n, {"headRefOid": new})
 
 
 def ref_dispatchable(n, p, seen):
@@ -1007,9 +1028,8 @@ def fetch_pr_rest(n):
     return p if p.get("state") == "open" else None
 
 
-def dispatch_cli(n):
-    """`--dispatch PR`: one-PR dispatch pass under the pass lock (push-and-park calls it right after a push).
-    0 = done / nothing to do, 3 = refused (no slot), 1 = error."""
+def _acquire_pass_lock(n):
+    """The coordinator pass lock, retried; None (and a message) when it stays held."""
     lock = take_pass_lock()
     for _ in range(LOCK_RETRIES if lock is None else 0):
         time.sleep(LOCK_RETRY_SLEEP)
@@ -1017,6 +1037,39 @@ def dispatch_cli(n):
             break
     if lock is None:
         print(f"#{n}: coordinator pass lock still held after {LOCK_RETRIES * LOCK_RETRY_SLEEP}s; nothing dispatched, retry")
+    return lock
+
+
+def _flush_seen_attention(seen, seen_path, attention):
+    write_atomic(seen_path, json.dumps(seen))
+    if attention:
+        with open(STATE / "attention.jsonl", "a", encoding="utf-8") as fh:
+            fh.writelines(json.dumps({"ts": int(time.time()), **a}) + "\n" for a in attention)
+
+
+def _dispatch_checked(n, p, seen, seen_path, log, attention):
+    """Gates (proof, review) then the dispatch for slot PR `n`; returns the exit code."""
+    reason = proof_status(p, seen)
+    if reason:
+        print(f"#{n} barred by the requirement-proof gate: {reason}")
+        return 0
+    if review_gate_blocked(n, p, seen, attention):
+        print(f"#{n} review is not approve at head {p['headRefOid'][:9]}: nothing dispatched")
+        _flush_seen_attention(seen, seen_path, attention)
+        return 0
+    owned = dispatch_ci(n, p, seen, log, attention)
+    print("\n".join(f"ACTION {l}" for l in log) or f"#{n}: nothing to dispatch")
+    print("dispatch path" if owned else "legacy path (dispatch unavailable)")
+    prune_seen(seen)
+    _flush_seen_attention(seen, seen_path, attention)
+    return 0
+
+
+def dispatch_cli(n):
+    """`--dispatch PR`: one-PR dispatch pass under the pass lock (push-and-park calls it right after a push).
+    0 = done / nothing to do, 3 = refused (no slot), 1 = error."""
+    lock = _acquire_pass_lock(n)
+    if lock is None:
         return 1
     try:
         r = _redis()
@@ -1031,20 +1084,7 @@ def dispatch_cli(n):
         STATE.mkdir(parents=True, exist_ok=True)
         seen_path = STATE / "notified.json"
         seen = json.loads(seen_path.read_text(encoding="utf-8")) if seen_path.exists() else {}
-        log, attention = [], []
-        reason = proof_status(p, seen)
-        if reason:
-            print(f"#{n} barred by the requirement-proof gate: {reason}")
-            return 0
-        owned = dispatch_ci(n, p, seen, log, attention)
-        print("\n".join(f"ACTION {l}" for l in log) or f"#{n}: nothing to dispatch")
-        print("dispatch path" if owned else "legacy path (dispatch unavailable)")
-        prune_seen(seen)
-        write_atomic(seen_path, json.dumps(seen))
-        if attention:
-            with open(STATE / "attention.jsonl", "a", encoding="utf-8") as fh:
-                fh.writelines(json.dumps({"ts": int(time.time()), **a}) + "\n" for a in attention)
-        return 0
+        return _dispatch_checked(n, p, seen, seen_path, [], [])
     finally:
         lock.close()
 
@@ -1304,6 +1344,83 @@ def review_carries(review_sha, head, pr=None):
     if head.startswith(review_sha) or _walk_carries(review_sha, head):
         return True
     return _same_patch(review_sha, head, pr)
+
+
+REVIEW_STALE_WHY = "review not approve at this head (owner 2026-12-06: one combined review before the first CI run)"
+_REVIEW_MEMO = {}
+
+
+def _carried_at(rv, head):
+    return bool(rv.get("carried_sha")) and head.startswith(rv["carried_sha"])
+
+
+def _merge_diff(args):
+    rc, diff, _ = _pgit("diff", "--no-color", "--binary", "--full-index", *args)
+    return _normalise_diff(diff) if rc == 0 and diff else b""
+
+
+def clean_merge_carry(approved, head, pr=None):
+    """Owner 2026-12-08: the main-side parent sha when `head` is a merge whose parents are exactly (the approved head,
+    a commit on main) and adds nothing beyond that merge: `git diff <main-parent> <head>` equals
+    `git diff <main-parent>...<approved>` (compared through _normalise_diff, as _same_patch does).
+    "" for anything else: that head needs a fresh review."""
+    try:
+        parents = sh("gh", "api", f"repos/{REPO}/commits/{head}", "--jq", ".parents|map(.sha)|join(\",\")").split(",")
+        full = sh("gh", "api", f"repos/{REPO}/commits/{approved}", "--jq", ".sha")   # the review sha may be abbreviated
+        if len(parents) != 2 or not full or parents[0] != full or not merges_only_main([parents[1]]):
+            return ""
+        if not (_fetch_commit(head, pr) and _fetch_commit(full, pr)):
+            return ""
+        main_side = _merge_diff([parents[1], head])
+        return parents[1] if main_side and main_side == _merge_diff([f"{parents[1]}...{full}"]) else ""
+    except Exception as e:                    # a tick must never abort on the carry path: fail closed
+        _plog(f"clean_merge_carry failing closed on {type(e).__name__}: {str(e)[:200]}")
+        return ""
+
+
+def try_carry(n, rv, head):
+    """Carry the approve to `head` when it is a clean merge of main into the approved head and record it in the ledger
+    (`ledger carry`, naming both parents). True = carried."""
+    approved = rv.get("carried_sha") or rv.get("review_sha", "")
+    main_parent = clean_merge_carry(approved, head, n) if approved else ""
+    if not main_parent:
+        return False
+    if not DRY:
+        rc, _, err = sh_rc(str(S / "ledger"), "--as", ME, "carry", str(n), approved, head, main_parent)
+        if rc:
+            _plog(f"#{n}: ledger carry refused: {err[:200]}")
+            return False
+    return True
+
+
+def review_ok(n, p, rv=None):
+    """True when the ledger review is `approve` at the PR's current head. An approve carries (1) to a clean merge of
+    main into the approved head, recorded as a carried approve (owner 2026-12-08), (2) across auto-sync merges of main
+    and empty start-CI commits and (3) to unchanged-diff heads (review_carries; owner 2026-11-18/28). Memoised per
+    (pr, head, review sha): the carry checks cost gh calls. Cost per tick, accepted and not persisted: a PR whose head
+    is neither the reviewed nor a carried one pays a handful of gh calls plus the patch-clone fetch once per
+    (head, review) pair per process; nothing is cached across ticks beyond the ledger's recorded carry."""
+    rv = rv if rv is not None else _redis().hgetall(f"lg:pr:{n}")
+    sha, head = rv.get("review_sha", ""), p["headRefOid"]
+    if rv.get("review_verdict") != "approve":
+        return False
+    if _carried_at(rv, head) or (sha and head.startswith(sha)):
+        return True
+    key = (n, head, sha)
+    if key not in _REVIEW_MEMO:
+        _REVIEW_MEMO[key] = try_carry(n, rv, head) or review_carries(sha, head, n)
+    return _REVIEW_MEMO[key]
+
+
+def review_gate_blocked(n, p, seen, attention):
+    """True (and one `review-stale` ATTENTION per head) when CI must not be dispatched for this PR."""
+    if review_ok(n, p):
+        return False
+    rv = _redis().hgetall(f"lg:pr:{n}")
+    _page_once(n, p, "review-stale", p["headRefOid"], seen, attention,
+               head_full=p["headRefOid"], reviewed=rv.get("review_sha", "") or "none",
+               verdict=rv.get("review_verdict", "") or "none")
+    return True
 
 
 def _walk_carries(review_sha, head):
@@ -1620,7 +1737,7 @@ def slot_land_phase(n, p, r, seen, log, attention):
     """Review, threads, migration-gate and merge for a green slot PR (merged at once; slots land in arrival order via land_order). Never gated by the proof gate."""
     rv = r.hgetall(f"lg:pr:{n}")
     unresolved = sum(1 for t in p["reviewThreads"]["nodes"] if not t["isResolved"])
-    if is_external(p) and (rv.get("review_verdict") != "approve" or not review_carries(rv.get("review_sha", ""), p["headRefOid"], n)):
+    if is_external(p) and not review_ok(n, p, rv):
         k = f"{n}:review:{p['headRefOid']}"   # owner 2026-11-28: a ledger approve applies to EXTERNAL PRs only
         if k not in seen:
             seen[k] = int(time.time())
@@ -1666,6 +1783,54 @@ def dispatch_release_checks(n, p, seen, log, attention):
             dispatch_workflow(n, p, wf, p["headRefName"], dispatch_key(n, wf, sha, dg, 0), base, dg, seen, log, attention)
 
 
+def _land_wait(n, p, ahead, seen, log):
+    """True when n's landing waits behind an earlier slot PR (one log line per head and blocker, not per tick)."""
+    if not landing_blocked(n, ahead):
+        return False
+    k = f"{n}:order-wait:{p['headRefOid']}:{ahead[0]}"
+    if k not in seen:
+        seen[k] = int(time.time())
+        log.append(f"#{n} landing waits behind #{ahead[0]} (strict order)")
+    return True
+
+
+def _land_slot(n, p, ahead, unpark_failed, r, seen, log, attention):
+    if p["awaiting"] and (not dispatch_enabled() or cutover_state() is False):
+        approve_fork_runs(n, p, seen, log, attention)   # legacy, secretless event runs (dropped in PR-B)
+    blocked = proof_blocked(p, seen, log, attention)   # gates ONLY the CI starters; every other page still runs
+    blocked = blocked or review_gate_blocked(n, p, seen, attention)   # never dispatch an unreviewed head
+    if not blocked and not LOW_QUOTA:
+        preboard_advisory(n, p, seen, log, attention)  # advisory only: never changes what happens next (#49)
+    if slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=n in unpark_failed):
+        return
+    if not _land_wait(n, p, ahead, seen, log):
+        slot_land_phase(n, p, r, seen, log, attention)
+
+
+def foreign_slot_live(n, hold, r):
+    """Owner 2026-12-08: a slot held by another session blocks later landings only while that hold is live: the
+    ledger hold key still exists (redis ttl -2 = expired) and the holder's ledger beat is `alive` (ledger.alive).
+    A holder silent for longer than the ledger's ALIVE_TTL (900s default) reads as stale even mid-CI-wait."""
+    if r.ttl(f"lg:hold:ci-slot:{n}") == -2:
+        return False
+    return ledger_mod().alive(r, hold.get("by", "")) == "alive"
+
+
+def landing_pass(slots, order, pmap, held, unpark_failed, r, seen, log, attention):
+    """Strict landing order, one merge head (owner 2026-12-05). Every slot PR this coordinator drives gets its CI
+    phase, but only the first in land_order may merge; a red or still-running front PR blocks the rest. A slot held
+    by another session is never driven by us (it drives its own landing), but while its holder is live and the hold
+    unexpired it counts as ahead and blocks later landings (owner 2026-12-08); a stale hold is skipped."""
+    earlier = []
+    for n in land_order(slots, order):
+        if n in held and held[n].get("by") != ME:
+            if foreign_slot_live(n, held[n], r):
+                earlier.append(n)
+            continue
+        ahead, earlier = list(earlier), earlier + [n]
+        _land_slot(n, pmap[n], ahead, unpark_failed, r, seen, log, attention)
+
+
 def release_promotion_phase(prs, r, seen, log, attention):
     """Owner 2026-11-30: each open base=release PR gets its required metadata checks dispatched and is merged through
     safe-merge when ci-gate says GREEN (main's CI at that sha passed; no CI slot, no CI dispatch). A draft, a ledger
@@ -1690,6 +1855,14 @@ def land_order(slots, order=()):
     """When several slot PRs are green in one tick: order.json position first (unlisted last), then lower PR number."""
     pos = {n: i for i, n in enumerate(order)}
     return sorted(slots, key=lambda n: (pos.get(n, len(pos)), n))
+
+
+def landing_blocked(n, earlier):
+    """Owner 2026-12-06: CI runs early on up to WIDTH slot PRs but only the first in land_order may merge.
+    `earlier` = slot PRs ahead of n this tick that this coordinator drives (red or green: a red front slot PR blocks
+    everything behind it by design). A live foreign-held earlier slot is in `earlier` too (owner 2026-12-08: it blocks
+    later landings while its holder is live and the hold unexpired; a stale one is left out by landing_pass)."""
+    return bool(earlier)
 
 
 def is_parked(p):
@@ -1870,11 +2043,27 @@ def order_held_back(eligible, ordered, order, waiting=()):
     return {n: f"waits for landing order: not in order.json (ahead: #{ahead})" for n in eligible if n not in ordered}
 
 
-def order_phase(prs, eligible, path, deps, unblock, log, attention, seen):
-    """Apply order.json to `eligible`; returns (eligible, order). An invalid file pages and admits NO new PR
-    this tick (no FIFO fallback); kept slots, landing, paging and release still run."""
+def ledger_order(prs, r):
+    """Owner 2026-12-08 (land all PRs in order of arrival): open PRs of EVERY owner whose latest approve (or its
+    recorded clean-merge carry) names exactly their current head join the landing order by themselves, in arrival
+    order, so an approved PR of another owner is not starved behind later ones."""
+    out = []
+    for p in sorted(prs, key=admission_key):
+        rv = r.hgetall(f"lg:pr:{p['number']}")
+        head = p["headRefOid"]
+        if rv.get("review_verdict") == "approve" and (
+                _carried_at(rv, head) or (rv.get("review_sha") and head.startswith(rv["review_sha"]))):
+            out.append(p["number"])
+    return out
+
+
+def order_phase(prs, eligible, path, deps, unblock, log, attention, seen, ledger=()):
+    """Apply order.json plus the ledger-derived PRs (`ledger`, appended after the file's) to `eligible`; returns
+    (eligible, order). An invalid file pages and admits NO new PR this tick (no FIFO fallback); kept slots,
+    landing, paging and release still run."""
     try:
         order = load_order(path)
+        order += [n for n in ledger if n not in order]
     except ValueError as e:
         log.append(f"order.json invalid: {e}: no new PR admitted")
         if f"order-invalid:{e}" not in seen:
@@ -1895,46 +2084,77 @@ PROOF_WHY = "proof table missing/invalid: no slot until fixed"
 LOW_FORK_WHY = "fork PR not admitted in a DEGRADED (low API quota) tick: its approval state cannot be checked"
 
 
+def _status_why(p, r, rvb, parked):
+    """Hold-type reasons: blocked review, ledger hold, draft, release promotion, old train."""
+    n = p["number"]
+    if rvb.get("review_verdict") == "blocked" and p["headRefOid"].startswith(rvb.get("review_sha", "-")) \
+            and SIGNAL_RUN.get(str(n)) != rvb.get("review_sha", "")[:9]:
+        return "review BLOCKED at this head: changes requested, so no slot until a new head"
+    if r.exists(f"lg:hold:pr:{n}"):       # a session's `ledger hold pr:<n>` parks it: no slot, no merge
+        return "held: " + (r.hget(f"lg:hold:pr:{n}", "reason") or "")[:60]
+    if p["isDraft"] and not parked:         # a parked draft is ours: it can still be admitted
+        return "draft"
+    if is_release_promotion(p):             # owner 2026-11-30: main CI already passed; release_promotion_phase lands it
+        return "release promotion: no CI slot (main CI already passed); merged via ci-gate GREEN"
+    if p["headRefName"].startswith("train-") and not r.exists("lg:hold:trainmaster"):
+        return "old merge train: no slot without an active trainmaster"   # owner 2026-11-18
+    return ""
+
+
+def _tree_why(p, deps, open_now):
+    """Branch-state reasons: conflicts, empty diff, dependency, fork constraints."""
+    n = p["number"]
+    if p["mergeable"] == "CONFLICTING":
+        return "conflicts with main"
+    if p["changedFiles"] == 0:              # nothing to land: a full suite here buys nothing
+        return "empty diff vs main"
+    if any(d in open_now for d in deps.get(str(n), [])):   # declared order: lands after its dependency
+        return "waits for #" + ", #".join(str(d) for d in deps[str(n)] if d in open_now)
+    if fork_stuck_behind(p):                # no pre-emption would keep this slot forever: release it
+        return "fork behind, maintainer edits off: needs manual sync"
+    if p["awaiting"]:
+        return "fork CI awaits workflow approval"
+    if LOW_QUOTA and p.get("isCrossRepository"):   # fork-run approval lookup is skipped while degraded: unknown
+        return LOW_FORK_WHY
+    return ""
+
+
+def _red_why(p, red, parked, seen):
+    if red and not parked:
+        return "red"
+    if not parked and f"{p['number']}:red:{p['headRefOid']}" in seen:   # paged red at THIS head: keep it visible
+        return "red at this head (owner paged); waits for a new head"
+    return ""
+
+
+def _gate_why(p, rvb, seen):
+    """Review and proof gates: a kept slot is held until merge, so a PR that can never start CI must not take one."""
+    if not review_ok(p["number"], p, rvb):   # owner 2026-12-06: no slot (so no CI) before the review approves this head
+        return REVIEW_STALE_WHY
+    return PROOF_WHY if proof_status(p, seen) else ""
+
+
 def admission_why(p, r, red, deps, open_now, seen):
     """Why PR p gets no slot ("" = eligible). Arrival order is the owner goal (2026-11-28: land all PRs in order), so
     dependabot PRs are eligible like any external PR (ledger approve applies). A PARKED draft's red is not evidence:
     its work jobs are skipped while it is a draft, and on admission it is unparked, synced and gets a fresh suite,
-    so the red exclusions apply only to a non-parked PR."""
-    n = p["number"]
+    so the red exclusions apply only to a non-parked PR. This is ADMISSION only: a red or held PR yields its slot
+    to the next one here, but LANDING order never yields (see landing_blocked)."""
     parked = is_parked(p)
-    rvb = r.hgetall(f"lg:pr:{n}")
-    if rvb.get("review_verdict") == "blocked" and p["headRefOid"].startswith(rvb.get("review_sha", "-")) \
-            and SIGNAL_RUN.get(str(n)) != rvb.get("review_sha", "")[:9]:
-        p["why"] = "review BLOCKED at this head: changes requested, so no slot until a new head"
-    elif r.exists(f"lg:hold:pr:{n}"):       # a session's `ledger hold pr:<n>` parks it: no slot, no merge
-        p["why"] = "held: " + (r.hget(f"lg:hold:pr:{n}", "reason") or "")[:60]
-    elif p["isDraft"] and not parked:         # a parked draft is ours: it can still be admitted
-        p["why"] = "draft"
-    elif is_release_promotion(p):             # owner 2026-11-30: main's CI already passed; release_promotion_phase lands it
-        p["why"] = "release promotion: no CI slot (main CI already passed); merged via ci-gate GREEN"
-    elif p["headRefName"].startswith("train-") and not r.exists("lg:hold:trainmaster"):
-        p["why"] = "old merge train: no slot without an active trainmaster"   # owner 2026-11-18
-    elif p["mergeable"] == "CONFLICTING":
-        p["why"] = "conflicts with main"
-    elif p["changedFiles"] == 0:              # nothing to land: a full suite here buys nothing
-        p["why"] = "empty diff vs main"
-    elif any(d in open_now for d in deps.get(str(n), [])):   # declared order: lands after its dependency
-        p["why"] = "waits for #" + ", #".join(str(d) for d in deps[str(n)] if d in open_now)
-    elif fork_stuck_behind(p):                # no pre-emption would keep this slot forever: release it
-        p["why"] = "fork behind, maintainer edits off: needs manual sync"
-    elif p["awaiting"]:
-        p["why"] = "fork CI awaits workflow approval"
-    elif LOW_QUOTA and p.get("isCrossRepository"):   # the fork-run approval lookup is skipped while degraded: unknown, not clear
-        p["why"] = LOW_FORK_WHY
-    elif red and not parked:
-        p["why"] = "red"
-    elif not parked and f"{n}:red:{p['headRefOid']}" in seen:   # paged red at THIS head; a later cancel must not hide it
-        p["why"] = "red at this head (owner paged); waits for a new head"
-    elif proof_status(p, seen):   # a kept slot is held until merge, so a PR that can never start CI must not take one
-        p["why"] = PROOF_WHY
-    else:
-        p["why"] = ""
+    rvb = r.hgetall(f"lg:pr:{p['number']}")
+    p["why"] = (_status_why(p, r, rvb, parked) or _tree_why(p, deps, open_now) or _red_why(p, red, parked, seen)
+                or _gate_why(p, rvb, seen))
     return p["why"]
+
+
+def admission_pages(p, seen, log, attention):
+    """The page a gate-type `why` owes: low-quota fork note, review-stale, proof-missing (once per head)."""
+    if p["why"] == LOW_FORK_WHY:
+        log.append(f"#{p['number']}: {LOW_FORK_WHY}")
+    elif p["why"] == REVIEW_STALE_WHY:
+        review_gate_blocked(p["number"], p, seen, attention)
+    elif p["why"] == PROOF_WHY:
+        proof_blocked(p, seen, log, attention)   # the owner session or coordinator fixes the body
 
 
 def rate_snapshot(log):
@@ -2003,10 +2223,7 @@ def main():
             p["red"] = red = []                   # not a failure: the fork's runs wait for a maintainer to approve them
         p["owner"], p["alive"] = owner_of(r, lg, p)
         p["why"] = admission_why(p, r, red, deps, open_now, seen)
-        if p["why"] == LOW_FORK_WHY:
-            log.append(f"#{n}: {LOW_FORK_WHY}")
-        if p["why"] == PROOF_WHY:                 # once per head: the owner session or coordinator fixes the body
-            proof_blocked(p, seen, log, attention)
+        admission_pages(p, seen, log, attention)
         if not p["why"]:
             eligible.append(n)
         def page(kind, key, **extra):
@@ -2045,7 +2262,8 @@ def main():
     # Marked with `ledger set <pr> --batch unblocker`.
     unblock = {n for n in eligible if r.hget(f"lg:pr:{n}", "batch") == "unblocker"}
     eligible = unblocker_first(eligible, unblock)
-    eligible, order = order_phase(prs, eligible, STATE / "order.json", deps, unblock, log, attention, seen)
+    eligible, order = order_phase(prs, eligible, STATE / "order.json", deps, unblock, log, attention, seen,
+                                  ledger_order(prs, r))
     admit_fifo(slots, eligible)
     unpark_failed = unpark_phase(prs, slots, log, seen, attention)   # unpark BEFORE `land-next` is added below
     stuck_slot_pages(prs, slots, seen, log, attention)
@@ -2076,18 +2294,7 @@ def main():
     # owner 2026-11-28: a green slot PR that passes every gate merges now, never held for the other slot (the
     # second merger re-syncs and re-runs anyway). Both green in one tick: lower PR number (arrival order) first.
     # The unblocker lane affects ADMISSION only.
-    for n in land_order(slots, order):
-        p = pmap[n]
-        if n in held and held[n].get("by") != ME:
-            continue                              # another session drives its own slot
-        if p["awaiting"] and (not dispatch_enabled() or cutover_state() is False):
-            approve_fork_runs(n, p, seen, log, attention)   # legacy, secretless event runs (dropped in PR-B)
-        blocked = proof_blocked(p, seen, log, attention)   # gates ONLY the CI starters; every other page still runs
-        if not blocked and not LOW_QUOTA:
-            preboard_advisory(n, p, seen, log, attention)  # advisory only: never changes what happens next (#49)
-        if slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=n in unpark_failed):
-            continue
-        slot_land_phase(n, p, r, seen, log, attention)
+    landing_pass(slots, order, pmap, held, unpark_failed, r, seen, log, attention)
 
     release_promotion_phase(prs, r, seen, log, attention)
     if not DRY:
