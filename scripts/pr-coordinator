@@ -17,8 +17,12 @@
     but while its holder is LIVE (ledger alive beat) and the hold unexpired it COUNTS AS AHEAD and blocks every later
     landing (owner 2026-12-08, strict arrival order); only a stale hold (expired, or holder session gone) is
     skipped. Approved PRs of EVERY owner join the order after order.json's, by arrival (ledger_order).
-  2 At most WIDTH PRs hold CI (env PR_COORDINATOR_WIDTH, integer >=1, default 4: owner 2026-12-06 early CI on the
-    next READY PRs, landing strictly in order). Slots are ledger holds `ci-slot:N` (other sessions' holds count).
+  2 Pre-flight CI is UNCAPPED by default (PR_COORDINATOR_PREFLIGHT_WIDTH="all"; owner 2026-12-08 "do not limit ci
+    limit pr count": every eligible PR holds a slot); landing is capped by stack-land's STACK_MAX and strictly in
+    order. Without pre-flight (or when main's ci.yml has no `tier` input) at most WIDTH PRs hold CI (env
+    PR_COORDINATOR_WIDTH, integer >=1, default 4: owner 2026-12-06). Per-tick cost follows what CHANGED: a slot PR
+    with a running run and an unchanged (head, main) that is not next to land is skipped (slot_unchanged).
+    Slots are ledger holds `ci-slot:N` (other sessions' holds count).
     A granted slot is kept through red and conflict until the PR merges, closes or gets a ledger hold
     (owner 2026-11-28: finish one landing before taking the next); a red slot PR is reported, never replaced.
     CI is DISPATCHED by this tool for slot PRs (workflow_dispatch; dual mode with the legacy path until main's ci.yml
@@ -45,14 +49,19 @@ from pathlib import Path
 REPO = "mrveiss/AutoBot-AI"
 
 
-def slot_width(raw):
-    """CI slot count from PR_COORDINATOR_WIDTH: an integer >= 1, anything else is a loud error (no silent fallback)."""
+def preflight_width(raw):
+    """PR_COORDINATOR_PREFLIGHT_WIDTH: exactly "all" (uncapped) or an integer >= 1; anything else exits loudly."""
+    return sys.maxsize if raw == "all" else slot_width(raw, "PR_COORDINATOR_PREFLIGHT_WIDTH")
+
+
+def slot_width(raw, name="PR_COORDINATOR_WIDTH"):
+    """CI slot count from env `name`: an integer >= 1, anything else is a loud error (no silent fallback)."""
     try:
         w = int(raw)
     except (TypeError, ValueError):
-        raise SystemExit(f"pr-coordinator: PR_COORDINATOR_WIDTH={raw!r} is not an integer >= 1")
+        raise SystemExit(f"pr-coordinator: {name}={raw!r} is not an integer >= 1")
     if w < 1:
-        raise SystemExit(f"pr-coordinator: PR_COORDINATOR_WIDTH={raw!r} is not an integer >= 1")
+        raise SystemExit(f"pr-coordinator: {name}={raw!r} is not an integer >= 1")
     return w
 
 
@@ -61,7 +70,10 @@ WIDTH = slot_width(os.environ.get("PR_COORDINATOR_WIDTH", "4"))
 # owner 2026-12-08 (stack-only full suite): with PR_COORDINATOR_PREFLIGHT=1 a slot PR is dispatched at the cheap
 # pre-flight tier only (when ci.yml declares the `tier` input): the slot pool is PREFLIGHT_WIDTH wide, not WIDTH
 PREFLIGHT = os.environ.get("PR_COORDINATOR_PREFLIGHT", "1") == "1"
-PREFLIGHT_WIDTH = slot_width(os.environ.get("PR_COORDINATOR_PREFLIGHT_WIDTH", "4"))
+# owner 2026-12-08: "do not limit ci limit pr count" - landing stays capped by the stack; pre-flight CI is NOT
+# capped: "all" (the default) gives every eligible PR a slot. An integer still caps it, for diagnosis only.
+_PF_WIDTH = os.environ.get("PR_COORDINATOR_PREFLIGHT_WIDTH", "all")
+PREFLIGHT_WIDTH = preflight_width(_PF_WIDTH)
 _PF_JOBS = os.environ.get("PR_COORDINATOR_PREFLIGHT_JOBS", "short-check,code-quality")
 PREFLIGHT_JOBS = tuple(j for j in _PF_JOBS.split(",") if j)
 # owner 2026-12-08 via #22911: under tier=preflight the 8 required gate contexts FAIL CLOSED (red, by design), so a
@@ -73,6 +85,9 @@ PREFLIGHT_TIER = "preflight"
 RELEASE_BASE = "release"   # a PR into this base is a release promotion: last in order, no CI slot/dispatch (owner 2026-11-30)
 ME = "pr-coordinator"
 STUCK_SLOT_SECS = int(os.environ.get("PR_COORDINATOR_STUCK_SLOT_SECS", 6 * 3600))   # red/conflicting slot PR: page after this
+# more than this many slot-stuck pages in one tick collapse into ONE aggregate attention item
+STUCK_PAGE_MAX = int(os.environ.get("PR_COORDINATOR_STUCK_PAGE_MAX", "5"))
+TICK = {}   # per-process (one tick) memo: main's sha, run lists; cleared by rate_snapshot() at the start of a tick
 PARK_LABEL = "ci-parked"   # we drafted this PR to keep it off CI (AutoBot-AI#20825); admission undoes it
 SLOT_LABEL = "land-next"   # marks slot PRs; the sync workflow merges main only into these (owner 2026-11-18)
 PROTECTED = {"main", "release", "master"}   # a promotion PR's head is main: its runs are main's own CI
@@ -441,10 +456,33 @@ def sweep_runs(runs, prs, verdict, keep_heads, orphan_reason, log):
             cancel(rid, branch, p["number"], reason, log, event)
 
 
-def _compare_ahead(head):
-    """Commits main has beyond `head` (0 when the compare is unreadable)."""
-    out = sh("gh", "api", f"repos/{REPO}/compare/{head}...main", "--jq", ".ahead_by").strip()
-    return int(out) if out.isdigit() else 0
+def main_sha():
+    """main's tip, ONE call per tick ("" when unreadable: every memo and skip keyed on it then stands down)."""
+    if "main" not in TICK:
+        TICK["main"] = sh("gh", "api", f"repos/{REPO}/commits/main", "--jq", ".sha").strip()
+    return TICK["main"]
+
+
+def memo_seen(seen, key, fn):
+    """A pure function of shas, memoised in `seen` (notified.json): valid across ticks because every sha in `key`
+    is immutable. Empty/None answers (unreadable) are never stored."""
+    ent = seen.get(key) if seen is not None else None
+    if isinstance(ent, dict) and "v" in ent:
+        return ent["v"]
+    v = fn()
+    if seen is not None and v not in (None, ""):
+        seen[key] = {"v": v, "ts": int(time.time())}
+    return v
+
+
+def _compare_ahead(head, seen=None):
+    """Commits main has beyond `head` (0 when the compare is unreadable); memoised per (head, main sha) in `seen`."""
+    def raw():
+        out = sh("gh", "api", f"repos/{REPO}/compare/{head}...main", "--jq", ".ahead_by").strip()
+        return int(out) if out.isdigit() else None
+    main = main_sha() if seen is not None else ""
+    got = memo_seen(seen if main else None, f"{head}:ahead:{main}", raw)
+    return got or 0
 
 
 def fork_stuck_behind(p):
@@ -767,9 +805,14 @@ def dispatch_ref(n, p, seen, log, attention):
     return p["headRefName"]
 
 
-def merge_base(p):
+def merge_base(p, seen=None):
+    """Merge base of the head with its base ref; memoised per (head, main sha) in `seen` for base=main."""
     base = p.get("baseRefName") or "main"
-    return sh("gh", "api", f"repos/{REPO}/compare/{base}...{p['headRefOid']}", "--jq", ".merge_base_commit.sha").strip()
+    def raw():
+        url = f"repos/{REPO}/compare/{base}...{p['headRefOid']}"
+        return sh("gh", "api", url, "--jq", ".merge_base_commit.sha").strip()
+    main = main_sha() if seen is not None and base == "main" else ""
+    return memo_seen(seen if main else None, f"{p['headRefOid']}:mb:{main}", raw)
 
 
 def meta_digest(p):
@@ -783,7 +826,14 @@ def dispatch_key(n, wf, sha, digest="", generation=0):
 
 
 def dispatched_runs(sha):
-    """workflow_dispatch runs at this head (id, path, status, conclusion), or None when unreadable."""
+    """workflow_dispatch runs at this head (id, path, status, conclusion), or None when unreadable. Memoised for the
+    tick only: a run's status changes between ticks, so it is never reused across them."""
+    if ("runs", sha) not in TICK:
+        TICK[("runs", sha)] = _dispatched_runs(sha)
+    return TICK[("runs", sha)]
+
+
+def _dispatched_runs(sha):
     rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/actions/runs?head_sha={sha}&event=workflow_dispatch&per_page=100", "--paginate", "--jq",
                        ".workflow_runs[]|{id,path,status,conclusion,created_at,head_branch}|tojson")
     try:
@@ -897,6 +947,7 @@ def dispatch_workflow(n, p, wf, ref, key, base, digest, seen, log, attention):
         run_id = json.loads(out).get("workflow_run_id") if out else None
     except ValueError:
         run_id = None
+    TICK.pop(("runs", sha), None)                 # the run list at this head just changed
     prev = seen.get(key) if isinstance(seen.get(key), dict) else {}
     seen[key] = {"ts": int(time.time()), "run_id": run_id, "ref": ref, "tries": prev.get("tries", 0) + 1}
     if targs:
@@ -956,7 +1007,7 @@ def _unavailable(n, p, seen, log, attention):
         return True
     if not cut:
         return False
-    if _compare_ahead(sha) > 0:
+    if _compare_ahead(sha, seen) > 0:
         _sync_head(n, p, log, attention, seen)
     else:
         _page_once(n, p, "no-ci", f"undispatchable:{sha}", seen, attention, reason="dispatch refused (422) and no event can start CI")
@@ -979,14 +1030,14 @@ def dispatch_ci(n, p, seen, log, attention, generation=0):
         return True
     if not cut and not ref_dispatchable(n, p, seen):
         return False                                  # dual mode: the head has no dispatch inputs yet, events run it
-    if _compare_ahead(sha) > 0:
+    if _compare_ahead(sha, seen) > 0:
         _sync_head(n, p, log, attention, seen)
         return True
     live = sh("gh", "api", f"repos/{REPO}/pulls/{n}", "--jq", ".head.sha").strip()
     if live and live != sha:
         log.append(f"dispatch #{n}: head moved ({sha[:9]} -> {live[:9]}), next tick")
         return True
-    base = merge_base(p)
+    base = merge_base(p, seen)
     if not base:
         log.append(f"dispatch #{n}: merge base unreadable, retry next tick")
         return True
@@ -1072,7 +1123,7 @@ def prune_seen(seen, now=None):
     per-day keys."""
     cut = int(now or time.time()) - SEEN_MAX_AGE_SECS
     for k, v in list(seen.items()):
-        if ":dispatch:" in k or ":ref-dispatchable:" in k:
+        if any(t in k for t in (":dispatch:", ":ref-dispatchable:", ":ahead:", ":mb:", ":behind:", ":tick-key")):
             ts = v.get("ts") if isinstance(v, dict) else None
             if not isinstance(ts, (int, float)) or ts < cut:
                 del seen[k]
@@ -1893,11 +1944,22 @@ def auto_rerun(p, seen, log, attention):
     return flake_rerun(p, seen, log, attention)
 
 
+def behind_verdict(n, p, seen):
+    """`behind-ok` for this head, memoised per (head, main sha) in `seen`: its answer is a function of those two
+    shas, so it is read once per main merge, not once per tick. An unreadable answer ("#N ?") is never stored."""
+    main = main_sha()
+    def read():
+        out = sh(str(S / "behind-ok"), str(n))
+        return out if "behind=" in out else ""
+    key = f"{n}:behind:{p['headRefOid']}:{main}"
+    return memo_seen(seen if main else None, key, read) or read()
+
+
 def _update_step(n, p, blocked, seen, log, attention):
     """update-branch makes a plain merge commit that DOES trigger CI (it is not the `[skip ci]` sync head), so a
     barred PR is not updated unless it is already green. A fork head whose author disallows maintainer edits cannot
     be updated by us: raise a "needs manual sync" attention item once per head instead of a failing API call."""
-    bo = sh(str(S / "behind-ok"), str(n))
+    bo = behind_verdict(n, p, seen)
     if not (" UPDATE " in f" {bo} " or "UPDATE" in bo.split()[1:2]):
         return False
     if blocked and not sh(str(S / "ci-gate"), str(n)).endswith("GREEN"):
@@ -2065,7 +2127,40 @@ def ready_for_stack(n, p, seen, log):
         log.append(f"#{n} pre-flight green: ready for the stack (stack-land lands it, no safe-merge here)")
 
 
+def tick_state(p, main):
+    """(head, main sha, run status) a slot PR was last fully processed at; `running` only while a run is live."""
+    return [p["headRefOid"], main, "running" if p.get("active") else "idle"]
+
+
+def slot_unchanged(n, p, ahead, seen):
+    """True when nothing a full pass could act on has changed: the PR is NOT next to land (a PR that is, or just
+    became, next always gets the full pass), its run was dispatched and is still running, and its head and main's tip
+    equal what the last full pass saw. Completed runs, a new head, a new main always fall through to full processing."""
+    if not (p.get("active") and landing_blocked(n, ahead)):
+        return False
+    main = main_sha()
+    ent = seen.get(f"{n}:tick-key")
+    return bool(main) and isinstance(ent, dict) and ent.get("k") == tick_state(p, main)
+
+
+def record_tick(n, p, seen):
+    """After a full pass: remember (head, main, running) for a live run, forget it otherwise."""
+    k = f"{n}:tick-key"
+    main = main_sha() if p.get("active") else ""
+    if main:
+        seen[k] = {"k": tick_state(p, main), "ts": int(time.time())}
+    else:
+        seen.pop(k, None)
+
+
 def _land_slot(n, p, ahead, unpark_failed, r, seen, log, attention):
+    if slot_unchanged(n, p, ahead, seen):
+        return
+    _land_slot_full(n, p, ahead, unpark_failed, r, seen, log, attention)
+    record_tick(n, p, seen)
+
+
+def _land_slot_full(n, p, ahead, unpark_failed, r, seen, log, attention):
     if p["awaiting"] and (not dispatch_enabled() or cutover_state() is False):
         approve_fork_runs(n, p, seen, log, attention)   # legacy, secretless event runs (dropped in PR-B)
     blocked = proof_blocked(p, seen, log, attention)   # gates ONLY the CI starters; every other page still runs
@@ -2133,7 +2228,8 @@ def land_order(slots, order=()):
 
 
 def landing_blocked(n, earlier):
-    """Owner 2026-12-06: CI runs early on up to WIDTH slot PRs but only the first in land_order may merge.
+    """Owner 2026-12-06: CI runs early on the slot PRs (uncapped in pre-flight, else WIDTH); only the first in
+    land_order may merge.
     `earlier` = slot PRs ahead of n this tick that this coordinator drives (red or green: a red front slot PR blocks
     everything behind it by design). A live foreign-held earlier slot is in `earlier` too (owner 2026-12-08: it blocks
     later landings while its holder is live and the hold unexpired; a stale one is left out by landing_pass)."""
@@ -2196,10 +2292,9 @@ def trim_slots(keep, room, prs, held, seen, have=()):
     return ranked[:max(0, room)]
 
 
-def stuck_slot_pages(prs, slots, seen, log, attention, now=None):
-    """A re-armed TTL can hold a red or conflicting slot forever: page once per head when a slot PR has been red
-    or conflicting for more than STUCK_SLOT_SECS (deduped through notified.json)."""
-    now = int(now or time.time())
+def _stuck_tripped(prs, slots, seen, now):
+    """PRs newly past STUCK_SLOT_SECS red/conflicting in a slot (dedupe key set here, once per head)."""
+    hit = []
     for p in prs:
         n, since_k = p["number"], f"{p['number']}:slot-stuck-since"
         if n not in slots or not (p.get("red") or p.get("mergeable") == "CONFLICTING"):
@@ -2209,9 +2304,31 @@ def stuck_slot_pages(prs, slots, seen, log, attention, now=None):
         k = f"{n}:slot-stuck:{p['headRefOid']}"
         if now - since > STUCK_SLOT_SECS and k not in seen:
             seen[k] = now
-            log.append(f"#{n} holds a slot but has been red/conflicting for over {STUCK_SLOT_SECS // 3600}h")
-            attention.append({"pr": n, "kind": "slot-stuck", "owner": p.get("owner"), "owner_state": p.get("alive"),
-                              "branch": p.get("headRefName"), "head": p["headRefOid"][:9], "title": p.get("title", "")[:70]})
+            hit.append(p)
+    return hit
+
+
+def _stuck_item(p):
+    return {"pr": p["number"], "kind": "slot-stuck", "owner": p.get("owner"), "owner_state": p.get("alive"),
+            "branch": p.get("headRefName"), "head": p["headRefOid"][:9], "title": p.get("title", "")[:70]}
+
+
+def stuck_slot_pages(prs, slots, seen, log, attention, now=None):
+    """A re-armed TTL can hold a red or conflicting slot forever: page once per head when a slot PR has been red
+    or conflicting for more than STUCK_SLOT_SECS (deduped through notified.json). More than STUCK_PAGE_MAX in one
+    tick become ONE aggregate `slot-stuck-batch` item listing them."""
+    hit = _stuck_tripped(prs, slots, seen, int(now or time.time()))
+    hrs = STUCK_SLOT_SECS // 3600
+    if len(hit) > STUCK_PAGE_MAX:
+        nums = ", ".join(f"#{p['number']}" for p in hit)
+        log.append(f"{len(hit)} slot PRs red/conflicting for over {hrs}h: {nums}")
+        attention.append({"pr": None, "kind": "slot-stuck-batch", "count": len(hit),
+                          "prs": [{"pr": p["number"], "owner": p.get("owner"), "head": p["headRefOid"][:9]}
+                                  for p in hit]})
+        return
+    for p in hit:
+        log.append(f"#{p['number']} holds a slot but has been red/conflicting for over {hrs}h")
+        attention.append(_stuck_item(p))
 
 
 def approve_fork_runs(n, p, seen, log, attention):
@@ -2529,6 +2646,7 @@ def rate_snapshot(log):
     answer leaves the tick normal and says so in the log."""
     global LOW_QUOTA
     LOW_QUOTA = False
+    TICK.clear()   # per-tick memos (main sha, run lists) start empty: rate_snapshot opens every tick
     raw = sh("gh", "api", "rate_limit", "--jq",
              '[.resources.core.remaining,.resources.core.reset,.resources.graphql.remaining,.resources.graphql.reset]|@tsv')
     f = raw.split("\t")
@@ -2612,7 +2730,7 @@ def main():
                 seen[f"{n}:coderabbit:{tid}:{ts}"] = int(time.time())
             page("coderabbit", f"{fresh[0][0]}:{fresh[0][1]}", threads=len(fresh), url=fresh[0][2])
 
-    # rule 2 + 1: slots = live holds by others first, then FIFO-eligible up to WIDTH
+    # rule 2 + 1: slots = live holds by others first, then FIFO-eligible up to slot_cap() (uncapped in pre-flight)
     slots = [n for n in sorted(held, key=lambda x: next((i for i, p in enumerate(prs) if p["number"] == x), 999))
              if n in open_nums and held[n].get("by") != ME and not is_release_promotion(next(p for p in prs if p["number"] == n))]
     # no pre-emption: a slot this tool granted is kept until the PR merges, closes or gets a ledger hold, through
