@@ -113,8 +113,8 @@ def foreign_ref_names(wt):
 
 
 def check_provenance(wt, branch):
-    """The trust boundary of the header: (a) origin has the branch, (b) the unpushed commits were made here, (c) none of
-    the branch's commits is reachable from a fork remote or a pull ref."""
+    """The trust boundary of the header: (a) origin has the branch, (b) HEAD equals origin/<branch>, (c) none of the
+    branch's commits is reachable from a fork remote or a pull ref. Returns the checked sha, the one later uploaded."""
     if git(wt, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}", check=False).strip() == "":
         raise Refused(f"origin/{branch} does not exist: only a branch the owner pushed to origin is trusted")
     unpushed = rev_set(wt, "HEAD", "--not", f"refs/remotes/origin/{branch}")
@@ -127,17 +127,19 @@ def check_provenance(wt, branch):
         shared = mine & rev_set(wt, ref, "--not", BASE)
         if shared:
             raise Refused(f"commit {sorted(shared)[0][:9]} is reachable from {ref} (a fork or pull ref): refusing")
+    return tip
 
 
 def check_authors(wt):
     check_origin(wt)
     branch = current_branch(wt)
     check_not_fork_pr(wt, branch)
-    check_provenance(wt, branch)
+    sha = check_provenance(wt, branch)
     owner = env("SIDE_TEST_OWNER_EMAIL", git(wt, "config", "user.email").strip())
-    bad = foreign_commits(git(wt, "log", "--format=%H|%ae|%P", f"{BASE}..HEAD").splitlines(), owner)
+    bad = foreign_commits(git(wt, "log", "--format=%H|%ae|%P", f"{BASE}..{sha}").splitlines(), owner)
     if bad:
         raise Refused(f"commits not authored by the owner ({', '.join(bad[:5])}): external code never runs here")
+    return sha
 
 
 def sibling_test(path, tracked):
@@ -222,12 +224,13 @@ def remote_script(root, bdir, venv_key, reqs, files, timeout):
     ])
 
 
-def upload(wt, root, bdir):
-    """Copy tracked files at HEAD to this run's own dir. Nothing is pushed anywhere; a failed upload removes it."""
+def upload(wt, root, bdir, sha):
+    """Copy tracked files at the checked sha (never a re-resolved HEAD) to this run's own dir.
+    Nothing is pushed anywhere; a failed upload removes it."""
     work = rpath(root, "work", bdir)
     prep = (f"cleanup() {{ rc=$?; [ $rc -eq 0 ] || rm -rf {work}; }}; trap cleanup EXIT; "
             f"mkdir -p {work} && tar -x -C {work}")
-    arc = subprocess.Popen(["git", "-C", str(wt), "archive", "HEAD"], stdout=subprocess.PIPE)
+    arc = subprocess.Popen(["git", "-C", str(wt), "archive", sha], stdout=subprocess.PIPE)
     rc = subprocess.run([*ssh_base(), prep], stdin=arc.stdout).returncode
     arc.stdout.close()
     if rc or arc.wait():
@@ -242,7 +245,7 @@ def run(argv):
     for name in ("SIDE_TEST_HOST", "SIDE_TEST_USER", "SIDE_TEST_KEY"):
         env(name)
     wt = Path(pos[0]).resolve()
-    check_authors(wt)
+    sha = check_authors(wt)
     files = resolve_targets(wt, pos[1:], int(env("SIDE_TEST_MAX_FILES", "25")))
     reqs = env("SIDE_TEST_REQS", "autobot-backend/requirements.txt").split()
     root, bdir = env("SIDE_TEST_ROOT", "side-test"), f"{branch_dir(wt)}-{uuid.uuid4().hex[:8]}"
@@ -251,7 +254,7 @@ def run(argv):
     if dry:
         print("\n".join(files))
         return 0
-    upload(wt, root, bdir)
+    upload(wt, root, bdir, sha)
     return subprocess.run([*ssh_base(), "bash -s"], input=script, text=True).returncode
 
 

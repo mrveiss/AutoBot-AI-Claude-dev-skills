@@ -42,7 +42,7 @@ class ParseFailures(unittest.TestCase):
         self.assertIsNone(PC.failed_tests(PC.clean_log(log)))                # the 200-line tail loses it: refused
         self.assertEqual(len(PC.failed_tests(PC.clean_log(log, None))), 1)   # the whole log keeps it
 
-    def test_no_failures_block_is_empty(self):
+    def test_no_failures_block_is_refused(self):
         self.assertIsNone(PC.failed_tests("Process completed with exit code 1."))   # no summary line: refused
 
     def test_two_failures_each_take_their_own_first_location(self):
