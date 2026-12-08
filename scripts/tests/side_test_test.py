@@ -1,5 +1,5 @@
 """scripts/side-test (#98): argument and refusal logic with ssh/git mocked."""
-import importlib.machinery, importlib.util, json, os, subprocess, tempfile, unittest
+import importlib.machinery, importlib.util, io, json, os, subprocess, tempfile, unittest
 from unittest import mock
 from pathlib import Path
 
@@ -17,6 +17,7 @@ ST = load()
 REAL_GIT = ST.git
 TRACKED = ["a/x.py", "a/x_test.py", "a/y.py", "a/test_z.py", "repo_tests/r_test.py", "d/one_test.py", "d/two_test.py"]
 BOT = ST.BOT_EMAIL
+CHECKED_SHA = "c0ffee0123456789"
 
 
 class FakeGit(unittest.TestCase):
@@ -45,6 +46,7 @@ class FakeGit(unittest.TestCase):
     def provenance(self, branch):
         if self.refuse_provenance:
             raise ST.Refused("provenance")
+        return CHECKED_SHA
 
     refuse_provenance = False
 
@@ -88,6 +90,27 @@ class Targets(FakeGit):
 
 
 class Authors(FakeGit):
+    def test_returns_the_provenance_checked_sha(self):
+        self.log = ["a1|me@x|p1"]
+        self.assertEqual(ST.check_authors("."), CHECKED_SHA)
+
+    def test_upload_archives_the_checked_sha_not_head(self):
+        argv = []
+
+        class Arc:
+            stdout = io.BytesIO()
+
+            def __init__(self, cmd, **kw):
+                argv.extend(cmd)
+
+            def wait(self):
+                return 0
+
+        self.addCleanup(setattr, ST.subprocess, "Popen", subprocess.Popen)
+        ST.subprocess.Popen = Arc
+        ST.upload(".", "root", "bdir", CHECKED_SHA)
+        self.assertEqual(argv[-2:], ["archive", CHECKED_SHA])
+
     def test_owner_only_passes(self):
         self.log = ["a1|me@x|p1", "b2|ME@x|p1"]
         ST.check_authors(".")
