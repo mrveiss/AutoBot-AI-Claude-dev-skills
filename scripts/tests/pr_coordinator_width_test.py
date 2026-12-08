@@ -1,5 +1,5 @@
 """CI slot width of scripts/pr-coordinator: PR_COORDINATOR_WIDTH validation, one-slot admission (owner 2026-12-05)."""
-import importlib.machinery, importlib.util, unittest
+import importlib.machinery, importlib.util, sys, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -127,9 +127,9 @@ class PreflightMode(unittest.TestCase):
     def setUp(self):
         PC._TIER_DECLARED.clear()
 
-    def test_defaults_on_and_width_twelve(self):
+    def test_defaults_on_and_preflight_uncapped(self):
         self.assertTrue(PC.PREFLIGHT)
-        self.assertEqual(PC.PREFLIGHT_WIDTH, 12)
+        self.assertEqual(PC.PREFLIGHT_WIDTH, sys.maxsize)
 
     def test_env_zero_turns_preflight_off(self):
         with mock.patch.dict("os.environ", {"PR_COORDINATOR_PREFLIGHT": "0"}):
