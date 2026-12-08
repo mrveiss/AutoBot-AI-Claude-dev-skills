@@ -222,6 +222,71 @@ class Dispatch(Base):
         self.assertEqual(self.posts, [])
 
 
+class GraceMatch(unittest.TestCase):
+    """#100: the grace window matches only the same PR, workflow, head and digest, at any generation."""
+    NOW = 1_000_000
+
+    def young(self, key):
+        return {key: {"ts": self.NOW - 10}}
+
+    def test_same_key_any_generation_is_within_grace(self):
+        for gen in ("0", "1"):
+            seen = self.young(f"7:dispatch:ci.yml:abc::{gen}")
+            self.assertTrue(PC.dispatched_within_grace(7, "ci.yml", "abc", "", seen, self.NOW))
+
+    def test_other_head_or_digest_or_prefix_digest_is_not(self):
+        for key in ("7:dispatch:ci.yml:def::0", "7:dispatch:ci.yml:abc:d1:0", "7:dispatch:ci.yml:abc:d12:0"):
+            self.assertFalse(PC.dispatched_within_grace(7, "ci.yml", "abc", "d1" if "d12" in key else "",
+                                                        self.young(key), self.NOW), key)
+
+    def test_old_record_is_not(self):
+        seen = {"7:dispatch:ci.yml:abc::0": {"ts": self.NOW - PC.DISPATCH_GRACE_SECS - 1}}
+        self.assertFalse(PC.dispatched_within_grace(7, "ci.yml", "abc", "", seen, self.NOW))
+
+
+class DispatchBumpThenTick(Base):
+    """#100: after `--dispatch` re-dispatches a cancelled head, the tick must not rerun it while the run is unlisted."""
+    CANCELLED = [{"id": 1, "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "cancelled"}]
+
+    def setUp(self):
+        super().setUp()
+        self.runs, self.reruns = list(self.CANCELLED), []
+        old, real_sh = PC._update_step, self.sh
+        PC._update_step = lambda *a: False
+        self.addCleanup(lambda: setattr(PC, "_update_step", old))
+
+        def fake(*a, **k):
+            if "@tsv" in " ".join(a):                      # the tick's own runs listing: still only the cancelled run
+                return "1\tcompleted\tcancelled"
+            if a[:2] == ("gh", "run"):
+                self.reruns.append(a)
+                return ""
+            return real_sh(*a, **k)
+        PC.sh = fake
+
+    def bumped_seen(self):
+        seen = {}
+        self.assertTrue(PC.dispatch_ci(7, mkpr(total=1), seen, [], [], 1))   # --dispatch gen-1 bump
+        self.assertEqual(self.dispatched(), SIX)
+        return seen
+
+    def test_no_rerun_and_no_second_dispatch_inside_the_grace_window(self):
+        seen = self.bumped_seen()
+        self.posts.clear()
+        PC.slot_ci_phase(7, mkpr(total=1), False, seen, [], [])
+        self.assertEqual(self.reruns, [])
+        self.assertEqual(self.posts, [])
+
+    def test_after_the_grace_window_the_rerun_resumes(self):
+        seen = self.bumped_seen()
+        for v in seen.values():
+            if isinstance(v, dict):
+                v["ts"] -= PC.DISPATCH_GRACE_SECS + 1
+        self.posts.clear()
+        self.assertTrue(PC.slot_ci_phase(7, mkpr(total=1), False, seen, [], []))
+        self.assertEqual(len(self.reruns), 1)
+
+
 class Cutover(unittest.TestCase):
     def test_detection(self):
         pr_trig = "name: CI\non:\n  pull_request:\n    types: [opened]\n  workflow_dispatch:\n"

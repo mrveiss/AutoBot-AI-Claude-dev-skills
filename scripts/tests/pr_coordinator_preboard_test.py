@@ -39,6 +39,8 @@ class Base(unittest.TestCase):
     def fake_rc(self, *a):
         if "contents/.github/workflows/dispatch-preboard-guards.yml?ref=" in " ".join(a):
             return (self.wf_rc[0], self.wf_src, self.wf_rc[1])
+        if "contents/.github/workflows/ci.yml?ref=" in " ".join(a):
+            return 0, "on:\n  workflow_dispatch:\n", ""   # ref_dispatchable: the head's ci.yml is cut over
         self.dispatched.append(a)
         return self.dispatch_rc
 
@@ -55,6 +57,8 @@ class Base(unittest.TestCase):
             if self.artifact is not None:
                 (Path(a[a.index("-D") + 1]) / "result.json").write_text(json.dumps(self.artifact), encoding="utf-8")
             return ""
+        if "merge_base_commit" in s:
+            return "b" * 40
         if "/commits/" in s:
             return "[skip ci] sync"
         return ""
@@ -63,7 +67,7 @@ class Base(unittest.TestCase):
         return PC.slot_ci_phase(7, self.p, False, seen, log, att)
 
     def suite_started(self):
-        return any(c[:4] == ("gh", "workflow", "run", "sync-branches-with-main.yml") for c in self.calls)
+        return any("actions/workflows/ci.yml/dispatches" in " ".join(c) for c in self.dispatched)
 
     def kinds(self, att):
         return [a["kind"] for a in att]
@@ -179,12 +183,7 @@ class Advisory(Base):
 
 
 class NeverGates(Base):
-    """Whatever the lane says, the suite starter behaves exactly as before the lane existed (legacy path)."""
-
-    def setUp(self):
-        super().setUp()
-        os.environ["PR_COORDINATOR_DISPATCH"] = "0"
-        self.addCleanup(os.environ.pop, "PR_COORDINATOR_DISPATCH", None)
+    """Whatever the lane says, the suite starter behaves exactly as before the lane existed."""
 
     def test_suite_starts_whatever_the_lane_state(self):
         states = {"no result": ("", None), "pending": ("11\tin_progress\t", None), "cancelled": ("11\tcompleted\tcancelled", None),
@@ -200,7 +199,9 @@ class NeverGates(Base):
         self.runs = "11\tcompleted\tfailure"
         self.artifact = RED_ARTIFACT
         PC.RECHECK = {"7": HEAD[:9]}
-        PC.sh = lambda *a, **k: (self.calls.append(a), "5\tcompleted\tfailure" if "/actions/runs?head_sha" in " ".join(a) else "")[1]
+        runs = "5\tcompleted\tfailure"
+        PC.sh = lambda *a, **k: (self.calls.append(a), runs if "/actions/runs?head_sha" in " ".join(a)
+                                 else "b" * 40 if "merge_base_commit" in " ".join(a) else "")[1]
         self.assertTrue(PC.slot_ci_phase(7, self.p, False, {}, [], []))
         self.assertTrue(self.suite_started())
         PC.RECHECK, self.calls[:] = {}, []
