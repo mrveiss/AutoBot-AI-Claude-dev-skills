@@ -4,7 +4,8 @@
   stack-land --plan  [--max 8] N1 N2 ...       read-only: which of the PRs (in the given order) may be stacked
   stack-land --build [--max 8] [--dry-run] N.. build the stack (no-ff merge commits on origin/main), push stack/<id>, dispatch ci.yml
   stack-land --status ID                       stack run status + failing jobs (+ which PRs touch what, when red)
-  stack-land --land ID                         re-verify everything live, then merge the PRs in order (never --admin)
+  stack-land --land ID                         re-verify everything live, then merge the PRs in order (--admin, see
+                                               land_one); a refusal names its gate, `land-next` stays on unmerged PRs
 
 Reuses from ~/.claude/scripts/pr-coordinator (loaded as a module, nothing copied): sh_rc, sh, write_atomic, review_ok
 (ledger approve at the CURRENT head, incl. its carry rules), _redis (ledger connection). Shells out to
@@ -313,19 +314,23 @@ def live_main():
 def land_preconditions(st):
     status, concl, sha, _ = run_info(st)
     if (status, concl, sha) != ("completed", "success", st["tip"]):
-        die(f"refused: stack run is {status}/{concl} at {sha[:9]}, need completed/success at tip {st['tip'][:9]}")
+        die(f"refused by gate stack-run: run is {status}/{concl} at {sha[:9]}, "
+            f"need completed/success at tip {st['tip'][:9]}")
     if live_main() != st["base"]:
-        die("refused: main moved, rebuild")
+        die("refused by gate main-moved: main is not at the stack base, rebuild")
+    had = {}
     for s in st["prs"]:
         f = pr_facts(s["pr"])
         if f["headRefOid"] != s["head"]:
-            die(f"refused: #{s['pr']} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}")
+            die(f"refused by gate head-moved: #{s['pr']} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}")
         why = check_pr(s["pr"], f)
         if why:
-            die(f"refused: #{s['pr']}: " + "; ".join(why))
+            die(f"refused by gate pr-checks: #{s['pr']}: " + "; ".join(why))
         rc, out, _ = pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(s["pr"]))
         if rc not in (0, 3):
-            die(f"refused: #{s['pr']} findings gate: {out[:200]}")
+            die(f"refused by gate findings-gate: #{s['pr']}: {out[:200]}")
+        had[s["pr"]] = SLOT_LABEL in [l["name"] for l in f.get("labels") or []]
+    return [n for n, has in had.items() if has]
 
 
 def land_one(st, s):
@@ -335,27 +340,38 @@ def land_one(st, s):
     rc, _, err = pc().sh_rc("gh", "pr", "merge", str(n), "--repo", REPO, "--admin", "--merge",
                             "--match-head-commit", s["head"])
     if rc:
-        return f"#{n} merge refused: {err[:200]}"
+        return f"#{n} refused by gate merge (gh pr merge): {err[:200]}"
     git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True)
     tree = git("rev-parse", "origin/main^{tree}")[1]
     st["landed"].append(n)
     save(st)
-    return None if tree == s["tree"] else f"#{n} merged but main's tree {tree[:9]} != recorded step tree {s['tree'][:9]}"
+    if tree == s["tree"]:
+        return None
+    return f"#{n} merged, then refused by gate tree-check: main's tree {tree[:9]} != recorded step tree {s['tree'][:9]}"
 
 
-def land_report(st, problem):
+def land_report(st, problem, restored=()):
     todo = [s["pr"] for s in st["prs"] if s["pr"] not in st["landed"]]
     print(f"LANDED: {st['landed']}  NOT landed: {todo}")
     if problem:
-        print(f"STOPPED: {problem}\nlabels `{SLOT_LABEL}` were removed from all stack PRs; the coordinator tick re-admits the unlanded ones.")
+        print(f"STOPPED: {problem}\nlabel `{SLOT_LABEL}` kept/restored on {list(restored)}; merged PRs lose it by "
+              "merging. Fix the refusal, then re-run --land (rebuild if main moved).")
         return 1
     return 0
+
+
+def restore_labels(st, had):
+    """The label is only taken off to freeze head syncs while merging: put it back on every PR that did not merge."""
+    todo = [n for n in had if n not in st["landed"]]
+    for n in todo:
+        pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", SLOT_LABEL)
+    return todo
 
 
 def land_cleanup(st):
     git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True)
     if git("rev-parse", "origin/main^{tree}")[1] != st["tip_tree"]:
-        return "main's tree != stack tip tree after the last merge"
+        return "refused by gate cleanup-tree-check: main's tree != stack tip tree after the last merge"
     for n in st["landed"]:
         pc().sh_rc(str(S / "ledger"), "--as", "pr-coordinator", "unhold", f"ci-slot:{n}")   # same call pr-coordinator makes for a merged PR
     git("push", "origin", "--delete", st["branch"])
@@ -366,14 +382,20 @@ def land_cleanup(st):
 def cmd_land(sid):
     st = load(sid)
     ensure_scratch()
-    land_preconditions(st)
-    for s in st["prs"]:
-        pc().sh_rc("gh", "pr", "edit", str(s["pr"]), "--repo", REPO, "--remove-label", SLOT_LABEL)   # first, so the sync workflow cannot move heads
-    for s in st["prs"]:
-        problem = land_one(st, s)
-        if problem:
-            return land_report(st, problem)
-    return land_report(st, land_cleanup(st))
+    had = land_preconditions(st)
+    for n in had:   # first, so the sync workflow cannot move heads; restored below for every PR that does not merge
+        pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--remove-label", SLOT_LABEL)
+    problem = None
+    try:
+        for s in st["prs"]:
+            problem = land_one(st, s)
+            if problem:
+                break
+        else:
+            problem = land_cleanup(st)
+    finally:
+        restored = restore_labels(st, had)
+    return land_report(st, problem, restored)
 
 
 def main():

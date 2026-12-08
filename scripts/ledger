@@ -8,6 +8,8 @@ Usage:  ledger iam <name> [--takeover OLD]              register this session's 
         ledger beat [--quiet]                               refresh my claims' heartbeat + mark me alive (activity hook, #19452)
         ledger heartbeat <kind> <id> | ledger orphan <kind> <id> --snapshot DIR [--owner N]   reaper liveness + orphan event (#19452)
         ledger review <pr> <sha> approve|blocked [--note T]  a verdict for THAT head; a head move makes it stale
+        ledger carry <pr> <approved-sha> <head-sha> <main-parent-sha>   carry an approve to a clean merge-from-main
+        head (the coordinator verifies the merge first); recorded naming both parents; a new `review` clears it
         ledger set <pr> [--batch B] [--merger NAME] [--owner NAME] [--fork-approved SHA]
         (--fork-approved is a HUMAN action: it records the caller as fork_approved_by and is refused for pr-coordinator)
         ledger pr <n> | ledger prs [--batch B] [--owner NAME] [--all] | ledger ready
@@ -235,16 +237,35 @@ def cmd_orphan(r, a):
 
 
 # ---- PR state -----------------------------------------------------------------------------------
+def approved_sha(d) -> str:
+    """The head the approve covers now: the carried head if a clean-merge carry is recorded, else the reviewed one."""
+    return d.get("carried_sha") or d.get("review_sha") or ""
+
+
 def current(d) -> bool:
-    return bool(d.get("head") and d.get("review_sha") and d["head"].startswith(d["review_sha"]))
+    head = d.get("head") or ""
+    return bool(head and any(s and head.startswith(s) for s in (d.get("review_sha"), d.get("carried_sha"))))
+
+
+def ci_label(d) -> str:
+    """`stale` when the CI result was recorded for an older head than the approved one: the approve (or its carry)
+    came after the poller last saw the PR, so that result says nothing about the approved head (not red/incomplete)."""
+    ci, ci_sha, ap = d.get("ci", "?"), d.get("ci_sha") or "", approved_sha(d)
+    if d.get("review_verdict") != "approve" or not ci_sha or not ap or ci_sha.startswith(ap) or ap.startswith(ci_sha):
+        return ci
+    approved_ts = max(float(d.get("review_ts") or 0), float(d.get("carried_ts") or 0))
+    return "stale" if float(d.get("ci_ts") or 0) < approved_ts else ci
 
 
 def row(r, n, d) -> str:
     rv = d.get("review_verdict")
-    review = f"{rv}@{d.get('review_sha', '')[:9]}{'' if current(d) else ' STALE'}" if rv else "-"
-    line = (f"#{n:<6} {d.get('state', '?'):<6} {d.get('ci', '?'):<8} head={d.get('head', '')[:9]:<9} review={review:<26} "
+    mark = "" if current(d) else " STALE"
+    carried = "+carried" if rv and d.get("carried_sha") and current(d) else ""
+    review = f"{rv}@{approved_sha(d)[:9]}{carried}{mark}" if rv else "-"
+    ci = ci_label(d)
+    line = (f"#{n:<6} {d.get('state', '?'):<6} {ci:<8} head={d.get('head', '')[:9]:<9} review={review:<26} "
             f"batch={d.get('batch', '-'):<4} merger={d.get('merger', '-'):<14} owner={pr_owner(r, n) or '-'}")
-    return line + (f"\n        fails: {d['fails']}" if d.get("ci") in ("red", "incomplete") and d.get("fails") else "")
+    return line + (f"\n        fails: {d['fails']}" if ci in ("red", "incomplete") and d.get("fails") else "")
 
 
 def _pr_number(text: str) -> str:
@@ -260,6 +281,8 @@ def cmd_review(r, a):
     key = f"lg:pr:{a.pr}"
     if a.verdict == "approve" and me(r) == "pr-coordinator":
         sys.exit("ledger review: the coordinator identity never approves; approval is recorded by an owner-side session after a reviewer pass")
+    # a fresh verdict supersedes a carry
+    r.hdel(key, "carried_sha", "carried_from", "carried_main_parent", "carried_by", "carried_ts")
     r.hset(key, mapping={"review_sha": a.sha, "review_verdict": a.verdict, "reviewer": me(r), "review_note": a.note or "", "review_ts": now()})
     ev(r, "review", pr=a.pr, sha=a.sha[:9], verdict=a.verdict, owner=pr_owner(r, a.pr), merger=r.hget(key, "merger"))
     # Compare against the live head: the poller's copy can lag a fresh push by one cycle. Read-only on
@@ -267,6 +290,32 @@ def cmd_review(r, a):
     live = gh("pr", "view", str(a.pr), "-R", REPO, "--json", "headRefOid", "-q", ".headRefOid", timeout=30)
     head = live.stdout.strip() if live.returncode == 0 and live.stdout.strip() else (r.hget(key, "head") or "")
     print(f"#{a.pr}: {a.verdict} at {a.sha[:9]}" + (f" — WARNING: head is {head[:9]}, so this review is already stale" if head and not head.startswith(a.sha) else ""))
+    return 0
+
+
+def record_carry(r, pr, approved, head, main_parent) -> str:
+    """Record that the approve at `approved` carries to `head`, a clean merge of `main_parent` (a main commit). The
+    caller (pr-coordinator) has verified the merge; here only the approve itself is checked. Returns "" or why not."""
+    key = f"lg:pr:{pr}"
+    d = r.hgetall(key)
+    covered = [x for x in (d.get("review_sha"), d.get("carried_sha")) if x]
+    if d.get("review_verdict") != "approve" or not any(x.startswith(approved) or approved.startswith(x)
+                                                       for x in covered):
+        return f"no approve at {approved[:9]} to carry"
+    r.hset(key, mapping={"carried_sha": head, "carried_from": approved, "carried_main_parent": main_parent,
+                         "carried_by": me(r), "carried_ts": now()})
+    ev(r, "review.carried", pr=pr, sha=head[:9], approved=approved[:9], main_parent=main_parent[:9],
+       owner=pr_owner(r, pr))
+    return ""
+
+
+def cmd_carry(r, a):
+    if not all(SHA.match(x) for x in (a.approved, a.head, a.main_parent)):
+        sys.exit("ledger carry: approved, head and main-parent must be 7-40 hex shas")
+    why = record_carry(r, a.pr, a.approved, a.head, a.main_parent)
+    if why:
+        sys.exit(f"ledger carry: #{a.pr}: {why}")
+    print(f"#{a.pr}: approve at {a.approved[:9]} carried to {a.head[:9]} (main parent {a.main_parent[:9]})")
     return 0
 
 
@@ -316,7 +365,8 @@ def cmd_ready(r, a):
     if hold:
         print(f"HOLD merges: {hold.get('reason')} (by {hold.get('by')}, expires in {r.ttl('lg:hold:merges') // 60}m)")
     ok = [(int(n), row(r, n, d)) for n, d in all_prs(r)
-          if d.get("state") == "OPEN" and d.get("ci") == "green" and d.get("review_verdict") == "approve" and current(d)]
+          if d.get("state") == "OPEN" and ci_label(d) == "green" and d.get("review_verdict") == "approve"
+          and current(d)]
     print("\n".join(line for _, line in sorted(ok)) or "nothing ready (needs: green CI + approve naming the current head)")
     return 0
 
@@ -500,7 +550,8 @@ def update_pr(r, p) -> None:
     old = r.hgetall(key)
     state = (p["commits"]["nodes"][0]["commit"].get("statusCheckRollup") or {}).get("state") if p["commits"]["nodes"] else None
     ci, head = CI.get(state or "", "none"), p["headRefOid"]
-    new = {"title": p["title"][:120], "head": head, "state": "OPEN", "ci": ci, "updated": now()}
+    new = {"title": p["title"][:120], "head": head, "state": "OPEN", "ci": ci, "updated": now(),
+           "ci_sha": head, "ci_ts": now()}
     if ci == "green" and old.get("req_ok") != head:
         gap = required_gap(n)
         if gap:
@@ -583,6 +634,8 @@ def main() -> int:
     add("heartbeat", cmd_heartbeat, (("kind",), {"choices": KINDS}), (("id",), {}))
     add("orphan", cmd_orphan, (("kind",), {"choices": KINDS}), (("id",), {}), (("--owner",), {}), (("--snapshot",), {"required": True}))
     add("review", cmd_review, (("pr",), {"type": _pr_number}), (("sha",), {}), (("verdict",), {"choices": ("approve", "blocked")}), (("--note",), {}))
+    add("carry", cmd_carry, (("pr",), {"type": _pr_number}), (("approved",), {}), (("head",), {}),
+        (("main_parent",), {}))
     add("set", cmd_set, (("pr",), {}), (("--batch",), {}), (("--merger",), {}), (("--owner",), {}), (("--fork-approved",), {}))
     add("pr", cmd_pr, (("n",), {}))
     add("prs", cmd_prs, (("--batch",), {}), (("--owner",), {}), (("--all",), {"action": "store_true"}))

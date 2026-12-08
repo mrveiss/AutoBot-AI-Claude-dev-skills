@@ -821,6 +821,15 @@ def _sync_head(n, p, log, attention, seen):
     log.append(f"update-branch #{n} (behind main: sync before dispatch)")
     if not DRY:
         sh("gh", "api", "-X", "PUT", f"repos/{REPO}/pulls/{n}/update-branch", "-f", f"expected_head_sha={p['headRefOid']}")
+        _carry_after_sync(n, p["headRefOid"])
+
+
+def _carry_after_sync(n, old_head):
+    """Best effort right after update-branch: when the merge commit is already there, carry the approve now (review_ok
+    records it); when GitHub has not moved the head yet, the next tick's review_ok does."""
+    new = sh("gh", "api", f"repos/{REPO}/pulls/{n}", "--jq", ".head.sha")
+    if new and new != old_head:
+        review_ok(n, {"headRefOid": new})
 
 
 def ref_dispatchable(n, p, seen):
@@ -1317,17 +1326,62 @@ REVIEW_STALE_WHY = "review not approve at this head (owner 2026-12-06: one combi
 _REVIEW_MEMO = {}
 
 
+def _carried_at(rv, head):
+    return bool(rv.get("carried_sha")) and head.startswith(rv["carried_sha"])
+
+
+def _merge_diff(args):
+    rc, diff, _ = _pgit("diff", "--no-color", "--binary", "--full-index", *args)
+    return _normalise_diff(diff) if rc == 0 and diff else b""
+
+
+def clean_merge_carry(approved, head, pr=None):
+    """Owner 2026-12-08: the main-side parent sha when `head` is a merge whose parents are exactly (the approved head,
+    a commit on main) and adds nothing beyond that merge: `git diff <main-parent> <head>` equals
+    `git diff <main-parent>...<approved>` (compared through _normalise_diff, as _same_patch does). "" for anything else: that head needs a fresh review."""
+    try:
+        parents = sh("gh", "api", f"repos/{REPO}/commits/{head}", "--jq", ".parents|map(.sha)|join(\",\")").split(",")
+        full = sh("gh", "api", f"repos/{REPO}/commits/{approved}", "--jq", ".sha")   # the review sha may be abbreviated
+        if len(parents) != 2 or not full or parents[0] != full or not merges_only_main([parents[1]]):
+            return ""
+        if not (_fetch_commit(head, pr) and _fetch_commit(full, pr)):
+            return ""
+        main_side = _merge_diff([parents[1], head])
+        return parents[1] if main_side and main_side == _merge_diff([f"{parents[1]}...{full}"]) else ""
+    except Exception as e:                    # a tick must never abort on the carry path: fail closed
+        _plog(f"clean_merge_carry failing closed on {type(e).__name__}: {str(e)[:200]}")
+        return ""
+
+
+def try_carry(n, rv, head):
+    """Carry the approve to `head` when it is a clean merge of main into the approved head and record it in the ledger
+    (`ledger carry`, naming both parents). True = carried."""
+    approved = rv.get("carried_sha") or rv.get("review_sha", "")
+    main_parent = clean_merge_carry(approved, head, n) if approved else ""
+    if not main_parent:
+        return False
+    if not DRY:
+        rc, _, err = sh_rc(str(S / "ledger"), "--as", ME, "carry", str(n), approved, head, main_parent)
+        if rc:
+            _plog(f"#{n}: ledger carry refused: {err[:200]}")
+            return False
+    return True
+
+
 def review_ok(n, p, rv=None):
-    """True when the ledger review is `approve` at the PR's current head. Reuses review_carries, so an approval
-    still carries across coordinator update-branch merges of main and unchanged-diff heads (owner 2026-11-18/28).
-    Memoised per (pr, head, review sha): the carry check costs gh calls."""
+    """True when the ledger review is `approve` at the PR's current head. An approve carries (1) to a clean merge of
+    main into the approved head, recorded as a carried approve (owner 2026-12-08), (2) across auto-sync merges of main and
+    empty start-CI commits and (3) to unchanged-diff heads (review_carries; owner 2026-11-18/28). Memoised per
+    (pr, head, review sha): the carry checks cost gh calls."""
     rv = rv if rv is not None else _redis().hgetall(f"lg:pr:{n}")
     sha, head = rv.get("review_sha", ""), p["headRefOid"]
     if rv.get("review_verdict") != "approve":
         return False
+    if _carried_at(rv, head) or (sha and head.startswith(sha)):
+        return True
     key = (n, head, sha)
     if key not in _REVIEW_MEMO:
-        _REVIEW_MEMO[key] = review_carries(sha, head, n)
+        _REVIEW_MEMO[key] = try_carry(n, rv, head) or review_carries(sha, head, n)
     return _REVIEW_MEMO[key]
 
 
@@ -1656,7 +1710,7 @@ def slot_land_phase(n, p, r, seen, log, attention):
     """Review, threads, migration-gate and merge for a green slot PR (merged at once; slots land in arrival order via land_order). Never gated by the proof gate."""
     rv = r.hgetall(f"lg:pr:{n}")
     unresolved = sum(1 for t in p["reviewThreads"]["nodes"] if not t["isResolved"])
-    if is_external(p) and (rv.get("review_verdict") != "approve" or not review_carries(rv.get("review_sha", ""), p["headRefOid"], n)):
+    if is_external(p) and not review_ok(n, p, rv):
         k = f"{n}:review:{p['headRefOid']}"   # owner 2026-11-28: a ledger approve applies to EXTERNAL PRs only
         if k not in seen:
             seen[k] = int(time.time())
@@ -1912,11 +1966,29 @@ def order_held_back(eligible, ordered, order, waiting=()):
     return {n: f"waits for landing order: not in order.json (ahead: #{ahead})" for n in eligible if n not in ordered}
 
 
-def order_phase(prs, eligible, path, deps, unblock, log, attention, seen):
-    """Apply order.json to `eligible`; returns (eligible, order). An invalid file pages and admits NO new PR
-    this tick (no FIFO fallback); kept slots, landing, paging and release still run."""
+LEDGER_ORDER_OWNER = os.environ.get("PR_COORDINATOR_LEDGER_ORDER_OWNER", "autobot-ai-d0")
+
+
+def ledger_order(prs, r):
+    """Owner 2026-12-08: open PRs whose ledger owner is LEDGER_ORDER_OWNER and whose latest approve (or its recorded
+    clean-merge carry) names exactly their current head join the landing order by themselves, in arrival order."""
+    out = []
+    for p in sorted(prs, key=admission_key):
+        rv = r.hgetall(f"lg:pr:{p['number']}")
+        head = p["headRefOid"]
+        if (p.get("owner") == LEDGER_ORDER_OWNER and rv.get("review_verdict") == "approve"
+                and (_carried_at(rv, head) or (rv.get("review_sha") and head.startswith(rv["review_sha"])))):
+            out.append(p["number"])
+    return out
+
+
+def order_phase(prs, eligible, path, deps, unblock, log, attention, seen, ledger=()):
+    """Apply order.json plus the ledger-derived PRs (`ledger`, appended after the file's) to `eligible`; returns
+    (eligible, order). An invalid file pages and admits NO new PR this tick (no FIFO fallback); kept slots,
+    landing, paging and release still run."""
     try:
         order = load_order(path)
+        order += [n for n in ledger if n not in order]
     except ValueError as e:
         log.append(f"order.json invalid: {e}: no new PR admitted")
         if f"order-invalid:{e}" not in seen:
@@ -2091,7 +2163,8 @@ def main():
     # Marked with `ledger set <pr> --batch unblocker`.
     unblock = {n for n in eligible if r.hget(f"lg:pr:{n}", "batch") == "unblocker"}
     eligible = unblocker_first(eligible, unblock)
-    eligible, order = order_phase(prs, eligible, STATE / "order.json", deps, unblock, log, attention, seen)
+    eligible, order = order_phase(prs, eligible, STATE / "order.json", deps, unblock, log, attention, seen,
+                                  ledger_order(prs, r))
     admit_fifo(slots, eligible)
     unpark_failed = unpark_phase(prs, slots, log, seen, attention)   # unpark BEFORE `land-next` is added below
     stuck_slot_pages(prs, slots, seen, log, attention)
