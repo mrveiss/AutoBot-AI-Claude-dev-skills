@@ -105,7 +105,7 @@ class Helper(unittest.TestCase):
             gh.write_text(f"""#!/usr/bin/env bash
 case "$*" in
   "pr view"*mergeable*) echo {mergeable} ;;
-  "pr view"*) printf '{HEAD}\\tissue-7-x\\tfalse\\n' ;;
+  "pr view"*) printf '{HEAD}\\tissue-7-x\\tfalse\\tbug,land-next\\n' ;;
   *"compare/main..."*) echo {BASE} ;;
   *"...main"*) echo {behind} ;;
   *"-X POST"*) echo "$*" >> "{d}/posts" ;;
