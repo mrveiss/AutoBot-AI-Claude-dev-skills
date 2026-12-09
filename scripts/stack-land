@@ -180,6 +180,10 @@ def check_pr(n, facts=None):
     why += red_label_problems(n, f)
     if pc().PREFLIGHT:    # owner 2026-12-08: the full suite runs once, on the stack; a PR needs only the cheap tier
         bad = preflight_problems(head)
+        src = carried_preflight(n, head) if bad else ""
+        if src:
+            print(f"#{n} pre-flight carried from {src[:9]} (pure-sync merges only; the stack run stays the gate)")
+            bad = []
         return why + ([f"pre-flight jobs at head: {', '.join(bad)}"] if bad else [])
     if not ci_run_ok(head):
         why.append(f"no completed+success ci.yml run at head {head[:9]}")
@@ -223,6 +227,35 @@ def preflight_problems(head):
     the (red by design) ci.yml run are never read (owner 2026-12-08, AutoBot-AI#22911)."""
     rows = check_rows(head)
     return pc().preflight_failures(rows, pc().PREFLIGHT_ALLOW) + gentypes_failures(rows)
+
+
+CARRY_MAX = int(os.environ.get("STACK_LAND_CARRY_MAX", "5"))   # first-parent steps searched for a carried pre-flight
+
+
+def first_parent(sha):
+    """First parent of `sha`, or "" when unreadable / a root."""
+    rc, out, _ = gh_api(f"repos/{REPO}/commits/{sha}", "--jq", ".parents[0].sha // empty")
+    return out.strip() if not rc and out else ""
+
+
+def carried_preflight(n, head):
+    """SHA whose green pre-flight carries to `head`, or "". Walks first parents (bounded by CARRY_MAX) to the newest
+    SHA that has pre-flight runs; carries only if those are green AND every commit between it and head is a
+    main-only merge (pr-coordinator._walk_carries) with the PR's own diff unchanged (pr-coordinator._same_patch:
+    patch-id of the PR diff against each merge base, ENV_VARS.md/generated files excluded). One implementation of
+    both checks: the coordinator's. Admission only; the stack run stays the real gate."""
+    cur = head
+    for _ in range(CARRY_MAX):
+        cur = first_parent(cur)
+        if not cur:
+            return ""
+        rows = check_rows(cur)
+        if not any(r[1] in pc().PREFLIGHT_ALLOW for r in rows):
+            continue                      # a [skip ci] sync head has no runs: keep walking
+        if preflight_problems(cur):
+            return ""                     # the newest pre-flight is not green: nothing earlier may stand in for it
+        return cur if pc()._walk_carries(cur, head) and pc()._same_patch(cur, head, n) else ""
+    return ""
 
 
 # ---------------------------------------------------------------- --plan
