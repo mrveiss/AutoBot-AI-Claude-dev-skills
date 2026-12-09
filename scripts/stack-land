@@ -49,6 +49,7 @@ LANDING_RULES_POINTER = "Rules for landing, CI and PRs: docs/landing-rules.md (d
 GENERATED_FILES = ("autobot-frontend/src/types/generated/api.ts", "autobot-slm-frontend/src/types/generated/api.ts",
                    "openapi.json")
 _PC = []
+_MODS = {}
 
 
 def pc():
@@ -125,13 +126,23 @@ def merge_chain(base, prs, conflict_files=None):
 
 
 # ---------------------------------------------------------------- per-PR checks
+def pr_state_mod():
+    """pr_state.py loaded once: the ONE REST accessor for PR state (core quota; per-invocation cache by PR + head)."""
+    if "ps" not in _MODS:
+        loader = importlib.machinery.SourceFileLoader("pr_state_for_stack", str(S / "pr_state.py"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_state_for_stack", loader))
+        loader.exec_module(mod)
+        _MODS["ps"] = mod
+    return _MODS["ps"]
+
+
 def pr_facts(n):
-    rc, out, err = pc().sh_rc("gh", "pr", "view", str(n), "--repo", REPO, "--json",
-                              "state,isDraft,mergeable,headRefOid,baseRefName,title,headRefName,"
-                              "headRepositoryOwner,isCrossRepository,labels")
-    if rc:
-        die(f"#{n}: gh pr view failed: {err[:200]}")
-    return json.loads(out)
+    """PR n's state via REST `GET /pulls/N` (one read per PR per invocation, see pr_state.pr_record)."""
+    ps = pr_state_mod()
+    try:
+        return ps.pr_record(REPO, n)
+    except ps.PRStateError as e:
+        die(f"#{n}: {e}")
 
 
 def required_contexts():
@@ -479,6 +490,7 @@ def sync_members(prs):
             print(f"REFUSED #{n}: {why}")
             continue
         if new != head:
+            pr_state_mod().forget(REPO, n)           # the head moved: the cached record is stale
             print(f"SYNCED #{n}: {head[:9]} -> {new[:9]} (update-branch, approve carried)")
         out.append((n, new))
     return out

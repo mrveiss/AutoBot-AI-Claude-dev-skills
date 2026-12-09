@@ -313,8 +313,7 @@ def cmd_review(r, a):
     ev(r, "review", pr=a.pr, sha=a.sha[:9], verdict=a.verdict, owner=pr_owner(r, a.pr), merger=r.hget(key, "merger"))
     # Compare against the live head: the poller's copy can lag a fresh push by one cycle. Read-only on
     # purpose: writing it here would swallow the poller's pr.head_moved event for that push.
-    live = gh("pr", "view", str(a.pr), "-R", REPO, "--json", "headRefOid", "-q", ".headRefOid", timeout=30)
-    head = live.stdout.strip() if live.returncode == 0 and live.stdout.strip() else (r.hget(key, "head") or "")
+    head = live_head(a.pr) or (r.hget(key, "head") or "")
     print(f"#{a.pr}: {a.verdict} at {a.sha[:9]}" + (f" — WARNING: head is {head[:9]}, so this review is already stale" if head and not head.startswith(a.sha) else ""))
     return 0
 
@@ -406,13 +405,27 @@ def all_prs(r):
         yield key.split(":")[-1], r.hgetall(key)
 
 
+_PS = []
+
+
 def _load_pr_state():
-    """pr_state.py beside this script: the one PR-state schema + accessor (docs/pr-state.md)."""
-    path = Path(__file__).resolve().parent / "pr_state.py"
-    loader = importlib.machinery.SourceFileLoader("pr_state_for_ledger", str(path))
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_state_for_ledger", loader))
-    loader.exec_module(mod)
-    return mod
+    """pr_state.py beside this script, loaded once: the one PR-state schema + REST accessor (docs/pr-state.md)."""
+    if not _PS:
+        path = Path(__file__).resolve().parent / "pr_state.py"
+        loader = importlib.machinery.SourceFileLoader("pr_state_for_ledger", str(path))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_state_for_ledger", loader))
+        loader.exec_module(mod)
+        _PS.append(mod)
+    return _PS[0]
+
+
+def live_head(n) -> str:
+    """The PR's head sha right now (REST, fresh), "" when GitHub could not answer."""
+    ps = _load_pr_state()
+    try:
+        return ps.pr_record(REPO, n, fresh=True)["headRefOid"]
+    except ps.PRStateError:
+        return ""
 
 
 def cmd_prs(r, a):
@@ -609,47 +622,46 @@ FAIL_STATES = ("FAILURE", "TIMED_OUT", "ERROR", "STARTUP_FAILURE", "ACTION_REQUI
 NO_VERDICT_STATES = ("SUCCESS", "SKIPPED", "NEUTRAL", "CANCELLED")
 
 
-def _rollup(n, q):
-    """gh's stdout for query `q` over the PR's check rollup, or None when gh failed (a non-answer, not an empty one)."""
-    out = gh("pr", "view", str(n), "-R", REPO, "--json", "statusCheckRollup", "-q", q, timeout=60)
-    return out.stdout.strip() if out.returncode == 0 else None
+def _rollup(n, head=None):
+    """The PR's check rows [{name, state}] (REST, one read per PR + head), or None when GitHub could not answer."""
+    ps = _load_pr_state()
+    try:
+        return ps.pr_rollup(REPO, n, head)
+    except ps.PRStateError:
+        return None
 
 
-def failing(n):
-    """Comma-joined names of failed checks, "" when none failed, None when gh could not answer."""
-    names = " or ".join(f'(.conclusion // .state)=="{c}"' for c in FAIL_STATES)
-    out = _rollup(n, f'[.statusCheckRollup[]|select({names})|(.name // .context)]|join(",")')
-    return None if out is None else out[:300]
+def failing(n, head=None):
+    """Comma-joined names of failed checks, "" when none failed, None when GitHub could not answer."""
+    rows = _rollup(n, head)
+    return None if rows is None else ",".join(x["name"] for x in rows if x["state"] in FAIL_STATES)[:300]
 
 
-def only_cancelled(n) -> bool:
+def only_cancelled(n, head=None) -> bool:
     """True only when the rollup positively shows at least one CANCELLED check and nothing else but passes/skips."""
-    known = ",".join(f'"{c}"' for c in NO_VERDICT_STATES)
-    out = _rollup(n, f'[.statusCheckRollup[]|(.conclusion // .state)]|if (map(select(. == "CANCELLED"))|length) > 0 '
-                     f'and (map(select(IN({known})|not))|length) == 0 then "yes" else "no" end')
-    return out == "yes"
+    states = [x["state"] for x in _rollup(n, head) or []]
+    return "CANCELLED" in states and all(s in NO_VERDICT_STATES for s in states)
 
 
-def required_gap(n) -> str:
+def required_gap(n, head=None) -> str:
     """Required contexts not yet passed: a green rollup over side checks alone is not green."""
-    q = '[.statusCheckRollup[]|select((.conclusion // .state) as $c|["SUCCESS","SKIPPED","NEUTRAL"]|index($c))|(.name // .context)]|join("\\n")'
-    out = gh("pr", "view", str(n), "-R", REPO, "--json", "statusCheckRollup", "-q", q, timeout=60)
-    if out.returncode != 0:
+    rows = _rollup(n, head)
+    if rows is None:
         return "lookup failed"
-    ok = set(out.stdout.splitlines())
+    ok = {x["name"] for x in rows if x["state"] in ("SUCCESS", "SKIPPED", "NEUTRAL")}
     return ",".join(x for x in REQUIRED if x not in ok)
 
 
-def refresh_red(n, old, new) -> str:
+def refresh_red(n, old, new, head=None) -> str:
     """Re-read why a red PR is red (every poll: failures can arrive after the first red); returns the ci to record.
     gh failing to answer keeps red and the failures already known; only a rollup that positively shows nothing but
     cancelled checks downgrades to "none" (owner 2026-12-06: cancelled = no verdict, not red)."""
-    fails = failing(n)
+    fails = failing(n, head)
     if fails is None:
         new["fails"] = old.get("fails", "")
     else:
         new["fails"] = fails
-        if not fails and only_cancelled(n):
+        if not fails and only_cancelled(n, head):
             new["ci"] = "none"
     return new["ci"]
 
@@ -675,14 +687,14 @@ def update_pr(r, p) -> None:
            "ci_sha": head, "ci_ts": now(), "mergeable": p.get("mergeable") or "UNKNOWN"}
     new["threads"], new["threads_coderabbit"] = thread_counts(p)
     if ci == "green" and old.get("req_ok") != head:
-        gap = required_gap(n)
+        gap = required_gap(n, head)
         if gap:
             new.update(ci="incomplete", fails="missing: " + gap[:280])
             ci = "incomplete"
         else:
             new.update(req_ok=head, fails="")
     if ci == "red":
-        ci = refresh_red(n, old, new)
+        ci = refresh_red(n, old, new, head)
     r.hset(key, mapping=new)
     r.persist(key)
     if not old.get("head"):
@@ -698,8 +710,13 @@ def update_pr(r, p) -> None:
 
 
 def close_pr(r, n) -> None:
-    out = gh("pr", "view", n, "-R", REPO, "--json", "state,mergeCommit", "-q", '"\\(.state) \\(.mergeCommit.oid // "")"', timeout=60)
-    state, _, sha = out.stdout.strip().partition(" ")
+    ps = _load_pr_state()
+    try:
+        rec = ps.pr_record(REPO, n, fresh=True)
+    except ps.PRStateError as e:
+        print(f"ledger poll: #{n} state unreadable: {e}", file=sys.stderr)
+        return
+    state, sha = rec["state"], rec["mergeCommit"]
     if state in ("MERGED", "CLOSED"):
         key = f"lg:pr:{n}"
         r.hset(key, mapping={"state": state, "merge_sha": sha, "updated": now()})
@@ -708,9 +725,11 @@ def close_pr(r, n) -> None:
 
 
 def poll_once(r) -> int:
+    _load_pr_state().reset_cache()
     out = gh("api", "graphql", "--paginate", "-f", "query=" + QUERY % tuple(REPO.split("/")), "--jq", ".data.repository.pullRequests.nodes[]|@json")
     if out.returncode:
-        print(f"ledger poll: gh failed: {out.stderr.strip()[-200:]}", file=sys.stderr)
+        why = _load_pr_state().rate_limit_message(out.stderr) or f"gh failed: {out.stderr.strip()[-200:]}"
+        print(f"ledger poll: {why}", file=sys.stderr)
         return 1
     seen = set()
     for line in out.stdout.splitlines():

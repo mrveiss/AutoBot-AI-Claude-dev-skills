@@ -129,6 +129,108 @@ def coordinator():
     return _MODS["pc"]
 
 
+# ---- THE REST reader: one accessor for PR state (core quota, never GraphQL) ----------------------
+# Per-invocation cache: a PR's record is read once; head-keyed reads (check-runs + statuses) once per (PR, head sha).
+# A long-lived caller (ledger poll --loop) calls reset_cache() at the top of each cycle: check state moves at one head.
+RUNNER = None                                      # tests inject a fake with gh()'s signature
+_PULLS: dict = {}                                  # (repo, n) -> record
+_ROLLUPS: dict = {}                                # (repo, n, head sha) -> [{"name", "state"}]
+
+
+class PRStateError(RuntimeError):
+    """A PR read that failed; the message already names the quota and reset time when it was a rate limit."""
+
+
+def reset_cache() -> None:
+    _PULLS.clear()
+    _ROLLUPS.clear()
+
+
+def forget(repo, n) -> None:
+    """Drop PR n's cached record (its head moved, e.g. after update-branch); the next read goes to GitHub."""
+    _PULLS.pop((repo, int(n)), None)
+    for k in [k for k in _ROLLUPS if k[:2] == (repo, int(n))]:
+        _ROLLUPS.pop(k)
+
+
+def quota_of(text):
+    """core | graphql | secondary for a rate-limit error text, None when the text is not a rate limit."""
+    t = (text or "").lower()
+    if "secondary rate limit" in t or "abuse detection" in t:
+        return "secondary"
+    if "rate limit" not in t:
+        return None
+    return "graphql" if "graphql" in t else "core"
+
+
+def rate_limit_message(text):
+    """'GitHub <quota> rate limit exceeded; resets <UTC time> (in Ns)' for a rate-limit text, else None.
+    The reset comes from the free `rate_limit` endpoint; a secondary limit publishes none."""
+    quota = quota_of(text)
+    if not quota:
+        return None
+    if quota == "secondary":
+        return "GitHub secondary rate limit exceeded; no reset time is published, retry after about a minute"
+    out = (RUNNER or gh)("api", "rate_limit", "--jq", f".resources.{quota}.reset", timeout=30)
+    reset = out.stdout.strip() if out.returncode == 0 else ""
+    if not reset.isdigit():
+        return f"GitHub {quota} rate limit exceeded; reset time unreadable"
+    when = time.strftime("%H:%M:%SZ", time.gmtime(int(reset)))
+    return f"GitHub {quota} rate limit exceeded; resets {when} (in {max(0, int(reset) - int(time.time()))}s)"
+
+
+def rest(path, *extra, timeout=60) -> str:
+    """stdout of `gh api <path>` (REST). Raises PRStateError naming the quota + reset on a rate limit."""
+    out = (RUNNER or gh)("api", path, *extra, timeout=timeout)
+    if out.returncode:
+        err = (out.stderr or out.stdout or "").strip()
+        raise PRStateError(rate_limit_message(err) or f"gh api {path.split('?')[0]} failed: {err[:200]}")
+    return out.stdout
+
+
+def _record(p) -> dict:
+    """A REST pull as the record callers use (GraphQL-era field names, so call sites keep their shape)."""
+    head, base = p["head"], p["base"]
+    repo = head.get("repo") or {}
+    state = "MERGED" if p.get("merged") or p.get("merged_at") else p["state"].upper()
+    mergeable = {True: "MERGEABLE", False: "CONFLICTING"}.get(p.get("mergeable"), "UNKNOWN")
+    return {"number": p["number"], "state": state, "isDraft": bool(p.get("draft")), "mergeable": mergeable,
+            "headRefOid": head["sha"], "baseRefName": base["ref"], "title": p["title"], "headRefName": head["ref"],
+            "headRepositoryOwner": {"login": (repo.get("owner") or head.get("user") or {}).get("login", "")},
+            "isCrossRepository": repo.get("full_name") != (base.get("repo") or {}).get("full_name"),
+            "labels": [{"name": x["name"]} for x in p.get("labels") or []],
+            "mergeCommit": p.get("merge_commit_sha") or ""}
+
+
+def pr_record(repo, n, fresh=False) -> dict:
+    """PR n's record via `GET /pulls/N` (one core call per PR per invocation; `fresh` re-reads)."""
+    key = (repo, int(n))
+    if fresh or key not in _PULLS:
+        _PULLS[key] = _record(json.loads(rest(f"repos/{repo}/pulls/{int(n)}")))
+    return _PULLS[key]
+
+
+def _run_state(status, conclusion) -> str:
+    return conclusion.upper() if status == "completed" and conclusion else "PENDING"
+
+
+def pr_rollup(repo, n, head=None) -> list:
+    """[{"name", "state"}] for every check run and commit status at the head (`head` given: no PR read).
+    state is the upper-cased conclusion / status state (SUCCESS, FAILURE, CANCELLED, ...); PENDING while unfinished."""
+    head = head or pr_record(repo, n)["headRefOid"]
+    key = (repo, int(n), head)
+    if key not in _ROLLUPS:
+        runs = rest(f"repos/{repo}/commits/{head}/check-runs?per_page=100", "--paginate", "--jq",
+                    '.check_runs[]|[.name,.status,(.conclusion//"")]|@tsv', timeout=90)
+        stat = rest(f"repos/{repo}/commits/{head}/status?per_page=100", "--jq",
+                    ".statuses[]|[.context,.state]|@tsv")
+        rows = [dict(zip(("name", "status", "conclusion"), l.split("\t") + ["", ""])) for l in runs.splitlines() if l]
+        out = [{"name": r["name"], "state": _run_state(r["status"], r["conclusion"])} for r in rows]
+        out += [{"name": c, "state": s.upper()} for c, s in (l.split("\t") for l in stat.splitlines() if l)]
+        _ROLLUPS[key] = out
+    return _ROLLUPS[key]
+
+
 # ---- cache ----------------------------------------------------------------------------------------
 def cache_load() -> dict:
     try:
@@ -191,7 +293,7 @@ def fetch_snapshot(repo, seen):
     q = QUERY % (*repo.split("/"), PAGE)
     out = gh("api", "graphql", "--paginate", "-f", "query=" + q, "--jq", ".data.repository.pullRequests.nodes[]|@json")
     if out.returncode:
-        return None, "gh failed: " + out.stderr.strip()[-120:]
+        return None, rate_limit_message(out.stderr) or "gh failed: " + out.stderr.strip()[-120:]
     snap = {}
     for line in out.stdout.splitlines():
         p = json.loads(line)
