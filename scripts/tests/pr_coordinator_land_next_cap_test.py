@@ -1,6 +1,6 @@
-"""`land-next` = the first STACK_MAX admissible OPEN PRs in order.json order (dev-skills #131, owner 2026-12-09); slot
-holding plays no part; the label is removed from every other PR, paced per tick. preflight-dispatch refuses an
-unlabelled PR."""
+"""`land-next` = the first STACK_MAX admissible OPEN PRs in order.json order (#131, owner 2026-12-09); slot
+holding plays no part; the label is removed from every other PR, paced per tick. It never gates pre-flight
+admission (#141)."""
 import importlib.machinery, importlib.util, os, stat, subprocess, tempfile, unittest
 from pathlib import Path
 from unittest import mock
@@ -77,24 +77,56 @@ class Sync(unittest.TestCase):
 
 
 class Helper(unittest.TestCase):
-    def run_helper(self, labels):
+    """preflight-dispatch no longer requires land-next (#141); admission is pr-coordinator --preflight-admit."""
+
+    def run_helper(self, labels, admit_rc=0, admit_msg=""):
         with tempfile.TemporaryDirectory() as d:
             gh = Path(d) / "gh"
             gh.write_text('#!/bin/sh\ncase "$*" in *"pr view"*) printf "abc\\tbr\\tfalse\\t%s\\n" "$FAKE_LABELS";; '
-                          '*) echo CALLED_API >&2; exit 1;; esac\n', encoding="utf-8")
+                          '*) echo CALLED_API >&2; exit 1;; esac\n',
+                          encoding="utf-8")
             gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
+            s = Path(d, "scripts")
+            s.mkdir()
+            src = (HERE / "preflight-dispatch").read_text(encoding="utf-8")
+            (s / "preflight-dispatch").write_text(src, encoding="utf-8")
+            (s / "preflight-dispatch").chmod(0o755)
+            stub = f"#!/bin/sh\n[ \"$1\" = --preflight-admit ] && echo '{admit_msg}' && exit {admit_rc}\nexit 1\n"
+            (s / "pr-coordinator").write_text(stub, encoding="utf-8")
+            (s / "pr-coordinator").chmod(0o755)
             env = {**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "REPO": "o/r", "FAKE_LABELS": labels}
-            return subprocess.run([str(HERE / "preflight-dispatch"), "7"], env=env, capture_output=True, text=True)
+            return subprocess.run([str(s / "preflight-dispatch"), "7"], env=env, capture_output=True, text=True)
 
-    def test_refuses_unlabelled_pr(self):
+    def test_unlabelled_pr_is_not_refused_for_land_next(self):
         r = self.run_helper("bug,ci")
+        self.assertNotIn("land-next", r.stderr)
+        self.assertNotIn("not admitted", r.stderr)
+        self.assertIn("compare unreadable", r.stderr)   # got past admission
+
+    def test_refused_by_admission_dispatches_nothing(self):
+        r = self.run_helper("bug,land-next", 2, "unsigned")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("lacks land-next", r.stderr)
+        self.assertIn("not admitted: unsigned", r.stderr)
         self.assertNotIn("CALLED_API", r.stderr)
 
-    def test_labelled_pr_proceeds_past_the_gate(self):
-        r = self.run_helper("bug,land-next")
-        self.assertNotIn("lacks land-next", r.stderr)
+
+class PreflightRefusal(unittest.TestCase):
+    P = {"isDraft": False, "headRefOid": "h1", "labels": {"nodes": []}}
+
+    def refusal(self, p=None, held=False, signed=True, seen=None):
+        r = mock.Mock()
+        r.exists.return_value = held
+        with mock.patch.object(PC, "review_ok", return_value=signed), mock.patch.object(PC, "PREFLIGHT", True):
+            return PC.preflight_refusal(7, {**self.P, "number": 7, **(p or {})}, r, seen or {})
+
+    def test_signed_pr_without_land_next_is_admitted(self):
+        self.assertEqual(self.refusal(), "")
+
+    def test_refuses_draft_held_unsigned_and_already_preflighted(self):
+        self.assertEqual(self.refusal({"isDraft": True}), "draft")
+        self.assertEqual(self.refusal(held=True), "held")
+        self.assertIn("unsigned", self.refusal(signed=False))
+        self.assertIn("already", self.refusal(seen={"7:preflight:h1": 1}))
 
 
 if __name__ == "__main__":

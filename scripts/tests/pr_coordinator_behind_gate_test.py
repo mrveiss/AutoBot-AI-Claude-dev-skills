@@ -164,7 +164,8 @@ esac
             for name in ("preflight-dispatch",):
                 (s / name).write_text((SCRIPTS / name).read_text(encoding="utf-8"), encoding="utf-8")
                 (s / name).chmod(0o755)
-            body = f"#!/usr/bin/env bash\n[ -n '{carried}' ] && echo {carried}\n[ -n '{carried}' ]\n"
+            body = (f"#!/usr/bin/env bash\n[ \"$1\" = --preflight-admit ] && exit 0\n"
+                    f"[ -n '{carried}' ] && echo {carried}\n[ -n '{carried}' ]\n")
             (s / "pr-coordinator").write_text(body, encoding="utf-8")
             (s / "pr-coordinator").chmod(0o755)
             env = dict(os.environ, PATH=f"{d}:{os.environ['PATH']}", REPO="o/r")

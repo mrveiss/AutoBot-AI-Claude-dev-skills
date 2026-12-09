@@ -3,7 +3,8 @@
 # no sync first (owner 2026-12-09: a sync from main needs no CI; CI is required only to update main). Same gate as
 # pr-coordinator's dispatch_gate.
 #   exit 0 dispatched, or not needed (pre-flight carried from a green head across pure-sync merges: nothing dispatched)
-#   | 2 no `land-next` label (CI would refuse "not admitted"), or merge-conflicting/unknown (nothing dispatched)
+#   | 2 refused, nothing dispatched: merge-conflicting/unknown, or not admitted by pr-coordinator --preflight-admit
+#   (draft, ledger-held, unsigned, or this head already pre-flighted)
 #   | 1 error | 3 fork head (use the coordinator)
 # Dispatches ci.yml (tier=preflight), no-commit-trailers.yml and pr-blocking-findings.yml with pr_number, head_sha and
 # base_sha = merge-base(main, head), which is an ancestor of the head by construction.
@@ -15,12 +16,12 @@ read -r head ref fork labels < <(gh pr view "$n" --repo "$REPO" --json headRefOi
   -q '[.headRefOid,.headRefName,.isCrossRepository,([.labels[].name]|join(","))]|@tsv') \
   || { echo "#$n unreadable" >&2; exit 1; }
 [ "$fork" = true ] && { echo "#$n is a fork head: dispatch through pr-coordinator" >&2; exit 3; }
-# `land-next` is the admission gate of the pre-flight workflows; the coordinator labels exactly next_stack_set
-# (order.json order), so an unlabelled PR is outside it and the run would fail "not admitted; nothing ran".
-case ",$labels," in
-  *,land-next,*) ;;
-  *) echo "#$n lacks land-next (not in the next stack by landing order): not dispatched" >&2; exit 2 ;;
-esac
+# Admission (owner 2026-12-08/09, pre-flight uncapped): any signed, non-conflicting, non-draft, non-held PR whose
+# head has no pre-flight yet. `land-next` only orders the stack and landing priority; it is NOT checked here.
+# The coordinator's own admission code is the one implementation (--preflight-admit prints the refusal reason).
+if ! why=$("$(dirname "$(readlink -f "$0")")/pr-coordinator" --preflight-admit "$n" 2>&1); then
+  echo "#$n not admitted: ${why:-refused}: not dispatched" >&2; exit 2
+fi
 base=$(gh api "repos/$REPO/compare/main...$head" --jq .merge_base_commit.sha 2>/dev/null) \
   || { echo "#$n compare unreadable" >&2; exit 1; }
 mg=$(gh pr view "$n" --repo "$REPO" --json mergeable -q .mergeable) || { echo "#$n unreadable" >&2; exit 1; }
