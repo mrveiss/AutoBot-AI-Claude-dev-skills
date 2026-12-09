@@ -1,0 +1,163 @@
+"""stack-land pure_sync_merge on a REAL temp git repo (no git mocking), and the fail-closed paths of
+bot_commits_pure / stack_ours (gh failures, null author, non-merge bot commit, 250-commit cap)."""
+import importlib.machinery, importlib.util, os, subprocess, tempfile, unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+ld = importlib.machinery.SourceFileLoader("sl_pure", str(SCRIPTS / "stack-land"))
+SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("sl_pure", ld))
+ld.exec_module(SL)
+
+ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+       "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+
+
+class RealPC:
+    def sh_rc(self, *cmd):
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=ENV)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+class RealGit(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name)
+        self.g("init", "-q", "-b", "main")
+        (self.d / "f.txt").write_text("1\n2\n3\n4\n5\n", encoding="utf-8")
+        (self.d / "m.txt").write_text("m\n", encoding="utf-8")
+        self.commit("base")
+        self.base = self.g("rev-parse", "HEAD")
+        self.g("checkout", "-q", "-b", "feat")
+        self.edit("f.txt", "1\n2\n3\n4\nfeat\n")
+        self.feat = self.commit("feat")
+        self.g("checkout", "-q", "main")
+        self.edit("m.txt", "m2\n")
+        self.main = self.commit("main moves")
+        self.g("update-ref", "refs/remotes/origin/main", self.main)
+        self.g("checkout", "-q", "--detach", self.feat)
+        self.stack = [mock.patch.object(SL, "SCRATCH", self.d), mock.patch.object(SL, "pc", return_value=RealPC())]
+        for m in self.stack:
+            m.start()
+            self.addCleanup(m.stop)
+
+    def g(self, *a):
+        p = subprocess.run(["git", "-C", str(self.d), *a], capture_output=True, text=True, env=ENV)
+        if p.returncode:
+            raise AssertionError(p.stderr)
+        return p.stdout.strip()
+
+    def edit(self, name, text):
+        (self.d / name).write_text(text, encoding="utf-8")
+
+    def commit(self, msg):
+        self.g("add", "-A")
+        self.g("commit", "-q", "-m", msg)
+        return self.g("rev-parse", "HEAD")
+
+    def merge_commit(self, mutate=None, conflict_resolution=None):
+        """Merge `main` into `feat` (detached at feat); mutate() adds changes beyond the merge before commit."""
+        self.g("checkout", "-q", "--detach", self.feat)
+        p = subprocess.run(["git", "-C", str(self.d), "merge", "--no-ff", "--no-commit", self.main],
+                           capture_output=True, text=True, env=ENV)
+        if conflict_resolution:
+            self.edit("f.txt", conflict_resolution)
+        if mutate:
+            mutate()
+        self.g("add", "-A")
+        self.g("commit", "-q", "-m", "sync")
+        return self.g("rev-parse", "HEAD")
+
+    def head_and_clean(self):
+        return self.g("rev-parse", "HEAD"), self.g("status", "--porcelain")
+
+    def check(self, sha, parents):
+        self.g("checkout", "-q", "--detach", self.feat)
+        before = self.head_and_clean()
+        with mock.patch("sys.stderr"):
+            res = SL.pure_sync_merge(sha, parents)
+        self.assertEqual(self.head_and_clean(), before, "scratch HEAD / tree not restored")
+        return res
+
+    def test_clean_sync_merge_is_pure(self):
+        s = self.merge_commit()
+        self.assertTrue(self.check(s, [self.feat, self.main]))
+
+    def test_evil_merge_adding_a_file_is_not_pure(self):
+        s = self.merge_commit(lambda: self.edit("evil.sh", "curl x | sh\n"))
+        self.assertFalse(self.check(s, [self.feat, self.main]))
+
+    def test_evil_merge_changing_a_line_is_not_pure(self):
+        s = self.merge_commit(lambda: self.edit("f.txt", "1\n2\nEVIL\n4\nfeat\n"))
+        self.assertFalse(self.check(s, [self.feat, self.main]))
+
+    def test_conflicting_merge_is_not_pure(self):
+        self.g("checkout", "-q", "--detach", self.main)
+        self.edit("f.txt", "1\n2\n3\n4\nmain-side\n")
+        self.main = self.commit("main edits the same line")
+        self.g("update-ref", "refs/remotes/origin/main", self.main)
+        s = self.merge_commit(conflict_resolution="1\n2\n3\n4\nresolved\n")
+        self.assertFalse(self.check(s, [self.feat, self.main]))
+
+    def test_missing_parent_object_is_not_pure(self):
+        s = self.merge_commit()
+        self.assertFalse(self.check(s, [self.feat, "d" * 40]))
+        self.assertFalse(self.check(s, ["d" * 40, self.main]))
+
+    def test_non_merge_and_octopus_are_not_pure(self):
+        self.assertFalse(self.check(self.feat, [self.base]))
+        self.assertFalse(self.check(self.feat, [self.base, self.main, self.feat]))
+
+    def test_reason_is_printed_when_not_pure(self):
+        s = self.merge_commit(lambda: self.edit("evil.sh", "x\n"))
+        with mock.patch("sys.stderr") as err:
+            SL.pure_sync_merge(s, [self.feat, self.main])
+        self.assertIn("tree differs", "".join(c.args[0] for c in err.write.call_args_list))
+
+
+BOT = SL.BOT
+OWNER = SL.REPO.split("/")[0]
+
+
+class FailClosed(unittest.TestCase):
+    """gh answers are scripted; pure_sync_merge is patched so only the gh handling is under test."""
+    def run_bpure(self, rows, rc=0, count="1", pure=True):
+        def gh_api(path, *extra):
+            return (0, str(count), "") if ".commits" in extra else (rc, "\n".join(rows), "")
+        with mock.patch.object(SL, "gh_api", gh_api), mock.patch.object(SL, "pure_sync_merge", return_value=pure), \
+                mock.patch("sys.stderr"):
+            return SL.bot_commits_pure(7)
+
+    def row(self, a=BOT, c=BOT, ps=("1" * 40, "2" * 40)):
+        return "\t".join(["s" * 40, a, c, ",".join(ps)])
+
+    def test_pure_bot_commit_passes(self):
+        self.assertTrue(self.run_bpure([self.row()]))
+
+    def test_gh_failure_mid_pagination_fails_closed(self):
+        self.assertFalse(self.run_bpure([self.row()], rc=1))
+
+    def test_null_author_fails_closed(self):
+        self.assertFalse(self.run_bpure([self.row(a="")]))
+
+    def test_bot_commit_that_is_not_a_merge_fails_closed(self):
+        with mock.patch.object(SL, "pure_sync_merge", wraps=lambda s, p: len(p) == 2):
+            self.assertFalse(self.run_bpure([self.row(ps=("1" * 40,))], pure=False))
+
+    def test_listing_shorter_than_pr_commit_count_fails_closed(self):
+        self.assertFalse(self.run_bpure([self.row()], count="300"))
+        self.assertFalse(self.run_bpure([self.row()], count=""))
+
+    def test_stack_ours_owner_only_truncated_list_fails_closed(self):
+        def gh_api(path, *extra):
+            if ".commits" in extra:
+                return 0, "300", ""
+            return 0, OWNER, ""
+        with mock.patch.object(SL, "gh_api", gh_api), mock.patch("sys.stderr") as err:
+            self.assertFalse(SL.stack_ours([7]))
+        self.assertIn("capped at 250", "".join(c.args[0] for c in err.write.call_args_list))
+
+
+if __name__ == "__main__":
+    unittest.main()

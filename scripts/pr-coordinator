@@ -661,14 +661,15 @@ def memo_seen(seen, key, fn):
     return v
 
 
-def _compare_ahead(head, seen=None):
-    """Commits main has beyond `head` (0 when the compare is unreadable); memoised per (head, main sha) in `seen`."""
+def _compare_ahead(head, seen=None, strict=False):
+    """Commits main has beyond `head` (0 when the compare is unreadable, None with strict=True); memoised per
+    (head, main sha) in `seen`."""
     def raw():
         out = sh("gh", "api", f"repos/{REPO}/compare/{head}...main", "--jq", ".ahead_by").strip()
         return int(out) if out.isdigit() else None
     main = main_sha() if seen is not None else ""
     got = memo_seen(seen if main else None, f"{head}:ahead:{main}", raw)
-    return got or 0
+    return got if strict else (got or 0)
 
 
 def fork_stuck_behind(p):

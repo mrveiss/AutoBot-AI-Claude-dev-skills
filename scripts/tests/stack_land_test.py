@@ -650,6 +650,8 @@ class Ours(unittest.TestCase):
 
     def gh_api(self, path, *extra):
         self.calls.append((path, extra))
+        if ".commits" in extra:
+            return 0, str(len(self.commits.get(int(path.rsplit("/", 1)[1]), ["x"]))), ""
         if path.endswith("/commits"):
             return 0, "\n".join(self.commits.get(int(path.split("/")[-2]), ["mrveiss"])), ""
         if "/pulls/" in path:
