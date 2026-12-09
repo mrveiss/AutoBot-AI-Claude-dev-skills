@@ -1,5 +1,5 @@
 """ledger poll: reviewThreads + mergeable ride the one GraphQL QUERY; update_pr stores threads / threads_coderabbit /
-mergeable; row() shows them; `prs --attention` lists only PRs with threads or a conflict. No redis, no gh."""
+mergeable; row() shows them; (`prs --attention` is now live, tested in ledger_prs_test). No redis, no gh."""
 import contextlib, importlib.machinery, importlib.util, io, types, unittest
 from pathlib import Path
 
@@ -58,17 +58,6 @@ class Threads(unittest.TestCase):
         r, d = self.poll(pr(4))
         self.assertNotIn("threads=", LG.row(r, "4", d))
         self.assertNotIn("conflict", LG.row(r, "4", d))
-
-    def test_attention_lists_only_threads_or_conflict(self):
-        r = FakeR()
-        for p in (pr(1), pr(2, [thread(False, "x")]), pr(3, mergeable="CONFLICTING"), pr(4, [thread(True, "x")])):
-            LG.update_pr(r, p)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            LG.cmd_prs(r, types.SimpleNamespace(all=False, batch=None, owner=None, attention=True))
-        text = out.getvalue()
-        self.assertIn("#2 ", text); self.assertIn("#3 ", text)
-        self.assertNotIn("#1 ", text); self.assertNotIn("#4 ", text)
 
 
 if __name__ == "__main__":

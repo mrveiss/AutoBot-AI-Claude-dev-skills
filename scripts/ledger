@@ -13,13 +13,17 @@ Usage:  ledger iam <name> [--takeover OLD]              register this session's 
         a new `review` clears it
         ledger set <pr> [--batch B] [--merger NAME] [--owner NAME] [--fork-approved SHA]
         (--fork-approved is a HUMAN action: it records the caller as fork_approved_by and is refused for pr-coordinator)
-        ledger pr <n> | ledger prs [--batch B] [--owner NAME] [--all] [--attention] | ledger ready
+        ledger pr <n> | ledger prs [--json] [--bucket B] [--plain] [--legend] [--refresh]
+        [--batch B] [--owner NAME] [--attention] | ledger ready
+        (prs: one live line per open PR, schema + legend in docs/pr-state.md; --all is accepted and ignored)
         ledger hold <scope> <reason> [--ttl 2h] | ledger unhold <scope> | ledger holds
         ledger events [-n 20] [--for NAME] | ledger watch [--for NAME]   (watch blocks: run it under a Monitor)
         ledger poll [--loop]                               the single GitHub poller (cron runs it under flock)
+PR state schema, legend and sources of record: docs/pr-state.md (linked from `ledger prs --legend`).
 Global: --as NAME acts as NAME (the poller, tests).  State: the private redis-stack instance ix starts
 (Unix socket, no TCP). GitHub stays the system of record; this is a rebuildable projection.
 """
+from dataclasses import asdict
 import argparse, importlib.machinery, importlib.util, json, os, re, subprocess, sys, time
 from datetime import datetime
 from pathlib import Path
@@ -393,13 +397,34 @@ def all_prs(r):
         yield key.split(":")[-1], r.hgetall(key)
 
 
+def _load_pr_state():
+    """pr_state.py beside this script: the one PR-state schema + accessor (docs/pr-state.md)."""
+    path = Path(__file__).resolve().parent / "pr_state.py"
+    loader = importlib.machinery.SourceFileLoader("pr_state_for_ledger", str(path))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_state_for_ledger", loader))
+    loader.exec_module(mod)
+    return mod
+
+
 def cmd_prs(r, a):
-    out = [(int(n), row(r, n, d)) for n, d in all_prs(r)
-           if (a.all or d.get("state") == "OPEN") and (not a.batch or d.get("batch") == a.batch)
-           and (not a.owner or a.owner in (pr_owner(r, n), d.get("merger"), d.get("reviewer")))
-           and (not a.attention or has_threads(d) or d.get("mergeable") == "CONFLICTING")]
-    print("\n".join(line for _, line in sorted(out)) or "no matching PRs")
-    return 0
+    """One line per open PR from LIVE state through pr_state.pr_states (never the poller's cached ci)."""
+    ps = _load_pr_state()
+    if a.legend:
+        print(ps.legend())
+        return 0
+    states, note = ps.pr_states(REPO, lambda n: r.hgetall(f"lg:pr:{n}"), lambda n: pr_owner(r, n), refresh=a.refresh)
+    keep = [s for s in states if (not a.batch or s.batch == a.batch)
+            and (not a.owner or a.owner in (s.owner, s.merger))
+            and (not a.attention or "threads" in s.blockers or "conflict" in s.blockers)
+            and (not a.bucket or s.bucket == a.bucket)]
+    if a.json:
+        out = [asdict(s) for s in ps.order(keep)]
+        print(json.dumps(out, indent=1))
+    else:
+        print(ps.render(keep, plain=a.plain) if keep or not states else "no matching PRs")
+    if note:
+        print(f"ledger prs: {note}", file=sys.stderr)
+    return 0 if states or not note else 1
 
 
 def cmd_ready(r, a):
@@ -700,7 +725,10 @@ def cmd_poll(r, a):
 
 
 PRS_ARGS = ((("--batch",), {}), (("--owner",), {}), (("--all",), {"action": "store_true"}),
-            (("--attention",), {"action": "store_true"}))
+            (("--attention",), {"action": "store_true"}), (("--json",), {"action": "store_true"}),
+            (("--bucket",), {"choices": ("ready", "review", "conflict", "threads", "proofs", "draft", "unknown")}),
+            (("--plain",), {"action": "store_true"}),
+            (("--legend",), {"action": "store_true"}), (("--refresh",), {"action": "store_true"}))
 
 
 def main() -> int:
