@@ -115,5 +115,27 @@ class PassBudgetTest(unittest.TestCase):
         self.assertFalse(log)
 
 
+class LandingBudgetTest(unittest.TestCase):
+    """#137: behind-ok is a read (a rehearsal may run it) and the landing pass stops at its budget."""
+    def test_behind_ok_is_a_read_script(self):
+        self.assertTrue(PC.is_read(["/x/scripts/behind-ok", "5"]))
+        self.assertFalse(PC.is_read(["/x/scripts/safe-merge", "5"]))
+
+    def test_landing_pass_stops_at_budget_and_prints_progress(self):
+        slots = list(range(1, 31))
+        pmap = {n: {} for n in slots}
+        ran, log, buf = [], [], io.StringIO()
+
+        def fake(n, *a):
+            ran.append(n)
+            time.sleep(0.05)
+        with mock.patch.object(PC, "LAND_BUDGET_SECS", 0.2), mock.patch.object(PC, "_land_guarded", fake), \
+                mock.patch.object(PC, "landing_plan", lambda *a: [(n, []) for n in slots]), redirect_stdout(buf):
+            PC.landing_pass(slots, [], pmap, {}, (), None, {}, log, [])
+        self.assertTrue(0 < len(ran) < 30)
+        self.assertIn("landing pass done", buf.getvalue())
+        self.assertTrue(any("landing pass budget" in l for l in log))
+
+
 if __name__ == "__main__":
     unittest.main()
