@@ -13,7 +13,7 @@ Usage:  ledger iam <name> [--takeover OLD]              register this session's 
         a new `review` clears it
         ledger set <pr> [--batch B] [--merger NAME] [--owner NAME] [--fork-approved SHA]
         (--fork-approved is a HUMAN action: it records the caller as fork_approved_by and is refused for pr-coordinator)
-        ledger pr <n> | ledger prs [--batch B] [--owner NAME] [--all] | ledger ready
+        ledger pr <n> | ledger prs [--batch B] [--owner NAME] [--all] [--attention] | ledger ready
         ledger hold <scope> <reason> [--ttl 2h] | ledger unhold <scope> | ledger holds
         ledger events [-n 20] [--for NAME] | ledger watch [--for NAME]   (watch blocks: run it under a Monitor)
         ledger poll [--loop]                               the single GitHub poller (cron runs it under flock)
@@ -35,7 +35,9 @@ REQUIRED = ("smoke-test", "code-quality", "startup-import-smoke", "Unit & Integr
             "migration-matrix", "verify-precommit-config", "api-wiring")
 AS = None
 QUERY = ("query($endCursor:String){repository(owner:\"%s\",name:\"%s\"){pullRequests(states:OPEN,first:100,after:$endCursor)"
-         "{pageInfo{hasNextPage endCursor} nodes{number title headRefOid commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}")
+         "{pageInfo{hasNextPage endCursor} nodes{number title headRefOid mergeable "
+         "reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved comments(first:1){nodes{author{login}}}}} "
+         "commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}")
 
 
 def conn():
@@ -258,6 +260,16 @@ def ci_label(d) -> str:
     return "stale" if float(d.get("ci_ts") or 0) < approved_ts else ci
 
 
+def has_threads(d) -> bool:
+    t = d.get("threads", "0")
+    return t == "100+" or int(t or 0) > 0
+
+
+def _thread_cell(d) -> str:
+    cell = f" threads={d['threads']}(cr{d.get('threads_coderabbit', '0')})" if has_threads(d) else ""
+    return cell + (" conflict" if d.get("mergeable") == "CONFLICTING" else "")
+
+
 def row(r, n, d) -> str:
     rv = d.get("review_verdict")
     mark = "" if current(d) else " STALE"
@@ -266,6 +278,7 @@ def row(r, n, d) -> str:
     ci = ci_label(d)
     line = (f"#{n:<6} {d.get('state', '?'):<6} {ci:<8} head={d.get('head', '')[:9]:<9} review={review:<26} "
             f"batch={d.get('batch', '-'):<4} merger={d.get('merger', '-'):<14} owner={pr_owner(r, n) or '-'}")
+    line += _thread_cell(d)
     return line + (f"\n        fails: {d['fails']}" if ci in ("red", "incomplete") and d.get("fails") else "")
 
 
@@ -383,7 +396,8 @@ def all_prs(r):
 def cmd_prs(r, a):
     out = [(int(n), row(r, n, d)) for n, d in all_prs(r)
            if (a.all or d.get("state") == "OPEN") and (not a.batch or d.get("batch") == a.batch)
-           and (not a.owner or a.owner in (pr_owner(r, n), d.get("merger"), d.get("reviewer")))]
+           and (not a.owner or a.owner in (pr_owner(r, n), d.get("merger"), d.get("reviewer")))
+           and (not a.attention or has_threads(d) or d.get("mergeable") == "CONFLICTING")]
     print("\n".join(line for _, line in sorted(out)) or "no matching PRs")
     return 0
 
@@ -606,13 +620,26 @@ def refresh_red(n, old, new) -> str:
     return new["ci"]
 
 
+def thread_counts(p) -> tuple:
+    """(unresolved, unresolved opened by CodeRabbit) from the polled reviewThreads; outdated threads count (they must
+    be answered and resolved too). More than 100 threads: ("100+", "100+") since only the first page is read."""
+    rt = p.get("reviewThreads") or {}
+    if (rt.get("pageInfo") or {}).get("hasNextPage"):
+        return "100+", "100+"
+    open_ = [t for t in rt.get("nodes") or [] if not t["isResolved"]]
+    cr = [t for t in open_ if any("coderabbit" in (((c or {}).get("author") or {}).get("login") or "").lower()
+                                  for c in t["comments"]["nodes"])]
+    return str(len(open_)), str(len(cr))
+
+
 def update_pr(r, p) -> None:
     n, key = str(p["number"]), f"lg:pr:{p['number']}"
     old = r.hgetall(key)
     state = (p["commits"]["nodes"][0]["commit"].get("statusCheckRollup") or {}).get("state") if p["commits"]["nodes"] else None
     ci, head = CI.get(state or "", "none"), p["headRefOid"]
     new = {"title": p["title"][:120], "head": head, "state": "OPEN", "ci": ci, "updated": now(),
-           "ci_sha": head, "ci_ts": now()}
+           "ci_sha": head, "ci_ts": now(), "mergeable": p.get("mergeable") or "UNKNOWN"}
+    new["threads"], new["threads_coderabbit"] = thread_counts(p)
     if ci == "green" and old.get("req_ok") != head:
         gap = required_gap(n)
         if gap:
@@ -672,6 +699,10 @@ def cmd_poll(r, a):
         time.sleep(180)
 
 
+PRS_ARGS = ((("--batch",), {}), (("--owner",), {}), (("--all",), {"action": "store_true"}),
+            (("--attention",), {"action": "store_true"}))
+
+
 def main() -> int:
     global AS
     ap = argparse.ArgumentParser(prog="ledger", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -697,7 +728,7 @@ def main() -> int:
         (("main_parent",), {}))
     add("set", cmd_set, (("pr",), {}), (("--batch",), {}), (("--merger",), {}), (("--owner",), {}), (("--fork-approved",), {}))
     add("pr", cmd_pr, (("n",), {}))
-    add("prs", cmd_prs, (("--batch",), {}), (("--owner",), {}), (("--all",), {"action": "store_true"}))
+    add("prs", cmd_prs, *PRS_ARGS)
     add("ready", cmd_ready)
     add("hold", cmd_hold, (("scope",), {}), (("reason",), {}), (("--ttl",), {"default": "2h"}), (("--steal",), {}))
     add("unhold", cmd_unhold, (("scope",), {}), (("--force",), {}))
