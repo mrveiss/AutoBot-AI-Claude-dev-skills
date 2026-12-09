@@ -26,7 +26,7 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 (STATE/_scratch/repo, objects borrowed from the main checkout read-only); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
-import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, sys, time
+import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, sys, time
 from pathlib import Path
 
 REPO = "mrveiss/AutoBot-AI"
@@ -302,8 +302,9 @@ def carried_preflight(n, head):
 
 # ---------------------------------------------------------------- --plan
 def behind_by(head):
-    """Commits main has beyond `head` (pr-coordinator's one reader; 0 when unreadable)."""
-    return pc()._compare_ahead(head)
+    """Commits main has beyond `head` (pr-coordinator's one reader); None when the compare is unreadable, so a caller
+    never mistakes "could not read" for "in sync"."""
+    return pc()._compare_ahead(head, strict=True)
 
 
 def plan_prs(nums, mx, refused=None):
@@ -366,31 +367,50 @@ SYNC_WAIT = int(os.environ.get("STACK_LAND_SYNC_WAIT", "60"))   # seconds to wai
 SYNC_POLL = float(os.environ.get("STACK_LAND_SYNC_POLL", "3"))
 
 
+def update_branch_refusal(rc, out, err):
+    """Refusal reason for a failed update-branch PUT: 409/422 is matched on the HTTP status gh prints (a merge conflict
+    is 422, a stale expected head 409/422), never on message wording."""
+    text = (out + err).strip()
+    if re.search(r"HTTP (409|422)\b", text):
+        return f"conflicts with main (needs a manual merge + generated-file regen) [{text[:120]}]"
+    return f"update-branch failed: {text[:200]}"
+
+
+def wait_for_synced_head(n, head):
+    """Poll until GitHub reports a head other than `head` that is not behind main. Returns the new head or ''.
+    An unreadable compare (behind_by None) counts as not yet synced."""
+    deadline = time.time() + SYNC_WAIT
+    while True:
+        new = pc().sh("gh", "api", f"repos/{REPO}/pulls/{n}", "--jq", ".head.sha").strip()
+        if new and new != head and behind_by(new) == 0:
+            return new
+        if time.time() >= deadline:
+            return ""
+        time.sleep(SYNC_POLL)
+
+
 def sync_member(n, head, f):
     """Owner 2026-12-09 "before any PR can run CI it must be updated, in sync with main": bring a behind member up to
-    date with update-branch (merge method; pushes to PR branches start no CI, so it is free) and wait, bounded, until
-    GitHub reports the head moved. Returns (new head, "") or ("", refusal reason). Same PUT + `_carry_after_sync`
-    shape as pr-coordinator's `_sync_head`, without its per-tick pace budget and fork paging. A fork head has no
-    update-branch: refused as before. The approve rides the sync merge through review_ok -> try_carry (a clean merge
-    of main into the approved head), checked here at the new head."""
-    if not behind_by(head):
+    date with update-branch (merge method) and wait, bounded, until GitHub reports the head moved. The PUT runs with
+    the gh CLI's own token (the operator's user token, not GITHUB_TOKEN), so the push is NOT exempt from triggering
+    workflows: whether CI starts depends on ci.yml's triggers (owner rule: CI only on the landing stack), not on the
+    token. Returns (new head, "") or ("", refusal reason). Same PUT + `_carry_after_sync` shape as pr-coordinator's
+    `_sync_head`, without its per-tick pace budget and fork paging. An unreadable compare is REFUSED (never "in sync");
+    a fork head has no update-branch: refused. The approve rides the sync merge through review_ok -> try_carry."""
+    behind = behind_by(head)
+    if behind is None:
+        return "", "compare with main unreadable (cannot tell whether the head is behind)"
+    if not behind:
         return head, ""
     if f.get("isCrossRepository"):
         return "", "fork head is behind main and has no update-branch (needs a manual sync)"
     rc, out, err = pc().sh_rc("gh", "api", "-X", "PUT", f"repos/{REPO}/pulls/{n}/update-branch",
                               "-f", f"expected_head_sha={head}")
     if rc:
-        if "conflict" in (out + err).lower():
-            return "", "conflicts with main (needs a manual merge + generated-file regen)"
-        return "", f"update-branch failed: {(out + err).strip()[:200]}"
-    deadline = time.time() + SYNC_WAIT
-    while True:
-        new = pc().sh("gh", "api", f"repos/{REPO}/pulls/{n}", "--jq", ".head.sha").strip()
-        if new and new != head and not behind_by(new):
-            break
-        if time.time() >= deadline:
-            return "", f"head did not move to a synced head within {SYNC_WAIT}s"
-        time.sleep(SYNC_POLL)
+        return "", update_branch_refusal(rc, out, err)
+    new = wait_for_synced_head(n, head)
+    if not new:
+        return "", f"head did not move to a synced head within {SYNC_WAIT}s"
     pc()._carry_after_sync(n, head)
     if not pc().review_ok(n, {"headRefOid": new}):
         return "", f"approve did not carry across the sync merge to {new[:9]}"
@@ -421,53 +441,134 @@ def new_id():
 BOT = "github-actions[bot]"
 
 
+def note(msg):
+    """A visible line (stderr) for every fallback to hosted runners."""
+    print(f"stack-land: self-hosted routing off: {msg}", file=sys.stderr)
+
+
+def _merge_tree(other, main_p):
+    """Tree of the clean merge of `other` and `main_p` in the scratch repo, or None (conflict / git failure)."""
+    if git("checkout", "-q", "--detach", other)[0] or git("merge", "--no-ff", "--no-commit", main_p)[0]:
+        return None
+    rc, tree, _ = git("write-tree")
+    return tree if not rc and tree else None
+
+
+def _restore_scratch(head):
+    """Leave the scratch repo as found: abort the merge (reset --hard when the abort fails), back to the old HEAD."""
+    if git("merge", "--abort")[0]:
+        git("reset", "--hard", "-q")
+    if head:
+        git("checkout", "-q", "--detach", head)
+
+
+def sync_merge_why(sha, parents):
+    """"" when `sha` is a pure main sync, else the reason it is not (fail closed on any git failure)."""
+    if len(parents) != 2:
+        return f"{sha[:9]} is not a 2-parent merge"
+    main_p = next((p for p in reversed(parents) if git("merge-base", "--is-ancestor", p, "origin/main")[0] == 0), None)
+    if not main_p:
+        return f"{sha[:9]}: no parent is on origin/main (or a parent object is missing)"
+    other = parents[0] if main_p == parents[1] else parents[1]
+    rc, head, _ = git("rev-parse", "HEAD")
+    merged = _merge_tree(other, main_p)
+    _restore_scratch(head if not rc else "")
+    if merged is None:
+        return f"{sha[:9]}: the clean merge of its parents conflicts or cannot be computed"
+    rc, theirs, _ = git("rev-parse", f"{sha}^{{tree}}")
+    if rc or not theirs:
+        return f"{sha[:9]}: its tree is unreadable"
+    return "" if merged == theirs else f"{sha[:9]}: tree differs from the clean merge of its parents (adds changes)"
+
+
 def pure_sync_merge(sha, parents):
     """Owner 2026-12-09: a bot commit is ours only as a pure main sync: exactly 2 parents, one of them on origin/main,
     and its tree equals the clean merge of those two parents (it adds nothing main does not bring). Recomputed in the
-    scratch repo (git 2.34 has no merge-tree --write-tree). Any git failure is False (fail closed)."""
-    if len(parents) != 2:
+    scratch repo (git 2.34 has no merge-tree --write-tree). THIS CHECK, not a signature, is the control: bot main-sync
+    merges on the product repo are unsigned (github-actions[bot], verified=false), and a spoofed bot author still has
+    to pass this check, so it cannot add code. Any git failure is False (fail closed), with the reason printed."""
+    why = sync_merge_why(sha, parents)
+    if why:
+        note(why)
+    return not why
+
+
+def commit_count(n):
+    """The PR's own commit count (`pulls/{n}.commits`), or None when unreadable."""
+    rc, out, _ = gh_api(f"repos/{REPO}/pulls/{n}", "--jq", ".commits")
+    return int(out) if not rc and out.strip().isdigit() else None
+
+
+def commits_complete(n, listed):
+    """pulls/{n}/commits is capped at 250: a list shorter than the PR's own count hides commits (fail closed)."""
+    want = commit_count(n)
+    if want is None or want != listed:
+        note(f"#{n} lists {listed} commits but the PR has {want} (the commits API is capped at 250)")
         return False
-    main_p = next((p for p in reversed(parents) if git("merge-base", "--is-ancestor", p, "origin/main")[0] == 0), None)
-    if not main_p:
-        return False
-    other = parents[0] if main_p == parents[1] else parents[1]
-    if git("checkout", "-q", "--detach", other)[0]:
-        return False
-    if git("merge", "--no-ff", "--no-commit", main_p)[0]:
-        git("merge", "--abort")
-        return False
-    merged, theirs = git("write-tree")[1], git("rev-parse", f"{sha}^{{tree}}")[1]
-    git("merge", "--abort")
-    return bool(merged) and merged == theirs
+    return True
 
 
 def bot_commits_pure(n):
-    """Every non-owner commit of PR n is a github-actions[bot] main-sync merge verified by pure_sync_merge."""
+    """Every non-owner commit of PR n is a github-actions[bot] main-sync merge verified by pure_sync_merge. The bot
+    author is NOT signature-checked (its merges are unsigned); pure_sync_merge is the control. The owner path of
+    stack_ours trusts login attribution and only for PRs opened by the owner: an open owner decision (#150)."""
     owner = REPO.split("/")[0].lower()
     rc, out, _ = gh_api(f"repos/{REPO}/pulls/{n}/commits", "--paginate", "--jq",
                         '.[]|[.sha,.author.login,.committer.login,(.parents|map(.sha)|join(","))]|@tsv')
-    for line in out.splitlines():
+    if rc:
+        note(f"#{n}: commit listing failed (rc {rc})")
+        return False
+    rows = out.splitlines()
+    if not commits_complete(n, len(rows)):
+        return False
+    for line in rows:
         sha, a, c, ps = (line.split("\t") + ["", "", "", ""])[:4]
         if a.lower() == owner:
             continue
-        if rc or not (a == BOT and c == BOT and pure_sync_merge(sha, ps.split(","))):
+        if not (a == BOT and c == BOT):
+            note(f"#{n}: commit {sha[:9]} is by {a or 'an unknown author'}, not the owner or {BOT}")
             return False
-    return not rc
+        if not pure_sync_merge(sha, ps.split(",")):
+            return False
+    return True
+
+
+def pr_logins(n, sub, jq):
+    """(logins, reason): reason is set when the lookup failed or answered nothing."""
+    rc, out, _ = gh_api(f"repos/{REPO}/{sub}", "--paginate", "--jq", jq)
+    logins = out.split()
+    if rc or not logins:
+        return [], f"#{n}: {sub} lookup failed or empty (rc {rc})"
+    return logins, ""
+
+
+def pr_logins_why(n, owner):
+    """(commit author logins, reason): reason is set unless PR n is opened by the owner and its commit list is
+    readable and complete."""
+    opener, why = pr_logins(n, f"pulls/{n}", ".user.login")
+    if why or opener[0].lower() != owner:
+        return [], why or f"#{n} is opened by {opener[0]}, not the owner"
+    logins, why = pr_logins(n, f"pulls/{n}/commits", ".[].author.login")
+    if not why and not commits_complete(n, len(logins)):
+        why = f"#{n}: commit list incomplete"
+    return logins, why
 
 
 def stack_ours(nums):
     """True only when EVERY PR and EVERY commit in it is the repo owner's (update-branch merges record the owner as
     author) or a verified bot main-sync merge (pure_sync_merge). Any other author, a null login (unknown), an empty
-    answer or a lookup error is False: self-hosted runners must never run code we did not write (fail closed)."""
+    answer or a lookup error is False: self-hosted runners must never run code we did not write (fail closed), and
+    the reason is printed. No signature is required on the bot path (bot merges are unsigned; the pure-merge check is
+    the control). The owner path trusts login attribution and is limited to PRs opened by the owner: an open owner
+    decision recorded in #150."""
     owner = REPO.split("/")[0].lower()
     for n in nums:
-        for sub, jq in ((f"pulls/{n}", ".user.login"), (f"pulls/{n}/commits", ".[].author.login")):
-            rc, out, _ = gh_api(f"repos/{REPO}/{sub}", "--paginate", "--jq", jq)
-            logins = out.split()
-            if rc or not logins:
-                return False
-            if any(x.lower() != owner for x in logins) and (sub == f"pulls/{n}" or not bot_commits_pure(n)):
-                return False
+        logins, why = pr_logins_why(n, owner)
+        if why:
+            note(why)
+            return False
+        if any(x.lower() != owner for x in logins) and not bot_commits_pure(n):
+            return False
     return True
 
 

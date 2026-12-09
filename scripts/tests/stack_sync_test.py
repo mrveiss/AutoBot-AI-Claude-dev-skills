@@ -22,7 +22,7 @@ PARENTS = f"{OLD},{MAIN}"
 class FakePC:
     def __init__(self, behind, put=(0, "", ""), approve=True):
         self.behind, self.put, self.approve, self.calls, self.heads = dict(behind), put, approve, [], [OLD]
-    def _compare_ahead(self, head): return self.behind.get(head, 0)
+    def _compare_ahead(self, head, seen=None, strict=False): return self.behind.get(head, 0)
     def sh_rc(self, *a):
         self.calls.append(a)
         if self.put[0] == 0:
@@ -57,8 +57,32 @@ class Sync(unittest.TestCase):
         self.assertIn(("review_ok", NEW), pcm.calls)
 
     def test_conflict_is_refused_with_the_owner_wording(self):
-        pcm = FakePC({OLD: 5}, put=(1, "", "merge conflict between base and head"))
-        self.assertEqual(run(pcm), ("", "conflicts with main (needs a manual merge + generated-file regen)"))
+        pcm = FakePC({OLD: 5}, put=(1, "", "gh: Merge conflict between base and head (HTTP 422)"))
+        new, why = run(pcm)
+        self.assertEqual(new, "")
+        self.assertIn("conflicts with main (needs a manual merge + generated-file regen)", why)
+
+    def test_conflict_word_without_409_422_status_is_a_plain_failure(self):
+        new, why = run(FakePC({OLD: 5}, put=(1, "", "gh: conflict in the message (HTTP 500)")))
+        self.assertTrue(why.startswith("update-branch failed"))
+
+    def test_409_is_a_conflict_refusal(self):
+        new, why = run(FakePC({OLD: 5}, put=(1, "", "gh: Conflict (HTTP 409)")))
+        self.assertIn("conflicts with main", why)
+
+    def test_unreadable_compare_is_refused(self):
+        pcm = FakePC({OLD: None})
+        new, why = run(pcm)
+        self.assertEqual(new, "")
+        self.assertIn("unreadable", why)
+        self.assertEqual(pcm.calls, [])
+
+    def test_unreadable_compare_while_waiting_is_not_synced(self):
+        pcm = FakePC({OLD: 5, NEW: None})
+        with mock.patch.object(SL, "SYNC_WAIT", -1):
+            new, why = run(pcm)
+        self.assertEqual(new, "")
+        self.assertIn("did not move", why)
 
     def test_fork_behind_main_is_refused(self):
         pcm = FakePC({OLD: 5})
@@ -126,6 +150,8 @@ class BotSyncOurs(unittest.TestCase):
     def ours(self, author, committer, parents, main_parents=(), tree_same=True):
         row = "\t".join(["s" * 40, author, committer, ",".join(parents)])
         def gh_api(path, *extra):
+            if ".commits" in extra:
+                return 0, "1", ""
             if "/commits" in path and ".[].author.login" in extra:
                 return 0, author, ""
             if "/commits" in path:
