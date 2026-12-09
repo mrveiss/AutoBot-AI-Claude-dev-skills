@@ -100,6 +100,11 @@ class SlotPhase(unittest.TestCase):
 
 
 class Marker(unittest.TestCase):
+    def setUp(self):
+        gate = mock.patch.object(PC, "dispatch_gate", return_value="")   # gate: behind_gate_test
+        gate.start()
+        self.addCleanup(gate.stop)
+
     def test_dispatch_with_tier_input_records_the_marker(self):
         PC._TIER_DECLARED.clear()
         seen, p = {}, {"headRefOid": HEAD}

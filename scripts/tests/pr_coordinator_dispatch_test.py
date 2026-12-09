@@ -52,6 +52,8 @@ class Base(unittest.TestCase):
         self.calls.append(a)
         if "compare/" in j and j.endswith("...main --jq .ahead_by") or ("...main" in j and "ahead_by" in j):
             return str(self.ahead)
+        if j.endswith("--jq .status"):
+            return "ahead"               # base_sha is an ancestor of the head (dispatch_gate)
         if "merge_base_commit" in j:
             return self.base
         if "--jq .head.sha" in j:

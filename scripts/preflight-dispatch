@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# preflight-dispatch PR — hand-dispatch the pre-flight CI for one PR head, refusing a head that is behind main
+# (owner 2026-12-09, rule 2026-10-02: update first, then run). Same gate as pr-coordinator's dispatch_gate.
+#   exit 0 dispatched | 2 behind main or merge-conflicting/unknown ("behind=N: sync first", nothing dispatched)
+#   | 1 error | 3 fork head (use the coordinator)
+# Dispatches ci.yml (tier=preflight), no-commit-trailers.yml and pr-blocking-findings.yml with pr_number, head_sha and
+# base_sha = merge-base(main, head), which is an ancestor of the head by construction.
+# The repo comes from REPO, else the gh repo of the current directory; nothing is hardcoded.
+set -u
+n=${1:?usage: preflight-dispatch PR}
+REPO=${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)} || { echo "cannot derive repo" >&2; exit 1; }
+read -r head ref fork < <(gh pr view "$n" --repo "$REPO" --json headRefOid,headRefName,isCrossRepository \
+  -q '[.headRefOid,.headRefName,.isCrossRepository]|@tsv') || { echo "#$n unreadable" >&2; exit 1; }
+[ "$fork" = true ] && { echo "#$n is a fork head: dispatch through pr-coordinator" >&2; exit 3; }
+base=$(gh api "repos/$REPO/compare/main...$head" --jq .merge_base_commit.sha 2>/dev/null) \
+  || { echo "#$n compare unreadable" >&2; exit 1; }
+mg=$(gh pr view "$n" --repo "$REPO" --json mergeable -q .mergeable) || { echo "#$n unreadable" >&2; exit 1; }
+[ "$mg" = CONFLICTING ] && { echo "#$n conflict: resolve before CI"; exit 2; }
+[ "$mg" = UNKNOWN ] && { echo "#$n mergeability unknown: retry later"; exit 2; }
+behind=$(gh api "repos/$REPO/compare/$head...main" --jq .ahead_by 2>/dev/null) \
+  || { echo "#$n compare unreadable" >&2; exit 1; }
+[ "$behind" != 0 ] && { echo "#$n behind=$behind: sync first"; exit 2; }
+[ -n "$base" ] || { echo "#$n merge base unreadable" >&2; exit 1; }
+for wf in ci.yml no-commit-trailers.yml pr-blocking-findings.yml; do
+  extra=(); [ "$wf" = ci.yml ] && extra=(-f inputs[tier]=preflight)
+  gh api -X POST "repos/$REPO/actions/workflows/$wf/dispatches" -f "ref=$ref" -f "inputs[pr_number]=$n" \
+    -f "inputs[head_sha]=$head" -f "inputs[base_sha]=$base" "${extra[@]}" >/dev/null \
+    && echo "#$n dispatched $wf @ $ref (${head:0:9}, base ${base:0:9})" \
+    || { echo "#$n dispatch $wf failed" >&2; exit 1; }
+done

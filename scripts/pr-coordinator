@@ -107,7 +107,9 @@ _COUNT_LOCK = threading.Lock()
 TICK_START = [time.monotonic()]
 TICK = {}   # per-process (one tick) memo: main's sha, run lists; cleared by rate_snapshot() at the start of a tick
 PARK_LABEL = "ci-parked"   # we drafted this PR to keep it off CI (AutoBot-AI#20825); admission undoes it
-SLOT_LABEL = "land-next"   # marks slot PRs; the sync workflow merges main only into these (owner 2026-11-18)
+# marks the NEXT STACK only (first STACK_MAX slot PRs in landing order); the sync workflow merges main only into these
+# (owner 2026-12-09)
+SLOT_LABEL = "land-next"
 PROTECTED = {"main", "release", "master"}   # a promotion PR's head is main: its runs are main's own CI
 S = Path.home() / ".claude/scripts"
 STATE = Path.home() / ".claude/state/pr-coordinator"
@@ -1191,9 +1193,46 @@ def pace_line():
             f"(budget {DISPATCH_BUDGET}, #22968)")
 
 
-def dispatch_workflow(n, p, wf, ref, key, base, digest, seen, log, attention, paced=False):
-    """One POST .../dispatches. Returns 'ok' | 'unavailable' (422/404) | 'error'. Key written only on success."""
+def base_is_ancestor(sha, base, seen=None):
+    """True only when `base` is an ancestor of (or equal to) head `sha`: the compare status is `ahead`/`identical`.
+    Unreadable = False. Memoised per (head, base) in `seen` (an ancestry fact never changes)."""
+    def raw():
+        out = sh("gh", "api", f"repos/{REPO}/compare/{base}...{sha}", "--jq", ".status").strip()
+        return out or None
+    return memo_seen(seen, f"{sha}:anc:{base}", raw) in ("ahead", "identical")
+
+
+def dispatch_gate(n, p, base, seen, log, attention, sync=True):
+    """The ONE gate every PR-head CI dispatch passes (owner 2026-12-09, rule 2026-10-02: update first, then run).
+    '' = go. 'conflict' (mergeable CONFLICTING: one attention item per head) / 'unknown' (wait): no CI of any kind
+    until the conflicts are resolved. 'behind' = head is behind main: synced via _sync_head (update-branch), NOTHING
+    dispatched this tick, the new head is dispatched on a later one. 'bad-base' = base_sha is not an ancestor of the
+    head: refused (pr-context fails).
+    `sync=False` skips the behind check: a release promotion head is a main commit that must stay exactly that."""
     sha = p["headRefOid"]
+    if sync and p.get("mergeable") == "CONFLICTING":
+        _page_once(n, p, "conflict", sha, seen, attention, reason="conflict: resolve before CI")
+        log.append(f"#{n} dispatch skipped: merge conflicts, resolve before CI")
+        return "conflict"
+    if sync and p.get("mergeable") == "UNKNOWN":
+        log.append(f"#{n} dispatch waits: mergeability UNKNOWN, next tick")
+        return "unknown"
+    if sync and _compare_ahead(sha, seen) > 0:
+        _sync_head(n, p, log, attention, seen)
+        return "behind"
+    if not base_is_ancestor(sha, base, seen):
+        log.append(f"ATTENTION #{n} dispatch refused: base_sha {str(base)[:9]} is not an ancestor of head {sha[:9]}")
+        return "bad-base"
+    return ""
+
+
+def dispatch_workflow(n, p, wf, ref, key, base, digest, seen, log, attention, paced=False, sync=True):
+    """One POST .../dispatches: 'ok' | 'unavailable' (422/404) | 'error' | 'deferred' | a dispatch_gate refusal.
+    Key written only on success. Every dispatch path funnels here, so dispatch_gate holds for all of them."""
+    sha = p["headRefOid"]
+    gate = dispatch_gate(n, p, base, seen, log, attention, sync)
+    if gate:
+        return gate
     if yields_to_priority(n) and PREFLIGHT and wf == "ci.yml" and tier_declared(ref):
         return "deferred"                             # landing priority: no key written, the next free tick dispatches
     if not pace_take(n, exempt=not paced):
@@ -1210,6 +1249,12 @@ def dispatch_workflow(n, p, wf, ref, key, base, digest, seen, log, attention, pa
             return "unavailable"
         log.append(f"ATTENTION #{n} dispatch {wf} failed rc={rc}: {err[:120]}")
         return "error"
+    _record_dispatch(n, sha, ref, key, out, bool(targs), seen)
+    return "ok"
+
+
+def _record_dispatch(n, sha, ref, key, out, preflight, seen):
+    """A dispatch the API accepted: store its key (run id when returned) and, for the pre-flight tier, its marker."""
     try:
         run_id = json.loads(out).get("workflow_run_id") if out else None
     except ValueError:
@@ -1217,9 +1262,8 @@ def dispatch_workflow(n, p, wf, ref, key, base, digest, seen, log, attention, pa
     TICK.pop(("runs", sha), None)                 # the run list at this head just changed
     prev = seen.get(key) if isinstance(seen.get(key), dict) else {}
     seen[key] = {"ts": int(time.time()), "run_id": run_id, "ref": ref, "tries": prev.get("tries", 0) + 1}
-    if targs:
+    if preflight:
         seen[f"{n}:preflight:{sha}"] = int(time.time())   # this head's ci.yml run is the pre-flight tier
-    return "ok"
 
 
 def _sync_head(n, p, log, attention, seen):
@@ -1328,6 +1372,8 @@ def _dispatch_all(n, p, ref, base, runs, generation, seen, log, attention):
         if verdict != "go":
             continue
         res = dispatch_workflow(n, p, wf, ref, key, base, dg, seen, log, attention, paced=True)
+        if res in ("behind", "bad-base", "conflict", "unknown"):
+            return True                               # gate refused: the rest wait for the next tick
         if res == "unavailable" and wf == SUITE_WORKFLOWS[0]:
             return _unavailable(n, p, seen, log, attention)
         if res == "unavailable":
@@ -2409,7 +2455,8 @@ def dispatch_release_checks(n, p, seen, log, attention):
         if verdict == "page":
             _page_once(n, p, "no-ci", f"lost-dispatch:{wf}:{sha}", seen, attention, workflow=wf, tries=DISPATCH_MAX_TRIES)
         elif verdict == "go":
-            dispatch_workflow(n, p, wf, p["headRefName"], dispatch_key(n, wf, sha, dg, 0), base, dg, seen, log, attention)
+            key = dispatch_key(n, wf, sha, dg, 0)
+            dispatch_workflow(n, p, wf, p["headRefName"], key, base, dg, seen, log, attention, sync=False)
 
 
 def _land_wait(n, p, ahead, seen, log):
@@ -2591,6 +2638,36 @@ def slot_cap():
     never shrunk for a landing run (owner 2026-12-09): "landing run first, pre-flights fill the rest" is
     priority routing in dispatch (landing_priority_phase): slots stay held, width stays "all"; #113 stands."""
     return PREFLIGHT_WIDTH if PREFLIGHT and tier_declared("main") else WIDTH
+
+
+LABEL_EDITS_PER_TICK = int(os.environ.get("PR_COORDINATOR_LABEL_EDITS", "20"))
+STACK_MAX = int(os.environ.get("STACK_LAND_MAX", "8"))   # next stack size, as stack-land (owner 2026-12-08)
+
+
+def next_stack_set(slots, order, unpark_failed=()):
+    """The `land-next` set (owner 2026-12-09): only the about-to-merge PRs: the first
+    STACK_MAX slot PRs in landing order.
+    The label drives main's branch-sync workflow, so it must not mean "holds a CI slot" (pre-flight is dispatched by
+    this tool for every slot PR, label or not)."""
+    return [n for n in land_order(slots, order) if n not in unpark_failed][:STACK_MAX]
+
+
+def sync_land_next_labels(prs, slots, order, unpark_failed, log):
+    """Make the `land-next` label equal next_stack_set: add to a member without it, remove from any PR outside it.
+    At most LABEL_EDITS_PER_TICK edits per tick (its own count, not the dispatch budget: 91 stale labels must not starve
+    dispatches); the rest follow next tick."""
+    want = set(next_stack_set(slots, order, unpark_failed))
+    for p in prs:
+        n, has = p["number"], any(l["name"] == SLOT_LABEL for l in (p.get("labels") or {}).get("nodes", []))
+        if has == (n in want):
+            continue
+        if TICK.get("label_edits", 0) >= LABEL_EDITS_PER_TICK:
+            break
+        TICK["label_edits"] = TICK.get("label_edits", 0) + 1
+        flag = "--add-label" if n in want else "--remove-label"
+        log.append(f"{'add' if n in want else 'remove'} {SLOT_LABEL} #{n} (next stack: {len(want)}/{STACK_MAX})")
+        if not DRY:
+            sh("gh", "pr", "edit", str(n), "--repo", REPO, flag, SLOT_LABEL)
 
 
 def admit_fifo(slots, eligible, width=None):
@@ -3264,15 +3341,12 @@ def main():
             log.append(f"unhold ci-slot:{n}")
             if not DRY:
                 sh(str(S / "ledger"), "--as", ME, "unhold", f"ci-slot:{n}")
-                if n in open_nums:                # owner 2026-11-18: only slot PRs are synced with main
-                    sh("gh", "pr", "edit", str(n), "--repo", REPO, "--remove-label", SLOT_LABEL)
     for n in slots:
         if n not in held:
             log.append(f"hold ci-slot:{n}")
             if not DRY:
                 sh(str(S / "ledger"), "--as", ME, "hold", f"ci-slot:{n}", "FIFO slot (pr-coordinator)", "--ttl", "6h")
-                if n not in unpark_failed:
-                    sh("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", SLOT_LABEL)
+    sync_land_next_labels(prs, slots, order, unpark_failed, log)
 
     pmap0 = {p["number"]: p for p in prs}
     slot_heads = {(pr_repo(pmap0[n]), pmap0[n]["headRefName"]) for n in slots if n in pmap0} | mirror_keep_heads(prs, slots)

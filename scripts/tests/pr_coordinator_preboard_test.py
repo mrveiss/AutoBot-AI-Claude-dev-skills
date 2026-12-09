@@ -58,6 +58,8 @@ class Base(unittest.TestCase):
             if self.artifact is not None:
                 (Path(a[a.index("-D") + 1]) / "result.json").write_text(json.dumps(self.artifact), encoding="utf-8")
             return ""
+        if s.endswith("--jq .status"):
+            return "ahead"
         if "merge_base_commit" in s:
             return "b" * 40
         if "/commits/" in s:
@@ -210,6 +212,7 @@ class NeverGates(Base):
         PC.RECHECK = {"7": HEAD[:9]}
         runs = "5\tcompleted\tfailure"
         PC.sh = lambda *a, **k: (self.calls.append(a), runs if "/actions/runs?head_sha" in " ".join(a)
+                                 else "ahead" if " ".join(a).endswith("--jq .status")
                                  else "b" * 40 if "merge_base_commit" in " ".join(a) else "")[1]
         self.assertTrue(PC.slot_ci_phase(7, self.p, False, {}, [], []))
         self.assertTrue(self.suite_started())

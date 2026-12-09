@@ -25,6 +25,7 @@ class Pacing(unittest.TestCase):
         self.addCleanup(PC.TICK.clear)
         self.post = mock.patch.object(PC, "sh_rc", return_value=(0, "{}", "")).start()
         mock.patch.object(PC, "DRY", False).start()
+        mock.patch.object(PC, "dispatch_gate", return_value="").start()   # gate: behind_gate_test
         mock.patch.object(PC, "tier_declared", return_value=False).start()
         self.addCleanup(mock.patch.stopall)
 
