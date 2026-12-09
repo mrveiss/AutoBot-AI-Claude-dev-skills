@@ -82,6 +82,9 @@ class Tiers(unittest.TestCase):
 class Redispatch(unittest.TestCase):
     def setUp(self):
         PC.TICK.clear()
+        gate = mock.patch.object(PC, "dispatch_gate", return_value="")   # gate: behind_gate_test
+        gate.start()
+        self.addCleanup(gate.stop)
 
     def test_tier3_dispatch_deferred_then_goes_tier2_always_goes(self):
         args = ("ci.yml", "br", "k", "base", "", {}, [], [])

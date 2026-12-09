@@ -158,6 +158,7 @@ class CoordinatorRelease(unittest.TestCase):
         PC = self.PC
         PC.DRY, PC.dispatch_enabled = False, lambda: True
         PC.merge_base = lambda p: "d" * 40
+        PC.base_is_ancestor = lambda *a, **k: True   # the gate has its own test (pr_coordinator_behind_gate_test)
         PC.dispatched_runs = lambda sha: self.runs
         PC.sh = self.sh
         PC.sh_rc = lambda *a: (self.calls.append(a) or (0, "", ""))
