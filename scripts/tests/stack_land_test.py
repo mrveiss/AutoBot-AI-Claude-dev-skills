@@ -407,7 +407,7 @@ class Split(unittest.TestCase):
             return self.git_rc.get(a[-1], (0, "", ""))
         return (0, "", "")
 
-    def dispatch(self, sid, tip, base, branch=None):
+    def dispatch(self, sid, tip, base, branch=None, ours=False):
         self.calls.append(("dispatch", branch))
         return 200 + len(self.calls)
 
@@ -634,3 +634,43 @@ class LandRedRoutes(Land):
         self.assertEqual(SL.cmd_land("s1"), 2)
         self.assertEqual(seen, ["s1"])
         self.assertEqual(self.edits("--remove-label"), [])
+
+
+class Ours(unittest.TestCase):
+    """stack_ours / post_dispatch (#125): self-hosted routing only for owner-authored stacks, fail closed."""
+    def setUp(self):
+        self.calls, self.authors, self.reject_ours = [], {}, False
+        saved = SL.gh_api
+        self.addCleanup(setattr, SL, "gh_api", saved)
+        SL.gh_api = self.gh_api
+
+    def gh_api(self, path, *extra):
+        self.calls.append((path, extra))
+        if "/pulls/" in path:
+            a = self.authors[int(path.rsplit("/", 1)[1])]
+            return (1, "", "HTTP 502") if a is None else (0, a, "")
+        if self.reject_ours and "inputs[ours]=true" in extra:
+            return 1, "", "HTTP 422: Unexpected inputs provided: [\"ours\"]"
+        return 0, "{}", ""
+
+    def test_all_owner_is_true(self):
+        self.authors = {1: "mrveiss", 2: "MrVeiss"}
+        self.assertTrue(SL.stack_ours([1, 2]))
+
+    def test_one_external_is_false(self):
+        self.authors = {1: "mrveiss", 2: "someone"}
+        self.assertFalse(SL.stack_ours([1, 2]))
+
+    def test_lookup_error_is_false(self):
+        self.authors = {1: "mrveiss", 2: None}
+        self.assertFalse(SL.stack_ours([1, 2]))
+
+    def test_dispatch_passes_ours(self):
+        self.assertEqual(SL.post_dispatch("r", "t", "b", True)[0], 0)
+        self.assertIn("inputs[ours]=true", self.calls[0][1])
+
+    def test_422_on_ours_retries_without_it(self):
+        self.reject_ours = True
+        self.assertEqual(SL.post_dispatch("r", "t", "b", True)[0], 0)
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(any(a.startswith("inputs[ours]") for a in self.calls[1][1]))

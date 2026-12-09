@@ -309,13 +309,35 @@ def new_id():
     return sid + datetime.datetime.now().strftime("%S") if taken else sid
 
 
-def dispatch_stack(sid, tip, base, branch=None):
+def stack_ours(nums):
+    """True only when EVERY PR is authored by the repo owner (the one login in REPO). Any other author, an empty
+    answer or a lookup error is False: self-hosted runners must never run code we did not write (fail closed)."""
+    owner = REPO.split("/")[0].lower()
+    for n in nums:
+        rc, out, _ = gh_api(f"repos/{REPO}/pulls/{n}", "--jq", ".user.login")
+        if rc or out.strip().lower() != owner:
+            return False
+    return True
+
+
+def post_dispatch(ref, tip, base, ours):
+    """POST the ci.yml dispatch. ci.yml without the `ours` input answers 422: retry once without it (notice logged)."""
+    args = ["-X", "POST", "-f", f"ref={ref}", "-f", "inputs[pr_number]=", "-f", f"inputs[head_sha]={tip}",
+            "-f", f"inputs[base_sha]={base}"]
+    path = f"repos/{REPO}/actions/workflows/ci.yml/dispatches"
+    rc, out, err = gh_api(path, *args, "-f", f"inputs[ours]={'true' if ours else 'false'}")
+    if rc and "422" in err and "ours" in err:
+        print("notice: ci.yml has no `ours` input yet (422); dispatching without it", file=sys.stderr)
+        rc, out, err = gh_api(path, *args)
+    return rc, out, err
+
+
+def dispatch_stack(sid, tip, base, branch=None, ours=False):
     """ci.yml on the stack branch: pr_number EMPTY (pr-context then reports is-pr=false and the run is judged like a
     merge-group/push run); base_sha = recorded main tip so change detection diffs the UNION of the PRs (ci.yml dorny
-    steps)."""
+    steps); ours routes the jobs to self-hosted runners (see stack_ours)."""
     ref = branch or f"stack/{sid}"
-    rc, out, err = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/dispatches", "-X", "POST", "-f", f"ref={ref}",
-                          "-f", "inputs[pr_number]=", "-f", f"inputs[head_sha]={tip}", "-f", f"inputs[base_sha]={base}")
+    rc, out, err = post_dispatch(ref, tip, base, ours)
     if rc:
         die(f"dispatch refused: {err[:300]}\n(if this says a required input is not provided, ci.yml needs "
             "`pr_number` optional: see --help notes)")
@@ -347,7 +369,8 @@ def cmd_build(nums, mx, dry):
     tip, tree = steps[-1]["merge_sha"], steps[-1]["tree"]
     sid = new_id()
     state = {"id": sid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "base": base, "prs": steps,
-             "tip": tip, "tip_tree": tree, "branch": f"stack/{sid}", "run_id": None, "landed": []}
+             "tip": tip, "tip_tree": tree, "branch": f"stack/{sid}", "run_id": None, "landed": [],
+             "ours": stack_ours([x["pr"] for x in steps])}
     return finish_build(state, dry)
 
 
@@ -362,7 +385,7 @@ def finish_build(st, dry):
     STATE.mkdir(parents=True, exist_ok=True)
     git("push", "origin", f"{st['tip']}:refs/heads/{st['branch']}", check=True)
     save(st)
-    st["run_id"] = dispatch_stack(st["id"], st["tip"], st["base"])
+    st["run_id"] = dispatch_stack(st["id"], st["tip"], st["base"], ours=st["ours"])
     save(st)
     print(f"stack {st['id']} pushed and dispatched; run {st['run_id']}. Next: stack-land --status {st['id']}")
     return 0
@@ -564,7 +587,7 @@ def probe_start(st, m):
     tip = st["prs"][m - 1]["merge_sha"]
     branch = probe_branch(st, m)
     git("push", "-f", "origin", f"{tip}:refs/heads/{branch}", check=True)
-    rid = dispatch_stack(st["id"], tip, st["base"], branch)
+    rid = dispatch_stack(st["id"], tip, st["base"], branch, ours=st.get("ours", False))
     st["bisect"]["probes"][str(m)] = {"run_id": rid, "tip": tip, "branch": branch}
     save(st)
     print(f"probe prefix {m} (PRs {[s['pr'] for s in st['prs'][:m]]}) dispatched on {branch}, run {rid}")
