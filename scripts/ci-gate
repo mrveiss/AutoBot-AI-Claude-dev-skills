@@ -14,7 +14,10 @@ MUST_RUN='smoke-test|python-suite'   # contexts that need a real success; all-sk
 # Its skips are often legitimate (path-filtered), so it is consulted but not in MUST_RUN --
 # an all-skipped result shows as `skipped:migration-tests` rather than RED.
 EXTRA='python-suite|migration-tests'
-R=$( (gh api repos/$REPO/branches/main/protection/required_status_checks -q '.contexts[]' 2>/dev/null; tr '|' '\n' <<<"$EXTRA") | sort -u)
+# pr-coordinator reads main's required contexts once per tick and hands them down (#117): one call, not one per PR.
+MAIN_PROTECTION="repos/$REPO/branches/main/protection/required_status_checks"
+MAIN_CTX=${CI_GATE_MAIN_CONTEXTS:-$(gh api "$MAIN_PROTECTION" -q '.contexts[]' 2>/dev/null)}
+R=$( { [ -n "$MAIN_CTX" ] && printf '%s\n' "$MAIN_CTX"; tr '|' '\n' <<<"$EXTRA"; } | sort -u)
 
 # Owner rule 2026-11-30 (dev-skills #90): a release promotes a main commit whose post-merge CI already passed, so a
 # base=release PR is NOT gated on CI again. GREEN = head is main (ancestor or equal) AND main's own push-run of ci.yml

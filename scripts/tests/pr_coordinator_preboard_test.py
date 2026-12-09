@@ -262,6 +262,7 @@ class Main(Base):
         self.addCleanup(self.tmp.cleanup)
         PC.STATE = Path(self.tmp.name)
         PC.WIDTH = 2   # these tests exercise two slots; the production default is 4
+        PC.rehearse_slots = lambda *a: None   # the fakes below record writes and do not honour a read-only rehearsal
         # the review gate (owner 2026-12-06) is not under test here
         _ro = mock.patch.object(PC, "review_ok", lambda n, p, rv=None: True)
         _ro.start()
