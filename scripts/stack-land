@@ -39,6 +39,10 @@ MUST_RUN = {"smoke-test", "python-suite"}   # all-skipped is RED for these (same
 SLOT_LABEL = "land-next"
 RED_LABEL = os.environ.get("STACK_LAND_RED_LABEL", "ci-red")
 STACK_MAX = int(os.environ.get("STACK_LAND_MAX", "8"))   # stack size, separate from the pre-flight slot width
+# Regenerated shared files (#158): two members that both change one conflict by construction, and a hand merge of a
+# generated file is wrong anyway. A conflict confined to these defers the LATER member to the next stack (after regen).
+GENERATED_FILES = ("autobot-frontend/src/types/generated/api.ts", "autobot-slm-frontend/src/types/generated/api.ts",
+                   "openapi.json")
 _PC = []
 
 
@@ -92,9 +96,10 @@ def fetch_heads(prs):
             die(f"#{n}: fetched head {got[:9]} != expected {head[:9]} (head moved)")
 
 
-def merge_chain(base, prs):
+def merge_chain(base, prs, conflict_files=None):
     """No-ff merge of each PR head into the running tip, as GitHub's 'Create a merge commit' does.
-    Returns (steps, conflict) where conflict is None or (pr, reason); steps cover the PRs that merged cleanly."""
+    Returns (steps, conflict) where conflict is None or (pr, reason); steps cover the PRs that merged cleanly.
+    `conflict_files`, if given (a list), receives the unmerged paths of the conflicting merge."""
     git("checkout", "-q", "--detach", base, check=True)
     steps = []
     for n, head in prs:
@@ -103,6 +108,8 @@ def merge_chain(base, prs):
         before = git("rev-parse", "HEAD")[1]
         rc, out, err = git("merge", "--no-ff", "-m", msg, head)
         if rc:
+            if conflict_files is not None:
+                conflict_files.extend(git("diff", "--name-only", "--diff-filter=U")[1].split())
             git("merge", "--abort")
             return steps, (n, (out + " " + err).strip()[:300])
         if git("rev-parse", "HEAD")[1] == before:
@@ -327,16 +334,51 @@ def plan_prs(nums, mx, refused=None):
     return ok, None
 
 
+def generated_sharer(base, prs, n, files):
+    """(earlier member, file) when the conflict of member `n` on `files` is confined to GENERATED_FILES and an earlier
+    member of `prs` changes one of them, else None (a hand-written conflict, or no earlier owner of the file)."""
+    if not files or any(f not in GENERATED_FILES for f in files):
+        return None
+    for m, head in prs:
+        if m == n:
+            return None
+        touched = set(git("diff", "--name-only", f"{base}...{head}")[1].split())
+        shared = [f for f in files if f in touched]
+        if shared:
+            return m, shared[0]
+    return None
+
+
+def defer_line(n, m, f):
+    return f"DEFERRED #{n}: shares generated {f} with #{m}; next stack after regen"
+
+
+def plan_chain(base, ok):
+    """merge_chain that defers a member whose conflict is confined to generated files and goes on with the rest.
+    Returns (kept, conflict): conflict is None or (pr, reason) of a hand-written conflict (the plan stops there)."""
+    ok = list(ok)
+    while True:
+        files = []
+        steps, conflict = merge_chain(base, ok, files)
+        if not conflict:
+            return ok, None
+        share = generated_sharer(base, ok, conflict[0], files)
+        if not share:
+            return ok[:len(steps)], conflict
+        print(defer_line(conflict[0], *share))
+        ok = [(m, h) for m, h in ok if m != conflict[0]]
+
+
 def cmd_plan(nums, mx):
     ok, stop = plan_prs(nums, mx)
     if ok:
         ensure_scratch()
         base = git("rev-parse", "origin/main")[1]
         fetch_heads(ok)
-        steps, conflict = merge_chain(base, ok)
+        ok, conflict = plan_chain(base, ok)
         if conflict:
             print(f"#{conflict[0]} STOP: does not merge cleanly in order on origin/main {base[:9]}: {conflict[1]}")
-            ok, stop = ok[:len(steps)], f"#{conflict[0]} conflicts"
+            stop = f"#{conflict[0]} conflicts"
     verdict = "complete" if not stop else "truncated: " + stop
     print(f"PLAN ({verdict}): " + (" ".join(f"#{n}" for n, _ in ok) or "nothing landable"))
     return 0 if ok and not stop else 1
@@ -348,11 +390,17 @@ def merge_dropping_conflicts(base, prs):
     that does not merge onto main alone is a conflict with main: full refusal (`REFUSED #N`)."""
     prs = list(prs)
     while True:
-        steps, conflict = merge_chain(base, prs)
+        files = []
+        steps, conflict = merge_chain(base, prs, files)
         if not conflict:
             return steps, prs
         n, why = conflict
         head = dict(prs)[n]
+        share = generated_sharer(base, prs, n, files)
+        if share:
+            print(defer_line(n, *share))
+            prs = [(m, h) for m, h in prs if m != n]
+            continue
         alone, _ = merge_chain(base, [(n, head)])
         if not alone:
             print(f"REFUSED #{n}: conflicts with main: {why}")
