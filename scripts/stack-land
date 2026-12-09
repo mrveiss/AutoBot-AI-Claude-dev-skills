@@ -43,6 +43,7 @@ MUST_RUN = {"smoke-test", "python-suite"}   # all-skipped is RED for these (same
 SLOT_LABEL = "land-next"
 RED_LABEL = os.environ.get("STACK_LAND_RED_LABEL", "ci-red")
 STACK_MAX = int(os.environ.get("STACK_LAND_MAX", "8"))   # stack size, separate from the pre-flight slot width
+LANDING_RULES_POINTER = "Rules for landing, CI and PRs: docs/landing-rules.md (dev-skills repo; the rulebook)."
 # Regenerated shared files (#158): two members that both change one conflict by construction, and a hand merge of a
 # generated file is wrong anyway. A conflict confined to these defers the LATER member to the next stack (after regen).
 GENERATED_FILES = ("autobot-frontend/src/types/generated/api.ts", "autobot-slm-frontend/src/types/generated/api.ts",
@@ -1515,7 +1516,7 @@ def cmd_split_cleanup(sid):
 
 
 def build_parser():
-    ap = argparse.ArgumentParser(prog="stack-land", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="stack-land", description=__doc__.split("\n\n")[0], epilog=LANDING_RULES_POINTER)
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--plan", action="store_true")
     g.add_argument("--build", action="store_true")

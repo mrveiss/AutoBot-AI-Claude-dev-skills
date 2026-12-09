@@ -22,6 +22,7 @@ Usage:  ledger iam <name> [--takeover OLD]              register this session's 
 PR state schema, legend and sources of record: docs/pr-state.md (linked from `ledger prs --legend`).
 Global: --as NAME acts as NAME (the poller, tests).  State: the private redis-stack instance ix starts
 (Unix socket, no TCP). GitHub stays the system of record; this is a rebuildable projection.
+Rules for landing, CI and PRs: docs/landing-rules.md in the dev-skills repo (the one canonical rulebook).
 """
 from dataclasses import asdict
 import argparse, importlib.machinery, importlib.util, json, os, re, subprocess, sys, time

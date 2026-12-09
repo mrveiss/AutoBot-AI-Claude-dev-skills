@@ -148,7 +148,8 @@ USAGE = """usage: pr-coordinator [--dry | --proof-check PR | --dispatch PR | --f
   --carried-preflight PR  print the SHA whose green pre-flight carries to PR's head (pure-sync only); 0 yes, 1 no
   --preflight-admit PR  0 when PR may get a pre-flight (signed, non-draft, not held, none for this head;
                       land-next plays no part), else 2 and the reason
-  -h, --help          this text"""
+  -h, --help          this text
+Rules for landing, CI and PRs: docs/landing-rules.md in the dev-skills repo (the one canonical rulebook)."""
 # Owner 2026-11-23: a head pushed after this instant needs a valid requirement-proof table in the PR body before CI starts.
 PROOF_CUTOFF = os.environ.get("PR_COORDINATOR_PROOF_CUTOFF", "2026-11-23T11:36:00Z")
 try:
