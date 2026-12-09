@@ -220,18 +220,72 @@ def count_call(cmd):
             API_CALLS["n"] += 1
 
 
+class RehearsalStop(BaseException):
+    """A rehearsal reached its first write: everything it read so far is cached, the rest is left to the serial pass.
+    A BaseException so no `except Exception` fail-closed branch can swallow it (and memoise a wrong answer)."""
+
+
+_CTX = threading.local()      # .pr = the PR a call belongs to, .rehearsal = this thread only reads ahead
+READ_FLAGS = {"-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"}
+READ_SCRIPTS = ("ci-gate",)
+
+
+def is_read(cmd):
+    """True for a gh call that cannot change anything (a GET, a view or list) and for the read-only helper scripts."""
+    if cmd[0] == "gh" and len(cmd) > 2:
+        if cmd[1] == "api":
+            return "graphql" not in cmd and not READ_FLAGS.intersection(cmd)
+        return cmd[1:3] in (("pr", "view"), ("pr", "list"), ("run", "view"), ("run", "list"))
+    return Path(cmd[0]).name in READ_SCRIPTS
+
+
+def read_cache_get(kind, cmd):
+    """A prefetched answer for this PR's identical read, else None. A write drops the PR's cached reads (what it reads
+    after its own write must be live); in a rehearsal a write ends the rehearsal instead."""
+    gets, pr = TICK.get("gets"), getattr(_CTX, "pr", None)
+    if gets is None or pr is None:
+        return None
+    if not is_read(cmd):
+        if getattr(_CTX, "rehearsal", False):
+            raise RehearsalStop()
+        with _COUNT_LOCK:
+            for key in [k for k in gets if k[0] == pr]:
+                del gets[key]
+        return None
+    with _COUNT_LOCK:
+        return gets.get((pr, kind, cmd))
+
+
+def read_cache_put(kind, cmd, value):
+    gets = TICK.get("gets")
+    if gets is not None and getattr(_CTX, "rehearsal", False) and is_read(cmd):
+        with _COUNT_LOCK:
+            gets[(_CTX.pr, kind, cmd)] = value
+
+
 def sh_rc(*cmd):
     """(returncode, stdout, stderr): for the calls whose failure must be read, not swallowed."""
+    hit = read_cache_get("rc", cmd)
+    if hit is not None:
+        return hit
     count_call(cmd)
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
-    return p.returncode, p.stdout.strip(), p.stderr.strip()
+    out = (p.returncode, p.stdout.strip(), p.stderr.strip())
+    if p.returncode == 0:
+        read_cache_put("rc", cmd, out)
+    return out
 
 
 def sh(*cmd, check=False):
+    hit = read_cache_get("sh", cmd)
+    if hit is not None:
+        return hit
     count_call(cmd)
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     if check and p.returncode:
         raise SystemExit(f"{cmd[0]} failed: {p.stderr.strip()[:300]}")
+    if p.returncode == 0:
+        read_cache_put("sh", cmd, p.stdout.strip())
     return p.stdout.strip()
 
 
@@ -1120,7 +1174,7 @@ def pace_take(n, cost=1, exempt=False):
     Tier 1/2 PRs and `exempt` callers (stack-land, findings gate, release) are counted but never wait. No tick
     budget (a one-shot CLI call) = no pacing."""
     pace = TICK.get("pace")
-    if pace is None:
+    if pace is None or getattr(_CTX, "rehearsal", False):    # a rehearsal reads ahead: it never spends the budget
         return True
     exempt = exempt or TICK.get("tiers", {}).get(n, 3) in (1, 2)
     if not exempt and pace["left"] < cost:
@@ -2431,10 +2485,47 @@ def foreign_slot_live(n, hold, r):
 
 def _land_guarded(n, p, ahead, unpark_failed, r, seen, log, attention):
     """_land_slot with the same containment: a failed read skips this PR for the tick, never the whole tick."""
-    _, err = guarded(_land_slot, n, p, ahead, unpark_failed, r, seen, log, attention)
+    _CTX.pr = n                                   # its reads may hit the read-ahead cache, its writes drop it
+    try:
+        _, err = guarded(_land_slot, n, p, ahead, unpark_failed, r, seen, log, attention)
+    finally:
+        _CTX.pr = None
     if err:
         p["unreadable"] = err
         log.append(f"#{n}: unreadable this tick, landing skipped ({err})")
+
+
+def landing_plan(slots, order, held, r):
+    """[(slot PR, the PRs ahead of it)] in landing order; a foreign live holder counts as ahead and is not driven."""
+    earlier, plan = [], []
+    for n in land_order(slots, order):
+        if n in held and held[n].get("by") != ME:
+            if foreign_slot_live(n, held[n], r):
+                earlier.append(n)
+            continue
+        plan.append((n, list(earlier)))
+        earlier.append(n)
+    return plan
+
+
+def _rehearse(job):
+    """Run one slot PR's pass against copies until its first write: every read it makes is cached for the real pass."""
+    n, p, ahead, unpark_failed, r, seen = job
+    _CTX.pr, _CTX.rehearsal = n, True
+    try:
+        _land_slot(n, dict(p), ahead, unpark_failed, r, dict(seen), [], [])
+    except (Exception, SystemExit, RehearsalStop):
+        pass                                      # a failed read ahead only costs the cache entry
+    finally:
+        _CTX.pr, _CTX.rehearsal = None, False
+
+
+def rehearse_slots(plan, pmap, unpark_failed, r, seen):
+    """Read-ahead (#117) for the slot phase: a bounded pool rehearses every slot PR's pass read-only and fills
+    TICK["gets"]; the serial pass then hits the cache for each read made before that PR's first write."""
+    TICK["gets"] = {}
+    jobs = [(n, pmap[n], ahead, unpark_failed, r, seen) for n, ahead in plan if not pmap[n].get("unreadable")]
+    read_map(_rehearse, jobs)
 
 
 def landing_pass(slots, order, pmap, held, unpark_failed, r, seen, log, attention):
@@ -2442,13 +2533,7 @@ def landing_pass(slots, order, pmap, held, unpark_failed, r, seen, log, attentio
     phase, but only the first in land_order may merge; a red or still-running front PR blocks the rest. A slot held
     by another session is never driven by us (it drives its own landing), but while its holder is live and the hold
     unexpired it counts as ahead and blocks later landings (owner 2026-12-08); a stale hold is skipped."""
-    earlier = []
-    for n in land_order(slots, order):
-        if n in held and held[n].get("by") != ME:
-            if foreign_slot_live(n, held[n], r):
-                earlier.append(n)
-            continue
-        ahead, earlier = list(earlier), earlier + [n]
+    for n, ahead in landing_plan(slots, order, held, r):
         if not pmap[n].get("unreadable"):          # skipped this tick, but it still blocks the PRs behind it
             _land_guarded(n, pmap[n], ahead, unpark_failed, r, seen, log, attention)
 
@@ -3183,6 +3268,7 @@ def main():
     # owner 2026-11-28: a green slot PR that passes every gate merges now, never held for the other slot (the
     # second merger re-syncs and re-runs anyway). Both green in one tick: lower PR number (arrival order) first.
     # The unblocker lane affects ADMISSION only.
+    rehearse_slots(landing_plan(slots, order, held, r), pmap, unpark_failed, r, seen)
     landing_pass(slots, order, pmap, held, unpark_failed, r, seen, log, attention)
 
     release_promotion_phase(prs, r, seen, log, attention)

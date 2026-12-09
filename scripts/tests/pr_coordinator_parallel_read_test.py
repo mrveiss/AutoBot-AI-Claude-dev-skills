@@ -162,6 +162,82 @@ class OneFailedReadDegradesOnlyThatPr(Harness):
         self.assertNotIn("unreadable", chunk[0][0])
 
 
+class Proc:
+    returncode, stderr = 0, ""
+
+    def __init__(self, cmd):
+        self.stdout = f"out:{cmd[-1]}\n"
+
+
+class SlotRehearsal(unittest.TestCase):
+    """The slot phase reads ahead in a pool until each PR's first write; the serial pass then hits the cache."""
+    READ_A = ("gh", "api", "repos/o/r/runs?head_sha=aaa")
+    WRITE = ("gh", "api", "-X", "PUT", "repos/o/r/pulls/5/update-branch")
+    READ_B = ("gh", "api", "repos/o/r/pulls/5")
+
+    def setUp(self):
+        self.ran = []
+        saved = (PC.READ_WORKERS, PC.LOW_QUOTA, PC._land_slot)
+        self.addCleanup(lambda: (setattr(PC, "READ_WORKERS", saved[0]), setattr(PC, "LOW_QUOTA", saved[1]),
+                                 setattr(PC, "_land_slot", saved[2]), PC.TICK.clear()))
+        PC.TICK.clear()
+        PC._land_slot = self.slot_pass
+        self.outputs = []
+
+    def slot_pass(self, n, p, ahead, unpark_failed, r, seen, log, attention):
+        self.outputs.append([PC.sh(*self.READ_A), PC.sh(*self.WRITE), PC.sh(*self.READ_B), PC.sh(*self.READ_A)])
+
+    def run_cmd(self, cmd, **kw):
+        self.ran.append(tuple(cmd))
+        return Proc(cmd)
+
+    def rehearse(self):
+        with mock.patch.object(PC.subprocess, "run", self.run_cmd):
+            PC.rehearse_slots([(5, [])], {5: {"number": 5}}, set(), None, {})
+
+    def test_rehearsal_reads_until_the_first_write_and_never_runs_it(self):
+        self.rehearse()
+        self.assertEqual(self.ran, [self.READ_A])
+        self.assertEqual(list(PC.TICK["gets"]), [(5, "sh", self.READ_A)])
+
+    def test_serial_pass_hits_the_cache_before_its_first_write_and_is_live_after_it(self):
+        self.rehearse()
+        self.ran.clear()
+        with mock.patch.object(PC.subprocess, "run", self.run_cmd):
+            PC._land_guarded(5, {"number": 5}, [], set(), None, {}, [], [])
+        self.assertEqual(self.ran, [self.WRITE, self.READ_B, self.READ_A])   # READ_A once from cache, once live
+
+    def test_pool_and_serial_make_the_same_calls_in_total(self):
+        PC.READ_WORKERS = 1
+        with mock.patch.object(PC.subprocess, "run", self.run_cmd):
+            PC._land_guarded(5, {"number": 5}, [], set(), None, {}, [], [])
+        serial = sorted(self.ran)
+        self.ran.clear()
+        PC.TICK.clear()
+        PC.READ_WORKERS = 8
+        self.rehearse()
+        with mock.patch.object(PC.subprocess, "run", self.run_cmd):
+            PC._land_guarded(5, {"number": 5}, [], set(), None, {}, [], [])
+        self.assertEqual(len(self.ran), len(serial))        # the read ahead replaces the live read, never adds one
+
+    def test_read_classification(self):
+        self.assertTrue(PC.is_read(self.READ_A))
+        self.assertTrue(PC.is_read(("gh", "pr", "view", "5", "--json", "x")))
+        self.assertTrue(PC.is_read(("/x/scripts/ci-gate", "5")))
+        for cmd in (self.WRITE, ("gh", "api", "graphql", "-f", "query=x"), ("gh", "pr", "edit", "5"),
+                    ("gh", "run", "rerun", "1"), ("/x/scripts/ledger", "hold", "x"), ("redis-cli", "DEL", "k")):
+            self.assertFalse(PC.is_read(cmd), cmd)
+
+    def test_a_rehearsal_never_spends_the_dispatch_budget(self):
+        PC.TICK["pace"] = {"left": 1, "used": 0, "deferred": set()}
+        PC._CTX.rehearsal = True
+        try:
+            self.assertTrue(PC.pace_take(9) and PC.pace_take(9))
+        finally:
+            PC._CTX.rehearsal = False
+        self.assertEqual(PC.TICK["pace"], {"left": 1, "used": 0, "deferred": set()})
+
+
 class SummaryLine(unittest.TestCase):
     def test_print_tick_reports_wall_time_and_gh_call_count(self):
         PC.tick_clock_start()
