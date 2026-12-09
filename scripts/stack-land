@@ -301,6 +301,11 @@ def carried_preflight(n, head):
 
 
 # ---------------------------------------------------------------- --plan
+def behind_by(head):
+    """Commits main has beyond `head` (pr-coordinator's one reader; 0 when unreadable)."""
+    return pc()._compare_ahead(head)
+
+
 def plan_prs(nums, mx, refused=None):
     """(ok list of (n, head), stop reason or None). Strict order: first failing PR ends the plan.
     `refused`, if given, receives (n, reason) of the failing PR."""
@@ -313,7 +318,8 @@ def plan_prs(nums, mx, refused=None):
             if refused is not None:
                 refused.append((n, "; ".join(why)))
             return ok, f"#{n} failed a check"
-        print(f"#{n} ok  head {f['headRefOid'][:9]}")
+        behind = behind_by(f["headRefOid"])
+        print(f"#{n} ok  head {f['headRefOid'][:9]}" + (f" (behind main {behind}: synced at build)" if behind else ""))
         ok.append((n, f["headRefOid"]))
     if len(nums) > mx:
         print(f"(--max {mx}: {', '.join('#%d' % n for n in nums[mx:])} not considered)")
@@ -354,6 +360,55 @@ def merge_dropping_conflicts(base, prs):
         prs = [(m, h) for m, h in prs if m != n]
         if not prs:
             return [], prs
+
+
+SYNC_WAIT = int(os.environ.get("STACK_LAND_SYNC_WAIT", "60"))   # seconds to wait for GitHub to report the synced head
+SYNC_POLL = float(os.environ.get("STACK_LAND_SYNC_POLL", "3"))
+
+
+def sync_member(n, head, f):
+    """Owner 2026-12-09 "before any PR can run CI it must be updated, in sync with main": bring a behind member up to
+    date with update-branch (merge method; pushes to PR branches start no CI, so it is free) and wait, bounded, until
+    GitHub reports the head moved. Returns (new head, "") or ("", refusal reason). Same PUT + `_carry_after_sync`
+    shape as pr-coordinator's `_sync_head`, without its per-tick pace budget and fork paging. A fork head has no
+    update-branch: refused as before. The approve rides the sync merge through review_ok -> try_carry (a clean merge
+    of main into the approved head), checked here at the new head."""
+    if not behind_by(head):
+        return head, ""
+    if f.get("isCrossRepository"):
+        return "", "fork head is behind main and has no update-branch (needs a manual sync)"
+    rc, out, err = pc().sh_rc("gh", "api", "-X", "PUT", f"repos/{REPO}/pulls/{n}/update-branch",
+                              "-f", f"expected_head_sha={head}")
+    if rc:
+        if "conflict" in (out + err).lower():
+            return "", "conflicts with main (needs a manual merge + generated-file regen)"
+        return "", f"update-branch failed: {(out + err).strip()[:200]}"
+    deadline = time.time() + SYNC_WAIT
+    while True:
+        new = pc().sh("gh", "api", f"repos/{REPO}/pulls/{n}", "--jq", ".head.sha").strip()
+        if new and new != head and not behind_by(new):
+            break
+        if time.time() >= deadline:
+            return "", f"head did not move to a synced head within {SYNC_WAIT}s"
+        time.sleep(SYNC_POLL)
+    pc()._carry_after_sync(n, head)
+    if not pc().review_ok(n, {"headRefOid": new}):
+        return "", f"approve did not carry across the sync merge to {new[:9]}"
+    return new, ""
+
+
+def sync_members(prs):
+    """Sync every behind member; a member that cannot be synced is dropped (REFUSED line), the rest are built."""
+    out = []
+    for n, head in prs:
+        new, why = sync_member(n, head, pr_facts(n))
+        if why:
+            print(f"REFUSED #{n}: {why}")
+            continue
+        if new != head:
+            print(f"SYNCED #{n}: {head[:9]} -> {new[:9]} (update-branch, approve carried)")
+        out.append((n, new))
+    return out
 
 
 def new_id():
@@ -422,6 +477,10 @@ def cmd_build(nums, mx, dry):
     ensure_scratch()
     base = git("rev-parse", "origin/main")[1]
     prs = ok if not dry else [(n, pr_facts(n)["headRefOid"]) for n in nums[:mx]]
+    if not dry:
+        prs = sync_members(prs)
+        if not prs:
+            die("build refused: no member left after syncing with main")
     fetch_heads(prs)
     steps, prs = merge_dropping_conflicts(base, prs)
     if not steps:

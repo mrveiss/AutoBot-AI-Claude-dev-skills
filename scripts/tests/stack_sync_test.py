@@ -1,0 +1,122 @@
+"""stack-land --plan/--build: a behind member is synced with update-branch, a conflicting one is dropped, a fork is
+refused, and the approve is carried across the sync merge (review_ok -> try_carry -> `ledger carry`)."""
+import importlib.machinery, importlib.util, unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+
+
+def load(name, fname):
+    ld = importlib.machinery.SourceFileLoader(name, str(SCRIPTS / fname))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, ld))
+    ld.exec_module(mod)
+    return mod
+
+
+SL = load("sl_sync", "stack-land")
+OLD, NEW, MAIN = "a" * 40, "b" * 40, "c" * 40
+PARENTS = f"{OLD},{MAIN}"
+
+
+class FakePC:
+    def __init__(self, behind, put=(0, "", ""), approve=True):
+        self.behind, self.put, self.approve, self.calls, self.heads = dict(behind), put, approve, [], [OLD]
+    def _compare_ahead(self, head): return self.behind.get(head, 0)
+    def sh_rc(self, *a):
+        self.calls.append(a)
+        if self.put[0] == 0:
+            self.heads.append(NEW)
+        return self.put
+    def sh(self, *a): return self.heads[-1]
+    def _carry_after_sync(self, n, old): self.calls.append(("carry", n, old))
+    def review_ok(self, n, p): self.calls.append(("review_ok", p["headRefOid"])); return self.approve
+
+
+def run(pcm, facts=None, n=7, head=OLD):
+    with mock.patch.object(SL, "pc", return_value=pcm), \
+            mock.patch.object(SL, "pr_facts", return_value=facts or {"isCrossRepository": False}), \
+            mock.patch.object(SL.time, "sleep"):
+        return SL.sync_member(n, head, facts or {"isCrossRepository": False})
+
+
+class Sync(unittest.TestCase):
+    def test_up_to_date_member_is_untouched(self):
+        pcm = FakePC({})
+        self.assertEqual(run(pcm), (OLD, ""))
+        self.assertEqual(pcm.calls, [])
+
+    def test_behind_member_is_synced_and_approve_carried(self):
+        pcm = FakePC({OLD: 5})
+        self.assertEqual(run(pcm), (NEW, ""))
+        put = pcm.calls[0]
+        self.assertEqual(put[:4], ("gh", "api", "-X", "PUT"))
+        self.assertIn("pulls/7/update-branch", put[4])
+        self.assertIn(f"expected_head_sha={OLD}", put)
+        self.assertIn(("carry", 7, OLD), pcm.calls)
+        self.assertIn(("review_ok", NEW), pcm.calls)
+
+    def test_conflict_is_refused_with_the_owner_wording(self):
+        pcm = FakePC({OLD: 5}, put=(1, "", "merge conflict between base and head"))
+        self.assertEqual(run(pcm), ("", "conflicts with main (needs a manual merge + generated-file regen)"))
+
+    def test_fork_behind_main_is_refused(self):
+        pcm = FakePC({OLD: 5})
+        new, why = run(pcm, {"isCrossRepository": True})
+        self.assertEqual(new, "")
+        self.assertIn("fork head", why)
+        self.assertEqual(pcm.calls, [])
+
+    def test_approve_not_carried_refuses(self):
+        new, why = run(FakePC({OLD: 5}, approve=False))
+        self.assertEqual(new, "")
+        self.assertIn("approve did not carry", why)
+
+    def test_head_never_moving_times_out(self):
+        pcm = FakePC({OLD: 5})
+        pcm.sh_rc = lambda *a: (0, "", "")          # PUT accepted, head stays
+        with mock.patch.object(SL, "SYNC_WAIT", -1):
+            new, why = run(pcm)
+        self.assertEqual(new, "")
+        self.assertIn("did not move", why)
+
+
+class Members(unittest.TestCase):
+    def test_conflicting_member_dropped_rest_built(self):
+        def sm(n, head, f): return ("", "conflicts with main (x)") if n == 2 else (head, "")
+        with mock.patch.object(SL, "sync_member", side_effect=sm), \
+                mock.patch.object(SL, "pr_facts", return_value={}), mock.patch("builtins.print") as pr:
+            out = SL.sync_members([(1, "h1"), (2, "h2"), (3, "h3")])
+        self.assertEqual(out, [(1, "h1"), (3, "h3")])
+        pr.assert_any_call("REFUSED #2: conflicts with main (x)")
+
+    def test_plan_reports_behind_member(self):
+        f = {"headRefOid": OLD}
+        with mock.patch.object(SL, "pr_facts", return_value=f), mock.patch.object(SL, "check_pr", return_value=[]), \
+                mock.patch.object(SL, "behind_by", return_value=5), mock.patch("builtins.print") as pr:
+            ok, stop = SL.plan_prs([7], 8)
+        self.assertEqual(ok, [(7, OLD)])
+        self.assertIn("behind main 5: synced at build", pr.call_args_list[0][0][0])
+
+
+class ApproveCarriesUpdateBranchMerge(unittest.TestCase):
+    """The REAL pr-coordinator carry: an update-branch merge commit (parents: approved head, a main commit) carries."""
+    def test_update_branch_merge_carries_the_approve(self):
+        pc = load("pc_sync", "pr-coordinator")
+        rv = {"review_verdict": "approve", "review_sha": OLD}
+        recorded = []
+        with mock.patch.object(pc, "_redis") as red, \
+                mock.patch.object(pc, "sh", side_effect=lambda *a: PARENTS if "parents" in " ".join(a) else OLD), \
+                mock.patch.object(pc, "_fetch_commit", return_value=True), \
+                mock.patch.object(pc, "merges_only_main", return_value=True), \
+                mock.patch.object(pc, "_merge_diff", return_value="same-diff"), \
+                mock.patch.object(pc, "sh_rc", side_effect=lambda *a: recorded.append(a) or (0, "", "")):
+            red.return_value.hgetall.return_value = rv
+            pc._REVIEW_MEMO.clear()
+            self.assertTrue(pc.review_ok(7, {"headRefOid": NEW}))
+        carry = [a for a in recorded if "carry" in a]
+        self.assertTrue(carry and carry[0][-3:] == (OLD, NEW, MAIN))
+
+
+if __name__ == "__main__":
+    unittest.main()
