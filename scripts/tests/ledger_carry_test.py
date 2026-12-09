@@ -101,16 +101,15 @@ class Carry(Base):
         self.assertIn("not a clean merge", str(e.exception))
 
 
+def rows(**states):
+    return [{"name": k.replace("_", "-"), "state": v} for k, v in states.items()]
+
+
 class RedRefresh(Base):
-    """gh answers are faked per query: the failures query and the only-cancelled query."""
-    def fake_gh(self, fails, cancelled):
-        P = lambda rc, out="": type("P", (), {"returncode": rc, "stdout": out})()
-        def gh(*a, **k):
-            q = a[a.index("-q") + 1]
-            res = cancelled if 'then "yes"' in q else fails
-            return P(*res)
-        self.addCleanup(setattr, LG, "gh", LG.gh)
-        LG.gh = gh
+    """The REST check rows (pr_state.pr_rollup) are faked: None is a read that failed."""
+    def fake_rows(self, value):
+        self.addCleanup(setattr, LG, "_rollup", LG._rollup)
+        LG._rollup = lambda n, head=None: value
 
     def refresh(self, old_fails="smoke-test"):
         new = {"ci": "red"}
@@ -118,26 +117,26 @@ class RedRefresh(Base):
         return ci, new
 
     def test_gh_error_keeps_red_and_the_known_failures(self):
-        self.fake_gh((1, ""), (0, "yes"))
+        self.fake_rows(None)
         self.assertEqual(LG.failing("7"), None)
         self.assertEqual(self.refresh(), ("red", {"ci": "red", "fails": "smoke-test"}))
 
     def test_startup_failure_and_action_required_are_failures_not_cancelled(self):
-        self.fake_gh((0, "ci-gate,deploy"), (0, "no"))
+        self.fake_rows(rows(ci_gate="STARTUP_FAILURE", deploy="ACTION_REQUIRED"))
         self.assertEqual(self.refresh(), ("red", {"ci": "red", "fails": "ci-gate,deploy"}))
         self.assertTrue(all(c in LG.FAIL_STATES for c in ("STARTUP_FAILURE", "ACTION_REQUIRED")))
 
     def test_only_cancelled_checks_downgrade_to_none(self):
-        self.fake_gh((0, ""), (0, "yes"))
+        self.fake_rows(rows(a="CANCELLED", b="SUCCESS"))
         self.assertEqual(self.refresh(), ("none", {"ci": "none", "fails": ""}))
 
     def test_empty_failures_without_a_positive_cancelled_only_rollup_stay_red(self):
-        for cancelled in ((0, "no"), (1, ""), (0, "")):
-            self.fake_gh((0, ""), cancelled)
-            self.assertEqual(self.refresh()[0], "red", cancelled)
+        for value in (None, [], rows(a="SUCCESS"), rows(a="CANCELLED", b="PENDING")):
+            self.fake_rows(value)
+            self.assertEqual(self.refresh()[0], "red", value)
 
     def test_update_pr_persists_the_refreshed_ci(self):
-        self.fake_gh((1, ""), (0, "yes"))
+        self.fake_rows(None)
         r = FakeR()
         r.h["lg:pr:7"] = {}
         p = {"number": 7, "title": "t", "headRefOid": B,
