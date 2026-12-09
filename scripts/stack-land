@@ -865,8 +865,9 @@ def cmd_precheck_only(ref):
 
 
 # ------------------------------------------------ targeted pre-check (dev-skills #157, Feature 1)
-# Owner 2026-12-09: the transport is "fetch into the EXISTING mirror" - fetch the PR head into precheck_setup_script's
-# mirror, `git worktree add --detach` a throwaway, run only the tests the PR touches in the newest EXISTING venv.
+# Owner 2026-12-09: the transport is "fetch into the EXISTING mirror" - fetch the PR's merge ref (the PR merged onto
+# main) into precheck_setup_script's mirror,
+# `git worktree add --detach` a throwaway, run only the tests the PR touches in the newest EXISTING venv.
 # Never a clone, never a venv build, never pip: a missing mirror or venv is `skipped <reason>`.
 TARGETED_MAX = int(os.environ.get("STACK_LAND_TARGETED_MAX", "40"))   # test files per PR, else skipped too-many
 TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   # seconds, per PR
@@ -907,9 +908,45 @@ def pr_changed_files(n):
     return out.split()
 
 
-def targeted_script(n, cands, tag):
-    """Remote script: busy guard, fetch the PR head into the EXISTING mirror, throwaway detached worktree, newest
-    EXISTING venv, pytest on the existing candidates. Always removes the worktree (never --force; dirty is reported)."""
+def pr_merge_info(n):
+    """(merge_sha, head_sha, skip): GitHub's test merge of the PR onto its base. skip is `conflicting` (not
+    mergeable) or `no-merge-ref` (no merge commit / API unreadable); never a fallback to the head alone."""
+    jq = '[.merge_commit_sha // "", .head.sha // "", (.mergeable|tostring)]|@tsv'
+    rc, out, _ = gh_api(f"repos/{REPO}/pulls/{n}", "--jq", jq)
+    parts = out.strip().split("\t") if not rc else []
+    if len(parts) != 3:
+        return "", "", "no-merge-ref"
+    merge, head, mergeable = parts
+    if mergeable == "false":
+        return merge, head, "conflicting"
+    if mergeable != "true" or not merge or not head:
+        return merge, head, "no-merge-ref"
+    return merge, head, ""
+
+
+def targeted_merge_check(n, merge_sha, head_sha):
+    """Remote part: fetch main and refs/pull/N/merge into the mirror; sets $MR or skips no-merge-ref / stale-merge-ref
+    (merge ref != API merge_commit_sha, parent2 != PR head, or parent1 != current main tip)."""
+    q = shlex.quote
+    return f'''git -C "$M" fetch -q origin "+refs/heads/main:refs/heads/main" \\
+  || {{ echo "@@SKIP fetch-failed"; exit 0; }}
+git -C "$M" fetch -q origin "+refs/pull/{n}/merge:refs/pull/{n}/merge" \\
+  || {{ echo "@@SKIP no-merge-ref"; exit 0; }}
+MR=$(git -C "$M" rev-parse -q --verify "refs/pull/{n}/merge^{{commit}}") \\
+  || {{ echo "@@SKIP no-merge-ref"; exit 0; }}
+[ "$MR" = {q(merge_sha)} ] && [ "$(git -C "$M" rev-parse -q --verify "$MR^2")" = {q(head_sha)} ] \\
+  || {{ echo "@@SKIP stale-merge-ref"; exit 0; }}
+[ "$(git -C "$M" rev-parse -q --verify "$MR^1")" = "$(git -C "$M" rev-parse -q --verify refs/heads/main)" ] \\
+  || {{ echo "@@SKIP stale-merge-ref"; exit 0; }}
+echo "@@MERGE $MR"
+'''
+
+
+def targeted_script(n, cands, tag, merge_sha, head_sha):
+    """Remote script: busy guard, fetch refs/pull/N/merge (the PR merged onto main) and main into the EXISTING
+    mirror, verify parent1 == main tip, parent2 == PR head, ref == API merge_commit_sha, throwaway detached worktree,
+    newest EXISTING venv, pytest on the existing candidates. Always removes the worktree (never --force; dirty is
+    reported). Never tests the head alone."""
     q = shlex.quote
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/targeted-{tag}"; M="$R/mirror.git"; export PYTHONDONTWRITEBYTECODE=1
@@ -920,8 +957,7 @@ trap cleanup EXIT
 V=""; for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null); do case "$d" in *.tmp-*) continue;; esac
   [ -x "$d/bin/python" ] && V="${{d%/}}" && break; done
 [ -n "$V" ] || {{ echo "@@SKIP no-venv"; exit 0; }}
-git -C "$M" fetch -q origin "+refs/pull/{n}/head:refs/pull/{n}/head" || {{ echo "@@SKIP fetch-failed"; exit 0; }}
-mkdir -p "$R/work"; git -C "$M" worktree add -q --detach "$W" "refs/pull/{n}/head" \\
+{targeted_merge_check(n, merge_sha, head_sha)}mkdir -p "$R/work"; git -C "$M" worktree add -q --detach "$W" "$MR" \\
   || {{ echo "@@SKIP worktree-failed"; exit 0; }}
 cd "$W"; SEL=(); for f in {" ".join(q(c) for c in cands)}; do [ -f "$f" ] && SEL+=("$f"); done
 [ "${{#SEL[@]}}" -gt 0 ] || {{ echo "@@SKIP no-tests"; exit 0; }}
@@ -958,9 +994,12 @@ def targeted_one(n):
     cands = targeted_candidates(pr_changed_files(n))
     if not cands:
         return "skipped no-tests"
+    merge, head, skip = pr_merge_info(n)
+    if skip:
+        return f"skipped {skip}"
     tag = f"{n}-{uuid.uuid4().hex[:8]}"
     try:
-        rc, out = ssh_run(targeted_script(n, cands, tag), TARGETED_TIMEOUT + 600)
+        rc, out = ssh_run(targeted_script(n, cands, tag, merge, head), TARGETED_TIMEOUT + 600)
     except subprocess.TimeoutExpired:
         precheck_unreachable(f"the targeted pre-check of #{n} timed out")
     if rc == 255:
