@@ -473,6 +473,21 @@ class FindingsGate(Base):
         self.runs = [mk(2, "failure", 20), mk(1, "success", 5)]
         self.assertEqual(PC._wait_findings(7, HEAD, time.time(), 1), 0)   # a known run id wins
 
+    def test_wait_sees_a_run_that_completes_after_the_first_poll(self):
+        """The tick memo held the pre-completion list, so a run finishing mid-wait was never seen (2026-12-09)."""
+        mk = lambda st, c: {"id": 5, "path": ".github/workflows/pr-blocking-findings.yml", "status": st,
+                            "conclusion": c, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        states = iter([[mk("in_progress", None)], [mk("completed", "success")]])
+        PC.TICK.clear()
+        self.addCleanup(PC.TICK.clear)
+        orig = PC._dispatched_runs
+        self.addCleanup(setattr, PC, "_dispatched_runs", orig)
+        PC._dispatched_runs = lambda sha: next(states)
+        PC.dispatched_runs(HEAD)                                   # warm the memo with the in-progress list
+        self.addCleanup(setattr, PC.time, "sleep", PC.time.sleep)
+        PC.time.sleep = lambda s: None
+        self.assertEqual(PC._wait_findings(7, HEAD, time.time() - 1, 5), 0)
+
     def test_before_cutover_and_kill_switch_are_not_applicable(self):
         self.cut = False
         self.assertEqual(self.run_gate("failure"), 3)
