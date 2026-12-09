@@ -61,7 +61,7 @@ class BuildRefusal(unittest.TestCase):
 class DropConflicts(unittest.TestCase):
     def test_member_conflict_dropped_rest_built(self):
         calls = []
-        def chain(base, prs):
+        def chain(base, prs, files=None):
             calls.append([n for n, _ in prs])
             ns = [n for n, _ in prs]
             if 2 in ns and ns != [2]:
@@ -73,7 +73,7 @@ class DropConflicts(unittest.TestCase):
         self.assertEqual([s["pr"] for s in steps], [1, 3])
 
     def test_conflict_with_main_refuses_whole_stack(self):
-        def chain(base, prs):
+        def chain(base, prs, files=None):
             return [], (2, "CONFLICT")
         with mock.patch.object(SL, "merge_chain", side_effect=chain), \
                 mock.patch.object(SL, "die", side_effect=SystemExit(1)), mock.patch("builtins.print") as pr:
