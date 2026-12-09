@@ -113,6 +113,9 @@ scripts/measure/                           re-runnable measurement tools
 scripts/check-no-forks                     fails on a .bak* file or a second copy of a tool
 ```
 
+Landing, CI and PR rules: [`docs/landing-rules.md`](docs/landing-rules.md), the one canonical rulebook
+(linked from the help of `stack-land`, `ledger` and `pr-coordinator`).
+
 ## Installing the shared scripts
 
 `scripts/` is the only copy of the shared dev tools. The Claude Code config's scripts directory is
