@@ -98,6 +98,15 @@ class Review(Base):
         owner = pr(1, "b", [commit(H("a")), commit(H("b"))])
         self.assertEqual(self.state(owner).review, "stale")
 
+    def test_a_chain_of_bot_main_merges_of_any_length_is_sync(self):
+        chain = [commit(H("a"))] + [commit(H(c), bot=True, parents=2) for c in "bcd"]
+        p = pr(1, "d", chain)
+        self.assertEqual(self.state(p).review, "approve+sync")
+        seen = []
+        self.state(p, verify=lambda s, ps: seen.append(s) or s != H("c"))
+        self.assertEqual(seen, [H("b"), H("c")])          # every link is verified; the chain stops at the first bad one
+        self.assertEqual(self.state(p, verify=lambda s, ps: s != H("c")).review, "stale")
+
     def test_blocked_none_and_approved_sha_outside_the_commit_window(self):
         self.assertEqual(self.state(pr(1), {"review_verdict": "blocked", "review_sha": H("a")}).review, "blocked")
         self.assertEqual(self.state(pr(1), {}).review, "none")

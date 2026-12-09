@@ -45,6 +45,10 @@ class Carry(Base):
         self.assertEqual(r.events[-1]["type"], "review.carried")
         self.assertEqual((r.events[-1]["approved"], r.events[-1]["main_parent"]), (A[:9], M[:9]))
 
+    def test_coordinator_session_name_is_the_same_role(self):
+        self.assertTrue(LG.is_coordinator("autobot-ai-coord") and LG.is_coordinator("pr-coordinator"))
+        self.assertFalse(LG.is_coordinator("autobot-ai-d0"))
+
     def test_unapproved_or_wrong_base_is_refused(self):
         self.assertIn("no approve", LG.record_carry(FakeR(review_verdict="blocked", review_sha=A), "7", A, B, M))
         self.assertIn("no approve", LG.record_carry(FakeR(review_verdict="approve", review_sha=A), "7", "d" * 40, B, M))

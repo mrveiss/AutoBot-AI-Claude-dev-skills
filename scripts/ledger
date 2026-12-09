@@ -37,6 +37,9 @@ CI = {"SUCCESS": "green", "FAILURE": "red", "ERROR": "red", "PENDING": "running"
 REQUIRED = ("smoke-test", "code-quality", "startup-import-smoke", "Unit & Integration Tests",
             "No open blocks-merge issues reference this PR", "No commit trailers", "verify-generated-types",
             "migration-matrix", "verify-precommit-config", "api-wiring")
+# The coordinator role: the poller identity and the coordinator session's ledger name. ONE declaration; `ledger carry`
+# asks is_coordinator(). (The nominal check: the real guard is record_carry's re-verification of the merge.)
+COORDINATOR_NAMES = tuple(os.environ.get("LEDGER_COORDINATOR_NAMES", "pr-coordinator,autobot-ai-coord").split(","))
 AS = None
 QUERY = ("query($endCursor:String){repository(owner:\"%s\",name:\"%s\"){pullRequests(states:OPEN,first:100,after:$endCursor)"
          "{pageInfo{hasNextPage endCursor} nodes{number title headRefOid mergeable "
@@ -57,6 +60,10 @@ def me(r) -> str:
         return AS
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
     return (r.hget("lg:names", sid) or f"session-{sid[:8]}") if sid else "poller"
+
+
+def is_coordinator(name) -> bool:
+    return name in COORDINATOR_NAMES
 
 
 def now() -> str:
@@ -352,9 +359,10 @@ def record_carry(r, pr, approved, head, main_parent) -> str:
 def cmd_carry(r, a):
     # The identity check is nominal (`--as` is free to set): the real guard is record_carry's re-verification of the
     # merge (parents + diff) and of the recorded approve, never the caller's arguments or claimed identity.
-    if me(r) != "pr-coordinator":
-        sys.exit("ledger carry: only the pr-coordinator identity records a carry (it verifies the merge); "
-                 "other sessions record a fresh `review`")
+    if not is_coordinator(me(r)):
+        names = ", ".join(COORDINATOR_NAMES)
+        sys.exit(f"ledger carry: only the pr-coordinator identity (role names: {names}) records a carry "
+                 "(it verifies the merge); other sessions record a fresh `review`")
     if not all(SHA.match(x) for x in (a.approved, a.head, a.main_parent)):
         sys.exit("ledger carry: approved, head and main-parent must be 7-40 hex shas")
     why = record_carry(r, a.pr, a.approved, a.head, a.main_parent)
