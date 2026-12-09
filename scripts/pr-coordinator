@@ -1382,10 +1382,11 @@ def findings_gate_cli(n):
 
 
 def _wait_findings(n, sha, t0, run_id=None):
-    """Wait for THE run this gate dispatched (by id), else the newest findings run at this head created after t0."""
+    """Wait for THE run this gate dispatched (by id), else the newest findings run at this head created after t0.
+    Polls `_dispatched_runs` directly: the tick memo would return the pre-dispatch list forever."""
     deadline = time.time() + FINDINGS_WAIT_SECS
     while time.time() < deadline:
-        runs = [r for r in (dispatched_runs(sha) or []) if (r.get("path") or "").endswith("/" + FINDINGS_WORKFLOW)
+        runs = [r for r in (_dispatched_runs(sha) or []) if (r.get("path") or "").endswith("/" + FINDINGS_WORKFLOW)
                 and r.get("created_at", "9") >= _iso(t0 - 5)]
         if run_id:
             runs = [r for r in runs if r.get("id") == run_id] or runs
