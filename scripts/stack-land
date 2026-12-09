@@ -418,16 +418,55 @@ def new_id():
     return sid + datetime.datetime.now().strftime("%S") if taken else sid
 
 
+BOT = "github-actions[bot]"
+
+
+def pure_sync_merge(sha, parents):
+    """Owner 2026-12-09: a bot commit is ours only as a pure main sync: exactly 2 parents, one of them on origin/main,
+    and its tree equals the clean merge of those two parents (it adds nothing main does not bring). Recomputed in the
+    scratch repo (git 2.34 has no merge-tree --write-tree). Any git failure is False (fail closed)."""
+    if len(parents) != 2:
+        return False
+    main_p = next((p for p in reversed(parents) if git("merge-base", "--is-ancestor", p, "origin/main")[0] == 0), None)
+    if not main_p:
+        return False
+    other = parents[0] if main_p == parents[1] else parents[1]
+    if git("checkout", "-q", "--detach", other)[0]:
+        return False
+    if git("merge", "--no-ff", "--no-commit", main_p)[0]:
+        git("merge", "--abort")
+        return False
+    merged, theirs = git("write-tree")[1], git("rev-parse", f"{sha}^{{tree}}")[1]
+    git("merge", "--abort")
+    return bool(merged) and merged == theirs
+
+
+def bot_commits_pure(n):
+    """Every non-owner commit of PR n is a github-actions[bot] main-sync merge verified by pure_sync_merge."""
+    owner = REPO.split("/")[0].lower()
+    rc, out, _ = gh_api(f"repos/{REPO}/pulls/{n}/commits", "--paginate", "--jq",
+                        '.[]|[.sha,.author.login,.committer.login,(.parents|map(.sha)|join(","))]|@tsv')
+    for line in out.splitlines():
+        sha, a, c, ps = (line.split("\t") + ["", "", "", ""])[:4]
+        if a.lower() == owner:
+            continue
+        if rc or not (a == BOT and c == BOT and pure_sync_merge(sha, ps.split(","))):
+            return False
+    return not rc
+
+
 def stack_ours(nums):
-    """True only when EVERY PR and EVERY commit in it is authored by the repo owner (the one login in REPO). Any other
-    author, a null login (unknown), an empty answer or a lookup error is False: self-hosted runners must never run
-    code we did not write (fail closed)."""
+    """True only when EVERY PR and EVERY commit in it is the repo owner's (update-branch merges record the owner as
+    author) or a verified bot main-sync merge (pure_sync_merge). Any other author, a null login (unknown), an empty
+    answer or a lookup error is False: self-hosted runners must never run code we did not write (fail closed)."""
     owner = REPO.split("/")[0].lower()
     for n in nums:
         for sub, jq in ((f"pulls/{n}", ".user.login"), (f"pulls/{n}/commits", ".[].author.login")):
             rc, out, _ = gh_api(f"repos/{REPO}/{sub}", "--paginate", "--jq", jq)
             logins = out.split()
-            if rc or not logins or any(x.lower() != owner for x in logins):
+            if rc or not logins:
+                return False
+            if any(x.lower() != owner for x in logins) and (sub == f"pulls/{n}" or not bot_commits_pure(n)):
                 return False
     return True
 
