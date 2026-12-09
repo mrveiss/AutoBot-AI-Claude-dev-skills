@@ -97,14 +97,23 @@ class Unreachable(unittest.TestCase):
                 mock.patch.object(SL, "precheck_reachable", side_effect=SystemExit(4)), \
                 mock.patch.object(SL, "ensure_scratch") as es:
             with self.assertRaises(SystemExit):
-                SL.cmd_build([1], 8, False)
+                SL.cmd_build([1], 8, False, True)
         es.assert_not_called()
 
-    def test_no_precheck_flag_skips_loudly(self):
+    def test_precheck_is_opt_in_by_default(self):
+        self.assertFalse(SL.cmd_build.__defaults__[0])
+        with mock.patch.object(SL, "run_precheck") as rp:
+            self.assertTrue(SL.gate_precheck(dict(ST)))
+        rp.assert_not_called()
+        self.assertIn("--precheck", SL.build_parser().format_help())
+        a = SL.build_parser().parse_args(["--build", "--no-precheck", "1"])
+        self.assertTrue(a.no_precheck)
+
+    def test_unrequested_precheck_dispatches_with_note(self):
         with mock.patch("builtins.print") as pr, mock.patch.object(SL, "run_precheck") as rp:
             self.assertTrue(SL.gate_precheck(dict(ST, precheck=False)))
         rp.assert_not_called()
-        self.assertIn("WITHOUT", str(pr.call_args))
+        self.assertIn("not requested", str(pr.call_args))
 
     def test_ssh_timeout_is_unreachable(self):
         with mock.patch.dict(os.environ, ENV), mock.patch.object(
