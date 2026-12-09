@@ -25,6 +25,11 @@
     2 the next PR to land (land-next, queue order), 3 every other pre-flight. While a tier 1 or 2 run is queued or
     running, tier-3 queued pre-flights yield via ci-cancel and get no new dispatch; they are re-run the first tick no
     tier 1/2 run is active. Tier 2 dispatches normally beside tier 1. Width stays "all"; nothing is dropped.
+    DISPATCH PACING: pacing, not a limit: every PR gets CI, spread across ticks (#22968, owner 2026-12-09). At most
+    PR_COORDINATOR_DISPATCH_BUDGET (default 20) new workflow dispatches per tick, counting cancelled-run reruns and
+    update-branch of tier-3 PRs; a PR's ci.yml + 5 check workflows cost 6. A spent budget DEFERS the rest (no dispatch
+    key is written; the next tick picks them up in landing order). Tier 1/2 dispatches, stack-land, the findings
+    gate and release promotion are exempt and never wait on it.
     Per-tick cost follows what CHANGED: a slot PR
     with a running run and an unchanged (head, main) that is not next to land is skipped (slot_unchanged).
     Slots are ledger holds `ci-slot:N` (other sessions' holds count).
@@ -92,6 +97,8 @@ ME = "pr-coordinator"
 STUCK_SLOT_SECS = int(os.environ.get("PR_COORDINATOR_STUCK_SLOT_SECS", 6 * 3600))   # red/conflicting slot PR: page after this
 # more than this many slot-stuck pages in one tick collapse into ONE aggregate attention item
 STUCK_PAGE_MAX = int(os.environ.get("PR_COORDINATOR_STUCK_PAGE_MAX", "5"))
+# new dispatches per tick (a PR: ci.yml + 5 check workflows = 6): pacing, not a limit (#22968, owner 2026-12-09)
+DISPATCH_BUDGET = int(os.environ.get("PR_COORDINATOR_DISPATCH_BUDGET", "20"))
 TICK = {}   # per-process (one tick) memo: main's sha, run lists; cleared by rate_snapshot() at the start of a tick
 PARK_LABEL = "ci-parked"   # we drafted this PR to keep it off CI (AutoBot-AI#20825); admission undoes it
 SLOT_LABEL = "land-next"   # marks slot PRs; the sync workflow merges main only into these (owner 2026-11-18)
@@ -1021,11 +1028,35 @@ def tier_args(wf, ref, log):
     return []
 
 
-def dispatch_workflow(n, p, wf, ref, key, base, digest, seen, log, attention):
+def pace_take(n, cost=1, exempt=False):
+    """Draw `cost` dispatches from this tick's budget (#22968). False = spent: the caller defers and writes no key.
+    Tier 1/2 PRs and `exempt` callers (stack-land, findings gate, release) are counted but never wait. No tick
+    budget (a one-shot CLI call) = no pacing."""
+    pace = TICK.get("pace")
+    if pace is None:
+        return True
+    exempt = exempt or TICK.get("tiers", {}).get(n, 3) in (1, 2)
+    if not exempt and pace["left"] < cost:
+        pace["deferred"].add(n)
+        return False
+    pace["left"] -= 0 if exempt else cost
+    pace["used"] += cost
+    return True
+
+
+def pace_line():
+    pace = TICK.get("pace") or {"used": 0, "deferred": ()}
+    return (f"dispatch pacing: {pace['used']} dispatched, {len(pace['deferred'])} PRs deferred to the next tick "
+            f"(budget {DISPATCH_BUDGET}, #22968)")
+
+
+def dispatch_workflow(n, p, wf, ref, key, base, digest, seen, log, attention, paced=False):
     """One POST .../dispatches. Returns 'ok' | 'unavailable' (422/404) | 'error'. Key written only on success."""
     sha = p["headRefOid"]
     if yields_to_priority(n) and PREFLIGHT and wf == "ci.yml" and tier_declared(ref):
         return "deferred"                             # landing priority: no key written, the next free tick dispatches
+    if not pace_take(n, exempt=not paced):
+        return "deferred"                             # budget spent: no key written, the next tick dispatches (#22968)
     log.append(f"dispatch #{n} {wf} @ {ref} ({sha[:9]})")
     if DRY:
         return "ok"
@@ -1055,6 +1086,8 @@ def _sync_head(n, p, log, attention, seen):
     if p.get("isCrossRepository") and not p.get("maintainerCanModify"):
         page_manual_sync(n, p, seen, attention)
         return
+    if not pace_take(n):
+        return                                    # budget spent: sync + dispatch next tick (#22968)
     log.append(f"update-branch #{n} (behind main: sync before dispatch)")
     if not DRY:
         sh("gh", "api", "-X", "PUT", f"repos/{REPO}/pulls/{n}/update-branch", "-f", f"expected_head_sha={p['headRefOid']}")
@@ -1153,7 +1186,7 @@ def _dispatch_all(n, p, ref, base, runs, generation, seen, log, attention):
             _page_once(n, p, "no-ci", f"lost-dispatch:{wf}:{sha}", seen, attention, workflow=wf, tries=DISPATCH_MAX_TRIES)
         if verdict != "go":
             continue
-        res = dispatch_workflow(n, p, wf, ref, key, base, dg, seen, log, attention)
+        res = dispatch_workflow(n, p, wf, ref, key, base, dg, seen, log, attention, paced=True)
         if res == "unavailable" and wf == SUITE_WORKFLOWS[0]:
             return _unavailable(n, p, seen, log, attention)
         if res == "unavailable":
@@ -2063,6 +2096,8 @@ def _update_step(n, p, blocked, seen, log, attention):
     if p.get("isCrossRepository") and not p.get("maintainerCanModify"):
         page_manual_sync(n, p, seen, attention)   # a fork head can be updated only when its author allows maintainer edits
         return True
+    if not pace_take(n):
+        return True                               # budget spent: update-branch next tick (#22968)
     log.append(f"update-branch #{n} ({bo})")
     if not DRY:
         sh("gh", "api", "-X", "PUT", f"repos/{REPO}/pulls/{n}/update-branch", "-f", f"expected_head_sha={p['headRefOid']}")
@@ -2126,6 +2161,9 @@ def _rerun_cancelled(n, p, cancelled, live, blocked, seen, log):
     A pre-flight yielded to a landing run waits: it is re-run on the first tick with no landing run active."""
     if not cancelled or live or blocked or (yields_to_priority(n) and preflight_on(p, seen)):
         return False
+    cancelled = [rid for rid in cancelled if pace_take(n)]   # budget spent: the rest are re-run next tick (#22968)
+    if not cancelled:
+        return True
     log.append(f"rerun {len(cancelled)} cancelled run(s) #{n}")
     if not DRY:
         for rid in cancelled:
@@ -2748,11 +2786,25 @@ def admission_pages(p, seen, log, attention):
 
 def landing_priority_phase(prs, seen, log):
     """Landing run first, pre-flights fill the rest (pre-flight stays uncapped: it only waits its turn)."""
+    landing_tiers(prs, seen)                      # tiers also decide who is exempt from dispatch pacing
     if not PREFLIGHT or not priority_runs_active(prs, seen):
         return
     n = yield_queued_preflights(prs, seen, log)
     log.append(f"landing priority: landing run first, pre-flights fill the rest: no new tier-3 pre-flight, {n} queued "
                "yielded (re-dispatched when the tier 1/2 runs finish)")
+
+
+def tick_open(prs, seen, log):
+    """Start of a tick: rate snapshot (clears the TICK memos, opens the dispatch budget), then landing priority."""
+    rate_snapshot(log)
+    landing_priority_phase(prs, seen, log)
+
+
+def print_tick(slots, eligible, prs, log):
+    print(f"slots={slots} eligible={len(eligible)} open={len(prs)} dry={DRY}")
+    for line in log:
+        print("ACTION", line)
+    print(pace_line())
 
 
 def rate_snapshot(log):
@@ -2762,6 +2814,7 @@ def rate_snapshot(log):
     global LOW_QUOTA
     LOW_QUOTA = False
     TICK.clear()   # per-tick memos (main sha, run lists) start empty: rate_snapshot opens every tick
+    TICK["pace"] = {"left": DISPATCH_BUDGET, "used": 0, "deferred": set()}
     raw = sh("gh", "api", "rate_limit", "--jq",
              '[.resources.core.remaining,.resources.core.reset,.resources.graphql.remaining,.resources.graphql.reset]|@tsv')
     f = raw.split("\t")
@@ -2801,7 +2854,7 @@ def main():
     held = {int(k.rsplit(":", 1)[1]): r.hgetall(k) for k in r.scan_iter("lg:hold:ci-slot:*")}
     open_nums = {p["number"] for p in prs}
     log, attention, rows, eligible = [], [], [], []
-    rate_snapshot(log); landing_priority_phase(prs, seen, log)   # TICK memos start empty, then landing priority
+    tick_open(prs, seen, log)                      # TICK memos start empty, then landing priority
     deps_path = STATE / "deps.json"                # {"<pr>": [<pr it must land after>, ...]}, set by the coordinator
     deps = json.loads(deps_path.read_text(encoding="utf-8")) if deps_path.exists() else {}
     open_now = {p["number"] for p in prs}
@@ -2912,9 +2965,7 @@ def main():
     # a --dry view (push-and-park) must not clobber the live queue.md: it writes queue.dry.md instead
     write_atomic(STATE / ("queue.dry.md" if DRY else "queue.md"),
                  f"# PR queue — {time.strftime('%F %T')} (dry={DRY})\n\n{table}\n")
-    print(f"slots={slots} eligible={len(eligible)} open={len(prs)} dry={DRY}")
-    for line in log:
-        print("ACTION", line)
+    print_tick(slots, eligible, prs, log)
     if not DRY and attention:                 # the coordinator session drains this and pages owners
         with open(STATE / "attention.jsonl", "a", encoding="utf-8") as fh:
             fh.writelines(json.dumps({"ts": int(time.time()), **a}) + "\n" for a in attention)
