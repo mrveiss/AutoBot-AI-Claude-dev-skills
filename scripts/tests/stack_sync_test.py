@@ -118,5 +118,43 @@ class ApproveCarriesUpdateBranchMerge(unittest.TestCase):
         self.assertTrue(carry and carry[0][-3:] == (OLD, NEW, MAIN))
 
 
+class BotSyncOurs(unittest.TestCase):
+    """stack_ours: a non-owner commit is ours only as a verified github-actions[bot] pure main-sync merge."""
+    BOT = "github-actions[bot]"
+    P0, P1 = "1" * 40, "2" * 40
+
+    def ours(self, author, committer, parents, main_parents=(), tree_same=True):
+        row = "\t".join(["s" * 40, author, committer, ",".join(parents)])
+        def gh_api(path, *extra):
+            if "/commits" in path and ".[].author.login" in extra:
+                return 0, author, ""
+            if "/commits" in path:
+                return 0, row, ""
+            return 0, "mrveiss", ""
+        def git(*a, **k):
+            if a[0] == "merge-base": return (0 if a[2] in main_parents else 1), "", ""
+            if a[0] == "write-tree": return 0, "T1", ""
+            if a[0] == "rev-parse": return 0, "T1" if tree_same else "T2", ""
+            return 0, "", ""
+        with mock.patch.object(SL, "gh_api", gh_api), mock.patch.object(SL, "git", git):
+            return SL.stack_ours([7])
+
+    def test_pure_sync_bot_merge_is_ours(self):
+        self.assertTrue(self.ours(self.BOT, self.BOT, [self.P0, self.P1], [self.P1]))
+
+    def test_bot_commit_that_is_not_a_merge_is_not_ours(self):
+        self.assertFalse(self.ours(self.BOT, self.BOT, [self.P0], [self.P0]))
+
+    def test_bot_merge_with_no_parent_on_main_is_not_ours(self):
+        self.assertFalse(self.ours(self.BOT, self.BOT, [self.P0, self.P1], []))
+
+    def test_bot_merge_adding_changes_beyond_main_is_not_ours(self):
+        self.assertFalse(self.ours(self.BOT, self.BOT, [self.P0, self.P1], [self.P1], tree_same=False))
+
+    def test_third_party_author_is_not_ours(self):
+        self.assertFalse(self.ours("someone", "someone", [self.P0, self.P1], [self.P1]))
+        self.assertFalse(self.ours(self.BOT, "someone", [self.P0, self.P1], [self.P1]))
+
+
 if __name__ == "__main__":
     unittest.main()
