@@ -27,7 +27,8 @@ import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os,
 from pathlib import Path
 
 REPO = "mrveiss/AutoBot-AI"
-S = Path.home() / ".claude/scripts"
+# its own checkout (the live scripts dir is a symlink to it), so a test or a branch copy uses its own pr-coordinator
+S = Path(os.environ.get("STACK_LAND_SCRIPTS") or Path(__file__).resolve().parent)
 STATE = Path.home() / ".claude/state/autobot-ai-d0/stacks"
 SCRATCH = STATE / "_scratch" / "repo"
 MAIN_CHECKOUT = Path(os.environ.get("STACK_LAND_MAIN_CHECKOUT", str(Path.home() / "AutoBot-Ai/AutoBot-AI")))
@@ -250,23 +251,10 @@ def first_parent(sha):
 
 
 def carried_preflight(n, head):
-    """SHA whose green pre-flight carries to `head`, or "". Walks first parents (bounded by CARRY_MAX) to the newest
-    SHA that has pre-flight runs; carries only if those are green AND every commit between it and head is a
-    main-only merge (pr-coordinator._walk_carries) with the PR's own diff unchanged (pr-coordinator._same_patch:
-    patch-id of the PR diff against each merge base, ENV_VARS.md/generated files excluded). One implementation of
-    both checks: the coordinator's. Admission only; the stack run stays the real gate."""
-    cur = head
-    for _ in range(CARRY_MAX):
-        cur = first_parent(cur)
-        if not cur:
-            return ""
-        rows = check_rows(cur)
-        if not any(r[1] in pc().PREFLIGHT_ALLOW for r in rows):
-            continue                      # a [skip ci] sync head has no runs: keep walking
-        if preflight_problems(cur):
-            return ""                     # the newest pre-flight is not green: nothing earlier may stand in for it
-        return cur if pc()._walk_carries(cur, head) and pc()._same_patch(cur, head, n) else ""
-    return ""
+    """SHA whose green pre-flight carries to `head`, or "": pr-coordinator's carried_preflight (the one
+    implementation), fed this tool's readers (it also reads the generated-types check)."""
+    return pc().carried_preflight(n, head, rows_fn=check_rows, problems_fn=preflight_problems,
+                                  parent_fn=first_parent, limit=CARRY_MAX)
 
 
 # ---------------------------------------------------------------- --plan

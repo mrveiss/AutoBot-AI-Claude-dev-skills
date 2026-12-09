@@ -104,11 +104,8 @@ for p in "$@"; do
     # surfaced instead, so no verdict line can hide one.
     case "$real" in "") skipped="$skipped,$ctx";; success) ;; cancelled) rerun=1;; *) red="$red,$ctx($real)";; esac
   done <<<"$R"
-  # A cancelled run only merits a rerun at a head that can merge. A PR that must update to
-  # main first (behind-ok UPDATE) gets its fresh run from that update — rerunning now just
-  # burns FIFO shard lanes (2026-09-19: reruns on five behind trains).
-  if [ -n "$rerun" ] && ~/.claude/scripts/behind-ok "$p" 2>/dev/null | grep -q ' UPDATE '; then
-    v="HOLD cancelled-runs; update-to-main-first (no rerun)"
+  # Owner 2026-12-09: a sync from main needs no CI, so a behind head is rerun like any other (the old
+  # "update to main first, no rerun" hold is withdrawn).
   # RERUN BEFORE RED, AND THE ORDER IS LOAD-BEARING -- do not "tidy" it.
   # Cancelling a run cascades: a fail-closed gate whose upstream path-detection
   # job was cancelled reports FAILURE, not CANCELLED, because it genuinely
@@ -121,7 +118,10 @@ for p in "$@"; do
   # way to tell a real red from cascade debris, and calling it RED sends someone
   # to hunt a defect that does not exist. Red-before-rerun would have done
   # exactly that on #17865.
-  elif [ -n "$rerun" ]; then v="RERUN cancelled-runs"; elif [ -n "$red" ]; then v="RED ${red#,}"; elif [ -n "$wait" ]; then v="WAIT $(tr ',' '\n' <<<"${wait#,}" | grep -c .)"; else v=GREEN; fi
+  if [ -n "$rerun" ]; then v="RERUN cancelled-runs"
+  elif [ -n "$red" ]; then v="RED ${red#,}"
+  elif [ -n "$wait" ]; then v="WAIT $(tr ',' '\n' <<<"${wait#,}" | grep -c .)"
+  else v=GREEN; fi
   # A conflicted PR can pass every required context and still not be mergeable, so GREEN alone
   # would send it to a merge that fails. GitHub computes `mergeable` lazily: the first read after
   # a base move returns UNKNOWN, which is neither MERGEABLE nor CONFLICTING -- re-read once, and

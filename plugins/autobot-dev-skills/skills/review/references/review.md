@@ -52,7 +52,8 @@ For PRs blocked only on Black/isort/flake8/mypy:
 Approved PRs go to the PR coordinator (`lifecycle/references/pr.md` Step 5). Hand off when:
 - All required checks pass (not just code-quality)
 - No blocking findings from the review pass
-- The branch is not behind base — a green run describes a merge base that may have moved
+- Behind base is fine for CI (owner 2026-12-09: a sync from main needs no CI; the stack run is the gate
+  for updating main). A green pre-flight carries across pure-sync merges; a conflict still needs resolving
 
 Do NOT hand off when:
 - CI checks are queued (wait for them)
@@ -60,7 +61,8 @@ Do NOT hand off when:
 - CI is red — root-cause it; a tracking issue is not a substitute
 
 - A green PR still reads `BLOCKED`: the ruleset's 1-approval rule targets external contributors and no session can self-approve. Read `rules/branches/<b>`, not classic `branches/<b>/protection` (it reports no review rule).
-- `--admin` is only for the 1-approval rule, used by the merger, with all checks green, 0 unresolved threads and 0 behind. Never past red. Implementers never merge.
+- `--admin` is only for the 1-approval rule, used by the merger, with all checks green and 0 unresolved
+  threads. Never past red. Implementers never merge.
 
 ## PR Description Format
 

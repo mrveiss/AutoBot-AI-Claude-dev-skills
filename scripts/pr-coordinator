@@ -43,7 +43,8 @@
     CI dispatched. It still gets release'"'"'s required metadata checks dispatched at its head, and is merged through safe-merge
     once ci-gate reports GREEN for it (main'"'"'s own ci.yml push run at that sha succeeded; dev-skills #90).
     Every other PR's in-flight Actions runs are cancelled through ci-cancel. A slot PR that is behind
-    main is updated (update-branch); its cancelled runs are re-run. Only the oldest slot PR may land.
+    main is NOT updated for CI (owner 2026-12-09: a sync needs no CI; the stack run is the gate for updating main);
+    its cancelled runs are re-run. Only the oldest slot PR may land.
   3 CodeRabbit threads awaiting a reply are reported for EVERY open PR, at once, regardless of CI.
   4 A red check at a PR's head cancels that PR's remaining runs and pages its creator session.
     Exception: a check that failed on runner infrastructure (INFRA_PATTERNS) is re-run once per
@@ -129,12 +130,14 @@ LOW_QUOTA = False   # set per tick by rate_snapshot(); True skips the non-essent
 # Every live pass takes this lock itself (#57). It must NOT be the loop's `flock -n /tmp/pr-coordinator.lock` file:
 # flock(1) holds that one on its own open file description, so a second flock() on the same path would always block.
 LOCK_PATH = os.environ.get("PR_COORDINATOR_PASS_LOCK", "/tmp/pr-coordinator.pass.lock")
-USAGE = """usage: pr-coordinator [--dry | --proof-check PR | --dispatch PR | --findings-gate PR | -h | --help]
+USAGE = """usage: pr-coordinator [--dry | --proof-check PR | --dispatch PR | --findings-gate PR |
+                      --carried-preflight PR | -h | --help]
   (no args)           one live coordinator pass (takes the pass lock)
   --dry               read-only pass, no lock
   --proof-check PR    validate PR's requirement-proof table, no lock
   --dispatch PR       dispatch CI for one slot PR's head now (push-and-park); 3 = PR holds no slot
   --findings-gate PR  dispatch pr-blocking-findings for the head and wait (safe-merge); 0 ok, 1 fail, 3 not applicable
+  --carried-preflight PR  print the SHA whose green pre-flight carries to PR's head (pure-sync only); 0 yes, 1 no
   -h, --help          this text"""
 # Owner 2026-11-23: a head pushed after this instant needs a valid requirement-proof table in the PR body before CI starts.
 PROOF_CUTOFF = os.environ.get("PR_COORDINATOR_PROOF_CUTOFF", "2026-11-23T11:36:00Z")
@@ -1225,12 +1228,11 @@ def base_is_ancestor(sha, base, seen=None):
 
 
 def dispatch_gate(n, p, base, seen, log, attention, sync=True):
-    """The ONE gate every PR-head CI dispatch passes (owner 2026-12-09, rule 2026-10-02: update first, then run).
+    """The ONE gate every PR-head CI dispatch passes (owner 2026-12-09: a sync from main needs no CI and a behind head
+    is never refused or synced for CI's sake; CI is required only to update main, and the stack run is that gate).
     '' = go. 'conflict' (mergeable CONFLICTING: one attention item per head) / 'unknown' (wait): no CI of any kind
-    until the conflicts are resolved. 'behind' = head is behind main: synced via _sync_head (update-branch), NOTHING
-    dispatched this tick, the new head is dispatched on a later one. 'bad-base' = base_sha is not an ancestor of the
-    head: refused (pr-context fails).
-    `sync=False` skips the behind check: a release promotion head is a main commit that must stay exactly that."""
+    until the conflicts are resolved. 'bad-base' = base_sha is not an ancestor of the head: refused (pr-context fails).
+    `sync=False` skips the mergeability checks: a release promotion head is a main commit that stays exactly that."""
     sha = p["headRefOid"]
     if sync and p.get("mergeable") == "CONFLICTING":
         _page_once(n, p, "conflict", sha, seen, attention, reason="conflict: resolve before CI")
@@ -1239,9 +1241,6 @@ def dispatch_gate(n, p, base, seen, log, attention, sync=True):
     if sync and p.get("mergeable") == "UNKNOWN":
         log.append(f"#{n} dispatch waits: mergeability UNKNOWN, next tick")
         return "unknown"
-    if sync and _compare_ahead(sha, seen) > 0:
-        _sync_head(n, p, log, attention, seen)
-        return "behind"
     if not base_is_ancestor(sha, base, seen):
         log.append(f"ATTENTION #{n} dispatch refused: base_sha {str(base)[:9]} is not an ancestor of head {sha[:9]}")
         return "bad-base"
@@ -1295,7 +1294,7 @@ def _sync_head(n, p, log, attention, seen):
         return
     if not pace_take(n):
         return                                    # budget spent: sync + dispatch next tick (#22968)
-    log.append(f"update-branch #{n} (behind main: sync before dispatch)")
+    log.append(f"update-branch #{n} (the ref lacks the dispatch inputs: a sync is the only way to get them)")
     if not DRY:
         sh("gh", "api", "-X", "PUT", f"repos/{REPO}/pulls/{n}/update-branch", "-f", f"expected_head_sha={p['headRefOid']}")
         _carry_after_sync(n, p["headRefOid"])
@@ -1365,9 +1364,6 @@ def dispatch_ci(n, p, seen, log, attention, generation=0):
         return True
     if not cut and not ref_dispatchable(n, p, seen):
         return False                                  # dual mode: the head has no dispatch inputs yet, events run it
-    if _compare_ahead(sha, seen) > 0:
-        _sync_head(n, p, log, attention, seen)
-        return True
     live = sh("gh", "api", f"repos/{REPO}/pulls/{n}", "--jq", ".head.sha").strip()
     if live and live != sha:
         log.append(f"dispatch #{n}: head moved ({sha[:9]} -> {live[:9]}), next tick")
@@ -1394,7 +1390,7 @@ def _dispatch_all(n, p, ref, base, runs, generation, seen, log, attention):
         if verdict != "go":
             continue
         res = dispatch_workflow(n, p, wf, ref, key, base, dg, seen, log, attention, paced=True)
-        if res in ("behind", "bad-base", "conflict", "unknown"):
+        if res in ("bad-base", "conflict", "unknown"):
             return True                               # gate refused: the rest wait for the next tick
         if res == "unavailable" and wf == SUITE_WORKFLOWS[0]:
             return _unavailable(n, p, seen, log, attention)
@@ -2370,37 +2366,6 @@ def auto_rerun(p, seen, log, attention):
     return flake_rerun(p, seen, log, attention)
 
 
-def behind_verdict(n, p, seen):
-    """`behind-ok` for this head, memoised per (head, main sha) in `seen`: its answer is a function of those two
-    shas, so it is read once per main merge, not once per tick. An unreadable answer ("#N ?") is never stored."""
-    main = main_sha()
-    def read():
-        out = sh(str(S / "behind-ok"), str(n))
-        return out if "behind=" in out else ""
-    key = f"{n}:behind:{p['headRefOid']}:{main}"
-    return memo_seen(seen if main else None, key, read) or read()
-
-
-def _update_step(n, p, blocked, seen, log, attention):
-    """update-branch makes a plain merge commit that DOES trigger CI (it is not the `[skip ci]` sync head), so a
-    barred PR is not updated unless it is already green. A fork head whose author disallows maintainer edits cannot
-    be updated by us: raise a "needs manual sync" attention item once per head instead of a failing API call."""
-    bo = behind_verdict(n, p, seen)
-    if not (" UPDATE " in f" {bo} " or "UPDATE" in bo.split()[1:2]):
-        return False
-    if blocked and not sh(str(S / "ci-gate"), str(n)).endswith("GREEN"):
-        return True
-    if p.get("isCrossRepository") and not p.get("maintainerCanModify"):
-        page_manual_sync(n, p, seen, attention)   # a fork head can be updated only when its author allows maintainer edits
-        return True
-    if not pace_take(n):
-        return True                               # budget spent: update-branch next tick (#22968)
-    log.append(f"update-branch #{n} ({bo})")
-    if not DRY:
-        sh("gh", "api", "-X", "PUT", f"repos/{REPO}/pulls/{n}/update-branch", "-f", f"expected_head_sha={p['headRefOid']}")
-    return True
-
-
 def _recheck_step(n, p, runs_here, blocked, seen, log, dispatching, attention):
     if not (RECHECK.get(str(n)) == p["headRefOid"][:9] and any(r.endswith("\tfailure") for r in runs_here)):
         return False
@@ -2420,6 +2385,27 @@ def _recheck_step(n, p, runs_here, blocked, seen, log, dispatching, attention):
 def preflight_on(p, seen):
     """True when pre-flight mode is on and this head's ci.yml run was dispatched at the pre-flight tier."""
     return PREFLIGHT and f"{p['number']}:preflight:{p['headRefOid']}" in seen
+
+
+def preflight_carried(p, seen):
+    """SHA whose green pre-flight carries to this head across pure-sync merges of main ('' = none); read from the
+    memo `_carried_green` wrote. The head itself has no pre-flight runs (a sync merge starts no CI)."""
+    ent = seen.get(f"{p['number']}:carried:{p['headRefOid']}")
+    return ent["v"] if isinstance(ent, dict) and ent.get("v") else ""
+
+
+def _carried_green(n, p, seen, log):
+    """Owner 2026-12-09: a sync from main needs no CI. A head that differs from its last green pre-flight head only by
+    pure-sync merges of main IS pre-flight-green: no new pre-flight is dispatched. True = carried. Computed once per
+    head (memoised; a head with its own pre-flight dispatch, or with no carry, falls through to the normal path)."""
+    if not PREFLIGHT or preflight_on(p, seen):
+        return False
+    k = f"{n}:carried:{p['headRefOid']}"
+    fresh = k not in seen
+    src = memo_seen(seen, k, lambda: carried_preflight(n, p["headRefOid"]))
+    if src and fresh:
+        log.append(f"#{n} pre-flight carried from {src[:9]} (pure-sync merges only; no new pre-flight dispatched)")
+    return bool(src)
 
 
 def preflight_failures(rows, allow=PREFLIGHT_ALLOW):
@@ -2445,8 +2431,42 @@ def head_check_rows(head):
     return [(int(i), nm, st, c) for i, nm, st, c in tsv_rows(out, 4)]
 
 
+# first-parent steps searched for a carried pre-flight
+CARRY_MAX = int(os.environ.get("PR_COORDINATOR_CARRY_MAX", os.environ.get("STACK_LAND_CARRY_MAX", "5")))
+
+
+def first_parent(sha):
+    """First parent of `sha`, or "" when unreadable / a root."""
+    return sh("gh", "api", f"repos/{REPO}/commits/{sha}", "--jq", ".parents[0].sha // empty").strip()
+
+
+def carried_preflight(n, head, rows_fn=None, problems_fn=None, parent_fn=None, limit=None):
+    """SHA whose green pre-flight carries to `head`, or "". The ONE implementation (stack-land calls it). Walks first
+    parents (bounded by `limit`) to the newest SHA that has pre-flight runs; carries only if those are green AND every
+    commit between it and head is a main-only merge (_walk_carries) with the PR's own diff unchanged (_same_patch:
+    patch-id of the PR diff against each merge base, generated files excluded). Admission only; the stack run stays
+    the real gate. The callables default to this module's readers; stack-land passes its own (it also reads the
+    generated-types check)."""
+    rows_fn = rows_fn or head_check_rows
+    problems_fn = problems_fn or (lambda sha: preflight_failures(head_check_rows(sha), PREFLIGHT_ALLOW))
+    parent_fn = parent_fn or first_parent
+    cur = head
+    for _ in range(limit or CARRY_MAX):
+        cur = parent_fn(cur)
+        if not cur:
+            return ""
+        if not any(r[1] in PREFLIGHT_ALLOW for r in rows_fn(cur)):
+            continue                      # a [skip ci] sync head has no runs: keep walking
+        if problems_fn(cur):
+            return ""                     # the newest pre-flight is not green: nothing earlier may stand in for it
+        return cur if _walk_carries(cur, head) and _same_patch(cur, head, n) else ""
+    return ""
+
+
 def ci_gate_text(n, p, seen):
     """`ci-gate` output; for a pre-flight head GREEN iff every allowlisted context is green at the head."""
+    if preflight_carried(p, seen):
+        return "GREEN"
     if not preflight_on(p, seen):
         return sh(str(S / "ci-gate"), str(n))
     bad = preflight_failures(head_check_rows(p["headRefOid"]))
@@ -2470,9 +2490,9 @@ def _rerun_cancelled(n, p, cancelled, live, blocked, seen, log):
 
 def slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=False):
     """CI starters for one slot PR. Returns True when the tick for this PR ends here. `blocked` bars only the
-    starters (recheck start-ci, cancelled-run rerun, start_ci_or_report, update-branch of a non-green PR)."""
-    if _update_step(n, p, blocked, seen, log, attention):
-        return True
+    starters (recheck start-ci, cancelled-run rerun, start_ci_or_report)."""
+    if _carried_green(n, p, seen, log):
+        return False                              # pre-flight carried across pure-sync merges: nothing to dispatch
     gen_k, rk = f"{n}:dispatch-gen:{p['headRefOid']}", f"{n}:recheck-gen:{p['headRefOid']}"
     if RECHECK.get(str(n)) == p["headRefOid"][:9] and rk not in seen and not blocked and not DRY:
         seen[rk] = int(time.time())               # owner-verified stale red: ask for a fresh evaluation, same head
@@ -2611,7 +2631,7 @@ def _land_slot_full(n, p, ahead, unpark_failed, r, seen, log, attention):
         return
     if _land_wait(n, p, ahead, seen, log):
         return
-    if preflight_on(p, seen):
+    if preflight_on(p, seen) or preflight_carried(p, seen):
         ready_for_stack(n, p, seen, log)
     else:
         slot_land_phase(n, p, r, seen, log, attention)
@@ -3594,6 +3614,18 @@ def take_pass_lock():
     return fh
 
 
+def carried_preflight_cli(n):
+    """`pr-coordinator --carried-preflight N` (preflight-dispatch): 0 + the SHA when N's head is pre-flight-green by
+    carry across pure-sync merges, 1 otherwise, 2 when the PR is unreadable."""
+    head = sh("gh", "api", f"repos/{REPO}/pulls/{n}", "--jq", ".head.sha").strip()
+    if not head:
+        return 2
+    src = carried_preflight(n, head)
+    if src:
+        print(src)
+    return 0 if src else 1
+
+
 def run_cli(argv):
     """Strict argv handling: only the known flags run anything. Returns an exit code, or None after a live pass."""
     if argv in (["-h"], ["--help"]):
@@ -3603,6 +3635,8 @@ def run_cli(argv):
         return proof_check_cli(argv[1])
     if len(argv) == 2 and argv[0] == "--dispatch" and argv[1].isdigit():
         return dispatch_cli(int(argv[1]))
+    if len(argv) == 2 and argv[0] == "--carried-preflight" and argv[1].isdigit():
+        return carried_preflight_cli(int(argv[1]))
     if len(argv) == 2 and argv[0] == "--findings-gate" and argv[1].isdigit():
         return findings_gate_cli(int(argv[1]))
     if argv not in ([], ["--dry"]):

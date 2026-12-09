@@ -142,10 +142,10 @@ class Dispatch(Base):
         self.assertTrue(owned)
         self.assertEqual([a["kind"] for a in att], ["no-ci"])
         self.ahead, self.posts, self.calls = 0, [], []
-        self.ahead = 3                                            # behind: sync first, never dispatched
+        self.ahead, self.live = 3, "d" * 40                       # no dispatch inputs on the ref: sync is the way
         self.tick(mkpr(n=8, head="d" * 40), {})
         self.assertTrue(any("update-branch" in " ".join(c) for c in self.calls))
-        self.assertEqual(self.posts, [])
+        self.assertEqual(self.dispatched(), ["ci.yml"])           # the refused attempt only; the sync is not "for CI"
 
     def test_8_fork_without_approval_pages_once_no_dispatch(self):
         self.cut, seen = True, {}
@@ -174,18 +174,12 @@ class Dispatch(Base):
         self.assertEqual(self.posts, [])
 
     def test_10_skip_dispatch_for_unpark_failed(self):
-        PC._update_step_saved = PC._update_step
-        PC._update_step = lambda *a: False
-        self.addCleanup(lambda: setattr(PC, "_update_step", PC._update_step_saved))
         PC.slot_ci_phase(7, mkpr(total=1), False, {}, [], [], skip_dispatch=True)
         self.assertEqual(self.posts, [])
 
     def test_11_recheck_bumps_generation_same_sha_no_sync_workflow(self):
         PC.RECHECK[str(7)] = HEAD[:9]
         self.addCleanup(PC.RECHECK.pop, "7", None)
-        old = PC._update_step
-        PC._update_step = lambda *a: False
-        self.addCleanup(lambda: setattr(PC, "_update_step", old))
         real_sh = self.sh
         PC.sh = lambda *a, **k: "1\tcompleted\tfailure" if "@tsv" in " ".join(a) else real_sh(*a, **k)
         seen = {}
@@ -215,15 +209,16 @@ class Dispatch(Base):
         self.tick(mkpr(), seen)
         self.assertEqual(self.dispatched(), SIX)
 
-    def test_behind_head_syncs_first_when_ref_is_dispatchable_else_legacy(self):
+    def test_behind_head_is_dispatched_as_is_when_ref_is_dispatchable_else_legacy(self):
         self.ahead = 2
         self.dispatchable = False
         self.assertFalse(self.tick(mkpr(), {})[0])               # before cutover, no dispatch inputs on the ref: legacy
         self.assertEqual(self.posts, [])
         self.dispatchable = True
+        self.live = "9" * 40
         self.assertTrue(self.tick(mkpr(n=9, head="9" * 40), {})[0])
-        self.assertTrue(any("update-branch" in " ".join(c) for c in self.calls))
-        self.assertEqual(self.posts, [])
+        self.assertFalse(any("update-branch" in " ".join(c) for c in self.calls))   # owner 2026-12-09: no sync for CI
+        self.assertTrue(self.posts)
 
 
 class GraceMatch(unittest.TestCase):
@@ -255,9 +250,7 @@ class DispatchBumpThenTick(Base):
     def setUp(self):
         super().setUp()
         self.runs, self.reruns = list(self.CANCELLED), []
-        old, real_sh = PC._update_step, self.sh
-        PC._update_step = lambda *a: False
-        self.addCleanup(lambda: setattr(PC, "_update_step", old))
+        real_sh = self.sh
 
         def fake(*a, **k):
             if "@tsv" in " ".join(a):                      # the tick's own runs listing: still only the cancelled run

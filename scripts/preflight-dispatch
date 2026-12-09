@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# preflight-dispatch PR — hand-dispatch the pre-flight CI for one PR head, refusing a head that is behind main
-# (owner 2026-12-09, rule 2026-10-02: update first, then run). Same gate as pr-coordinator's dispatch_gate.
-#   exit 0 dispatched | 2 no `land-next` label (CI would refuse "not admitted"), behind main or
-#   merge-conflicting/unknown ("behind=N: sync first", nothing dispatched)
+# preflight-dispatch PR — hand-dispatch the pre-flight CI for one PR head. A head behind main is NOT refused and needs
+# no sync first (owner 2026-12-09: a sync from main needs no CI; CI is required only to update main). Same gate as
+# pr-coordinator's dispatch_gate.
+#   exit 0 dispatched, or not needed (pre-flight carried from a green head across pure-sync merges: nothing dispatched)
+#   | 2 no `land-next` label (CI would refuse "not admitted"), or merge-conflicting/unknown (nothing dispatched)
 #   | 1 error | 3 fork head (use the coordinator)
 # Dispatches ci.yml (tier=preflight), no-commit-trailers.yml and pr-blocking-findings.yml with pr_number, head_sha and
 # base_sha = merge-base(main, head), which is an ancestor of the head by construction.
@@ -25,10 +26,11 @@ base=$(gh api "repos/$REPO/compare/main...$head" --jq .merge_base_commit.sha 2>/
 mg=$(gh pr view "$n" --repo "$REPO" --json mergeable -q .mergeable) || { echo "#$n unreadable" >&2; exit 1; }
 [ "$mg" = CONFLICTING ] && { echo "#$n conflict: resolve before CI"; exit 2; }
 [ "$mg" = UNKNOWN ] && { echo "#$n mergeability unknown: retry later"; exit 2; }
-behind=$(gh api "repos/$REPO/compare/$head...main" --jq .ahead_by 2>/dev/null) \
-  || { echo "#$n compare unreadable" >&2; exit 1; }
-[ "$behind" != 0 ] && { echo "#$n behind=$behind: sync first"; exit 2; }
 [ -n "$base" ] || { echo "#$n merge base unreadable" >&2; exit 1; }
+# one implementation of the carry: pr-coordinator's carried_preflight (pure-sync merges of main only)
+if src=$("$(dirname "$(readlink -f "$0")")/pr-coordinator" --carried-preflight "$n" 2>/dev/null) && [ -n "$src" ]; then
+  echo "#$n pre-flight carried from ${src:0:9} (pure-sync merges only): not dispatched"; exit 0
+fi
 for wf in ci.yml no-commit-trailers.yml pr-blocking-findings.yml; do
   extra=(); [ "$wf" = ci.yml ] && extra=(-f inputs[tier]=preflight)
   gh api -X POST "repos/$REPO/actions/workflows/$wf/dispatches" -f "ref=$ref" -f "inputs[pr_number]=$n" \

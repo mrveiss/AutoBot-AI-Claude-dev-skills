@@ -172,9 +172,6 @@ class UnparkedSkipsStartCi(Base):
         PC.start_ci_or_report = lambda *a: started.append(a)
         self.addCleanup(lambda: setattr(PC, "start_ci_or_report", old))
         PC.sh = lambda *a, **k: "WAIT" if "ci-gate" in a[0] else ""
-        old_up = PC._update_step
-        PC._update_step = lambda *a: False
-        self.addCleanup(lambda: setattr(PC, "_update_step", old_up))
         PC.slot_ci_phase(5, {"number": 5, "headRefOid": HEAD, "unparked": True}, False, {}, [], [])
         self.assertEqual(started, [])
         PC.slot_ci_phase(5, {"number": 5, "headRefOid": HEAD}, False, {}, [], [])

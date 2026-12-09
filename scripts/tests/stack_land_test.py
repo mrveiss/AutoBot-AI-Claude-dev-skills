@@ -2,6 +2,7 @@
 refusal names its gate. gh and the pr-coordinator module are faked; nothing touches git or GitHub."""
 import contextlib, importlib.machinery, importlib.util, io, unittest
 from pathlib import Path
+from unittest import mock
 
 PATH = str(Path(__file__).resolve().parents[1] / "stack-land")
 loader = importlib.machinery.SourceFileLoader("stack_land_t", PATH)
@@ -205,10 +206,12 @@ class PreflightCarry(unittest.TestCase):
         SL.first_parent = lambda sha: outer.CHAIN.get(sha, "")
         SL.check_rows = lambda sha: [(1, "short-check", "completed", "x")] if sha in outer.runs else []
         SL.preflight_problems = lambda sha: [] if outer.green else ["short-check:failure"]
-        pcm = type("PC", (), {"PREFLIGHT_ALLOW": ("short-check",),
-                              "_walk_carries": lambda s, a, b: outer.sync,
-                              "_same_patch": lambda s, a, b, pr=None: outer.same})()
-        SL.pc = lambda: pcm
+        pcm = SL.pc()      # the ONE implementation lives in pr-coordinator; only its readers are stubbed
+        for k, v in dict(PREFLIGHT_ALLOW=("short-check",), _walk_carries=lambda a, b: outer.sync,
+                         _same_patch=lambda a, b, pr=None: outer.same).items():
+            m = mock.patch.object(pcm, k, v)
+            m.start()
+            self.addCleanup(m.stop)
 
     def test_carry_across_one_sync_merge(self):
         self.runs = {"h1"}

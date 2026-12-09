@@ -1,4 +1,4 @@
-"""External (fork) PRs in scripts/pr-coordinator (#73): slotted like own PRs; a behind fork head needs maintainer edits."""
+"""External (fork) PRs in scripts/pr-coordinator (#73): slotted like own PRs."""
 import importlib.machinery, importlib.util, unittest
 from pathlib import Path
 
@@ -22,38 +22,7 @@ def mkpr(n, repo, branch="issue-1-x", head="c" * 40, **extra):
     return {"number": n, "headRefName": branch, "headRefOid": head, "headRepository": {"nameWithOwner": repo}, **extra}
 
 
-class ForkUpdateStep(unittest.TestCase):
-    def setUp(self):
-        restore_after(self)
-        PC.DRY, self.calls = False, []
-        PC.sh = lambda *a, **k: self.calls.append(a) or "#7 UPDATE behind=2 reason=x"
-        self.p = {"number": 7, "headRefOid": HEAD, "headRefName": "fork-br", "title": "t", "owner": "o", "alive": "a",
-                  "isCrossRepository": True, "maintainerCanModify": False}
-
-    def test_no_maintainer_edits_pages_once_and_skips_update_branch(self):
-        seen, log, att = {}, [], []
-        self.assertTrue(PC._update_step(7, self.p, False, seen, log, att))
-        self.assertTrue(PC._update_step(7, self.p, False, seen, log, att))
-        self.assertEqual([a["kind"] for a in att], ["needs manual sync"])
-        self.assertFalse([c for c in self.calls if "update-branch" in " ".join(c)])
-
-    def test_blocked_fork_pages_only_when_green(self):
-        gate = {"v": "#7 abc WAIT"}
-        PC.sh = lambda *a, **k: "#7 UPDATE behind=2 reason=x" if "behind-ok" in a[0] else gate["v"]
-        seen, att = {}, []
-        PC._update_step(7, self.p, True, seen, [], att)
-        self.assertEqual(att, [])
-        gate["v"] = "#7 abc GREEN"
-        PC._update_step(7, self.p, True, seen, [], att)
-        self.assertEqual(len(att), 1)
-
-    def test_maintainer_edits_allowed_calls_update_branch(self):
-        self.p["maintainerCanModify"] = True
-        seen, log, att = {}, [], []
-        self.assertTrue(PC._update_step(7, self.p, False, seen, log, att))
-        self.assertFalse(att)
-        self.assertTrue([c for c in self.calls if "update-branch" in " ".join(c)])
-
+class NoOwnerFilter(unittest.TestCase):
     def test_no_owner_filter_left(self):
         self.assertFalse(hasattr(PC, "OWN_AUTHORS"))
 
