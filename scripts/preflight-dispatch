@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # preflight-dispatch PR — hand-dispatch the pre-flight CI for one PR head, refusing a head that is behind main
 # (owner 2026-12-09, rule 2026-10-02: update first, then run). Same gate as pr-coordinator's dispatch_gate.
-#   exit 0 dispatched | 2 behind main or merge-conflicting/unknown ("behind=N: sync first", nothing dispatched)
+#   exit 0 dispatched | 2 no `land-next` label (CI would refuse "not admitted"), behind main or
+#   merge-conflicting/unknown ("behind=N: sync first", nothing dispatched)
 #   | 1 error | 3 fork head (use the coordinator)
 # Dispatches ci.yml (tier=preflight), no-commit-trailers.yml and pr-blocking-findings.yml with pr_number, head_sha and
 # base_sha = merge-base(main, head), which is an ancestor of the head by construction.
@@ -9,9 +10,16 @@
 set -u
 n=${1:?usage: preflight-dispatch PR}
 REPO=${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)} || { echo "cannot derive repo" >&2; exit 1; }
-read -r head ref fork < <(gh pr view "$n" --repo "$REPO" --json headRefOid,headRefName,isCrossRepository \
-  -q '[.headRefOid,.headRefName,.isCrossRepository]|@tsv') || { echo "#$n unreadable" >&2; exit 1; }
+read -r head ref fork labels < <(gh pr view "$n" --repo "$REPO" --json headRefOid,headRefName,isCrossRepository,labels \
+  -q '[.headRefOid,.headRefName,.isCrossRepository,([.labels[].name]|join(","))]|@tsv') \
+  || { echo "#$n unreadable" >&2; exit 1; }
 [ "$fork" = true ] && { echo "#$n is a fork head: dispatch through pr-coordinator" >&2; exit 3; }
+# `land-next` is the admission gate of the pre-flight workflows; the coordinator labels exactly next_stack_set
+# (order.json order), so an unlabelled PR is outside it and the run would fail "not admitted; nothing ran".
+case ",$labels," in
+  *,land-next,*) ;;
+  *) echo "#$n lacks land-next (not in the next stack by landing order): not dispatched" >&2; exit 2 ;;
+esac
 base=$(gh api "repos/$REPO/compare/main...$head" --jq .merge_base_commit.sha 2>/dev/null) \
   || { echo "#$n compare unreadable" >&2; exit 1; }
 mg=$(gh pr view "$n" --repo "$REPO" --json mergeable -q .mergeable) || { echo "#$n unreadable" >&2; exit 1; }

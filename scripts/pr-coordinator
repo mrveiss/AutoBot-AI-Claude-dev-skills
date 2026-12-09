@@ -2644,19 +2644,45 @@ LABEL_EDITS_PER_TICK = int(os.environ.get("PR_COORDINATOR_LABEL_EDITS", "20"))
 STACK_MAX = int(os.environ.get("STACK_LAND_MAX", "8"))   # next stack size, as stack-land (owner 2026-12-08)
 
 
-def next_stack_set(slots, order, unpark_failed=()):
-    """The `land-next` set (owner 2026-12-09): only the about-to-merge PRs: the first
-    STACK_MAX slot PRs in landing order.
-    The label drives main's branch-sync workflow, so it must not mean "holds a CI slot" (pre-flight is dispatched by
-    this tool for every slot PR, label or not)."""
-    return [n for n in land_order(slots, order) if n not in unpark_failed][:STACK_MAX]
+STACK_STATE = Path.home() / ".claude/state/autobot-ai-d0/stacks"   # stack-land's <id>.json, one per stack branch
 
 
-def sync_land_next_labels(prs, slots, order, unpark_failed, log):
+def running_stack_members():
+    """PRs of every stack/<id> branch with an active ci.yml run (from the tick's single ci_runs() call): they keep
+    `land-next` while their stack runs."""
+    out = []
+    for run in ci_runs():
+        br = run.get("headBranch") or ""
+        if not (br.startswith("stack/") and _active(run)):
+            continue
+        try:
+            st = json.loads((STACK_STATE / f"{br[len('stack/'):]}.json").read_text(encoding="utf-8"))
+            out += [int(x["pr"]) for x in st.get("prs", []) if x["pr"] not in (st.get("landed") or [])]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return out
+
+
+def next_stack_set(prs, order, unpark_failed=(), held=(), stack_members=()):
+    """The `land-next` set (owner 2026-12-09): the first STACK_MAX OPEN PRs in order.json order that are admissible
+    (not CONFLICTING, not a fork, not under a ledger hold `held`, not unpark-failed). Members of a running stack
+    (`stack_members`) are kept first. Ci-slot holding plays no part: the label is the admission gate for pre-flight CI
+    and means "about to merge", which the strict landing order decides, not who got a slot (#131)."""
+    by = {p["number"]: p for p in prs}
+    ok = lambda n: (n in by and by[n].get("mergeable") != "CONFLICTING" and not by[n].get("isCrossRepository")
+                    and n not in held and n not in unpark_failed)
+    out = []
+    for n in list(stack_members) + list(order):
+        if n not in out and ok(n):
+            out.append(n)
+    return out[:STACK_MAX]
+
+
+def sync_land_next_labels(prs, order, unpark_failed, log, held=(), stack_members=()):
     """Make the `land-next` label equal next_stack_set: add to a member without it, remove from any PR outside it.
     At most LABEL_EDITS_PER_TICK edits per tick (its own count, not the dispatch budget: 91 stale labels must not starve
     dispatches); the rest follow next tick."""
-    want = set(next_stack_set(slots, order, unpark_failed))
+    want = set(next_stack_set(prs, order, unpark_failed, held, stack_members))
     for p in prs:
         n, has = p["number"], any(l["name"] == SLOT_LABEL for l in (p.get("labels") or {}).get("nodes", []))
         if has == (n in want):
@@ -3346,7 +3372,8 @@ def main():
             log.append(f"hold ci-slot:{n}")
             if not DRY:
                 sh(str(S / "ledger"), "--as", ME, "hold", f"ci-slot:{n}", "FIFO slot (pr-coordinator)", "--ttl", "6h")
-    sync_land_next_labels(prs, slots, order, unpark_failed, log)
+    held_prs = {p["number"] for p in prs if r.exists(f"lg:hold:pr:{p['number']}")}
+    sync_land_next_labels(prs, order, unpark_failed, log, held_prs, running_stack_members())
 
     pmap0 = {p["number"]: p for p in prs}
     slot_heads = {(pr_repo(pmap0[n]), pmap0[n]["headRefName"]) for n in slots if n in pmap0} | mirror_keep_heads(prs, slots)
