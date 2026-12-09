@@ -53,7 +53,8 @@ Prints the queue + an ATTENTION block (JSON lines) the coordinator session relay
 State: ~/.claude/state/pr-coordinator/ (notified keys, queue.md).
 """
 import datetime, fcntl, functools, hashlib, importlib.machinery, importlib.util, json, os, re, subprocess, sys
-import tempfile, time
+import tempfile, threading, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO = "mrveiss/AutoBot-AI"
@@ -99,6 +100,11 @@ STUCK_SLOT_SECS = int(os.environ.get("PR_COORDINATOR_STUCK_SLOT_SECS", 6 * 3600)
 STUCK_PAGE_MAX = int(os.environ.get("PR_COORDINATOR_STUCK_PAGE_MAX", "5"))
 # new dispatches per tick (a PR: ci.yml + 5 check workflows = 6): pacing, not a limit (#22968, owner 2026-12-09)
 DISPATCH_BUDGET = int(os.environ.get("PR_COORDINATOR_DISPATCH_BUDGET", "20"))
+# Parallel per-PR READS (#117): a bounded pool warms the read-only memos; every write stays serial, in order.
+READ_WORKERS = int(os.environ.get("PR_COORDINATOR_READ_WORKERS", "8"))
+API_CALLS = {"n": 0}          # gh invocations this process made (reported on the tick summary line)
+_COUNT_LOCK = threading.Lock()
+TICK_START = [time.monotonic()]
 TICK = {}   # per-process (one tick) memo: main's sha, run lists; cleared by rate_snapshot() at the start of a tick
 PARK_LABEL = "ci-parked"   # we drafted this PR to keep it off CI (AutoBot-AI#20825); admission undoes it
 SLOT_LABEL = "land-next"   # marks slot PRs; the sync workflow merges main only into these (owner 2026-11-18)
@@ -207,13 +213,22 @@ def write_atomic(path, text):
     os.replace(tmp, path)
 
 
+def count_call(cmd):
+    """Count one gh invocation; thread-safe, the pool's workers call sh() concurrently."""
+    if cmd and cmd[0] == "gh":
+        with _COUNT_LOCK:
+            API_CALLS["n"] += 1
+
+
 def sh_rc(*cmd):
     """(returncode, stdout, stderr): for the calls whose failure must be read, not swallowed."""
+    count_call(cmd)
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     return p.returncode, p.stdout.strip(), p.stderr.strip()
 
 
 def sh(*cmd, check=False):
+    count_call(cmd)
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     if check and p.returncode:
         raise SystemExit(f"{cmd[0]} failed: {p.stderr.strip()[:300]}")
@@ -241,6 +256,42 @@ def gql(query, **var):
             time.sleep(5)
 
 
+def read_memo(key, fn):
+    """Per-tick memo for a read-only gh answer, safe to call from the pool. Off (a plain call) until
+    prefetch_reads() opens TICK["reads"], so a one-off call behaves as before; None (unreadable) is never kept."""
+    memo = TICK.get("reads")
+    if memo is None:
+        return fn()
+    with _COUNT_LOCK:
+        if key in memo:
+            return memo[key]
+    value = fn()
+    if value is not None:
+        with _COUNT_LOCK:
+            memo[key] = value
+    return value
+
+
+def read_map(fn, items):
+    """fn over items in a pool of READ_WORKERS threads, results in item order. fn must only READ."""
+    items = list(items)
+    if READ_WORKERS <= 1 or len(items) < 2:
+        return [fn(i) for i in items]
+    with ThreadPoolExecutor(max_workers=READ_WORKERS) as pool:
+        return list(pool.map(fn, items))
+
+
+def guarded(fn, *args):
+    """(value, None), or (None, reason) when the read failed: one truncated or failed gh read degrades its PR for
+    this tick and never exits the tick. A rate-limit exit still propagates: run_cli turns it into the degraded tick."""
+    try:
+        return fn(*args), None
+    except (Exception, SystemExit) as exc:
+        if "rate limit" in str(exc):
+            raise
+        return None, f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
 def milestone_rank(p):
     """Landing rank from the leading M<digits> of the milestone title ("M4 - Deforking" -> 4); no milestone
     or a non-M title -> NO_MILESTONE_RANK, so those PRs land after every numbered milestone."""
@@ -265,6 +316,34 @@ def ms_label(p):
     """Queue-table milestone cell: "M<n>" when the rank came from a numbered milestone, else "-"."""
     k = milestone_rank(p)
     return "-" if k == NO_MILESTONE_RANK else f"M{k}"
+
+
+def _chunk_query(chunk):
+    parts = [f'p{p["number"]}:pullRequest(number:{p["number"]}){{{THREADS if t else ""} {CHECKS if c else ""}}}'
+             for p, t, c in chunk]
+    return '{repository(owner:"mrveiss",name:"AutoBot-AI"){' + " ".join(parts) + "}}"
+
+
+def _fetch_singly(chunk):
+    """A failed chunk is retried PR by PR: the one whose read still fails is marked unreadable, the rest are kept."""
+    data = {}
+    for item in chunk:
+        got, err = guarded(lambda: gql(_chunk_query([item]))["repository"])
+        if err:
+            item[0]["unreadable"] = err
+        else:
+            data.update(got)
+    return data
+
+
+def _fetch_chunk(chunk):
+    """Threads and checks of one chunk of PRs (a pool worker: reads only)."""
+    try:
+        return gql(_chunk_query(chunk))["repository"]
+    except (Exception, SystemExit) as exc:
+        if "rate limit" in str(exc):
+            raise
+    return _fetch_singly(chunk)
 
 
 def fetch_prs():
@@ -294,11 +373,8 @@ def fetch_prs():
         checks = p["mergeable"] != "CONFLICTING" and p["changedFiles"] > 0
         if threads or checks:
             want.append((p, threads, checks))
-    for i in range(0, len(want), DETAIL_CHUNK):
-        chunk = want[i:i + DETAIL_CHUNK]
-        parts = [f'p{p["number"]}:pullRequest(number:{p["number"]}){{{THREADS if t else ""} {CHECKS if c else ""}}}'
-                 for p, t, c in chunk]
-        data = gql('{repository(owner:"mrveiss",name:"AutoBot-AI"){' + " ".join(parts) + "}}")["repository"]
+    chunks = [want[i:i + DETAIL_CHUNK] for i in range(0, len(want), DETAIL_CHUNK)]
+    for chunk, data in zip(chunks, read_map(_fetch_chunk, chunks)):
         for p, _, _ in chunk:
             p.update({k: v for k, v in (data.get(f'p{p["number"]}') or {}).items()})
     for p in prs:
@@ -409,13 +485,20 @@ PREBOARD_LANE_NAME = "Dispatch Preboard Guards"   # the lane's `name:` in dispat
 EXEMPT_WORKFLOWS = {"Issue landing notes", PREBOARD_LANE_NAME} | REQUIRED_CONTEXT_PUBLISHERS
 
 
+RUN_STATUSES = ("in_progress", "queued", "waiting", "pending")
+
+
+def _runs_with_status(status):
+    fields = "[.id,.head_branch,.head_sha,.event,.head_repository.full_name,.name]|@tsv"
+    raw = sh("gh", "api", f"repos/{REPO}/actions/runs?status={status}&per_page=100",
+             "--paginate", "--jq", f'.workflow_runs[]|select(.created_at > "{_ghost_cutoff()}")|{fields}')
+    return [line.split("\t") for line in raw.splitlines() if line]
+
+
 def actions_runs():
-    runs = []
-    for status in ("in_progress", "queued", "waiting", "pending"):
-        raw = sh("gh", "api", f"repos/{REPO}/actions/runs?status={status}&per_page=100",
-                 "--paginate", "--jq", f'.workflow_runs[]|select(.created_at > "{_ghost_cutoff()}")|[.id,.head_branch,.head_sha,.event,.head_repository.full_name,.name]|@tsv')
-        runs += [line.split("\t") for line in raw.splitlines() if line]
-    return [r[:5] for r in {r[0]: r for r in runs}.values() if (r[5:6] or [""])[0] not in EXEMPT_WORKFLOWS]   # a run can appear under two status filters
+    runs = [r for page in read_map(_runs_with_status, RUN_STATUSES) for r in page]
+    by_id = {r[0]: r for r in runs}               # a run can appear under two status filters
+    return [r[:5] for r in by_id.values() if (r[5:6] or [""])[0] not in EXEMPT_WORKFLOWS]
 
 
 def pr_repo(p):
@@ -509,6 +592,10 @@ def fork_stuck_behind(p):
 
 
 def fork_runs_await_approval(p):
+    return read_memo(("fork-runs", p["headRefOid"]), lambda: _fork_runs_raw(p))
+
+
+def _fork_runs_raw(p):
     """A first-time contributor's runs may create no check runs at all: ask Actions for this head's runs that wait
     for a maintainer's approval (conclusion action_required only: status waiting also covers environment protection)."""
     out = sh("gh", "api", f"repos/{REPO}/actions/runs?head_sha={p['headRefOid']}&per_page=100", "--paginate", "--jq",
@@ -1437,7 +1524,8 @@ def merges_only_main(others):
     """A merge brings in only main when every non-first parent is already in main. Judged by ancestry,
     not by the commit title: sync bot, update-branch and hand merges word it three different ways."""
     for sha in others:
-        status = sh("gh", "api", f"repos/{REPO}/compare/{sha}...main", "--jq", ".status")
+        status = read_memo(("main-status", sha), lambda: sh("gh", "api", f"repos/{REPO}/compare/{sha}...main",
+                                                            "--jq", ".status") or None)
         if status not in ("ahead", "identical"):
             return False
     return True
@@ -1563,6 +1651,7 @@ def effective_push(head):
 
 def _force_push_times(n):
     """(ok, [created_at...]) of the PR's head_ref_force_pushed events; ok is False on an API error."""
+    count_call(("gh",))
     proc = subprocess.run(["gh", "api", f"repos/{REPO}/issues/{n}/timeline?per_page=100", "--paginate", "--jq",
                            '.[]|select(.event=="head_ref_force_pushed")|.created_at'],
                           capture_output=True, text=True, encoding="utf-8")
@@ -1570,6 +1659,10 @@ def _force_push_times(n):
 
 
 def head_is_exempt(p):
+    return read_memo(("exempt", p["number"], p["headRefOid"]), lambda: _head_is_exempt(p))
+
+
+def _head_is_exempt(p):
     """True/False, or None when the answer could not be read (fail closed: None is NOT exempt, never cached).
     Exempt = the pushed work is at or before the cutoff. Push time is the later of the effective head's
     committer date and the PR timeline's latest head_ref_force_pushed event: neither alone is a push time
@@ -1631,6 +1724,10 @@ def proof_check_cli(n):
 
 
 def review_carries(review_sha, head, pr=None):
+    return read_memo(("review-carries", review_sha, head), lambda: _review_carries(review_sha, head, pr))
+
+
+def _review_carries(review_sha, head, pr=None):
     """Owner 2026-11-18: an approval carries across auto-sync merges of main and empty start-CI commits (first-parent
     walk, the fast path). Owner 2026-11-28 ("quality only"): it also carries when the PR's own diff is unchanged
     (same sha256 over the raw `git diff --binary` against each head's own merge-base with main), whatever merges moved the head."""
@@ -1655,6 +1752,10 @@ def _merge_diff(args):
 
 
 def clean_merge_carry(approved, head, pr=None):
+    return read_memo(("merge-carry", approved, head), lambda: _clean_merge_carry(approved, head, pr))
+
+
+def _clean_merge_carry(approved, head, pr=None):
     """Owner 2026-12-08: the main-side parent sha when `head` is a merge whose parents are exactly (the approved head,
     a commit on main) and adds nothing beyond that merge: `git diff <main-parent> <head>` equals
     `git diff <main-parent>...<approved>` (compared through _normalise_diff, as _same_patch does).
@@ -2328,6 +2429,14 @@ def foreign_slot_live(n, hold, r):
     return ledger_mod().alive(r, hold.get("by", "")) == "alive"
 
 
+def _land_guarded(n, p, ahead, unpark_failed, r, seen, log, attention):
+    """_land_slot with the same containment: a failed read skips this PR for the tick, never the whole tick."""
+    _, err = guarded(_land_slot, n, p, ahead, unpark_failed, r, seen, log, attention)
+    if err:
+        p["unreadable"] = err
+        log.append(f"#{n}: unreadable this tick, landing skipped ({err})")
+
+
 def landing_pass(slots, order, pmap, held, unpark_failed, r, seen, log, attention):
     """Strict landing order, one merge head (owner 2026-12-05). Every slot PR this coordinator drives gets its CI
     phase, but only the first in land_order may merge; a red or still-running front PR blocks the rest. A slot held
@@ -2340,7 +2449,8 @@ def landing_pass(slots, order, pmap, held, unpark_failed, r, seen, log, attentio
                 earlier.append(n)
             continue
         ahead, earlier = list(earlier), earlier + [n]
-        _land_slot(n, pmap[n], ahead, unpark_failed, r, seen, log, attention)
+        if not pmap[n].get("unreadable"):          # skipped this tick, but it still blocks the PRs behind it
+            _land_guarded(n, pmap[n], ahead, unpark_failed, r, seen, log, attention)
 
 
 def release_promotion_phase(prs, r, seen, log, attention):
@@ -2801,7 +2911,9 @@ def tick_open(prs, seen, log):
 
 
 def print_tick(slots, eligible, prs, log):
-    print(f"slots={slots} eligible={len(eligible)} open={len(prs)} dry={DRY}")
+    wall = time.monotonic() - TICK_START[0]
+    print(f"slots={slots} eligible={len(eligible)} open={len(prs)} dry={DRY} "
+          f"wall={wall:.1f}s api_calls={API_CALLS['n']}")
     for line in log:
         print("ACTION", line)
     print(pace_line())
@@ -2834,7 +2946,164 @@ def rate_snapshot(log):
     return line
 
 
+UNREADABLE_WHY = "unreadable this tick (a gh read failed): skipped"
+
+
+def tick_clock_start():
+    """The tick's wall clock and gh call counter start here (reported on the summary line)."""
+    TICK_START[0] = time.monotonic()
+    API_CALLS["n"] = 0
+
+
+def _has_label(p, name):
+    return any(l["name"] == name for l in (p.get("labels") or {}).get("nodes", []))
+
+
+def _has_red(p):
+    """True when any non-advisory context of the head's rollup is red (an over-estimate of ci_state's red: no reads)."""
+    nodes = p["commits"]["nodes"]
+    ctx = ((nodes[0]["commit"]["statusCheckRollup"] or {}).get("contexts", {}).get("nodes", [])) if nodes else []
+    return any((c.get("conclusion") or c.get("state")) in RED and not _advisory_run(c)
+               and (c.get("name") or c.get("context")) not in PARKING_ARTIFACTS for c in ctx)
+
+
+def _would_gate(p, r, rv, deps, open_now, seen):
+    """Cheap, side-effect-free test: would admission_why reach the review and proof gates for p (so their reads
+    are worth prefetching)? A wrong "no" only leaves those reads to the serial pass; it never adds a call."""
+    n, head, parked = p["number"], p["headRefOid"], is_parked(p)
+    blocked = rv.get("review_verdict") == "blocked" and head.startswith(rv.get("review_sha", "-"))
+    if (blocked or _has_label(p, RED_LABEL) or r.exists(f"lg:hold:pr:{n}") or (p["isDraft"] and not parked)
+            or is_release_promotion(p) or p["headRefName"].startswith("train-")
+            or p["mergeable"] == "CONFLICTING" or p["changedFiles"] == 0):
+        return False
+    if any(d in open_now for d in deps.get(str(n), [])):
+        return False
+    return parked or not (_has_red(p) or f"{n}:red:{head}" in seen)
+
+
+def _prefetch_review(p, rv):
+    """The reads review_ok will make; True when the review would pass at this head. try_carry's ledger write and
+    the verdict itself stay in the serial pass, which finds these answers in the memo."""
+    head, sha = p["headRefOid"], rv.get("review_sha", "")
+    if rv.get("review_verdict") != "approve":
+        return False
+    if _carried_at(rv, head) or (sha and head.startswith(sha)):
+        return True
+    approved = rv.get("carried_sha") or sha
+    return bool((clean_merge_carry(approved, head, p["number"]) if approved else "")
+                or review_carries(sha, head, p["number"]))
+
+
+def _prefetch_pr(p, rv, gate, seen):
+    """Warm the memos for one PR with the reads the serial pass makes, in its order (a pool worker: reads only)."""
+    n, head = p["number"], p["headRefOid"]
+    if p["changedFiles"] and p["mergeable"] != "CONFLICTING":
+        fork_stuck_behind(p)
+    unproven = proof_table_reason(p.get("body")) and f"{n}:proof-exempt:{head}" not in seen
+    if gate and _prefetch_review(p, rv) and unproven:
+        head_is_exempt(p)
+    if p.get("isCrossRepository") and not p["isDraft"] and p["mergeable"] != "CONFLICTING" and not _has_checks(p):
+        fork_runs_await_approval(p)
+
+
+def _has_checks(p):
+    nodes = p["commits"]["nodes"]
+    return bool(nodes and (nodes[0]["commit"]["statusCheckRollup"] or {}).get("contexts", {}).get("nodes"))
+
+
+def prefetch_reads(prs, r, deps, open_now, seen, log):
+    """Read phase (#117): the per-PR gh reads run in a bounded pool and fill TICK["reads"]. Nothing here writes:
+    seen, the ledger, labels and dispatches are touched only by the serial pass that follows, in its usual order."""
+    TICK["reads"] = {}
+    main_sha()
+    if LOW_QUOTA:
+        return
+    jobs = []
+    for p in prs:
+        rv = r.hgetall(f"lg:pr:{p['number']}")
+        jobs.append((p, rv, _would_gate(p, r, rv, deps, open_now, seen), seen))
+    live = [j for j in jobs if not j[0].get("unreadable")]
+    for job, (_, err) in zip(live, read_map(lambda job: guarded(_prefetch_pr, *job), live)):
+        if err:
+            job[0]["unreadable"] = err
+
+
+def degrade_pr(p, eligible):
+    """Neutral, ineligible state for a PR whose read failed: no page, no slot move, no merge this tick."""
+    p.update(red=[], active=0, total=0, awaiting=False, why=UNREADABLE_WHY)
+    p.setdefault("owner", "-")
+    p.setdefault("alive", "unknown")
+    if p["number"] in eligible:
+        eligible.remove(p["number"])
+
+
+def _pr_page(p, seen, attention, kind, key, **extra):
+    k = f"{p['number']}:{kind}:{key}"
+    if k not in seen:
+        seen[k] = int(time.time())
+        attention.append({"pr": p["number"], "kind": kind, "owner": p["owner"], "owner_state": p["alive"],
+                          "branch": p["headRefName"], "head": p["headRefOid"][:9], "title": p["title"][:70], **extra})
+
+
+def _pr_ci_facts(p, r, lg, seen, log, attention):
+    """CI verdict of one PR: the red names, a fork's approval wait and the owner, set on p for the later phases."""
+    red, active, total = ci_state(p, preflight_allow(p, seen))
+    p["red"], p["active"], p["total"] = red, active, total
+    if not LOW_QUOTA:
+        p["red"] = red = auto_rerun(p, seen, log, attention)
+    p["awaiting"] = fork_awaiting_approval(p, red)
+    if not LOW_QUOTA and not p["awaiting"] and p.get("isCrossRepository") and not p["total"] and not p["isDraft"] \
+            and p["mergeable"] != "CONFLICTING":
+        p["awaiting"] = fork_runs_await_approval(p)   # no check runs at all: look at the Actions runs
+    if p["awaiting"]:
+        p["red"] = red = []                       # not a failure: the fork's runs wait for a maintainer to approve them
+    p["owner"], p["alive"] = owner_of(r, lg, p)
+    return red
+
+
+def _rabbit_page(p, seen, attention, page):
+    n = p["number"]
+    found = [] if LOW_QUOTA else rabbit_threads(p)
+    fresh = [(tid, ts, url) for tid, ts, url in found if f"{n}:coderabbit:{tid}:{ts}" not in seen]
+    if fresh:                                     # rule 3: one page per PR, every new thread marked seen
+        for tid, ts, _ in fresh[1:]:
+            seen[f"{n}:coderabbit:{tid}:{ts}"] = int(time.time())
+        page("coderabbit", f"{fresh[0][0]}:{fresh[0][1]}", threads=len(fresh), url=fresh[0][2])
+
+
+def _pr_pass(p, r, lg, ctx, seen, log, attention, eligible):
+    """One PR's verdict and pages (serial: it writes seen, attention and may re-run jobs)."""
+    deps, open_now = ctx
+    red = _pr_ci_facts(p, r, lg, seen, log, attention)
+    p["why"] = admission_why(p, r, red, deps, open_now, seen)
+    admission_pages(p, seen, log, attention)
+    if not p["why"]:
+        eligible.append(p["number"])
+    page = functools.partial(_pr_page, p, seen, attention)
+    if p["why"] == "conflicts with main":         # a conflict makes every other verdict moot
+        page("conflict", p["headRefOid"])
+    elif fork_stuck_behind(p):
+        page_manual_sync(p["number"], p, seen, attention)
+    elif p["awaiting"]:
+        page("fork-approval", p["headRefOid"])
+    elif red and not is_parked(p):                # rule 4 (a parked draft is red by design)
+        page("red", p["headRefOid"], checks=red)
+    _rabbit_page(p, seen, attention, page)
+
+
+def guarded_pr_pass(p, r, lg, ctx, seen, log, attention, eligible):
+    """_pr_pass that a failed read cannot take the tick down with: the PR is logged, skipped, left ineligible."""
+    if not p.get("unreadable"):
+        _, err = guarded(_pr_pass, p, r, lg, ctx, seen, log, attention, eligible)
+        if err:
+            p["unreadable"] = err
+    if p.get("unreadable"):
+        log.append(f"#{p['number']}: unreadable this tick, skipped ({p['unreadable']})")
+        degrade_pr(p, eligible)
+
+
 def main():
+    tick_clock_start()
     lg = ledger_mod()
     r = lg.conn()
     _REDIS[:] = [r]
@@ -2862,41 +3131,9 @@ def main():
     log.extend(stale_pr_claims(pr_claims, open_now))
     runaway_page(prs, seen, attention)
 
+    prefetch_reads(prs, r, deps, open_now, seen, log)   # parallel READS only; every write below stays serial
     for p in prs:
-        n, red, active, total = p["number"], *ci_state(p, preflight_allow(p, seen))
-        p["red"], p["active"], p["total"] = red, active, total
-        if not LOW_QUOTA:
-            p["red"] = red = auto_rerun(p, seen, log, attention)
-        p["awaiting"] = fork_awaiting_approval(p, red)
-        if not LOW_QUOTA and not p["awaiting"] and p.get("isCrossRepository") and not p["total"] and not p["isDraft"] \
-                and p["mergeable"] != "CONFLICTING":
-            p["awaiting"] = fork_runs_await_approval(p)   # no check runs at all: look at the Actions runs
-        if p["awaiting"]:
-            p["red"] = red = []                   # not a failure: the fork's runs wait for a maintainer to approve them
-        p["owner"], p["alive"] = owner_of(r, lg, p)
-        p["why"] = admission_why(p, r, red, deps, open_now, seen)
-        admission_pages(p, seen, log, attention)
-        if not p["why"]:
-            eligible.append(n)
-        def page(kind, key, **extra):
-            k = f"{n}:{kind}:{key}"
-            if k not in seen:
-                seen[k] = int(time.time())
-                attention.append({"pr": n, "kind": kind, "owner": p["owner"], "owner_state": p["alive"],
-                                  "branch": p["headRefName"], "head": p["headRefOid"][:9], "title": p["title"][:70], **extra})
-        if p["why"] == "conflicts with main":     # a conflict makes every other verdict moot
-            page("conflict", p["headRefOid"])
-        elif fork_stuck_behind(p):
-            page_manual_sync(n, p, seen, attention)
-        elif p["awaiting"]:
-            page("fork-approval", p["headRefOid"])
-        elif red and not is_parked(p):            # rule 4 (a parked draft is red by design)
-            page("red", p["headRefOid"], checks=red)
-        fresh = [] if LOW_QUOTA else [(tid, ts, url) for tid, ts, url in rabbit_threads(p) if f"{n}:coderabbit:{tid}:{ts}" not in seen]
-        if fresh:                                 # rule 3: one page per PR, every new thread marked seen
-            for tid, ts, _ in fresh[1:]:
-                seen[f"{n}:coderabbit:{tid}:{ts}"] = int(time.time())
-            page("coderabbit", f"{fresh[0][0]}:{fresh[0][1]}", threads=len(fresh), url=fresh[0][2])
+        guarded_pr_pass(p, r, lg, (deps, open_now), seen, log, attention, eligible)
 
     # rule 2 + 1: slots = live holds by others first, then FIFO-eligible up to slot_cap() (uncapped in pre-flight)
     slots = [n for n in sorted(held, key=lambda x: next((i for i, p in enumerate(prs) if p["number"] == x), 999))
