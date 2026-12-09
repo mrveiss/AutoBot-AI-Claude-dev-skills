@@ -45,3 +45,10 @@ Filters: `--bucket`, `--owner`, `--batch`, `--attention`. `--refresh` bypasses t
 
 `LEDGER_PRS_TTL` (120), `LEDGER_PRS_CACHE`, `LEDGER_PRS_MIN_RATE` (300 graphql points left), `LEDGER_PRS_PAGE` (25),
 `LEDGER_PRS_RUN_LOOKUPS` (10).
+
+## Proofs: the Reviewer verdict
+
+`pr-coordinator` `reviewer_verdict` maps the Reviewer cell to a closed set: holds, out-of-scope, pending, fails.
+`proofs=ok` needs every row holds or out-of-scope. out-of-scope (an AC the PR honestly does not meet) needs the
+follow-up issue (`#N`) in the Argument cell; the legacy "holds at <sha> as OUT OF SCOPE" is read as out-of-scope and
+needs no naming. A literal `|` in a cell is written `\|`; an unescaped one is reported as such, not as a cell count.
