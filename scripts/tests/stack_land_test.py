@@ -240,6 +240,19 @@ class Preflight(unittest.TestCase):
         self.rows = [(2, "code-quality", "completed", "skipped")]
         self.assertEqual(len(SL.preflight_problems("h")), 4)       # all four allowlisted contexts missing
 
+    def test_generated_types_failure_stops_but_skipped_or_absent_does_not(self):
+        main, slm = SL.GENTYPES_JOBS
+        self.rows = self.allow_green() + [(50, main, "completed", "failure"), (51, slm, "completed", "success")]
+        self.assertEqual(SL.preflight_problems("h"), [f"{main}:failure"])
+        self.rows = self.allow_green() + [(50, main, "completed", "success"), (51, slm, "completed", "timed_out")]
+        self.assertEqual(SL.preflight_problems("h"), [f"{slm}:timed_out"])
+        self.rows = self.allow_green() + [(50, main, "completed", "skipped"), (51, slm, "completed", "skipped")]
+        self.assertEqual(SL.preflight_problems("h"), [])            # predates the change: skipped is not a failure
+        self.rows = self.allow_green()
+        self.assertEqual(SL.preflight_problems("h"), [])            # absent likewise
+        self.rows = self.allow_green() + [(52, "verify-generated-types", "completed", "failure")]
+        self.assertEqual(SL.preflight_problems("h"), [])            # the fail-closed stub verdict is never read
+
     def test_metadata_contexts_are_required(self):
         self.rows = [r for r in self.allow_green() if r[1] != "No commit trailers"]
         self.assertEqual(SL.preflight_problems("h"), ["No commit trailers:missing"])
