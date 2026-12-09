@@ -109,6 +109,7 @@ READ_BUDGET_SECS = int(os.environ.get("PR_COORDINATOR_READ_BUDGET", "240"))
 # order, so the head of the queue is judged first); memoised verdicts persist, so the next tick resumes.
 PASS_BUDGET_SECS = int(os.environ.get("PR_COORDINATOR_PASS_BUDGET", "420"))
 PASS_PROGRESS_EVERY = 25
+LAND_BUDGET_SECS = int(os.environ.get("PR_COORDINATOR_LAND_BUDGET", "300"))   # landing pass (#137), as PASS_BUDGET_SECS
 READ_DEADLINE = [None]        # monotonic deadline while prefetch_reads runs, else None
 API_CALLS = {"n": 0}          # gh invocations this process made (reported on the tick summary line)
 _COUNT_LOCK = threading.Lock()
@@ -237,7 +238,7 @@ class RehearsalStop(BaseException):
 
 _CTX = threading.local()      # .pr = the PR a call belongs to, .rehearsal = this thread only reads ahead
 READ_FLAGS = {"-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"}
-READ_SCRIPTS = ("ci-gate",)
+READ_SCRIPTS = ("ci-gate", "behind-ok")   # behind-ok only GETs (gh pr view, gh api compare): a rehearsal may run it
 
 
 def is_read(cmd):
@@ -2656,7 +2657,7 @@ def _rehearse(job):
     _CTX.pr, _CTX.rehearsal = n, True
     try:
         _land_slot(n, dict(p), ahead, unpark_failed, r, dict(seen), [], [])
-    except (Exception, SystemExit, RehearsalStop):
+    except (Exception, SystemExit, RehearsalStop, ReadBudgetSpent):
         pass                                      # a failed read ahead only costs the cache entry
     finally:
         _CTX.pr, _CTX.rehearsal = None, False
@@ -2667,7 +2668,14 @@ def rehearse_slots(plan, pmap, unpark_failed, r, seen):
     TICK["gets"]; the serial pass then hits the cache for each read made before that PR's first write."""
     TICK["gets"] = {}
     jobs = [(n, pmap[n], ahead, unpark_failed, r, seen) for n, ahead in plan if not pmap[n].get("unreadable")]
-    read_map(_rehearse, jobs)
+    t0, calls0 = time.monotonic(), API_CALLS["n"]
+    print(f"read-ahead: {len(jobs)} slot PRs, {READ_WORKERS} workers, budget {READ_BUDGET_SECS}s", flush=True)
+    READ_DEADLINE[0] = t0 + READ_BUDGET_SECS
+    try:
+        read_map(_rehearse, jobs)
+    finally:
+        READ_DEADLINE[0] = None
+    print(f"read-ahead done in {time.monotonic() - t0:.0f}s, {API_CALLS['n'] - calls0} gh calls", flush=True)
 
 
 def landing_pass(slots, order, pmap, held, unpark_failed, r, seen, log, attention):
@@ -2675,9 +2683,19 @@ def landing_pass(slots, order, pmap, held, unpark_failed, r, seen, log, attentio
     phase, but only the first in land_order may merge; a red or still-running front PR blocks the rest. A slot held
     by another session is never driven by us (it drives its own landing), but while its holder is live and the hold
     unexpired it counts as ahead and blocks later landings (owner 2026-12-08); a stale hold is skipped."""
-    for n, ahead in landing_plan(slots, order, held, r):
+    plan, t0 = landing_plan(slots, order, held, r), time.monotonic()
+    done = 0
+    for i, (n, ahead) in enumerate(plan, 1):
+        if time.monotonic() - t0 > LAND_BUDGET_SECS:   # budget spent: the rest wait for the next tick, in order
+            log.append(f"ATTENTION landing pass budget {LAND_BUDGET_SECS}s spent: "
+                       f"{len(plan) - done} slot PRs resume next tick")
+            break
         if not pmap[n].get("unreadable"):          # skipped this tick, but it still blocks the PRs behind it
             _land_guarded(n, pmap[n], ahead, unpark_failed, r, seen, log, attention)
+        done = i
+        if i % PASS_PROGRESS_EVERY == 0:
+            print(f"landing pass: {i}/{len(plan)} slot PRs, {time.monotonic() - t0:.0f}s", flush=True)
+    print(f"landing pass done: {done}/{len(plan)} slot PRs in {time.monotonic() - t0:.0f}s", flush=True)
 
 
 def release_promotion_phase(prs, r, seen, log, attention):
