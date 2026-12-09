@@ -6,6 +6,7 @@ PATH = str(Path(__file__).resolve().parents[1] / "pr-coordinator")
 loader = importlib.machinery.SourceFileLoader("pr_coordinator_dispatch", PATH)
 PC = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_coordinator_dispatch", loader))
 loader.exec_module(PC)
+PC.PER_PR_CI = True   # these tests drive the per-PR CI paths: switch on (owner 2026-12-09 default is off)
 FETCH = PC.fetch_pr_rest
 HEAD, BASE = "a" * 40, "b" * 40
 SIX = list(PC.SUITE_WORKFLOWS + PC.META_WORKFLOWS)

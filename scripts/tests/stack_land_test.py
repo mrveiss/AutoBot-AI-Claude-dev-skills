@@ -30,7 +30,7 @@ class Land(unittest.TestCase):
         SL.run_info = lambda st: ("completed", "success", "tip", "")
         self.st.update(tip="tip", base="base")
         SL.pr_facts = lambda n: {"headRefOid": f"h{n}", "labels": [{"name": "land-next"}]}
-        SL.check_pr = lambda n, f=None: []
+        SL.check_pr = lambda n, f=None, metadata=False: []
         SL.land_one = self.land_one
         self.real_cleanup = saved["land_cleanup"]
         saved["git"] = SL.git
@@ -85,9 +85,9 @@ class Land(unittest.TestCase):
         self.findings = (1, "x", "")
         self.assertIn("gate findings-gate: #1", self.refusal())
         self.findings = (0, "ok", "")
-        SL.check_pr = lambda n, f=None: ["no ledger approve at head"]
+        SL.check_pr = lambda n, f=None, metadata=False: ["no ledger approve at head"]
         self.assertIn("gate pr-checks: #1: no ledger approve", self.refusal())
-        SL.check_pr, SL.live_main = (lambda n, f=None: []), (lambda: "moved")
+        SL.check_pr, SL.live_main = (lambda n, f=None, metadata=False: []), (lambda: "moved")
         self.assertIn("gate main-moved", self.refusal())
         SL.run_info = lambda st: ("in_progress", "", "tip", "")
         self.assertIn("gate stack-run", self.refusal())
@@ -265,7 +265,7 @@ class Preflight(unittest.TestCase):
         pc_loader = importlib.machinery.SourceFileLoader("pc_pf", str(Path(PATH).with_name("pr-coordinator")))
         real = importlib.util.module_from_spec(importlib.util.spec_from_loader("pc_pf", pc_loader))
         pc_loader.exec_module(real)
-        real.PREFLIGHT = True
+        real.PREFLIGHT = real.PER_PR_CI = True
         SL._PC[:] = [real]
         SL.check_rows = lambda head: self.rows
 
@@ -357,7 +357,7 @@ class RedLabel(unittest.TestCase):
         saved = {k: getattr(SL, k) for k in names}
         self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
         f = {**self.facts(), "state": "OPEN", "isDraft": False, "baseRefName": "main", "mergeable": "MERGEABLE"}
-        SL._PC[0] = type("PC", (), {"ci_red_read": lambda s: {"5": self.HEAD}, "PREFLIGHT": False,
+        SL._PC[0] = type("PC", (), {"ci_red_read": lambda s: {"5": self.HEAD}, "PREFLIGHT": False, "PER_PR_CI": True,
                                     "_redis": lambda s: type("R", (), {"exists": lambda s, k: False})(),
                                     "review_ok": lambda s, n, f: True, "sh_rc": lambda s, *a: (0, "", "")})()
         SL.ci_run_ok, SL.context_problems = lambda h: True, lambda h: []

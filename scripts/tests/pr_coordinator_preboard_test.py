@@ -10,6 +10,7 @@ def load():
     loader = importlib.machinery.SourceFileLoader("pr_coordinator", PATH)
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_coordinator", loader))
     loader.exec_module(mod)
+    mod.PER_PR_CI = True   # per-PR CI paths under test (owner 2026-12-09 default is off)
     return mod
 
 

@@ -83,6 +83,13 @@ WIDTH = slot_width(os.environ.get("PR_COORDINATOR_WIDTH", "4"))
 # owner 2026-12-08 (stack-only full suite): with PR_COORDINATOR_PREFLIGHT=1 a slot PR is dispatched at the cheap
 # pre-flight tier only (when ci.yml declares the `tier` input): the slot pool is PREFLIGHT_WIDTH wide, not WIDTH
 PREFLIGHT = os.environ.get("PR_COORDINATOR_PREFLIGHT", "1") == "1"
+# OWNER RULE 2026-12-09 "CI only for PRs landing on main and nowhere else": the owner chose STACK RUNS ONLY. With this
+# switch OFF (the default) the tick dispatches NO per-PR CI at all: no tier-3 fill, no land-next pre-flight, no recheck
+# or cancelled-run rerun (dispatch_ci, slot_ci_phase, landing_priority_phase). Label sync (land-next orders the stack),
+# attention and holds are unchanged; stack-land --build dispatches the per-PR metadata checks.
+# PR_COORDINATOR_PER_PR_CI=1 restores the per-PR CI paths below (supersedes the pre-flight uncapped rule, dev-skills
+# #141/#142; the code stays wired behind this switch, deleting it needs the owner's word).
+PER_PR_CI = os.environ.get("PR_COORDINATOR_PER_PR_CI", "0") == "1"
 # owner 2026-12-08: "do not limit ci limit pr count" - landing stays capped by the stack; pre-flight CI is NOT
 # capped: "all" (the default) gives every eligible PR a slot. An integer still caps it, for diagnosis only.
 _PF_WIDTH = os.environ.get("PR_COORDINATOR_PREFLIGHT_WIDTH", "all")
@@ -1355,6 +1362,8 @@ def dispatch_ci(n, p, seen, log, attention, generation=0):
     """The single entry point. True = the dispatch path owns CI for this PR (legacy starters must stay quiet);
     False = use the legacy path (kill switch, dispatch unavailable before cutover, fork without approval before cutover)."""
     sha, cut = p["headRefOid"], cutover_state()
+    if not PER_PR_CI:
+        return True                                   # owner 2026-12-09: stack runs only, no per-PR dispatch
     if not dispatch_enabled() or f"{n}:dispatch-unavailable:{sha}" in seen:
         return False
     if cut is None:
@@ -1591,9 +1600,12 @@ def dispatch_cli(n):
 
 
 def preflight_refusal(n, p, r, seen):
-    """Why PR n gets no pre-flight ('' = admitted). Owner 2026-12-08/09: uncapped, so `land-next` is not a condition;
+    """Why PR n gets no pre-flight ('' = admitted). Owner 2026-12-09: with PER_PR_CI off none ever does.
+    Owner 2026-12-08/09: uncapped, so `land-next` is not a condition;
     refused are a draft, a ledger hold on the PR, an unsigned head (no approve at or carried to it) and a head that
     already has its pre-flight. Conflicts are refused by the caller (dispatch_gate)."""
+    if not PER_PR_CI:
+        return "no per-PR CI (owner 2026-12-09: CI only for PRs landing on main, stack runs only)"
     if p.get("isDraft"):
         return "draft"
     if r.exists(f"lg:hold:pr:{n}"):
@@ -2522,7 +2534,10 @@ def _rerun_cancelled(n, p, cancelled, live, blocked, seen, log):
 
 def slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=False):
     """CI starters for one slot PR. Returns True when the tick for this PR ends here. `blocked` bars only the
-    starters (recheck start-ci, cancelled-run rerun, start_ci_or_report)."""
+    starters (recheck start-ci, cancelled-run rerun, start_ci_or_report). Owner 2026-12-09: with PER_PR_CI off there
+    is no per-PR CI to start, rerun or judge, so this ends at once (False: the slot goes on to ready_for_stack)."""
+    if not PER_PR_CI:
+        return False
     if _carried_green(n, p, seen, log):
         return False                              # pre-flight carried across pure-sync merges: nothing to dispatch
     gen_k, rk = f"{n}:dispatch-gen:{p['headRefOid']}", f"{n}:recheck-gen:{p['headRefOid']}"
@@ -2612,7 +2627,8 @@ def _land_wait(n, p, ahead, seen, log):
 
 def ready_for_stack(n, p, seen, log):
     """A pre-flight-green PR never merges through safe-merge: the full suite runs once, on the stack, and stack-land
-    lands it. The slot is kept until the merge (kept_slots), and it is not red, so it is never paged as stuck."""
+    lands it. The slot is kept until the merge (kept_slots), and it is not red, so it is never paged as stuck. With
+    PER_PR_CI off (owner 2026-12-09) no PR has a pre-flight: every slot PR waits here for a stack."""
     k = f"{n}:ready-for-stack:{p['headRefOid']}"
     if k not in seen:
         seen[k] = int(time.time())
@@ -2663,7 +2679,7 @@ def _land_slot_full(n, p, ahead, unpark_failed, r, seen, log, attention):
         return
     if _land_wait(n, p, ahead, seen, log):
         return
-    if preflight_on(p, seen) or preflight_carried(p, seen):
+    if not PER_PR_CI or preflight_on(p, seen) or preflight_carried(p, seen):
         ready_for_stack(n, p, seen, log)
     else:
         slot_land_phase(n, p, r, seen, log, attention)
@@ -3250,8 +3266,8 @@ def admission_pages(p, seen, log, attention):
 def landing_priority_phase(prs, seen, log):
     """Landing run first, pre-flights fill the rest (pre-flight stays uncapped: it only waits its turn)."""
     landing_tiers(prs, seen)                      # tiers also decide who is exempt from dispatch pacing
-    if not PREFLIGHT or not priority_runs_active(prs, seen):
-        return
+    if not PER_PR_CI or not PREFLIGHT or not priority_runs_active(prs, seen):
+        return                                    # owner 2026-12-09: no pre-flights exist to yield
     n = yield_queued_preflights(prs, seen, log)
     log.append(f"landing priority: landing run first, pre-flights fill the rest: no new tier-3 pre-flight, {n} queued "
                "yielded (re-dispatched when the tier 1/2 runs finish)")

@@ -10,6 +10,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader("pr_coordinator_behind", str(SCRIPTS / "pr-coordinator"))
 PC = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_coordinator_behind", loader))
 loader.exec_module(PC)
+PC.PER_PR_CI = True   # these tests drive the per-PR CI paths: switch on (owner 2026-12-09 default is off)
 HEAD, BASE = "a" * 40, "b" * 40
 P = {"number": 7, "headRefOid": HEAD, "headRefName": "issue-7-x", "isCrossRepository": False}
 
@@ -168,7 +169,7 @@ esac
                     f"[ -n '{carried}' ] && echo {carried}\n[ -n '{carried}' ]\n")
             (s / "pr-coordinator").write_text(body, encoding="utf-8")
             (s / "pr-coordinator").chmod(0o755)
-            env = dict(os.environ, PATH=f"{d}:{os.environ['PATH']}", REPO="o/r")
+            env = dict(os.environ, PATH=f"{d}:{os.environ['PATH']}", REPO="o/r", PREFLIGHT_DISPATCH_OVERRIDE="1")
             r = subprocess.run([str(s / "preflight-dispatch"), "7"], env=env, capture_output=True, text=True)
             posts = Path(d, "posts").read_text(encoding="utf-8") if Path(d, "posts").exists() else ""
             return r, posts

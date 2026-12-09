@@ -8,9 +8,19 @@
 #   | 1 error | 3 fork head (use the coordinator)
 # Dispatches ci.yml (tier=preflight), no-commit-trailers.yml and pr-blocking-findings.yml with pr_number, head_sha and
 # base_sha = merge-base(main, head), which is an ancestor of the head by construction.
+# OWNER RULE 2026-12-09 "CI only for PRs landing on main and nowhere else" (stack runs only): this script
+# REFUSES (exit 2) unless a human sets PREFLIGHT_DISPATCH_OVERRIDE=1, which also turns on PR_COORDINATOR_PER_PR_CI
+# for the admission check.
 # The repo comes from REPO, else the gh repo of the current directory; nothing is hardcoded.
 set -u
 n=${1:?usage: preflight-dispatch PR}
+if [ "${PREFLIGHT_DISPATCH_OVERRIDE:-}" != 1 ]; then
+  echo "#$n refused: owner rule 2026-12-09 \"CI only for PRs landing on main and nowhere else\":" \
+    "no pre-flight runs, the stack run is the gate (stack-land --build dispatches the per-PR metadata checks)." \
+    "A human may set PREFLIGHT_DISPATCH_OVERRIDE=1." >&2
+  exit 2
+fi
+export PR_COORDINATOR_PER_PR_CI=1
 REPO=${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)} || { echo "cannot derive repo" >&2; exit 1; }
 read -r head ref fork labels < <(gh pr view "$n" --repo "$REPO" --json headRefOid,headRefName,isCrossRepository,labels \
   -q '[.headRefOid,.headRefName,.isCrossRepository,([.labels[].name]|join(","))]|@tsv') \
