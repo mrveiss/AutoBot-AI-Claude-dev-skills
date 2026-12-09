@@ -1,0 +1,88 @@
+"""pr-coordinator #133: the read phase has a wall-clock budget (no silent hang), prints progress, and the first-parent
+commit walk persists its immutable facts so a later tick does not repeat it."""
+import importlib.machinery, importlib.util, io, tempfile, time, unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+PATH = str(Path(__file__).resolve().parents[1] / "pr-coordinator")
+loader = importlib.machinery.SourceFileLoader("pr_coordinator_budget", PATH)
+PC = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_coordinator_budget", loader))
+loader.exec_module(PC)
+
+
+def sha(i):
+    return f"{i:040x}"
+
+
+class ReadBudgetTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patches = [mock.patch.object(PC, "STATE", Path(self.tmp.name)),
+                   mock.patch.dict(PC._FACTS, {"d": None, "dirty": False})]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        PC.READ_DEADLINE[0] = None
+        self.addCleanup(lambda: PC.READ_DEADLINE.__setitem__(0, None))
+
+    def chain(self, depth):
+        """head = sha(depth) -> ... -> sha(1): every commit a merge of main (second parent sha(1000+i))."""
+        calls = []
+
+        def fake_sh(*cmd, **kw):
+            calls.append(cmd[2])
+            tail = cmd[2].rsplit("/", 1)[1]
+            if "/compare/" in cmd[2]:
+                return "ahead"
+            i = int(tail, 16)
+            return f"{sha(i)}\t{sha(i - 1)},{sha(1000 + i)}\t0\tMerge main"
+        return calls, fake_sh
+
+    def test_walk_persists_commit_facts_and_second_walk_makes_no_calls(self):
+        calls, fake = self.chain(5)
+        with mock.patch.object(PC, "sh", fake):
+            self.assertTrue(PC._walk_carries(sha(1), sha(5)))
+            first = len(calls)
+            PC.facts_flush()
+            self.assertTrue((Path(self.tmp.name) / PC.FACTS_FILE).exists())
+            PC._FACTS.update(d=None, dirty=False)          # a new tick: memory gone, file stays
+            PC.TICK.clear()
+            self.assertTrue(PC._walk_carries(sha(1), sha(5)))
+        self.assertGreater(first, 0)
+        self.assertEqual(len(calls), first, "the second walk must read nothing from gh")
+
+    def test_spent_budget_stops_gh_calls_with_BaseException(self):
+        PC.READ_DEADLINE[0] = time.monotonic() - 1
+        with mock.patch.object(PC.subprocess, "run") as run:
+            with self.assertRaises(PC.ReadBudgetSpent):
+                PC.sh("gh", "api", "x")
+        run.assert_not_called()
+
+    def test_prefetch_phase_is_bounded_and_prints_progress(self):
+        prs = [{"number": n, "headRefOid": sha(n)} for n in range(1, 7)]
+
+        def slow(p, *a):
+            time.sleep(0.2)
+            PC.check_read_budget()
+            return None
+        log = []
+        buf = io.StringIO()
+        with mock.patch.object(PC, "READ_BUDGET_SECS", 0), mock.patch.object(PC, "READ_WORKERS", 2), \
+                mock.patch.object(PC, "main_sha"), mock.patch.object(PC, "share_required_contexts"), \
+                mock.patch.object(PC, "LOW_QUOTA", False), mock.patch.object(PC, "_would_gate", return_value=True), \
+                mock.patch.object(PC, "_prefetch_pr", slow), redirect_stdout(buf):
+            r = mock.Mock()
+            r.hgetall.return_value = {}
+            PC.prefetch_reads(prs, r, {}, set(), {}, log)
+        out = buf.getvalue()
+        self.assertIn("read phase: 6 PRs", out)
+        self.assertIn("read phase done", out)
+        self.assertTrue(all(str(p.get("unreadable", "")).startswith("ReadBudgetSpent") for p in prs))
+        self.assertTrue(any("6 PRs skipped" in l for l in log))
+        self.assertIsNone(PC.READ_DEADLINE[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
