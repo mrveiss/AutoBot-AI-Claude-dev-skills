@@ -192,6 +192,46 @@ class PreflightDefault(unittest.TestCase):
         self.assertFalse(self.fresh(PR_COORDINATOR_PREFLIGHT="0").PREFLIGHT)
 
 
+
+class PreflightCarry(unittest.TestCase):
+    """Pre-flight carry across pure-sync merges: chain h2 -> h1 -> h0 (first parents); runs only where listed."""
+    CHAIN = {"h2": "h1", "h1": "h0", "h0": "h_1"}
+
+    def setUp(self):
+        self.green, self.runs, self.sync, self.same = True, {"h0"}, True, True
+        saved = {k: getattr(SL, k) for k in ("check_rows", "first_parent", "preflight_problems", "pc", "CARRY_MAX")}
+        self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
+        outer = self
+        SL.first_parent = lambda sha: outer.CHAIN.get(sha, "")
+        SL.check_rows = lambda sha: [(1, "short-check", "completed", "x")] if sha in outer.runs else []
+        SL.preflight_problems = lambda sha: [] if outer.green else ["short-check:failure"]
+        pcm = type("PC", (), {"PREFLIGHT_ALLOW": ("short-check",),
+                              "_walk_carries": lambda s, a, b: outer.sync,
+                              "_same_patch": lambda s, a, b, pr=None: outer.same})()
+        SL.pc = lambda: pcm
+
+    def test_carry_across_one_sync_merge(self):
+        self.runs = {"h1"}
+        self.assertEqual(SL.carried_preflight(5, "h2"), "h1")
+
+    def test_carry_across_two_sync_merges(self):
+        self.assertEqual(SL.carried_preflight(5, "h2"), "h0")
+
+    def test_no_carry_across_a_content_commit(self):
+        self.sync = False
+        self.assertEqual(SL.carried_preflight(5, "h2"), "")
+        self.sync, self.same = True, False
+        self.assertEqual(SL.carried_preflight(5, "h2"), "")
+
+    def test_no_carry_when_the_earlier_preflight_failed(self):
+        self.green = False
+        self.assertEqual(SL.carried_preflight(5, "h2"), "")
+
+    def test_bound_stops_the_walk(self):
+        SL.CARRY_MAX = 1
+        self.assertEqual(SL.carried_preflight(5, "h2"), "")
+
+
 if __name__ == "__main__":
     unittest.main()
 
