@@ -39,20 +39,59 @@ class Selection(unittest.TestCase):
 
 class Script(unittest.TestCase):
     def script(self):
-        return SL.targeted_script(7, ["a_test.py", "b/test_c.py"], "t")
+        return SL.targeted_script(7, ["a_test.py", "b/test_c.py"], "t", "m" * 40, "h" * 40)
 
     def test_uses_existing_mirror_worktree_and_never_clones_or_installs(self):
         s = self.script()
-        for needle in ("refs/pull/7/head", "worktree add -q --detach", "worktree remove", "mirror-missing", "no-venv",
+        for needle in ("refs/pull/7/merge", "stale-merge-ref", "no-merge-ref",
+                       "worktree add -q --detach", "worktree remove", "mirror-missing", "no-venv",
                        "too-many", "ionice -c3", "renice -n 19", "@@BUSY"):
             self.assertIn(needle, s)
         for banned in ("git clone", "pip", "venv ", "--force", "worktree remove -f"):
             self.assertNotIn(banned, s)
         self.assertLess(s.index("@@BUSY"), s.index("worktree add"))
+        self.assertNotIn("refs/pull/7/head", s)          # never the head alone
+        self.assertIn("m" * 40, s)
+        self.assertIn("h" * 40, s)
 
     def test_bash_syntax_is_valid(self):
         r = subprocess.run(["bash", "-n"], input=self.script(), capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class MergeRef(unittest.TestCase):
+    def info(self, rc, out):
+        with mock.patch.object(SL, "gh_api", return_value=(rc, out, "")):
+            return SL.pr_merge_info(3)
+
+    def test_mergeable_returns_shas(self):
+        self.assertEqual(self.info(0, "aaa\tbbb\ttrue\n"), ("aaa", "bbb", ""))
+
+    def test_conflicting(self):
+        self.assertEqual(self.info(0, "aaa\tbbb\tfalse\n")[2], "conflicting")
+
+    def test_missing_merge_ref_or_unknown_or_api_error(self):
+        self.assertEqual(self.info(0, "\tbbb\ttrue\n")[2], "no-merge-ref")
+        self.assertEqual(self.info(0, "aaa\tbbb\tnull\n")[2], "no-merge-ref")
+        self.assertEqual(self.info(1, "")[2], "no-merge-ref")
+
+    def test_stale_and_missing_verdicts_from_host(self):
+        self.assertEqual(SL.targeted_verdict("@@SKIP stale-merge-ref\n")[0], "skipped stale-merge-ref")
+        self.assertEqual(SL.targeted_verdict("@@SKIP no-merge-ref\n")[0], "skipped no-merge-ref")
+
+    def test_script_verifies_parents_against_main_and_head(self):
+        r = subprocess.run(["bash", "-n"], input=SL.targeted_script(7, ["a_test.py"], "t", "m1", "h1"),
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_skip_never_reaches_the_host(self):
+        for skip in ("conflicting", "no-merge-ref"):
+            with mock.patch.dict(os.environ, ENV), \
+                    mock.patch.object(SL, "pr_changed_files", return_value=["a_test.py"]), \
+                    mock.patch.object(SL, "pr_merge_info", return_value=("", "", skip)), \
+                    mock.patch.object(SL, "ssh_run") as ssh:
+                self.assertEqual(SL.targeted_one(1), f"skipped {skip}")
+            ssh.assert_not_called()
 
 
 class Verdict(unittest.TestCase):
@@ -75,6 +114,7 @@ class Verdict(unittest.TestCase):
 class Run(unittest.TestCase):
     def run_cmd(self, outs, files=("x_test.py",)):
         with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "pr_changed_files", return_value=list(files)), \
+                mock.patch.object(SL, "pr_merge_info", return_value=("m", "h", "")), \
                 mock.patch.object(SL, "ssh_run", side_effect=[(0, o) for o in outs]) as ssh, \
                 mock.patch("builtins.print") as pr:
             rc = SL.cmd_precheck_targeted([1, 2])
@@ -105,6 +145,7 @@ class Run(unittest.TestCase):
 
     def test_ssh_down_refuses(self):
         with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "pr_changed_files", return_value=["a_test.py"]), \
+                mock.patch.object(SL, "pr_merge_info", return_value=("m", "h", "")), \
                 mock.patch.object(SL, "ssh_run", return_value=(255, "no route")), self.assertRaises(SystemExit) as cm:
             SL.targeted_one(1)
         self.assertEqual(cm.exception.code, 4)
