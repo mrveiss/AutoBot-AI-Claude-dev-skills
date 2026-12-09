@@ -6,6 +6,10 @@
                                                approve in the ledger when a PR head is a clean merge of main
   stack-land --build [--max 8] [--dry-run] N.. build the stack (no-ff merge commits on origin/main), push
                                                stack/<id>, dispatch ci.yml
+  stack-land --precheck-targeted N..           sidepiece: run only the tests each PR touches (own tests, sibling tests,
+                                               GUARD_TESTS) from a PR-head worktree on the EXISTING mirror + venv;
+                                               `pass | fail <nodeids> | skipped <reason>` per PR. With --build it
+                                               drops failing members (`DROPPED #N: precheck fail ...`) and continues
   stack-land --status ID                       stack run status + failing jobs (+ which PRs touch what, when red)
   stack-land --split ID                        red stack: bisect by prefix sub-stacks (one CI run per probe, one step
                                                per call), land the green prefix, label the culprit `ci-red`, name
@@ -859,15 +863,158 @@ def cmd_precheck_only(ref):
     return 0 if run_precheck(ref) else 3
 
 
-def cmd_build(nums, mx, dry, precheck=False):
+# ------------------------------------------------ targeted pre-check (dev-skills #157, Feature 1)
+# Owner 2026-12-09: the transport is "fetch into the EXISTING mirror" - fetch the PR head into precheck_setup_script's
+# mirror, `git worktree add --detach` a throwaway, run only the tests the PR touches in the newest EXISTING venv.
+# Never a clone, never a venv build, never pip: a missing mirror or venv is `skipped <reason>`.
+TARGETED_MAX = int(os.environ.get("STACK_LAND_TARGETED_MAX", "40"))   # test files per PR, else skipped too-many
+TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   # seconds, per PR
+# Guard tests that watch a path the PR changed but that no sibling-name rule finds: (fnmatch on the changed path, test).
+GUARD_TESTS = (
+    ("pipeline-scripts/preboard_guard_lane_skips.py", "repo_tests/preboard_guard_lane_21359_test.py"),
+    ("*_test.py", "repo_tests/preboard_guard_lane_21359_test.py"),
+)
+
+
+def is_test_file(path):
+    name = path.rsplit("/", 1)[-1]
+    return name.endswith(".py") and (name.endswith("_test.py") or name.startswith("test_"))
+
+
+def targeted_candidates(files):
+    """Changed paths -> ordered, de-duplicated candidate test files: the changed tests, the sibling tests of changed
+    sources (`<name>_test.py` / `test_<name>.py` next to them) and GUARD_TESTS hits. Existence: checked on the host."""
+    import fnmatch
+    out = []
+    for f in files:
+        d, _, name = f.rpartition("/")
+        pre = d + "/" if d else ""
+        if is_test_file(f):
+            out.append(f)
+        elif name.endswith(".py"):
+            out += [f"{pre}{name[:-3]}_test.py", f"{pre}test_{name}"]
+        out += [t for pat, t in GUARD_TESTS if fnmatch.fnmatch(f, pat)]
+    return list(dict.fromkeys(out))
+
+
+def pr_changed_files(n):
+    """Files the PR changes (deleted ones excluded: there is nothing to run for them)."""
+    jq = '.[]|select(.status!="removed")|.filename'
+    rc, out, err = gh_api(f"repos/{REPO}/pulls/{n}/files", "--paginate", "--jq", jq)
+    if rc:
+        die(f"#{n}: cannot list changed files: {err[:200]}")
+    return out.split()
+
+
+def targeted_script(n, cands, tag):
+    """Remote script: busy guard, fetch the PR head into the EXISTING mirror, throwaway detached worktree, newest
+    EXISTING venv, pytest on the existing candidates. Always removes the worktree (never --force; dirty is reported)."""
+    q = shlex.quote
+    return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
+W="$R/work/targeted-{tag}"; M="$R/mirror.git"; export PYTHONDONTWRITEBYTECODE=1
+cleanup() {{ if [ -d "$W" ]; then git -C "$M" worktree remove "$W" >/dev/null 2>&1 || echo "@@DIRTY $W"; fi
+  git -C "$M" worktree prune >/dev/null 2>&1; }}
+trap cleanup EXIT
+[ -d "$M" ] || {{ echo "@@SKIP mirror-missing"; exit 0; }}
+V=""; for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null); do case "$d" in *.tmp-*) continue;; esac
+  [ -x "$d/bin/python" ] && V="${{d%/}}" && break; done
+[ -n "$V" ] || {{ echo "@@SKIP no-venv"; exit 0; }}
+git -C "$M" fetch -q origin "+refs/pull/{n}/head:refs/pull/{n}/head" || {{ echo "@@SKIP fetch-failed"; exit 0; }}
+mkdir -p "$R/work"; git -C "$M" worktree add -q --detach "$W" "refs/pull/{n}/head" \\
+  || {{ echo "@@SKIP worktree-failed"; exit 0; }}
+cd "$W"; SEL=(); for f in {" ".join(q(c) for c in cands)}; do [ -f "$f" ] && SEL+=("$f"); done
+[ "${{#SEL[@]}}" -gt 0 ] || {{ echo "@@SKIP no-tests"; exit 0; }}
+[ "${{#SEL[@]}}" -le {TARGETED_MAX} ] || {{ echo "@@SKIP too-many"; exit 0; }}
+echo "@@SEL ${{#SEL[@]}}"; export PATH="$V/bin:$PATH"; S=$SECONDS
+timeout {TARGETED_TIMEOUT} nice -n 19 ionice -c3 python -m pytest "${{SEL[@]}}" -q -p no:cacheprovider -rfE \\
+  >"$W.log" 2>&1
+echo "@@PYTEST rc=$? seconds=$((SECONDS-S))"
+grep -E '^(FAILED|ERROR) ' "$W.log" | sed 's/^/@@FAIL /'; tail -n {PRECHECK_TAIL} "$W.log" | sed 's/^/@@PTAIL /'
+rm -f "$W.log"
+'''
+
+
+def targeted_verdict(out):
+    """Remote output -> (verdict, dirty): `pass` | `fail <nodeids>` | `skipped <reason>`."""
+    res = parse_precheck(out)
+    if res["busy"]:
+        refuse_busy(res["busy"][0])
+    dirty = re.findall(r"^@@DIRTY (.*)$", out, re.M)
+    skip = re.search(r"^@@SKIP (\S+)", out, re.M)
+    if skip:
+        return f"skipped {skip.group(1)}", dirty
+    if res["pytest_rc"] is None:
+        return "skipped no-result", dirty
+    if res["pytest_rc"] == 0:
+        return "pass", dirty
+    ids = [re.sub(r"^(?:FAILED|ERROR) (\S+).*$", r"\1", f) for f in res["fails"]]
+    why = "timeout" if res["pytest_rc"] == 124 else f"rc={res['pytest_rc']}"
+    return "fail " + (" ".join(ids) if ids else why), dirty
+
+
+def targeted_one(n):
+    """Targeted pre-check of one PR on sidepiece. Returns the verdict string."""
+    cands = targeted_candidates(pr_changed_files(n))
+    if not cands:
+        return "skipped no-tests"
+    tag = f"{n}-{uuid.uuid4().hex[:8]}"
+    try:
+        rc, out = ssh_run(targeted_script(n, cands, tag), TARGETED_TIMEOUT + 600)
+    except subprocess.TimeoutExpired:
+        precheck_unreachable(f"the targeted pre-check of #{n} timed out")
+    if rc == 255:
+        precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
+    verdict, dirty = targeted_verdict(out)
+    for w in dirty:
+        print(f"WARNING #{n}: throwaway worktree {w} is DIRTY and was NOT removed (no --force)", file=sys.stderr)
+    return verdict
+
+
+def targeted_run(nums):
+    """One PR at a time (CI gets the host first: a busy host stops the run). {pr: verdict}."""
+    _, miss = precheck_env()
+    if miss:
+        precheck_unreachable("missing environment " + ", ".join(miss))
+    res = {}
+    for n in nums:
+        res[n] = targeted_one(n)
+        print(f"#{n}: {res[n]}")
+    return res
+
+
+def cmd_precheck_targeted(nums):
+    return 3 if any(v.startswith("fail") for v in targeted_run(nums).values()) else 0
+
+
+def drop_targeted_failures(ok):
+    """--build --precheck-targeted: run the targeted pre-check, drop failing members (DROPPED line), keep the rest."""
+    res = targeted_run([n for n, _ in ok])
+    for n, v in res.items():
+        if v.startswith("fail"):
+            print(f"DROPPED #{n}: precheck {v}")
+    return [(n, h) for n, h in ok if not res[n].startswith("fail")]
+
+
+def prebuild_prechecks(ok, dry, precheck, targeted):
+    """Checks that must pass before anything is pushed: sidepiece reachable (--precheck), failing members dropped
+    (--precheck-targeted). Returns the members that continue."""
+    if precheck and not dry:
+        precheck_reachable()
+    if targeted and not dry:
+        ok = drop_targeted_failures(ok)
+        if not ok:
+            die("build refused: every member failed the targeted pre-check")
+    return ok
+
+
+def cmd_build(nums, mx, dry, precheck=False, targeted=False):
     refused = []
     ok, stop = plan_prs(nums, mx, refused)
     if (stop or len(ok) != len(nums[:mx])) and not dry:
         for n, why in refused:
             print(f"REFUSED #{n}: {why}")
         die(f"build refused: plan is not clean ({stop})")
-    if precheck and not dry:
-        precheck_reachable()
+    ok = prebuild_prechecks(ok, dry, precheck, targeted)
     ensure_scratch()
     base = git("rev-parse", "origin/main")[1]
     prs = ok if not dry else [(n, pr_facts(n)["headRefOid"]) for n in nums[:mx]]
@@ -1369,13 +1516,16 @@ def cmd_split_cleanup(sid):
 
 def build_parser():
     ap = argparse.ArgumentParser(prog="stack-land", description=__doc__.split("\n\n")[0])
-    g = ap.add_mutually_exclusive_group(required=True)
+    g = ap.add_mutually_exclusive_group()
     g.add_argument("--plan", action="store_true")
     g.add_argument("--build", action="store_true")
     g.add_argument("--status", metavar="ID")
     g.add_argument("--land", metavar="ID")
     g.add_argument("--split", metavar="ID", help="bisect a red stack, one step per call")
     g.add_argument("--precheck-only", metavar="REF", help="run the sidepiece pre-check on a branch/sha, build nothing")
+    ap.add_argument("--precheck-targeted", action="store_true", help="targeted pre-check of the PRs' own tests on "
+                    "sidepiece (fetch into the existing mirror, no clone or venv build): alone, or with --build to "
+                    "drop failing members (#157)")
     ap.add_argument("--cleanup", action="store_true", help="with --split: delete the stack and probe branches")
     ap.add_argument("--preflight", action="store_true", help="per-PR gate = pre-flight tier only (the default, "
                     "a no-op; PR_COORDINATOR_PREFLIGHT=0 restores the legacy gate)")
@@ -1388,7 +1538,14 @@ def build_parser():
 
 
 def main():
-    a = build_parser().parse_args()
+    ap = build_parser()
+    a = ap.parse_args()
+    if not (a.plan or a.build or a.status or a.land or a.split or a.precheck_only or a.precheck_targeted):
+        ap.error("one of --plan --build --status --land --split --precheck-only --precheck-targeted is required")
+    if a.precheck_targeted and not a.build:
+        if not a.prs:
+            die("give PR numbers")
+        return cmd_precheck_targeted(a.prs)
     if a.preflight:
         pc().PREFLIGHT = True
     STATE.mkdir(parents=True, exist_ok=True)
@@ -1400,7 +1557,7 @@ def main():
         if not a.prs:
             die("give PR numbers in landing order")
         return cmd_plan(a.prs, a.max) if a.plan else cmd_build(a.prs, a.max, a.dry_run,
-                                              a.precheck and not a.no_precheck)
+                                              a.precheck and not a.no_precheck, a.precheck_targeted)
     if a.split:
         return cmd_split_cleanup(a.split) if a.cleanup else cmd_split(a.split)
     return cmd_status(a.status) if a.status else cmd_land(a.land)
