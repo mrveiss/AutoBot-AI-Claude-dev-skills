@@ -200,11 +200,29 @@ def red_label_problems(n, f):
     return []
 
 
+# #22910: the generated-types jobs run on pre-flight now. Their check-run names are the nested ones (job
+# `run-generated-types` calls the reusable gate); NOT the stub `verify-generated-types` verdict job. A STOP only on a
+# failure: a PR whose pre-flight predates the change has them skipped or absent, which is not a failure.
+GENTYPES_JOBS = ("run-generated-types / verify-types-run", "run-generated-types / verify-generated-types-slm")
+
+
+def gentypes_failures(rows):
+    """`name:conclusion` for each generated-types job whose latest non-skipped run at head is red; skipped, absent
+    and pending are not failures."""
+    bad = []
+    for name in GENTYPES_JOBS:
+        real = next((r for r in sorted((r for r in rows if r[1] == name), reverse=True) if r[3] != "skipped"), None)
+        if real and real[2] == "completed" and real[3] in RED_CONCLUSIONS:
+            bad.append(f"{name}:{real[3]}")
+    return bad
+
+
 def preflight_problems(head):
     """Pre-flight allowlist (pr-coordinator PREFLIGHT_ALLOW: the pre-flight jobs + the two metadata contexts) not green
     at this head. ONE implementation, pr-coordinator's preflight_failures; the fail-closed full-suite gate contexts and
     the (red by design) ci.yml run are never read (owner 2026-12-08, AutoBot-AI#22911)."""
-    return pc().preflight_failures(check_rows(head), pc().PREFLIGHT_ALLOW)
+    rows = check_rows(head)
+    return pc().preflight_failures(rows, pc().PREFLIGHT_ALLOW) + gentypes_failures(rows)
 
 
 # ---------------------------------------------------------------- --plan
