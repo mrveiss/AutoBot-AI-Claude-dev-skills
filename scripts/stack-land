@@ -760,7 +760,7 @@ def precheck_report(res, who):
 
 def precheck_unreachable(why):
     die("PRECHECK REFUSED: sidepiece is UNREACHABLE or not configured - " + why +
-        "\n  Nothing was dispatched. Fix access, or pass --no-precheck to dispatch WITHOUT the pre-check "
+        "\n  Nothing was dispatched. Fix access, or drop --precheck to dispatch WITHOUT the pre-check "
         "(CI then finds these failures at ~40 minutes each).", 4)
 
 
@@ -789,7 +789,7 @@ def run_precheck(ref, st=None):
 
 def refuse_busy(why):
     die("PRECHECK REFUSED: sidepiece is BUSY (" + why.strip() + ") - CI gets the compute first. Nothing dispatched. "
-        "Retry later, or pass --no-precheck to dispatch WITHOUT the pre-check.", 5)
+        "Retry later, or drop --precheck to dispatch WITHOUT the pre-check.", 5)
 
 
 def precheck_reachable():
@@ -811,7 +811,7 @@ def cmd_precheck_only(ref):
     return 0 if run_precheck(ref) else 3
 
 
-def cmd_build(nums, mx, dry, precheck=True):
+def cmd_build(nums, mx, dry, precheck=False):
     refused = []
     ok, stop = plan_prs(nums, mx, refused)
     if (stop or len(ok) != len(nums[:mx])) and not dry:
@@ -879,10 +879,10 @@ def dispatch_member_metadata(n, head, f):
 
 
 def gate_precheck(st):
-    """The pre-check between push and dispatch; --no-precheck is a loud, explicit skip, never a silent one."""
-    if st.get("precheck", True):
+    """The pre-check between push and dispatch; OPT-IN (--precheck) until it is measured fast and green (#152)."""
+    if st.get("precheck", False):
         return run_precheck(st["branch"], st)
-    print("WARNING: --no-precheck: dispatching WITHOUT the sidepiece pre-check", file=sys.stderr)
+    print("note: sidepiece pre-check not requested (opt-in via --precheck); dispatching", file=sys.stderr)
     return True
 
 
@@ -1333,7 +1333,8 @@ def build_parser():
                     "a no-op; PR_COORDINATOR_PREFLIGHT=0 restores the legacy gate)")
     ap.add_argument("--max", type=int, default=STACK_MAX)  # owner 2026-12-08: stacks of up to 8 (env STACK_LAND_MAX)
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--no-precheck", action="store_true", help="dispatch WITHOUT the sidepiece pre-check")
+    ap.add_argument("--precheck", action="store_true", help="run the sidepiece pre-check first (opt-in, #152)")
+    ap.add_argument("--no-precheck", action="store_true", help="accepted no-op alias (the pre-check is off by default)")
     ap.add_argument("prs", nargs="*", type=int)
     return ap
 
@@ -1350,7 +1351,8 @@ def main():
     if a.plan or a.build:
         if not a.prs:
             die("give PR numbers in landing order")
-        return cmd_plan(a.prs, a.max) if a.plan else cmd_build(a.prs, a.max, a.dry_run, not a.no_precheck)
+        return cmd_plan(a.prs, a.max) if a.plan else cmd_build(a.prs, a.max, a.dry_run,
+                                              a.precheck and not a.no_precheck)
     if a.split:
         return cmd_split_cleanup(a.split) if a.cleanup else cmd_split(a.split)
     return cmd_status(a.status) if a.status else cmd_land(a.land)
