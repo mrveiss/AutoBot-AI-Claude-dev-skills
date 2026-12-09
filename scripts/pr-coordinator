@@ -102,6 +102,10 @@ STUCK_PAGE_MAX = int(os.environ.get("PR_COORDINATOR_STUCK_PAGE_MAX", "5"))
 DISPATCH_BUDGET = int(os.environ.get("PR_COORDINATOR_DISPATCH_BUDGET", "20"))
 # Parallel per-PR READS (#117): a bounded pool warms the read-only memos; every write stays serial, in order.
 READ_WORKERS = int(os.environ.get("PR_COORDINATOR_READ_WORKERS", "8"))
+# Wall-clock budget of the read phase (#133): reads past it are skipped (that PR is degraded this tick, its finished
+# commit walks are persisted, the next tick resumes). A tick therefore ends in bounded time instead of a silent hang.
+READ_BUDGET_SECS = int(os.environ.get("PR_COORDINATOR_READ_BUDGET", "240"))
+READ_DEADLINE = [None]        # monotonic deadline while prefetch_reads runs, else None
 API_CALLS = {"n": 0}          # gh invocations this process made (reported on the tick summary line)
 _COUNT_LOCK = threading.Lock()
 TICK_START = [time.monotonic()]
@@ -265,11 +269,23 @@ def read_cache_put(kind, cmd, value):
             gets[(_CTX.pr, kind, cmd)] = value
 
 
+class ReadBudgetSpent(BaseException):
+    """The read phase hit its wall-clock budget. A BaseException so no `except Exception` fail-closed branch can
+    swallow it and memoise a wrong answer; prefetch_reads turns it into a skipped PR."""
+
+
+def check_read_budget():
+    dl = READ_DEADLINE[0]
+    if dl is not None and time.monotonic() > dl:
+        raise ReadBudgetSpent("read budget spent")
+
+
 def sh_rc(*cmd):
     """(returncode, stdout, stderr): for the calls whose failure must be read, not swallowed."""
     hit = read_cache_get("rc", cmd)
     if hit is not None:
         return hit
+    check_read_budget()
     count_call(cmd)
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     out = (p.returncode, p.stdout.strip(), p.stderr.strip())
@@ -282,6 +298,7 @@ def sh(*cmd, check=False):
     hit = read_cache_get("sh", cmd)
     if hit is not None:
         return hit
+    check_read_budget()
     count_call(cmd)
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
     if check and p.returncode:
@@ -1620,14 +1637,21 @@ def _wait_findings(n, sha, t0, run_id=None):
     return 1
 
 
+def _main_status(sha):
+    return sh("gh", "api", f"repos/{REPO}/compare/{sha}...main", "--jq", ".status") or None
+
+
 def merges_only_main(others):
     """A merge brings in only main when every non-first parent is already in main. Judged by ancestry,
-    not by the commit title: sync bot, update-branch and hand merges word it three different ways."""
+    not by the commit title: sync bot, update-branch and hand merges word it three different ways.
+    "In main" never reverts, so a True answer is persisted across ticks (a False one can turn True: not kept)."""
     for sha in others:
-        status = read_memo(("main-status", sha), lambda: sh("gh", "api", f"repos/{REPO}/compare/{sha}...main",
-                                                            "--jq", ".status") or None)
+        if fact_get("main:" + sha):
+            continue
+        status = read_memo(("main-status", sha), lambda: _main_status(sha))
         if status not in ("ahead", "identical"):
             return False
+        fact_put("main:" + sha, True)
     return True
 
 
@@ -1919,16 +1943,75 @@ def review_gate_blocked(n, p, seen, attention):
     return True
 
 
+FACTS_FILE = "commit-facts.json"   # sha -> [sha, parents, nfiles, subject], "main:<sha>" -> true: immutable git facts
+FACTS_MAX = 20000
+_FACTS = {"d": None, "dirty": False}
+
+
+def _facts_load():
+    if _FACTS["d"] is None:
+        try:
+            _FACTS["d"] = json.loads((STATE / FACTS_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _FACTS["d"] = {}
+    return _FACTS["d"]
+
+
+def fact_get(key):
+    with _COUNT_LOCK:
+        return _facts_load().get(key)
+
+
+def fact_put(key, value):
+    with _COUNT_LOCK:
+        d = _facts_load()
+        if key not in d:
+            d[key] = value
+            _FACTS["dirty"] = True
+
+
+def facts_flush():
+    """Persist new facts (atomic; best effort). Called after the read phase, also when its budget ran out, so the
+    next tick resumes where this one stopped instead of repeating every walk."""
+    with _COUNT_LOCK:
+        if not _FACTS["dirty"] or _FACTS["d"] is None:
+            return
+        d = _FACTS["d"]
+        if len(d) > FACTS_MAX:
+            for k in list(d)[:len(d) - FACTS_MAX]:
+                del d[k]
+        _FACTS["dirty"] = False
+        text = json.dumps(d)
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        write_atomic(STATE / FACTS_FILE, text)
+    except OSError as exc:
+        print(f"commit-facts not saved: {exc}", file=sys.stderr, flush=True)
+
+
+def _commit_row(cur):
+    """(sha, parents, nfiles, subject): the persisted fact, else one gh call (a commit never changes)."""
+    row = fact_get(cur)
+    if row:
+        return tuple(row)
+    raw = sh("gh", "api", f"repos/{REPO}/commits/{cur}",
+             "--jq", '[.sha, (.parents|map(.sha)|join(",")), (.files|length), (.commit.message|split("\n")[0])]|@tsv')
+    if not raw:
+        return None
+    row = tuple(tsv_rows(raw, 4)[0])
+    fact_put(cur, list(row))
+    return row
+
+
 def _walk_carries(review_sha, head):
     cur = head                                # walk FIRST parents only: main's commits merged in are not the PR's
-    for _ in range(40):
+    for _ in range(WALK_LIMIT):
         if cur.startswith(review_sha) or review_sha.startswith(cur):
             return True
-        raw = sh("gh", "api", f"repos/{REPO}/commits/{cur}",
-                 "--jq", '[.sha, (.parents|map(.sha)|join(",")), (.files|length), (.commit.message|split("\n")[0])]|@tsv')
-        if not raw:
+        row = _commit_row(cur)
+        if not row:
             return False
-        sha, parents, nfiles, subject = tsv_rows(raw, 4)[0]
+        sha, parents, nfiles, subject = row
         parents = parents.split(",")
         ok = (len(parents) >= 2 and merges_only_main(parents[1:])) or (len(parents) == 1 and nfiles == "0")
         if not ok:
@@ -3229,9 +3312,31 @@ def prefetch_reads(prs, r, deps, open_now, seen, log):
         rv = r.hgetall(f"lg:pr:{p['number']}")
         jobs.append((p, rv, _would_gate(p, r, rv, deps, open_now, seen), seen))
     live = [j for j in jobs if not j[0].get("unreadable")]
-    for job, (_, err) in zip(live, read_map(lambda job: guarded(_prefetch_pr, *job), live)):
-        if err:
-            job[0]["unreadable"] = err
+    print(f"read phase: {len(live)} PRs, {READ_WORKERS} workers, budget {READ_BUDGET_SECS}s", flush=True)
+    t0, calls0 = time.monotonic(), API_CALLS["n"]
+    READ_DEADLINE[0] = t0 + READ_BUDGET_SECS
+    try:
+        for job, (_, err) in zip(live, read_map(_budgeted_prefetch, live)):
+            if err:
+                job[0]["unreadable"] = err
+    finally:
+        READ_DEADLINE[0] = None
+        facts_flush()
+    skipped = sum(1 for j in live if str(j[0].get("unreadable", "")).startswith("ReadBudgetSpent"))
+    msg = (f"read phase done in {time.monotonic() - t0:.0f}s, {API_CALLS['n'] - calls0} gh calls, "
+           f"{skipped} PRs skipped" + (" (read budget spent, resumes next tick)" if skipped else ""))
+    print(msg, flush=True)
+    if skipped:
+        log.append(f"ATTENTION {msg}")
+
+
+def _budgeted_prefetch(job):
+    """guarded(_prefetch_pr) that a spent read budget turns into a skipped (degraded) PR, never a hang."""
+    try:
+        check_read_budget()
+        return guarded(_prefetch_pr, *job)
+    except ReadBudgetSpent:
+        return None, "ReadBudgetSpent: read budget spent"
 
 
 def degrade_pr(p, eligible):
