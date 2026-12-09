@@ -114,6 +114,43 @@ class Unreachable(unittest.TestCase):
         self.assertEqual(cm.exception.code, 4)
 
 
+class Busy(unittest.TestCase):
+    def test_guard_checks_load_memory_and_runner_jobs(self):
+        g = SL.guard_script()
+        for needle in ("/proc/loadavg", "MemAvailable", "Runner[.]Worker", "@@BUSY", "exit 5"):
+            self.assertIn(needle, g)
+        setup = SL.precheck_setup_script("main", "t")
+        self.assertLess(setup.index("@@BUSY"), setup.index("clone"))
+
+    def test_pytest_is_niced_and_xdist_capped(self):
+        s = SL.precheck_setup_script("main", "t") + SL.precheck_run_script()
+        self.assertIn("renice -n 19", s)
+        self.assertIn("nice -n 19 python -m pytest", s)
+        self.assertNotIn("-n auto", s)
+
+    def test_busy_host_refuses_before_building(self):
+        busy = (5, "@@BUSY CI runner job active;\n")
+        with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "ssh_run", return_value=busy):
+            with self.assertRaises(SystemExit) as cm:
+                SL.precheck_reachable()
+        self.assertEqual(cm.exception.code, 5)
+
+    def test_busy_host_refuses_run_and_dispatches_nothing(self):
+        busy = (5, "@@BUSY load 20 on 12 cpus;\n")
+        with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "ssh_run", return_value=busy), \
+                mock.patch.object(SL, "dispatch_stack") as d:
+            with self.assertRaises(SystemExit) as cm:
+                SL.run_precheck("main")
+        self.assertEqual(cm.exception.code, 5)
+        d.assert_not_called()
+
+    def test_timeout_is_reported_as_timed_out(self):
+        res = SL.parse_precheck("@@PYTEST rc=124 seconds=1500 xdist=x\n@@AUDIT rc=0 seconds=60\n")
+        with mock.patch("builtins.print") as pr:
+            self.assertFalse(SL.precheck_report(res, {}))
+        self.assertIn("TIMED OUT", "\n".join(str(c.args[0]) for c in pr.call_args_list if c.args))
+
+
 class PrecheckOnly(unittest.TestCase):
     def test_exit_codes(self):
         with mock.patch.object(SL, "run_precheck", return_value=True):
