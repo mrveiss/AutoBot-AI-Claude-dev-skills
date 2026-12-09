@@ -353,7 +353,7 @@ class RedLabel(unittest.TestCase):
         self.assertEqual(SL.red_label_problems(5, self.facts()), [])
 
     def test_check_pr_carries_the_refusal(self):
-        names = ("pr_facts", "ci_run_ok", "context_problems", "preflight_problems")
+        names = ("pr_facts", "ci_run_ok", "context_problems", "preflight_problems", "thread_problems")
         saved = {k: getattr(SL, k) for k in names}
         self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
         f = {**self.facts(), "state": "OPEN", "isDraft": False, "baseRefName": "main", "mergeable": "MERGEABLE"}
@@ -361,6 +361,7 @@ class RedLabel(unittest.TestCase):
                                     "_redis": lambda s: type("R", (), {"exists": lambda s, k: False})(),
                                     "review_ok": lambda s, n, f: True, "sh_rc": lambda s, *a: (0, "", "")})()
         SL.ci_run_ok, SL.context_problems = lambda h: True, lambda h: []
+        SL.thread_problems = lambda n: []
         self.assertTrue(any("ci-red" in w for w in SL.check_pr(5, f)))
 
     def test_record_red_head_uses_the_shared_writer(self):

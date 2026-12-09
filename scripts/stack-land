@@ -204,7 +204,17 @@ def admission_problems(n, f):
         why.append(f"no ledger approve at head {head[:9]}")
     if pc().sh_rc(str(S / "pr-coordinator"), "--proof-check", str(n))[0]:
         why.append("pr-coordinator --proof-check failed")
-    return why + red_label_problems(n, f)
+    return why + thread_problems(n) + red_label_problems(n, f)
+
+
+def thread_problems(n):
+    """Unresolved review threads (outdated ones included: they must be answered and resolved too). Same
+    `reviewThreads` fragment and gql() pr-coordinator uses for its tick."""
+    q = ('query{repository(owner:"%s",name:"%s"){pullRequest(number:%d){%s}}}'
+         % (*REPO.split("/"), n, pc().THREADS))
+    nodes = pc().gql(q)["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+    open_n = sum(1 for t in nodes if not t["isResolved"])
+    return [f"{open_n} unresolved review thread(s) (answer every CodeRabbit before CI)"] if open_n else []
 
 
 def per_pr_ci_problems(n, head):
@@ -291,14 +301,17 @@ def carried_preflight(n, head):
 
 
 # ---------------------------------------------------------------- --plan
-def plan_prs(nums, mx):
-    """(ok list of (n, head), stop reason or None). Strict order: first failing PR ends the plan."""
+def plan_prs(nums, mx, refused=None):
+    """(ok list of (n, head), stop reason or None). Strict order: first failing PR ends the plan.
+    `refused`, if given, receives (n, reason) of the failing PR."""
     ok = []
     for n in nums[:mx]:
         f = pr_facts(n)
         why = check_pr(n, f)
         if why:
             print(f"#{n} STOP: " + "; ".join(why))
+            if refused is not None:
+                refused.append((n, "; ".join(why)))
             return ok, f"#{n} failed a check"
         print(f"#{n} ok  head {f['headRefOid'][:9]}")
         ok.append((n, f["headRefOid"]))
@@ -323,6 +336,26 @@ def cmd_plan(nums, mx):
 
 
 # ---------------------------------------------------------------- --build
+def merge_dropping_conflicts(base, prs):
+    """merge_chain, dropping a member that conflicts with an earlier member (reported as `DROPPED #N`). A member
+    that does not merge onto main alone is a conflict with main: full refusal (`REFUSED #N`)."""
+    prs = list(prs)
+    while True:
+        steps, conflict = merge_chain(base, prs)
+        if not conflict:
+            return steps, prs
+        n, why = conflict
+        head = dict(prs)[n]
+        alone, _ = merge_chain(base, [(n, head)])
+        if not alone:
+            print(f"REFUSED #{n}: conflicts with main: {why}")
+            die(f"build refused: #{n} conflicts with main")
+        print(f"DROPPED #{n}: conflicts with another stack member: {why}")
+        prs = [(m, h) for m, h in prs if m != n]
+        if not prs:
+            return [], prs
+
+
 def new_id():
     sid = datetime.datetime.now().strftime("%Y%m%d-%H%M")
     taken = (STATE / f"{sid}.json").exists() or pc().sh("git", "-C", str(SCRATCH), "ls-remote", "--heads", "origin",
@@ -380,16 +413,19 @@ def dispatch_stack(sid, tip, base, branch=None, ours=False):
 
 
 def cmd_build(nums, mx, dry):
-    ok, stop = plan_prs(nums, mx)
+    refused = []
+    ok, stop = plan_prs(nums, mx, refused)
     if (stop or len(ok) != len(nums[:mx])) and not dry:
+        for n, why in refused:
+            print(f"REFUSED #{n}: {why}")
         die(f"build refused: plan is not clean ({stop})")
     ensure_scratch()
     base = git("rev-parse", "origin/main")[1]
     prs = ok if not dry else [(n, pr_facts(n)["headRefOid"]) for n in nums[:mx]]
     fetch_heads(prs)
-    steps, conflict = merge_chain(base, prs)
-    if conflict or not steps:
-        die(f"build refused: {conflict}")
+    steps, prs = merge_dropping_conflicts(base, prs)
+    if not steps:
+        die("build refused: nothing merged")
     tip, tree = steps[-1]["merge_sha"], steps[-1]["tree"]
     sid = new_id()
     state = {"id": sid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "base": base, "prs": steps,
