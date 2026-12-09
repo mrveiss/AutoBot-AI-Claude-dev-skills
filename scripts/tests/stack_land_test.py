@@ -639,13 +639,15 @@ class LandRedRoutes(Land):
 class Ours(unittest.TestCase):
     """stack_ours / post_dispatch (#125): self-hosted routing only for owner-authored stacks, fail closed."""
     def setUp(self):
-        self.calls, self.authors, self.reject_ours = [], {}, False
+        self.calls, self.authors, self.reject_ours, self.commits = [], {}, False, {}
         saved = SL.gh_api
         self.addCleanup(setattr, SL, "gh_api", saved)
         SL.gh_api = self.gh_api
 
     def gh_api(self, path, *extra):
         self.calls.append((path, extra))
+        if path.endswith("/commits"):
+            return 0, "\n".join(self.commits.get(int(path.split("/")[-2]), ["mrveiss"])), ""
         if "/pulls/" in path:
             a = self.authors[int(path.rsplit("/", 1)[1])]
             return (1, "", "HTTP 502") if a is None else (0, a, "")
@@ -664,6 +666,15 @@ class Ours(unittest.TestCase):
     def test_lookup_error_is_false(self):
         self.authors = {1: "mrveiss", 2: None}
         self.assertFalse(SL.stack_ours([1, 2]))
+
+    def test_external_or_null_commit_author_is_false(self):
+        self.authors = {1: "mrveiss", 2: "mrveiss"}
+        self.commits = {2: ["mrveiss", "someone"]}
+        self.assertFalse(SL.stack_ours([1, 2]))
+        self.commits = {2: ["mrveiss", "null"]}
+        self.assertFalse(SL.stack_ours([1, 2]))
+        self.commits = {2: ["mrveiss", "MrVeiss"]}
+        self.assertTrue(SL.stack_ours([1, 2]))
 
     def test_dispatch_passes_ours(self):
         self.assertEqual(SL.post_dispatch("r", "t", "b", True)[0], 0)

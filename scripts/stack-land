@@ -310,13 +310,16 @@ def new_id():
 
 
 def stack_ours(nums):
-    """True only when EVERY PR is authored by the repo owner (the one login in REPO). Any other author, an empty
-    answer or a lookup error is False: self-hosted runners must never run code we did not write (fail closed)."""
+    """True only when EVERY PR and EVERY commit in it is authored by the repo owner (the one login in REPO). Any other
+    author, a null login (unknown), an empty answer or a lookup error is False: self-hosted runners must never run
+    code we did not write (fail closed)."""
     owner = REPO.split("/")[0].lower()
     for n in nums:
-        rc, out, _ = gh_api(f"repos/{REPO}/pulls/{n}", "--jq", ".user.login")
-        if rc or out.strip().lower() != owner:
-            return False
+        for sub, jq in ((f"pulls/{n}", ".user.login"), (f"pulls/{n}/commits", ".[].author.login")):
+            rc, out, _ = gh_api(f"repos/{REPO}/{sub}", "--paginate", "--jq", jq)
+            logins = out.split()
+            if rc or not logins or any(x.lower() != owner for x in logins):
+                return False
     return True
 
 
