@@ -1937,7 +1937,15 @@ def _init_clone():
             and _pgit_ok("git remote add", "remote", "add", "origin", f"https://github.com/{REPO}.git"))
 
 
+_FETCH_LOCK = threading.Lock()   # the pool's workers share ONE bare clone: its fetches run one at a time
+
+
 def _fetch_commit(sha, pr=None):
+    with _FETCH_LOCK:
+        return _fetch_commit_locked(sha, pr)
+
+
+def _fetch_commit_locked(sha, pr=None):
     """Make `sha` and CURRENT main available locally. False = unavailable: callers fail closed (never a stale main)."""
     if not _init_clone():
         return False
