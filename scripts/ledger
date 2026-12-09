@@ -19,6 +19,7 @@ Usage:  ledger iam <name> [--takeover OLD]              register this session's 
         ledger poll [--loop]                               the single GitHub poller (cron runs it under flock)
 Global: --as NAME acts as NAME (the poller, tests).  State: the private redis-stack instance ix starts
 (Unix socket, no TCP). GitHub stays the system of record; this is a rebuildable projection.
+Rules for landing, CI and PRs: docs/landing-rules.md in the dev-skills repo (the one canonical rulebook).
 """
 import argparse, importlib.machinery, importlib.util, json, os, re, subprocess, sys, time
 from datetime import datetime
