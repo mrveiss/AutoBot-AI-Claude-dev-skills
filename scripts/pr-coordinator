@@ -22,7 +22,8 @@
     order. Without pre-flight (or when main's ci.yml has no `tier` input) at most WIDTH PRs hold CI (env
     PR_COORDINATOR_WIDTH, integer >=1, default 4: owner 2026-12-06).
     LANDING PRIORITY (owner 2026-12-09, routing not a limit): runner compute goes 1 the PR/stack run that is landing,
-    2 the next PR to land (land-next, queue order), 3 every other pre-flight. While a tier 1 or 2 run is queued or
+    2 the next PR to land (land-next, queue order), 3 every other pre-flight. land-next orders
+    the stack only; it never gates pre-flight admission. While a tier 1 or 2 run is queued or
     running, tier-3 queued pre-flights yield via ci-cancel and get no new dispatch; they are re-run the first tick no
     tier 1/2 run is active. Tier 2 dispatches normally beside tier 1. Width stays "all"; nothing is dropped.
     DISPATCH PACING: pacing, not a limit: every PR gets CI, spread across ticks (#22968, owner 2026-12-09). At most
@@ -131,13 +132,15 @@ LOW_QUOTA = False   # set per tick by rate_snapshot(); True skips the non-essent
 # flock(1) holds that one on its own open file description, so a second flock() on the same path would always block.
 LOCK_PATH = os.environ.get("PR_COORDINATOR_PASS_LOCK", "/tmp/pr-coordinator.pass.lock")
 USAGE = """usage: pr-coordinator [--dry | --proof-check PR | --dispatch PR | --findings-gate PR |
-                      --carried-preflight PR | -h | --help]
+                      --carried-preflight PR | --preflight-admit PR | -h | --help]
   (no args)           one live coordinator pass (takes the pass lock)
   --dry               read-only pass, no lock
   --proof-check PR    validate PR's requirement-proof table, no lock
   --dispatch PR       dispatch CI for one slot PR's head now (push-and-park); 3 = PR holds no slot
   --findings-gate PR  dispatch pr-blocking-findings for the head and wait (safe-merge); 0 ok, 1 fail, 3 not applicable
   --carried-preflight PR  print the SHA whose green pre-flight carries to PR's head (pure-sync only); 0 yes, 1 no
+  --preflight-admit PR  0 when PR may get a pre-flight (signed, non-draft, not held, none for this head;
+                      land-next plays no part), else 2 and the reason
   -h, --help          this text"""
 # Owner 2026-11-23: a head pushed after this instant needs a valid requirement-proof table in the PR body before CI starts.
 PROOF_CUTOFF = os.environ.get("PR_COORDINATOR_PROOF_CUTOFF", "2026-11-23T11:36:00Z")
@@ -1585,6 +1588,35 @@ def dispatch_cli(n):
         return _dispatch_checked(n, p, seen, seen_path, [], [])
     finally:
         lock.close()
+
+
+def preflight_refusal(n, p, r, seen):
+    """Why PR n gets no pre-flight ('' = admitted). Owner 2026-12-08/09: uncapped, so `land-next` is not a condition;
+    refused are a draft, a ledger hold on the PR, an unsigned head (no approve at or carried to it) and a head that
+    already has its pre-flight. Conflicts are refused by the caller (dispatch_gate)."""
+    if p.get("isDraft"):
+        return "draft"
+    if r.exists(f"lg:hold:pr:{n}"):
+        return "held"
+    if not review_ok(n, p):
+        return "unsigned (no ledger approve at or carried to this head)"
+    if preflight_on(p, seen):
+        return "head already pre-flighted"
+    return ""
+
+
+def preflight_admit_cli(n):
+    """`--preflight-admit PR` (preflight-dispatch): 0 admitted; 2 refused (reason printed) or PR not open."""
+    p = fetch_pr_rest(n)
+    if not p:
+        print("not an open PR")
+        return 2
+    seen_path = STATE / "notified.json"
+    seen = json.loads(seen_path.read_text(encoding="utf-8")) if seen_path.exists() else {}
+    why = preflight_refusal(n, p, _redis(), seen)
+    if why:
+        print(why)
+    return 2 if why else 0
 
 
 def findings_gate_cli(n):
@@ -3635,10 +3667,10 @@ def run_cli(argv):
         return proof_check_cli(argv[1])
     if len(argv) == 2 and argv[0] == "--dispatch" and argv[1].isdigit():
         return dispatch_cli(int(argv[1]))
-    if len(argv) == 2 and argv[0] == "--carried-preflight" and argv[1].isdigit():
-        return carried_preflight_cli(int(argv[1]))
-    if len(argv) == 2 and argv[0] == "--findings-gate" and argv[1].isdigit():
-        return findings_gate_cli(int(argv[1]))
+    one_pr = {"--carried-preflight": carried_preflight_cli, "--preflight-admit": preflight_admit_cli,
+              "--findings-gate": findings_gate_cli}
+    if len(argv) == 2 and argv[0] in one_pr and argv[1].isdigit():
+        return one_pr[argv[0]](int(argv[1]))
     if argv not in ([], ["--dry"]):
         print(f"pr-coordinator: unknown arguments {argv}\n{USAGE}", file=sys.stdout)
         return 2
