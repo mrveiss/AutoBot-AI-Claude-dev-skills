@@ -26,7 +26,7 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 (STATE/_scratch/repo, objects borrowed from the main checkout read-only); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
-import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, sys, time
+import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, subprocess, sys, time, uuid
 from pathlib import Path
 
 REPO = "mrveiss/AutoBot-AI"
@@ -607,13 +607,188 @@ def dispatch_stack(sid, tip, base, branch=None, ours=False):
     return rid
 
 
-def cmd_build(nums, mx, dry):
+# ------------------------------------------------ sidepiece pre-check (dev-skills #152)
+# Owner: sidepiece can check, CI only on stacks, get ALL failures of the whole stack in one go (no `-x`).
+PRECHECK_ROOT = "side-test/precheck"
+PRECHECK_TIMEOUT = int(os.environ.get("STACK_LAND_PRECHECK_TIMEOUT", "1500"))   # seconds, per step
+PRECHECK_TAIL = 60
+PATH_RE = re.compile(r"[\w./@-]+\.(?:py|ts|vue|txt|json|ya?ml|md|sh)\b")
+
+# The audit step is the body of .github/workflows/_gate-api-wiring.yml "Run API wiring audit", with `python` = the venv.
+AUDIT_STEP = r'''
+mkdir -p data logs static config
+export PYTHONPATH="$PWD:$PWD/autobot-backend:${PYTHONPATH:-}"
+if python scripts/audit_api_wiring.py --dump-openapi openapi.json; then
+  SLM_ARGS=()
+  export PYTHONPATH="$PWD:$PWD/autobot-slm-backend:${PYTHONPATH:-}"
+  if python scripts/audit_api_wiring.py --dump-slm-openapi slm_openapi.json; then
+    SLM_ARGS=(--slm-openapi slm_openapi.json)
+  else echo "NOTE: SLM app build failed - auditing against autobot-backend routes only"; fi
+  python scripts/audit_api_wiring.py --openapi openapi.json "${SLM_ARGS[@]}" \
+    --baseline scripts/api_wiring_baseline.txt --dead-surface --fail-on-unwired
+else
+  echo "NOTE: app build failed - falling back to the static (heuristic) audit, as ci.yml does"
+  python scripts/audit_api_wiring.py
+fi
+'''
+
+
+def precheck_env():
+    """(ssh argv prefix, missing names): host, user, key come from SIDE_TEST_* (no host is named in this repo)."""
+    miss = [n for n in ("SIDE_TEST_HOST", "SIDE_TEST_USER", "SIDE_TEST_KEY") if not os.environ.get(n)]
+    e = os.environ
+    argv = ["ssh", "-i", e.get("SIDE_TEST_KEY", ""), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=15", f"{e.get('SIDE_TEST_USER', '')}@{e.get('SIDE_TEST_HOST', '')}"]
+    return argv, miss
+
+
+def ssh_run(script, timeout=None):
+    """Run a bash script on sidepiece; (rc, output). rc 255 = ssh itself failed (unreachable)."""
+    argv, _ = precheck_env()
+    r = subprocess.run([*argv, "bash -s"], input=script, capture_output=True, text=True, encoding="utf-8",
+                       timeout=timeout)
+    return r.returncode, r.stdout + r.stderr
+
+
+def precheck_setup_script(ref, tag):
+    """Remote part 1: a FULL-HISTORY clone of <ref> from a cached mirror (never git archive: the ratchets need
+    merge-base and git ls-files, #102), then the venv cached by a hash of the requirement files."""
+    q = shlex.quote
+    return f'''set -u
+R="$HOME/{PRECHECK_ROOT}"; W="$R/work/{tag}"; M="$R/mirror.git"; mkdir -p "$R/work" "$R/venvs"
+trap 'rm -rf "$W" "$R"/venvs/*.tmp-{tag}' EXIT
+[ -d "$M" ] || git clone -q --mirror https://github.com/{REPO}.git "$M" \
+  || {{ echo "@@SETUP mirror clone failed"; exit 3; }}
+git -C "$M" fetch -q --prune origin '+refs/heads/*:refs/heads/*' || {{ echo "@@SETUP fetch failed"; exit 3; }}
+git clone -q "$M" "$W" && cd "$W" || {{ echo "@@SETUP clone of the mirror failed"; exit 3; }}
+git checkout -q --detach "$(git rev-parse --verify -q origin/{q(ref)} || git rev-parse --verify {q(ref)}^{{commit}})" \\
+  || {{ echo "@@SETUP ref {q(ref)} not found"; exit 3; }}
+echo "@@REF $(git rev-parse HEAD)"
+K=$(cat requirements-ci.txt requirements-ci-test.txt requirements-ci/*.txt constraints/*.txt \\
+  autobot-slm-backend/requirements.txt | sha256sum | cut -c1-16); V="$R/venvs/$K"; T="$V.tmp-{tag}"; S=$SECONDS
+if [ ! -x "$V/bin/python" ]; then
+  python3 -m venv "$T" && "$T/bin/pip" install -q --prefer-binary -c constraints/shared.txt -r requirements-ci.txt \\
+    -r requirements-ci-test.txt || {{ echo "@@SETUP venv build failed"; exit 3; }}
+  "$T/bin/pip" install -q --prefer-binary -r autobot-slm-backend/requirements.txt >/dev/null 2>&1 || true
+  mv -T "$T" "$V" || [ -x "$V/bin/python" ]
+fi
+echo "@@VENV seconds=$((SECONDS-S))"; export PATH="$V/bin:$PATH"
+'''
+
+
+def precheck_run_script():
+    """Remote part 2: repo_tests AND the api-wiring audit, BOTH always run to completion (no -x, owner: every
+    failure in one run). xdist when the venv has it."""
+    t = PRECHECK_TIMEOUT
+    return f'''N=""; python -c 'import xdist' 2>/dev/null && N="-n auto"; S=$SECONDS
+timeout {t} python -m pytest repo_tests -q -p no:cacheprovider -rfE $N >"$W.pytest.log" 2>&1; P=$?
+echo "@@PYTEST rc=$P seconds=$((SECONDS-S)) xdist=${{N:-no}}"
+grep -E '^(FAILED|ERROR) ' "$W.pytest.log" | sed 's/^/@@FAIL /'
+tail -n {PRECHECK_TAIL} "$W.pytest.log" | sed 's/^/@@PTAIL /'; S=$SECONDS
+( {AUDIT_STEP} ) >"$W.audit.log" 2>&1 ; A=$?
+echo "@@AUDIT rc=$A seconds=$((SECONDS-S))"; tail -n {PRECHECK_TAIL} "$W.audit.log" | sed 's/^/@@ATAIL /'
+rm -f "$W.pytest.log" "$W.audit.log"; [ $P -eq 0 ] && [ $A -eq 0 ]
+'''
+
+
+def parse_precheck(out):
+    """Remote output -> dict(ref, setup, pytest_rc, audit_rc, seconds, fails, ptail, atail). Missing marker = None."""
+    def tag(name):
+        return [l.split(" ", 1)[1] if " " in l else "" for l in out.splitlines() if l.startswith(f"@@{name} ")]
+    def rc(name):
+        m = re.search(rf"@@{name} rc=(\d+)", out)
+        return int(m.group(1)) if m else None
+    secs = {n: re.search(rf"@@{n} rc=\d+ seconds=(\d+)", out) for n in ("PYTEST", "AUDIT")}
+    return {"ref": (tag("REF") or [""])[0], "setup": tag("SETUP"), "pytest_rc": rc("PYTEST"), "audit_rc": rc("AUDIT"),
+            "seconds": {n: int(m.group(1)) for n, m in secs.items() if m}, "fails": tag("FAIL"),
+            "ptail": tag("PTAIL"), "atail": tag("ATAIL")}
+
+
+def member_files(st):
+    """{pr: set(files the member changes vs the recorded main base)} from the scratch clone (three-dot diff)."""
+    return {s["pr"]: set(git("diff", "--name-only", f"{st['base']}...{s['head']}")[1].split())
+            for s in st.get("prs", [])}
+
+
+def attribute(res, files_by_pr):
+    """Failing test files and every member-touched path named in the failure output -> {pr: sorted files}."""
+    named = {f.split("::")[0].split(" ")[0] for f in res["fails"]}
+    named |= set(PATH_RE.findall("\n".join(res["fails"] + res["ptail"] + res["atail"])))
+    hits = {pr: sorted(named & fs) for pr, fs in files_by_pr.items()}
+    return {pr: fl for pr, fl in hits.items() if fl}
+
+
+def precheck_report(res, who):
+    """Print the verdict and, when red, EVERY failure plus the member each is attributed to. True when green."""
+    s = res["seconds"]
+    print(f"precheck @ {res['ref'][:9]}: repo_tests rc={res['pytest_rc']} ({s.get('PYTEST', '?')}s), "
+          f"api-wiring audit rc={res['audit_rc']} ({s.get('AUDIT', '?')}s)")
+    if res["pytest_rc"] == 0 and res["audit_rc"] == 0:
+        return True
+    print("PRECHECK FAILED")
+    print("\n".join(f"  {f}" for f in res["fails"]))
+    for name, rc, key in (("repo_tests", res["pytest_rc"], "ptail"), ("api-wiring audit", res["audit_rc"], "atail")):
+        if rc:
+            print(f"--- {name} output tail ---\n" + "\n".join(res[key]))
+    print("\n".join(f"  attributed to #{pr}: {', '.join(fl)}" for pr, fl in sorted(who.items())))
+    if not who:
+        print("  (no failure attributed to a member's changed files)")
+    return False
+
+
+def precheck_unreachable(why):
+    die("PRECHECK REFUSED: sidepiece is UNREACHABLE or not configured - " + why +
+        "\n  Nothing was dispatched. Fix access, or pass --no-precheck to dispatch WITHOUT the pre-check "
+        "(CI then finds these failures at ~40 minutes each).", 4)
+
+
+def run_precheck(ref, st=None):
+    """Pre-check `ref` on sidepiece. True when green, False when red; exits 4 when sidepiece cannot be used."""
+    _, miss = precheck_env()
+    if miss:
+        precheck_unreachable("missing environment " + ", ".join(miss))
+    tag = f"{re.sub(r'[^A-Za-z0-9._-]', '_', ref)[:40]}-{uuid.uuid4().hex[:8]}"
+    t0 = time.time()
+    try:
+        rc, out = ssh_run(precheck_setup_script(ref, tag) + precheck_run_script(), PRECHECK_TIMEOUT * 2 + 1800)
+    except subprocess.TimeoutExpired:
+        precheck_unreachable("the pre-check timed out")
+    res = parse_precheck(out)
+    if rc == 255 or (res["pytest_rc"] is None and not res["setup"]):
+        precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
+    if res["setup"]:
+        die("PRECHECK FAILED (sidepiece setup): " + "; ".join(res["setup"]), 3)
+    ok = precheck_report(res, attribute(res, member_files(st)) if st else {})
+    print(f"precheck wall time {int(time.time() - t0)}s")
+    return ok
+
+
+def precheck_reachable():
+    """Refuse a build BEFORE anything is pushed when sidepiece cannot be used (no silent skip)."""
+    _, miss = precheck_env()
+    if miss:
+        precheck_unreachable("missing environment " + ", ".join(miss))
+    try:
+        rc, out = ssh_run("true", 60)
+    except subprocess.TimeoutExpired:
+        rc, out = 255, "timed out"
+    if rc:
+        precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
+
+
+def cmd_precheck_only(ref):
+    return 0 if run_precheck(ref) else 3
+
+
+def cmd_build(nums, mx, dry, precheck=True):
     refused = []
     ok, stop = plan_prs(nums, mx, refused)
     if (stop or len(ok) != len(nums[:mx])) and not dry:
         for n, why in refused:
             print(f"REFUSED #{n}: {why}")
         die(f"build refused: plan is not clean ({stop})")
+    if precheck and not dry:
+        precheck_reachable()
     ensure_scratch()
     base = git("rev-parse", "origin/main")[1]
     prs = ok if not dry else [(n, pr_facts(n)["headRefOid"]) for n in nums[:mx]]
@@ -630,6 +805,7 @@ def cmd_build(nums, mx, dry):
     state = {"id": sid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "base": base, "prs": steps,
              "tip": tip, "tip_tree": tree, "branch": f"stack/{sid}", "run_id": None, "landed": [],
              "ours": stack_ours([x["pr"] for x in steps])}
+    state["precheck"] = precheck
     return finish_build(state, dry)
 
 
@@ -671,6 +847,14 @@ def dispatch_member_metadata(n, head, f):
     return bad
 
 
+def gate_precheck(st):
+    """The pre-check between push and dispatch; --no-precheck is a loud, explicit skip, never a silent one."""
+    if st.get("precheck", True):
+        return run_precheck(st["branch"], st)
+    print("WARNING: --no-precheck: dispatching WITHOUT the sidepiece pre-check", file=sys.stderr)
+    return True
+
+
 def finish_build(st, dry):
     steps = [(s['pr'], s['head'][:9], s['merge_sha'][:9], s['tree'][:9]) for s in st["prs"]]
     print(json.dumps({k: v for k, v in st.items() if k != "prs"} | {"prs": steps}))
@@ -686,6 +870,9 @@ def finish_build(st, dry):
         die("build refused: metadata dispatch failed (nothing pushed): " + "; ".join(bad))
     git("push", "origin", f"{st['tip']}:refs/heads/{st['branch']}", check=True)
     save(st)
+    if not gate_precheck(st):
+        die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (PRECHECK FAILED): fix every failure listed "
+            "above, then rebuild", 3)
     st["run_id"] = dispatch_stack(st["id"], st["tip"], st["base"], ours=st["ours"])
     save(st)
     print(f"stack {st['id']} pushed and dispatched; run {st['run_id']}. Next: stack-land --status {st['id']}")
@@ -1101,7 +1288,7 @@ def cmd_split_cleanup(sid):
     return 1 if bad else 0
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(prog="stack-land", description=__doc__.split("\n\n")[0])
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--plan", action="store_true")
@@ -1109,22 +1296,30 @@ def main():
     g.add_argument("--status", metavar="ID")
     g.add_argument("--land", metavar="ID")
     g.add_argument("--split", metavar="ID", help="bisect a red stack, one step per call")
+    g.add_argument("--precheck-only", metavar="REF", help="run the sidepiece pre-check on a branch/sha, build nothing")
     ap.add_argument("--cleanup", action="store_true", help="with --split: delete the stack and probe branches")
     ap.add_argument("--preflight", action="store_true", help="per-PR gate = pre-flight tier only (the default, "
                     "a no-op; PR_COORDINATOR_PREFLIGHT=0 restores the legacy gate)")
     ap.add_argument("--max", type=int, default=STACK_MAX)  # owner 2026-12-08: stacks of up to 8 (env STACK_LAND_MAX)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--no-precheck", action="store_true", help="dispatch WITHOUT the sidepiece pre-check")
     ap.add_argument("prs", nargs="*", type=int)
-    a = ap.parse_args()
+    return ap
+
+
+def main():
+    a = build_parser().parse_args()
     if a.preflight:
         pc().PREFLIGHT = True
     STATE.mkdir(parents=True, exist_ok=True)
     lock = open(STATE / ".lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB) if (a.build or a.land or a.split) else None
+    if a.precheck_only:
+        return cmd_precheck_only(a.precheck_only)
     if a.plan or a.build:
         if not a.prs:
             die("give PR numbers in landing order")
-        return cmd_plan(a.prs, a.max) if a.plan else cmd_build(a.prs, a.max, a.dry_run)
+        return cmd_plan(a.prs, a.max) if a.plan else cmd_build(a.prs, a.max, a.dry_run, not a.no_precheck)
     if a.split:
         return cmd_split_cleanup(a.split) if a.cleanup else cmd_split(a.split)
     return cmd_status(a.status) if a.status else cmd_land(a.land)

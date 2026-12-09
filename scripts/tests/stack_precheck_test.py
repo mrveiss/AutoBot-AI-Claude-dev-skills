@@ -1,0 +1,133 @@
+"""stack-land sidepiece pre-check (dev-skills #152): pass -> dispatch; fail -> no dispatch, every failure listed;
+unreachable -> refuse without --no-precheck. ssh is mocked."""
+import importlib.machinery, importlib.util, os, subprocess, unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+
+
+def load(name, fname):
+    ld = importlib.machinery.SourceFileLoader(name, str(SCRIPTS / fname))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, ld))
+    ld.exec_module(mod)
+    return mod
+
+
+SL = load("sl_precheck", "stack-land")
+ENV = {"SIDE_TEST_HOST": "h", "SIDE_TEST_USER": "u", "SIDE_TEST_KEY": "k"}
+GREEN = "@@REF " + "a" * 40 + "\n@@VENV seconds=3\n@@PYTEST rc=0 seconds=120 xdist=-n auto\n@@AUDIT rc=0 seconds=20\n"
+RED = ("@@REF " + "b" * 40 + "\n@@PYTEST rc=1 seconds=130 xdist=-n auto\n"
+       "@@FAIL FAILED repo_tests/reach_roots_record_18808_test.py::test_record - stale\n"
+       "@@FAIL FAILED repo_tests/one_comment_stripper_17941_test.py::test_x - boom\n"
+       "@@PTAIL 2 failed, 900 passed\n@@AUDIT rc=1 seconds=25\n@@ATAIL unmounted autobot-backend/api/new_router.py\n")
+ST = {"id": "s1", "branch": "stack/s1", "tip": "t" * 40, "base": "m" * 40, "ours": False, "prs": [
+    {"pr": 11, "head": "h11"}, {"pr": 12, "head": "h12"}]}
+FILES = {"h11": "repo_tests/reach_roots_record_18808_test.py\n", "h12": "autobot-backend/api/new_router.py\n"}
+
+
+def fake_git(*a, check=False):
+    return 0, FILES.get(a[-1].split("...")[-1], ""), ""
+
+
+class Pass(unittest.TestCase):
+    def test_pass_dispatches(self):
+        st = dict(ST, precheck=True)
+        with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "ssh_run", return_value=(0, GREEN)), \
+                mock.patch.object(SL, "git", fake_git), mock.patch("builtins.print"):
+            self.assertTrue(SL.gate_precheck(st))
+
+    def test_finish_build_dispatches_on_pass(self):
+        st = dict(ST, precheck=True, run_id=None)
+        with mock.patch.object(SL, "gate_precheck", return_value=True), \
+                mock.patch.object(SL, "dispatch_metadata", return_value=[]), \
+                mock.patch.object(SL, "git"), mock.patch.object(SL, "save"), \
+                mock.patch.object(SL, "STATE", Path("/tmp")), mock.patch("builtins.print"), \
+                mock.patch.object(SL, "dispatch_stack", return_value=9) as d:
+            SL.finish_build(dict(st, prs=[dict(p, merge_sha="m" * 40, tree="t" * 40) for p in ST["prs"]]), False)
+        d.assert_called_once()
+
+
+class Fail(unittest.TestCase):
+    def test_fail_blocks_dispatch_and_lists_every_failure_with_members(self):
+        st = dict(ST, precheck=True, run_id=None)
+        full = dict(st, prs=[dict(p, merge_sha="m" * 40, tree="t" * 40) for p in ST["prs"]])
+        with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "ssh_run", return_value=(1, RED)), \
+                mock.patch.object(SL, "dispatch_metadata", return_value=[]), mock.patch.object(SL, "git", fake_git), \
+                mock.patch.object(SL, "save"), mock.patch.object(SL, "STATE", Path("/tmp")), \
+                mock.patch.object(SL, "dispatch_stack") as d, mock.patch("builtins.print") as pr:
+            with self.assertRaises(SystemExit) as cm:
+                SL.finish_build(full, False)
+        d.assert_not_called()
+        self.assertEqual(cm.exception.code, 3)
+        out = "\n".join(str(c.args[0]) for c in pr.call_args_list if c.args)
+        self.assertIn("PRECHECK FAILED", out)
+        self.assertIn("one_comment_stripper_17941_test", out)       # both failures, not just the first
+        self.assertIn("reach_roots_record_18808_test", out)
+        self.assertIn("attributed to #11", out)
+        self.assertIn("attributed to #12", out)
+
+    def test_script_runs_everything_without_x(self):
+        s = SL.precheck_setup_script("main", "t") + SL.precheck_run_script()
+        self.assertNotRegex(s, r"pytest[^\n]* -x\b")
+        self.assertIn("repo_tests -q -p no:cacheprovider", s)
+        self.assertIn("--dead-surface --fail-on-unwired", s)
+        self.assertIn("--baseline scripts/api_wiring_baseline.txt", s)
+
+    def test_audit_failure_alone_fails(self):
+        res = SL.parse_precheck(GREEN.replace("@@AUDIT rc=0", "@@AUDIT rc=1"))
+        with mock.patch("builtins.print"):
+            self.assertFalse(SL.precheck_report(res, {}))
+
+
+class Unreachable(unittest.TestCase):
+    def test_ssh_failure_refuses_exit_4(self):
+        with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "ssh_run", return_value=(255, "no route")):
+            with self.assertRaises(SystemExit) as cm:
+                SL.precheck_reachable()
+        self.assertEqual(cm.exception.code, 4)
+
+    def test_missing_env_refuses(self):
+        with mock.patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit) as cm:
+            SL.run_precheck("main")
+        self.assertEqual(cm.exception.code, 4)
+
+    def test_build_refuses_unreachable_without_flag_before_building(self):
+        with mock.patch.object(SL, "plan_prs", return_value=([(1, "h")], "")), \
+                mock.patch.object(SL, "precheck_reachable", side_effect=SystemExit(4)), \
+                mock.patch.object(SL, "ensure_scratch") as es:
+            with self.assertRaises(SystemExit):
+                SL.cmd_build([1], 8, False)
+        es.assert_not_called()
+
+    def test_no_precheck_flag_skips_loudly(self):
+        with mock.patch("builtins.print") as pr, mock.patch.object(SL, "run_precheck") as rp:
+            self.assertTrue(SL.gate_precheck(dict(ST, precheck=False)))
+        rp.assert_not_called()
+        self.assertIn("WITHOUT", str(pr.call_args))
+
+    def test_ssh_timeout_is_unreachable(self):
+        with mock.patch.dict(os.environ, ENV), mock.patch.object(
+                SL, "ssh_run", side_effect=subprocess.TimeoutExpired("ssh", 1)):
+            with self.assertRaises(SystemExit) as cm:
+                SL.run_precheck("main")
+        self.assertEqual(cm.exception.code, 4)
+
+
+class PrecheckOnly(unittest.TestCase):
+    def test_exit_codes(self):
+        with mock.patch.object(SL, "run_precheck", return_value=True):
+            self.assertEqual(SL.cmd_precheck_only("main"), 0)
+        with mock.patch.object(SL, "run_precheck", return_value=False):
+            self.assertEqual(SL.cmd_precheck_only("main"), 3)
+
+    def test_setup_failure_exits_3(self):
+        with mock.patch.dict(os.environ, ENV), \
+                mock.patch.object(SL, "ssh_run", return_value=(3, "@@SETUP ref x not found\n")):
+            with self.assertRaises(SystemExit) as cm:
+                SL.run_precheck("x")
+        self.assertEqual(cm.exception.code, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
