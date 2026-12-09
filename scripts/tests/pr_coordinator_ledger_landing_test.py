@@ -9,6 +9,7 @@ PATH = str(Path(__file__).resolve().parents[1] / "pr-coordinator")
 loader = importlib.machinery.SourceFileLoader("pr_coordinator_ll", PATH)
 PC = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_coordinator_ll", loader))
 loader.exec_module(PC)
+PC.PER_PR_CI = True   # these tests drive the per-PR CI paths: switch on (owner 2026-12-09 default is off)
 D0 = "autobot-ai-d0"
 
 

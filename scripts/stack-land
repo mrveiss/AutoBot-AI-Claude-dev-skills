@@ -10,9 +10,12 @@
   stack-land --split ID                        red stack: bisect by prefix sub-stacks (one CI run per probe, one step
                                                per call), land the green prefix, label the culprit `ci-red`, name
                                                the rest to re-stack; `--land` on a red stack does the same
-  --preflight                                  per-PR gate = pre-flight tier only (default; env =0: legacy)
+  --preflight                                  legacy per-PR gate (only meaningful with PR_COORDINATOR_PER_PR_CI=1)
   stack-land --land ID                         re-verify everything live, then merge the PRs in order (--admin, see
                                                land_one); a refusal names its gate, `land-next` stays on unmerged PRs
+Owner 2026-12-09 "CI only for PRs landing on main": no per-PR CI. Admission = open, non-draft, mergeable, no hold,
+ledger approve at head (carry rules in review_ok), proof-check. --build dispatches the metadata workflows for each
+member (and ensures `land-next`); --land requires them green plus the stack run.
 
 Reuses from ~/.claude/scripts/pr-coordinator (loaded as a module, nothing copied): sh_rc, sh, write_atomic, review_ok
 (ledger approve at the CURRENT head, incl. its carry rules), _redis (ledger connection). Shells out to
@@ -113,7 +116,7 @@ def merge_chain(base, prs):
 def pr_facts(n):
     rc, out, err = pc().sh_rc("gh", "pr", "view", str(n), "--repo", REPO, "--json",
                               "state,isDraft,mergeable,headRefOid,baseRefName,title,headRefName,"
-                              "headRepositoryOwner,labels")
+                              "headRepositoryOwner,isCrossRepository,labels")
     if rc:
         die(f"#{n}: gh pr view failed: {err[:200]}")
     return json.loads(out)
@@ -163,10 +166,33 @@ def ci_run_ok(head):
     return bool(not rc and out)
 
 
-def check_pr(n, facts=None):
-    """Reasons PR n may not be stacked/landed (empty list = ok). Order of checks = cheap first."""
+METADATA_WORKFLOWS = ("no-commit-trailers.yml", "pr-blocking-findings.yml")   # the per-PR metadata merge gates
+
+
+def metadata_problems(head):
+    """Per-PR metadata contexts (pr-coordinator PREFLIGHT_EXTRA: no commit trailers, no open blocks-merge issues) not
+    green at this head. ONE implementation, pr-coordinator's preflight_failures (the same check the pre-flight gate
+    used); --build dispatches the two workflows, --land requires them green (owner 2026-12-09, stack runs only)."""
+    return pc().preflight_failures(check_rows(head), pc().PREFLIGHT_EXTRA)
+
+
+def check_pr(n, facts=None, metadata=False):
+    """Reasons PR n may not be stacked/landed (empty list = ok). Order of checks = cheap first. Owner 2026-12-09 "CI
+    only for PRs landing on main": no per-PR CI exists, so admission is open, non-draft, mergeable, no hold, ledger
+    approve at head, proof-check; the stack run is the gate. `metadata=True` (--land) also requires the two metadata
+    contexts green at the head. The per-PR CI gates below run only when pr-coordinator's PER_PR_CI switch is on."""
     f, why = facts or pr_facts(n), []
     head = f["headRefOid"]
+    why += admission_problems(n, f)
+    if not pc().PER_PR_CI:
+        bad = metadata_problems(head) if metadata else []
+        return why + ([f"metadata checks at head: {', '.join(bad)}"] if bad else [])
+    return why + per_pr_ci_problems(n, head)
+
+
+def admission_problems(n, f):
+    """Open, non-draft, mergeable, no ledger hold, ledger approve at head, proof-check, no `ci-red` record."""
+    why, head = [], f["headRefOid"]
     if f["state"] != "OPEN" or f["isDraft"] or f["baseRefName"] != "main":
         why.append(f"not an open non-draft PR into main "
                    f"(state={f['state']} draft={f['isDraft']} base={f['baseRefName']})")
@@ -178,7 +204,12 @@ def check_pr(n, facts=None):
         why.append(f"no ledger approve at head {head[:9]}")
     if pc().sh_rc(str(S / "pr-coordinator"), "--proof-check", str(n))[0]:
         why.append("pr-coordinator --proof-check failed")
-    why += red_label_problems(n, f)
+    return why + red_label_problems(n, f)
+
+
+def per_pr_ci_problems(n, head):
+    """(PER_PR_CI on only: unreachable by default, owner 2026-12-09 stack runs only.) The per-PR CI gates."""
+    why = []
     if pc().PREFLIGHT:    # owner 2026-12-08: the full suite runs once, on the stack; a PR needs only the cheap tier
         bad = preflight_problems(head)
         src = carried_preflight(n, head) if bad else ""
@@ -234,7 +265,8 @@ def gentypes_failures(rows):
 
 
 def preflight_problems(head):
-    """Pre-flight allowlist (pr-coordinator PREFLIGHT_ALLOW: the pre-flight jobs + the two metadata contexts) not green
+    """(PER_PR_CI on only: unreachable by default, owner 2026-12-09 stack runs only.) Pre-flight allowlist
+    (pr-coordinator PREFLIGHT_ALLOW: the pre-flight jobs + the two metadata contexts) not green
     at this head. ONE implementation, pr-coordinator's preflight_failures; the fail-closed full-suite gate contexts and
     the (red by design) ci.yml run are never read (owner 2026-12-08, AutoBot-AI#22911)."""
     rows = check_rows(head)
@@ -251,7 +283,8 @@ def first_parent(sha):
 
 
 def carried_preflight(n, head):
-    """SHA whose green pre-flight carries to `head`, or "": pr-coordinator's carried_preflight (the one
+    """(PER_PR_CI on only: unreachable by default, owner 2026-12-09 stack runs only.) SHA whose green pre-flight
+    carries to `head`, or "": pr-coordinator's carried_preflight (the one
     implementation), fed this tool's readers (it also reads the generated-types check)."""
     return pc().carried_preflight(n, head, rows_fn=check_rows, problems_fn=preflight_problems,
                                   parent_fn=first_parent, limit=CARRY_MAX)
@@ -365,15 +398,57 @@ def cmd_build(nums, mx, dry):
     return finish_build(state, dry)
 
 
+def dispatch_metadata(prs, dry):
+    """Owner 2026-12-09: no per-PR CI, so the two cheap hosted metadata workflows run for each member at --build, on
+    the PR head branch (a dispatch's check-run lands on the ref's tip). They refuse a PR without `land-next` ("not
+    admitted; nothing ran"), so the label is ensured first (--land restores it on any PR that does not merge).
+    Returns the problems."""
+    bad = []
+    for n, head in prs:
+        f = pr_facts(n)
+        if f.get("isCrossRepository"):
+            bad.append(f"#{n} is a fork head: its metadata checks need the coordinator's mirror branch")
+        elif dry:
+            print(f"DRY-RUN: would ensure `{SLOT_LABEL}` on #{n} and dispatch {', '.join(METADATA_WORKFLOWS)} @ "
+                  f"{f['headRefName']} ({head[:9]})")
+        else:
+            bad += dispatch_member_metadata(n, head, f)
+    return bad
+
+
+def dispatch_member_metadata(n, head, f):
+    """Ensure `land-next` on PR n, then dispatch both metadata workflows at its head branch. Returns problems."""
+    if SLOT_LABEL not in [l["name"] for l in f.get("labels") or []]:
+        rc, _, err = pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", SLOT_LABEL)
+        if rc:
+            return [f"#{n} cannot add `{SLOT_LABEL}`: {err[:120]}"]
+    rc, base, err = gh_api(f"repos/{REPO}/compare/main...{head}", "--jq", ".merge_base_commit.sha")
+    if rc or not base:
+        return [f"#{n} merge base unreadable: {err[:120]}"]
+    bad = []
+    for wf in METADATA_WORKFLOWS:
+        rc, _, err = gh_api(f"repos/{REPO}/actions/workflows/{wf}/dispatches", "-X", "POST",
+                            "-f", f"ref={f['headRefName']}", "-f", f"inputs[pr_number]={n}",
+                            "-f", f"inputs[head_sha]={head}", "-f", f"inputs[base_sha]={base}")
+        print(f"#{n} dispatched {wf} @ {f['headRefName']} ({head[:9]})" if not rc
+              else f"#{n} dispatch {wf} FAILED: {err[:120]}")
+        bad += [f"#{n} {wf} dispatch failed"] if rc else []
+    return bad
+
+
 def finish_build(st, dry):
     steps = [(s['pr'], s['head'][:9], s['merge_sha'][:9], s['tree'][:9]) for s in st["prs"]]
     print(json.dumps({k: v for k, v in st.items() if k != "prs"} | {"prs": steps}))
     if dry:
+        dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], True)
         print(f"DRY-RUN: would push {st['tip'][:9]} to origin refs/heads/{st['branch']} (plain push) and dispatch "
               f"ci.yml ref={st['branch']} inputs pr_number='' head_sha={st['tip'][:9]} base_sha={st['base'][:9]}; "
               f"state -> {STATE}/{st['id']}.json")
         return 0
     STATE.mkdir(parents=True, exist_ok=True)
+    bad = dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], False)
+    if bad:
+        die("build refused: metadata dispatch failed (nothing pushed): " + "; ".join(bad))
     git("push", "origin", f"{st['tip']}:refs/heads/{st['branch']}", check=True)
     save(st)
     st["run_id"] = dispatch_stack(st["id"], st["tip"], st["base"], ours=st["ours"])
@@ -454,7 +529,7 @@ def land_preconditions(st):
         f = pr_facts(s["pr"])
         if f["headRefOid"] != s["head"]:
             die(f"refused by gate head-moved: #{s['pr']} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}")
-        why = check_pr(s["pr"], f)
+        why = check_pr(s["pr"], f, metadata=True)
         if why:
             die(f"refused by gate pr-checks: #{s['pr']}: " + "; ".join(why))
         rc, out, _ = pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(s["pr"]))
