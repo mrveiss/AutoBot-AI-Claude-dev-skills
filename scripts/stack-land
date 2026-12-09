@@ -612,6 +612,9 @@ def dispatch_stack(sid, tip, base, branch=None, ours=False):
 PRECHECK_ROOT = "side-test/precheck"
 PRECHECK_TIMEOUT = int(os.environ.get("STACK_LAND_PRECHECK_TIMEOUT", "1500"))   # seconds, per step
 PRECHECK_TAIL = 60
+# CI gets the compute first (owner 2026-12-09): the pre-check refuses to start on a busy sidepiece.
+PRECHECK_MAX_LOAD = os.environ.get("PRECHECK_MAX_LOAD_PER_CPU", "0.5")   # 1-minute load average per cpu
+PRECHECK_MIN_MEM_MB = int(os.environ.get("PRECHECK_MIN_MEM_MB", "6144"))   # MemAvailable
 PATH_RE = re.compile(r"[\w./@-]+\.(?:py|ts|vue|txt|json|ya?ml|md|sh)\b")
 
 # The audit step is the body of .github/workflows/_gate-api-wiring.yml "Run API wiring audit", with `python` = the venv.
@@ -650,12 +653,23 @@ def ssh_run(script, timeout=None):
     return r.returncode, r.stdout + r.stderr
 
 
+def guard_script():
+    """Remote guard: exit 5 with `@@BUSY <why>` when load, memory or a CI runner job say CI needs the host."""
+    return f'''B=""
+L=$(cut -d" " -f1 /proc/loadavg); C=$(nproc); MEM=$(awk '/MemAvailable/{{print int($2/1024)}}' /proc/meminfo)
+awk -v l="$L" -v c="$C" -v m={PRECHECK_MAX_LOAD} 'BEGIN{{exit !(l>c*m)}}' && B="$B load $L on $C cpus;"
+[ "$MEM" -lt {PRECHECK_MIN_MEM_MB} ] && B="$B available memory ${{MEM}}MB;"
+pgrep -f 'Runner[.]Worker' >/dev/null && B="$B CI runner job active;"
+[ -z "$B" ] || {{ echo "@@BUSY $B"; exit 5; }}
+'''
+
+
 def precheck_setup_script(ref, tag):
     """Remote part 1: a FULL-HISTORY clone of <ref> from a cached mirror (never git archive: the ratchets need
     merge-base and git ls-files, #102), then the venv cached by a hash of the requirement files."""
     q = shlex.quote
-    return f'''set -u
-R="$HOME/{PRECHECK_ROOT}"; W="$R/work/{tag}"; M="$R/mirror.git"; mkdir -p "$R/work" "$R/venvs"
+    return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
+W="$R/work/{tag}"; M="$R/mirror.git"; mkdir -p "$R/work" "$R/venvs"
 trap 'rm -rf "$W" "$R"/venvs/*.tmp-{tag}' EXIT
 [ -d "$M" ] || git clone -q --mirror https://github.com/{REPO}.git "$M" \
   || {{ echo "@@SETUP mirror clone failed"; exit 3; }}
@@ -680,8 +694,8 @@ def precheck_run_script():
     """Remote part 2: repo_tests AND the api-wiring audit, BOTH always run to completion (no -x, owner: every
     failure in one run). xdist when the venv has it."""
     t = PRECHECK_TIMEOUT
-    return f'''N=""; python -c 'import xdist' 2>/dev/null && N="-n auto"; S=$SECONDS
-timeout {t} python -m pytest repo_tests -q -p no:cacheprovider -rfE $N >"$W.pytest.log" 2>&1; P=$?
+    return f'''N=""; python -c 'import xdist' 2>/dev/null && N="-n $((($(nproc)+1)/2))"; S=$SECONDS
+timeout {t} nice -n 19 python -m pytest repo_tests -q -p no:cacheprovider -rfE $N >"$W.pytest.log" 2>&1; P=$?
 echo "@@PYTEST rc=$P seconds=$((SECONDS-S)) xdist=${{N:-no}}"
 grep -E '^(FAILED|ERROR) ' "$W.pytest.log" | sed 's/^/@@FAIL /'
 tail -n {PRECHECK_TAIL} "$W.pytest.log" | sed 's/^/@@PTAIL /'; S=$SECONDS
@@ -701,7 +715,7 @@ def parse_precheck(out):
     secs = {n: re.search(rf"@@{n} rc=\d+ seconds=(\d+)", out) for n in ("PYTEST", "AUDIT")}
     return {"ref": (tag("REF") or [""])[0], "setup": tag("SETUP"), "pytest_rc": rc("PYTEST"), "audit_rc": rc("AUDIT"),
             "seconds": {n: int(m.group(1)) for n, m in secs.items() if m}, "fails": tag("FAIL"),
-            "ptail": tag("PTAIL"), "atail": tag("ATAIL")}
+            "ptail": tag("PTAIL"), "atail": tag("ATAIL"), "busy": tag("BUSY")}
 
 
 def member_files(st):
@@ -718,6 +732,17 @@ def attribute(res, files_by_pr):
     return {pr: fl for pr, fl in hits.items() if fl}
 
 
+def print_failures(res):
+    """Every failing id, a loud line for a step that timed out (no ids exist then), then each step's output tail."""
+    print("\n".join(f"  {f}" for f in res["fails"]))
+    steps = (("repo_tests", res["pytest_rc"], "ptail"), ("api-wiring audit", res["audit_rc"], "atail"))
+    for name, rc, key in steps:
+        if rc == 124:
+            print(f"  {name} TIMED OUT after {PRECHECK_TIMEOUT}s: its failure ids are unknown")
+        if rc:
+            print(f"--- {name} output tail ---\n" + "\n".join(res[key]))
+
+
 def precheck_report(res, who):
     """Print the verdict and, when red, EVERY failure plus the member each is attributed to. True when green."""
     s = res["seconds"]
@@ -726,10 +751,7 @@ def precheck_report(res, who):
     if res["pytest_rc"] == 0 and res["audit_rc"] == 0:
         return True
     print("PRECHECK FAILED")
-    print("\n".join(f"  {f}" for f in res["fails"]))
-    for name, rc, key in (("repo_tests", res["pytest_rc"], "ptail"), ("api-wiring audit", res["audit_rc"], "atail")):
-        if rc:
-            print(f"--- {name} output tail ---\n" + "\n".join(res[key]))
+    print_failures(res)
     print("\n".join(f"  attributed to #{pr}: {', '.join(fl)}" for pr, fl in sorted(who.items())))
     if not who:
         print("  (no failure attributed to a member's changed files)")
@@ -754,6 +776,8 @@ def run_precheck(ref, st=None):
     except subprocess.TimeoutExpired:
         precheck_unreachable("the pre-check timed out")
     res = parse_precheck(out)
+    if res["busy"]:
+        refuse_busy(res["busy"][0])
     if rc == 255 or (res["pytest_rc"] is None and not res["setup"]):
         precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
     if res["setup"]:
@@ -763,15 +787,22 @@ def run_precheck(ref, st=None):
     return ok
 
 
+def refuse_busy(why):
+    die("PRECHECK REFUSED: sidepiece is BUSY (" + why.strip() + ") - CI gets the compute first. Nothing dispatched. "
+        "Retry later, or pass --no-precheck to dispatch WITHOUT the pre-check.", 5)
+
+
 def precheck_reachable():
-    """Refuse a build BEFORE anything is pushed when sidepiece cannot be used (no silent skip)."""
+    """Refuse a build BEFORE anything is pushed when sidepiece cannot be used or is busy (no silent skip)."""
     _, miss = precheck_env()
     if miss:
         precheck_unreachable("missing environment " + ", ".join(miss))
     try:
-        rc, out = ssh_run("true", 60)
+        rc, out = ssh_run(guard_script(), 60)
     except subprocess.TimeoutExpired:
         rc, out = 255, "timed out"
+    if parse_precheck(out)["busy"]:
+        refuse_busy(parse_precheck(out)["busy"][0])
     if rc:
         precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
 
