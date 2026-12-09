@@ -1,8 +1,8 @@
 # Landing rulebook
 
 The ONE canonical rulebook for queueing, CI, stacks and landing PRs. Read top to bottom; cite rules by ID (L5.2).
-A rule is one imperative row. Where two dated rules disagreed, the newest dated owner rule won; where they still
-disagree it is listed under "Open conflicts" and is NOT decided here. Rules replaced by newer ones are listed under
+A rule is one imperative row. Where two dated rules disagreed, the newest dated owner rule won; a conflict still
+undecided is listed under "Open conflicts" (currently none). Rules replaced by newer ones are listed under
 "Superseded" and must not be followed. Add or change a rule here only, with a date in the commit message.
 
 Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
@@ -28,14 +28,14 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L1.1 | Land in the numbered landing order; never merge a later PR first. | Reordering re-syncs the rest | PC, SL |
 | L1.2 | Order by arrival (ascending PR number); milestone orders nothing. | Old PRs stayed unlanded | PC |
 | L1.3 | Put main-blocker and inherited-breakage fixes ahead of all lanes. | A bad base reds all PRs | PC unblocker |
-| L1.4 | Put M4 PRs ahead of non-M4 PRs; keep arrival order inside M4. | M4 speeds every later PR | PC, M |
-| L1.5 | Put CI-process and CI-workflow PRs ahead of the FIFO. | A broken pipeline taxes all | M |
-| L1.6 | Put PRs editing Claude instruction files in the unblocker lane. | They steer every session | LG set --batch |
+| L1.4 | Put M4 PRs after CI PRs, ahead of the rest; arrival order inside. (C1, 12-09) | M4 speeds later PRs | PC, M |
+| L1.5 | Put CI-process PRs first of all, then M4, then arrival. (C1, 12-09) | A broken pipeline taxes all | PC, M |
+| L1.6 | Order Claude-instruction-file PRs as any PR; no lane. (C1, 12-09) | Old 11-26 lane superseded | PC |
 | L1.7 | Count a live foreign slot hold as ahead; skip a stale one. | A dead session must not jam | PC |
 | L1.8 | Park a release promotion last: no slot, no CI dispatch. | main already proved it | PC |
 | L1.9 | Keep a draft, conflicting or red PR's place, but out of the stack. | Its place is earned | SL, PC |
 | L1.10 | Keep one stack always running and on course; build the next at once. | Else nothing lands | M |
-| L1.11 | Open no new PR while 25 or more PRs are open; drain the queue. | Backlog outran landing | WF notice |
+| L1.11 | At 25+ open PRs open no PR, even for a main-blocker; ride the owner PR. (C3, 12-09) | Backlog | WF, M |
 | L1.12 | Ride security and owner-approved work on a same-component open PR. | Throttle | M |
 | L1.13 | Ask the coordinator for the host PR; push only a branch until named. | One owner of the chain | M |
 | L1.14 | Keep a PR at 100 files or fewer. | One reviewable landing unit | M |
@@ -45,8 +45,9 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L1.18 | Share one PR for frontend and backend only for the same problem. | Fast frontend CI | M |
 | L1.19 | Batch unrelated frontend-only fixes only if no backend file changes. | Cheap CI scope | M |
 | L1.20 | Label each PR with its issue's milestone and phase at creation. | Findable by milestone | M |
-| L1.21 | Make a docs-only PR a passenger while other PRs are open. | Docs take no slot alone | M |
+| L1.21 | Board a docs-only PR on a stack with code PRs. (C9, 12-09) | Docs never ride alone | SL, M |
 | L1.22 | Open a PR only for work meant to merge; no probe PRs. | Closed-unmerged is waste | M |
+| L1.24 | Ride passengers on any open same-component PR; land-next only orders. (C10, 12-09) | Not a host test | M |
 | L1.23 | Append to an open PR of the same scope before opening a new one. | One CI per batch | M |
 
 ## 2 Before CI (ready = L2.2 to L2.8)
@@ -71,7 +72,7 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L2.16 | Add no passenger to a PR in a running stack; one voids approval. | Restarts the run | M |
 | L2.17 | Push nothing to a PR while its stack run is in flight, unless red. | Each push wastes the run | M |
 | L2.18 | Write Refs #N for an issue with ACs; close it later with AC evidence. | Auto-close left ACs unmet | M |
-| L2.19 | Run no local test, suite or guard; CI is the gate (pre-push guards exempt). | Duplicates CI | M |
+| L2.19 | Run no test or guard on the workstation; CI gates (targeted: L8.8). (C6, 12-09) | Duplicates CI | M |
 | L2.20 | Push with --no-verify only as its own command, never after a commit. | Hook blocks chained form | HK |
 | L2.21 | Tell the owning session before fixing in its PR, and with the new head. | No colliding pushes | M |
 
@@ -79,11 +80,11 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 
 | ID | Rule | Why | Enforced by |
 |---|---|---|---|
-| L3.1 | Admit only: open, ready, mergeable, no hold, approve at head, no ci-red. | Only landable PRs | SL --plan |
+| L3.1 | Admit only: open, ready, mergeable, no hold, approve at head (L6.5), no ci-red. | Landable only | SL --plan |
 | L3.2 | Stack at most 8 PRs per run, in landing order. | Owner raised 4 to 8 | SL --max |
 | L3.3 | Build as no-ff merges on current main on branch stack/ID. | Tests PR plus main | SL --build |
 | L3.4 | Admit a signed, conflict-free PR without any pre-flight result. | No per-PR CI | SL |
-| L3.5 | Admit a PR behind main; never sync or re-run only to be 0-behind. | Stack tests the merge | SL |
+| L3.5 | Admit a PR behind main; sync only at stack build. (C8, 12-09) | Stack tests merge | SL --build |
 | L3.6 | Carry an approve over a clean main merge or empty start-CI commit. | Syncs add no code | LG carry, PC |
 | L3.7 | Trust a bot head only if it is a pure sync merge. | Else unreviewed code | SL stack_ours |
 | L3.8 | Treat a stack containing any external PR as untrusted (hosted). | Fork code never self-hosted | SL |
@@ -114,7 +115,7 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 
 | ID | Rule | Why | Enforced by |
 |---|---|---|---|
-| L5.1 | Let a red stack run finish; never cancel it at the first red job. | Early cancel hid failures | M |
+| L5.1 | Let a red stack finish; never cancel siblings. (C7, 12-09) | Early cancel hid failures | WF, M |
 | L5.2 | Read every failed job and the guard results before fixing anything. | One fix per cycle is slow | SL --status |
 | L5.3 | Fix all failures of a member in ONE push. | Each cycle costs a full run | M |
 | L5.4 | Eject the culprit (ci-red plus record); restack the rest at once. | One red must not stop all | SL --split |
@@ -123,7 +124,7 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L5.7 | On a known-flake match, fix the root cause in the same turn. | Sightings raise priority | M |
 | L5.8 | Treat a failure on 2+ PRs as one shared cause: one fix, front of queue. | Fix once | M |
 | L5.9 | Confirm red from the check-runs API before acting. | Ledger red can be stale | M |
-| L5.10 | Split reviewed main-fix commits out of a carrier needing a fix round. | Main stays red otherwise | M |
+| L5.10 | Move reviewed main-fix commits to the open PR owning the file, not a new PR at 25+. | Main stays red | M |
 
 ## 6 Landing
 
@@ -131,15 +132,15 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 |---|---|---|---|
 | L6.1 | Land only after a green stack run, findings gate, proof-check, live re-verify. | Gates go stale | SL --land |
 | L6.2 | Merge each PR separately, in order, with --match-head-commit. | History per PR | SL --land |
-| L6.3 | Use --admin only to pass the external-contributor review rule, never CI. | Owners approve | SL, SM |
+| L6.3 | Use --admin only for the external-review rule; never past CI. (C2, 12-09) | Owners approve | SL, SM |
 | L6.4 | Assert main's tree equals the stack's tree after the merges. | Proves what was tested | SL --land |
-| L6.5 | Merge own PRs on quality: green stack, threads resolved, proofs, reviewer. | No re-sign after sync | SL |
+| L6.5 | Board an own PR only with approve at head or pure syncs. (C5, 12-09) | Sign = read head | LG carry, SL |
 | L6.6 | Treat each PR (100 files or fewer) as its own landing unit; no trains. | Trains couple failures | SL |
-| L6.7 | Land a CI-workflow PR in a solo stack if it must not wait. | Force = priority, not skips | M |
+| L6.7 | Land a CI PR via a green stack run, solo if urgent; force = priority. (C2, 12-09) | No skipped gates | SL, M |
 | L6.8 | Merge a dev-skills PR once hooks pass (--admin, match head, base release). | Hooks run the suite | HK |
 | L6.9 | Fast-forward the installed dev-skills checkout after its merge. | Tools run new code | M |
-| L6.10 | Promote a release only from a main SHA that already passed CI. | main proved it | PC, M |
-| L6.11 | Dispatch main-to-release sync only at a green main tip; owner merges. | Sync takes main's tip | M |
+| L6.10 | Release only a tree a green stack run verified. (C4, 12-09) | Main runs no CI | PC, WF |
+| L6.11 | Sync main to release only at a release-eligible tip (L6.10); owner merges. | Sync takes the tip | M |
 | L6.12 | Review a member whose head missed the landed stack; never close it. | Extra commits are work | M |
 
 ## 7 After landing
@@ -151,7 +152,7 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L7.3 | Report each landing and each red to the owning session. | Owners stay informed | PC attention |
 | L7.4 | Check main after a merge changing a counted population; re-pin on a PR. | Reach-floor fails on main | M |
 | L7.5 | Run a real Release run after a release.yml change; trace later steps first. | PR CI never runs it | M |
-| L7.6 | Skip auto-sync for a land-next PR whose ci.yml run is green or running. | Sync discarded green runs | WF |
+| L7.6 | Never auto-sync a land-next PR to be current. (C8, 12-09) | Sync lost green runs | WF |
 | L7.7 | Take a landed fix by syncing main; never re-fix it per PR. | Fix once | M |
 | L7.8 | Delete a branch or worktree only after its content is verified in base. | Debris is unfinished work | M |
 | L7.9 | Run the post-merge duties recorded for a PR when it lands. | Handover would be lost | M |
@@ -167,7 +168,7 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L8.5 | Flip the HEAVY_RUNNER switch only with the owner's say-so. | Capacity vs stability | M |
 | L8.6 | Keep a persistent on-disk cache for every downloader on self-hosted. | Downloads dominate setup | WF |
 | L8.7 | Spend the hosted 10 GB cache on content-keyed entries only. | Eviction re-downloads | WF |
-| L8.8 | Run targeted tests (touched files plus their guards) on the runner host only. | Never the workstation | M |
+| L8.8 | Run targeted tests on the runner host only. (C6, 12-09; OWNER_RULES row 32 follows) | Shared host | M |
 | L8.9 | Run them only in an existing venv; never pip install, clone, bundle there. | Load took the host down | M |
 | L8.10 | Let CI take priority on the runner host; clean your own scratch. | Shared capacity | M |
 | L8.11 | Keep runner /tmp on disk; install there any dependency hosted images carry. | OOM and false reds | M |
@@ -234,20 +235,11 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 
 ## Open conflicts - owner decides
 
-Rules below still pull against each other. Until decided, apply the stricter reading and ask.
+none
 
-| ID | Question | Reading A | Reading B |
-|---|---|---|---|
-| C1 | Rank of lanes ahead of arrival order | 11-26 Claude edits first | 12-07 M4 first; 12-08 CI first |
-| C2 | CI-workflow PR admin-merged without a stack run? | 12-08 yes, any means | 12-09 CI only on stack |
-| C3 | May a main-blocker open a NEW PR above 25 open PRs? | 11-30, 12-01 split-out: yes | 12-08 even live defects: no |
-| C4 | Release needs green main CI at the tip; main runs none | 11-30, 12-08 need it | 12-09 no CI on main pushes |
-| C5 | Do own PRs need a ledger approve to enter a stack? | 11-28 no, quality only | 12-07 and SL: signed at head |
-| C6 | Are targeted runs on the runner host allowed? | row 32, CLAUDE.md: no local runs | 12-08, 12-09: yes there |
-| C7 | Should CI cancel heavy jobs at the first failure? | 12-05 yes, keep cheap jobs | 12-09 never cancel a red stack |
-| C8 | Does auto-sync of land-next PRs still run? | 11-18, 12-07 sync, skip green | 12-09 never sync for 0-behind |
-| C9 | Does "docs never ride alone" survive 8-PR stacks? | 10-25 yes (slot-based gate) | 12-09 stack model |
-| C10 | Who hosts passengers if all admitted PRs hold land-next? | 11-29 never on it | 12-09 it only orders |
+C1 to C10 were resolved by the owner on 12-09. Each resolution is a normal row
+(L1.4, L1.5, L1.6, L1.11, L1.21, L1.24, L2.19, L3.5, L5.1, L5.10, L6.3, L6.5,
+L6.7, L6.10, L6.11, L7.6, L8.8); each losing reading is listed under Superseded.
 
 ## Superseded (do not follow)
 
@@ -266,7 +258,7 @@ Rules below still pull against each other. Until decided, apply the stricter rea
 | Cancel CI at first red; fail fast keeping cheap checks | Let a red stack finish (L5.1) | 12-09 |
 | Own PRs re-signed after each sync | Carry (L3.6), quality merge (L6.5) | 11-28 |
 | Only `land-next` PRs run any pull_request workflow | Stack-only CI; label orders the stack | 12-09 |
-| Merge needs "not behind base" | Stack tests PR plus main (L3.5) | 12-07 |
+| Merge needs "not behind base" (confirmed 12-09: L3.1, L3.5) | Stack tests PR plus main (L3.5) | 12-07 |
 | Pass full local `pre-commit run` or repo_tests before ready | No local runs (L2.19) | 11-26 |
 | `Closes #N` per delivered passenger | `Refs #N`, close with evidence (L2.18) | 12-07 |
 | Ownerless PRs go to the tool-approval session | Coordinator owns them (L3.12) | 11-28 |
@@ -274,3 +266,13 @@ Rules below still pull against each other. Until decided, apply the stricter rea
 | Open a new PR for a CI-process fix after an overlap check | Ride the PR owning ci.yml (L4.12) | 12-09 |
 | Report to the d0 coordinator session | Report to the current coordinator | 12-09 |
 | HEAVY_RUNNER off, hosted only (verify the variable's value) | Trusted jobs self-hosted (L8.1) | 12-09 |
+| C1 reading: Claude-instruction-file PRs first | CI PRs, then M4, then arrival (L1.5, L1.4, L1.6) | 12-09 |
+| C2 reading: CI PR admin-merged without a stack run | Stack run always; force = priority (L6.7, L6.3) | 12-09 |
+| C3 reading: main-blocker may open a new PR above 25 open | Fix rides the owning PR (L1.11, L5.10) | 12-09 |
+| C4 reading: release needs a green main CI run at the tip | Release-eligible stack check (L6.10, L6.11) | 12-09 |
+| C5 reading: own PRs board on quality alone, no approve | Approve at head or via pure syncs (L6.5) | 12-09 |
+| C6 reading: no test runs anywhere but CI (row 32) | Targeted runs on the runner host only (L8.8, L2.19) | 12-09 |
+| C7 reading: cancel heavy jobs at first failure, keep cheap ones | Red stack runs to completion (L5.1) | 12-09 |
+| C8 reading: auto-sync land-next PRs unless green | Never sync to be current; sync at build (L3.5, L7.6) | 12-09 |
+| C9 reading: docs-only PR needs no co-boarding (slot gate) | Docs-only PR boards with code PRs (L1.21) | 12-09 |
+| C10 reading: passengers never ride a land-next PR | Any same-component open PR (L1.24) | 12-09 |
