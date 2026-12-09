@@ -210,11 +210,22 @@ def red_label_problems(n, f):
 GENTYPES_JOBS = ("run-generated-types / verify-types-run", "run-generated-types / verify-generated-types-slm")
 
 
+# #22910: the other cheap guards that run on pre-flight (pre-commit sweep, whole-tree secret scan, reach floors and
+# policy table, API contract). Same rule as GENTYPES_JOBS: a STOP only on a failure; skipped or absent (a pre-flight
+# that predates them) is not one. The `verify-precommit-config` stub verdict is not read, only the real job.
+PREFLIGHT_GUARD_JOBS = (
+    "run-precommit / Pre-commit Configuration",
+    "run-security / Secret Detection (whole tree)",
+    "preflight-reach-guards",
+    "preflight-api-contract",
+)
+
+
 def gentypes_failures(rows):
-    """`name:conclusion` for each generated-types job whose latest non-skipped run at head is red; skipped, absent
-    and pending are not failures."""
+    """`name:conclusion` for each pre-flight guard job (generated-types, pre-commit, secret scan, reach, API
+    contract) whose latest non-skipped run at head is red; skipped, absent and pending are not failures."""
     bad = []
-    for name in GENTYPES_JOBS:
+    for name in GENTYPES_JOBS + PREFLIGHT_GUARD_JOBS:
         real = next((r for r in sorted((r for r in rows if r[1] == name), reverse=True) if r[3] != "skipped"), None)
         if real and real[2] == "completed" and real[3] in RED_CONCLUSIONS:
             bad.append(f"{name}:{real[3]}")

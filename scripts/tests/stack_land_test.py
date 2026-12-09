@@ -293,6 +293,18 @@ class Preflight(unittest.TestCase):
         self.rows = self.allow_green() + [(52, "verify-generated-types", "completed", "failure")]
         self.assertEqual(SL.preflight_problems("h"), [])            # the fail-closed stub verdict is never read
 
+    def test_the_other_preflight_guards_stop_on_failure_only(self):
+        """#22910: pre-commit, the secret scan, reach and API-contract guards stop a stack like generated-types."""
+        for name in SL.PREFLIGHT_GUARD_JOBS:
+            self.rows = self.allow_green() + [(60, name, "completed", "failure")]
+            self.assertEqual(SL.preflight_problems("h"), [f"{name}:failure"], name)
+            self.rows = self.allow_green() + [(60, name, "completed", "skipped")]
+            self.assertEqual(SL.preflight_problems("h"), [], name)
+            self.rows = self.allow_green() + [(60, name, "in_progress", "")]
+            self.assertEqual(SL.preflight_problems("h"), [], name)
+        self.rows = self.allow_green() + [(61, "verify-precommit-config", "completed", "failure")]
+        self.assertEqual(SL.preflight_problems("h"), [])            # the stub verdict is never read
+
     def test_metadata_contexts_are_required(self):
         self.rows = [r for r in self.allow_green() if r[1] != "No commit trailers"]
         self.assertEqual(SL.preflight_problems("h"), ["No commit trailers:missing"])
