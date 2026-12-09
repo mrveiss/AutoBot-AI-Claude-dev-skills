@@ -1,6 +1,6 @@
 """pr-coordinator #117: the per-PR gh reads run in a bounded pool, every write stays serial and ordered, one failed
 read degrades that PR for the tick (never exits it), and the summary line carries the wall time and gh call count."""
-import importlib.machinery, importlib.util, io, threading, time, unittest
+import importlib.machinery, importlib.util, io, os, shutil, subprocess, tempfile, threading, time, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -236,6 +236,44 @@ class SlotRehearsal(unittest.TestCase):
         finally:
             PC._CTX.rehearsal = False
         self.assertEqual(PC.TICK["pace"], {"left": 1, "used": 0, "deferred": set()})
+
+
+class SharedRequiredContexts(unittest.TestCase):
+    """main's required contexts are read once per tick and reach every ci-gate run through its environment."""
+
+    def setUp(self):
+        self.addCleanup(os.environ.pop, "CI_GATE_MAIN_CONTEXTS", None)
+        self.saved = PC.sh
+        self.addCleanup(setattr, PC, "sh", self.saved)
+
+    def test_one_read_sets_the_variable(self):
+        calls = []
+        PC.sh = lambda *a, **k: calls.append(a) or "ctx-a\nctx-b"
+        PC.share_required_contexts()
+        self.assertEqual(os.environ["CI_GATE_MAIN_CONTEXTS"], "ctx-a\nctx-b")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("required_status_checks", " ".join(calls[0]))
+
+    def test_an_unreadable_answer_clears_it_so_ci_gate_reads_for_itself(self):
+        os.environ["CI_GATE_MAIN_CONTEXTS"] = "stale"
+        PC.sh = lambda *a, **k: ""
+        PC.share_required_contexts()
+        self.assertNotIn("CI_GATE_MAIN_CONTEXTS", os.environ)
+
+    def test_ci_gate_makes_no_protection_call_when_the_variable_is_set(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for sub in ("bin", ".claude/scripts"):
+            (tmp / sub).mkdir(parents=True)
+        log = tmp / "gh.log"
+        gh = tmp / "bin" / "gh"
+        gh.write_text(f'#!/usr/bin/env bash\necho "$*" >> {log}\nexit 0\n', encoding="utf-8")
+        gh.chmod(0o755)
+        env = {"PATH": f"{tmp}/bin:/usr/bin:/bin", "HOME": str(tmp), "CI_GATE_MAIN_CONTEXTS": "ctx-a"}
+        subprocess.run(["bash", str(Path(PATH).parent / "ci-gate"), "7"], env=env, capture_output=True, text=True)
+        calls = log.read_text(encoding="utf-8")        # ci-gate did run its other reads
+        self.assertIn("pr view", calls)
+        self.assertNotIn("required_status_checks", calls)
 
 
 class SummaryLine(unittest.TestCase):

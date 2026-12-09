@@ -3096,11 +3096,21 @@ def _has_checks(p):
     return bool(nodes and (nodes[0]["commit"]["statusCheckRollup"] or {}).get("contexts", {}).get("nodes"))
 
 
+def share_required_contexts():
+    """main's required contexts, read ONCE per tick and handed to every ci-gate run through its environment."""
+    out = sh("gh", "api", f"repos/{REPO}/branches/main/protection/required_status_checks", "-q", ".contexts[]")
+    if out:
+        os.environ["CI_GATE_MAIN_CONTEXTS"] = out
+    else:
+        os.environ.pop("CI_GATE_MAIN_CONTEXTS", None)   # unreadable: ci-gate reads it itself, as before
+
+
 def prefetch_reads(prs, r, deps, open_now, seen, log):
     """Read phase (#117): the per-PR gh reads run in a bounded pool and fill TICK["reads"]. Nothing here writes:
     seen, the ledger, labels and dispatches are touched only by the serial pass that follows, in its usual order."""
     TICK["reads"] = {}
     main_sha()
+    share_required_contexts()
     if LOW_QUOTA:
         return
     jobs = []
