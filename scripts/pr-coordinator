@@ -105,6 +105,10 @@ READ_WORKERS = int(os.environ.get("PR_COORDINATOR_READ_WORKERS", "8"))
 # Wall-clock budget of the read phase (#133): reads past it are skipped (that PR is degraded this tick, its finished
 # commit walks are persisted, the next tick resumes). A tick therefore ends in bounded time instead of a silent hang.
 READ_BUDGET_SECS = int(os.environ.get("PR_COORDINATOR_READ_BUDGET", "240"))
+# Wall-clock budget of the serial per-PR pass (#135): PRs not reached by then are degraded this tick (landing-priority
+# order, so the head of the queue is judged first); memoised verdicts persist, so the next tick resumes.
+PASS_BUDGET_SECS = int(os.environ.get("PR_COORDINATOR_PASS_BUDGET", "420"))
+PASS_PROGRESS_EVERY = 25
 READ_DEADLINE = [None]        # monotonic deadline while prefetch_reads runs, else None
 API_CALLS = {"n": 0}          # gh invocations this process made (reported on the tick summary line)
 _COUNT_LOCK = threading.Lock()
@@ -3402,6 +3406,23 @@ def _pr_pass(p, r, lg, ctx, seen, log, attention, eligible):
     _rabbit_page(p, seen, attention, page)
 
 
+def pr_pass_all(prs, r, lg, ctx, seen, log, attention, eligible):
+    """The serial per-PR pass under PASS_BUDGET_SECS, with a progress line every PASS_PROGRESS_EVERY PRs."""
+    t0 = time.monotonic()
+    deadline, spent = t0 + PASS_BUDGET_SECS, 0
+    for i, p in enumerate(prs, 1):
+        if time.monotonic() > deadline and not p.get("unreadable"):
+            p["unreadable"] = "PassBudgetSpent: pass budget spent"
+            spent += 1
+        guarded_pr_pass(p, r, lg, ctx, seen, log, attention, eligible)
+        if i % PASS_PROGRESS_EVERY == 0:
+            print(f"pr pass: {i}/{len(prs)} PRs, {time.monotonic() - t0:.0f}s", flush=True)
+    msg = f"pr pass done: {len(prs)} PRs in {time.monotonic() - t0:.0f}s, {spent} skipped (budget {PASS_BUDGET_SECS}s)"
+    print(msg, flush=True)
+    if spent:
+        log.append(f"ATTENTION {msg}: resumes next tick")
+
+
 def guarded_pr_pass(p, r, lg, ctx, seen, log, attention, eligible):
     """_pr_pass that a failed read cannot take the tick down with: the PR is logged, skipped, left ineligible."""
     if not p.get("unreadable"):
@@ -3443,8 +3464,7 @@ def main():
     runaway_page(prs, seen, attention)
 
     prefetch_reads(prs, r, deps, open_now, seen, log)   # parallel READS only; every write below stays serial
-    for p in prs:
-        guarded_pr_pass(p, r, lg, (deps, open_now), seen, log, attention, eligible)
+    pr_pass_all(prs, r, lg, (deps, open_now), seen, log, attention, eligible)
 
     # rule 2 + 1: slots = live holds by others first, then FIFO-eligible up to slot_cap() (uncapped in pre-flight)
     slots = [n for n in sorted(held, key=lambda x: next((i for i, p in enumerate(prs) if p["number"] == x), 999))

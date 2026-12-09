@@ -84,5 +84,36 @@ class ReadBudgetTest(unittest.TestCase):
         self.assertIsNone(PC.READ_DEADLINE[0])
 
 
+class PassBudgetTest(unittest.TestCase):
+    """#135: the serial per-PR pass stops at its budget, degrades the PRs it did not reach and prints progress."""
+    def run_pass(self, budget, n=30):
+        prs = [{"number": i} for i in range(1, n + 1)]
+        seen_pass = []
+
+        def fake_pass(p, *a):
+            seen_pass.append(p["number"])
+            time.sleep(0.05)
+        log, buf = [], io.StringIO()
+        with mock.patch.object(PC, "PASS_BUDGET_SECS", budget), mock.patch.object(PC, "_pr_pass", fake_pass), \
+                mock.patch.object(PC, "degrade_pr"), redirect_stdout(buf):
+            PC.pr_pass_all(prs, None, None, ({}, set()), {}, log, [], [])
+        return prs, seen_pass, log, buf.getvalue()
+
+    def test_spent_budget_skips_remaining_prs_and_says_so(self):
+        prs, ran, log, out = self.run_pass(0.2)
+        self.assertLess(len(ran), 30)
+        self.assertGreater(len(ran), 0)
+        skipped = [p for p in prs if str(p.get("unreadable", "")).startswith("PassBudgetSpent")]
+        self.assertEqual(len(ran) + len(skipped), 30)
+        self.assertIn("pr pass done", out)
+        self.assertTrue(any(l.startswith("ATTENTION pr pass done") for l in log))
+
+    def test_within_budget_runs_all_and_prints_progress(self):
+        prs, ran, log, out = self.run_pass(60)
+        self.assertEqual(len(ran), 30)
+        self.assertIn("pr pass: 25/30", out)
+        self.assertFalse(log)
+
+
 if __name__ == "__main__":
     unittest.main()
