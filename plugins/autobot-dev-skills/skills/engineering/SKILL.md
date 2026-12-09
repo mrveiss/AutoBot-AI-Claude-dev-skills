@@ -35,3 +35,8 @@ Invoke as `/autobot-dev-skills:engineering <workflow> [args]`; the first argumen
 - Reviewer lenses (`code-reviewer`, `code-skeptic`, `security-auditor`) live in `/autobot-dev-skills:review`; the research-only issue-tree workflow is `/research-hub to-issues` (KarnakOS-private-skills).
 - Issue, commit and deploy mechanics are in `/autobot-dev-skills:lifecycle`; this skill holds domain knowledge only.
 - Project rules in the repo `CLAUDE.md` override anything in a reference.
+- Locate code with `scripts/codegraph` first (`impact`, `callers`, `decl`, `imports`, `status`), grep second: it
+  answers "who calls this / where declared / what breaks" from the indexed graph. Read `indexed_at_commit` and
+  `freshness` on every answer; `STALE`, `NOT INDEXED`, `AMBIGUOUS` and `NOT FOUND` are findings, never "no callers" -
+  fall back to grep and say so. Config is env-only (`AUTOBOT_BACKEND_URL`, `AUTOBOT_TOKEN_FILE`,
+  `AUTOBOT_CODE_SOURCE_ID`); see the script header.

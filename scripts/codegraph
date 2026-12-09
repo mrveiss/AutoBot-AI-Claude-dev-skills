@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""codegraph (dev-skills #168): thin client over AutoBot's codebase-analytics code-graph API.
+
+  codegraph impact <symbol> [--depth N]   what transitively calls the symbol (cross-source graph)
+  codegraph callers <symbol>              direct callers only (impact, depth 1)
+  codegraph decl <name>                   where a function/class/variable is declared
+  codegraph imports <module-or-path>      what a file imports and who imports it
+  codegraph status                        index job state plus the commit the graph was built at
+
+Every answer prints indexed_at_commit and freshness against the caller's commit (default: local
+origin/main). `indexed: false`, `status: ambiguous` and not-found are named, never an empty result.
+
+Config (environment only; nothing is defaulted, so a missing value is reported, never guessed):
+  AUTOBOT_BACKEND_URL    base URL of the backend (required)
+  AUTOBOT_TOKEN / AUTOBOT_TOKEN_FILE   bearer token, else AUTOBOT_USERNAME + AUTOBOT_PASSWORD(_FILE) login
+  AUTOBOT_CODE_SOURCE_ID code source id (required for decl/imports/status; impact/callers need none)
+  AUTOBOT_CA_BUNDLE | AUTOBOT_TLS_INSECURE=1   TLS trust, as in the autobot-browser MCP server
+Exit: 0 ok, 2 usage/config/http error, 3 ambiguous, 4 not indexed, 5 not found, 6 stale (--fail-stale).
+"""
+import argparse
+import json
+import os
+import ssl
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+PREFIX = "/api/analytics/codebase"
+PROBE = "__codegraph_status_probe__"
+LIMIT = 40
+
+
+class Config(Exception):
+    """A missing or unusable setting, or a failed request; message goes to stderr, exit 2."""
+
+
+def secret(value_env, file_env):
+    path = os.getenv(file_env)
+    if path:
+        with open(os.path.expanduser(path), encoding="utf-8") as fh:
+            return fh.read().strip()
+    return os.getenv(value_env, "")
+
+
+def tls_context():
+    if os.getenv("AUTOBOT_TLS_INSECURE") == "1":
+        ctx = ssl.create_default_context()
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+        return ctx
+    return ssl.create_default_context(cafile=os.getenv("AUTOBOT_CA_BUNDLE") or None)
+
+
+def base_url():
+    url = os.getenv("AUTOBOT_BACKEND_URL", "").rstrip("/")
+    if not url:
+        raise Config("AUTOBOT_BACKEND_URL is not set")
+    return url
+
+
+def open_json(req):
+    try:
+        timeout = int(os.getenv("AUTOBOT_HTTP_TIMEOUT", "60"))
+        with urllib.request.urlopen(req, context=tls_context(), timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as exc:
+        raise Config(f"HTTP {exc.code} from {req.full_url.split('?')[0].replace(base_url(), '')}: {exc.read()[:200]!r}")
+    except (urllib.error.URLError, OSError) as exc:
+        raise Config(f"request failed: {exc}")
+
+
+def login():
+    user, password = os.getenv("AUTOBOT_USERNAME", ""), secret("AUTOBOT_PASSWORD", "AUTOBOT_PASSWORD_FILE")
+    if not user or not password:
+        raise Config("no credential: set AUTOBOT_TOKEN(_FILE) or AUTOBOT_USERNAME + AUTOBOT_PASSWORD(_FILE)")
+    body = json.dumps({"username": user, "password": password}).encode()
+    req = urllib.request.Request(base_url() + "/api/auth/login", body, {"Content-Type": "application/json"})
+    return open_json(req).get("token", "")
+
+
+def get(path, **params):
+    token = secret("AUTOBOT_TOKEN", "AUTOBOT_TOKEN_FILE") or login()
+    qs = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    req = urllib.request.Request(f"{base_url()}{PREFIX}{path}?{qs}", headers={"Authorization": f"Bearer {token}"})
+    return open_json(req)
+
+
+def source_id():
+    sid = os.getenv("AUTOBOT_CODE_SOURCE_ID", "")
+    if not sid:
+        raise Config("AUTOBOT_CODE_SOURCE_ID is not set (needed for decl, imports, status)")
+    return sid
+
+
+def expected_commit(arg):
+    if arg:
+        return arg
+    out = subprocess.run(["git", "rev-parse", "origin/main"], capture_output=True, text=True, check=False)
+    return out.stdout.strip() or None
+
+
+def freshness_line(ans, expected):
+    commit, state = ans.get("indexed_at_commit"), ans.get("freshness") or "unchecked"
+    return f"indexed_at_commit: {commit or 'UNKNOWN'}  expected: {expected or 'none'}  freshness: {state.upper()}"
+
+
+def show_candidates(ans):
+    print(f"AMBIGUOUS: {ans.get('candidate_count')} nodes match {ans.get('symbol')!r}; re-run with a node id:")
+    for c in ans.get("candidates", [])[:LIMIT]:
+        print(f"  {c.get('node_id')}  ({c.get('kind')} {c.get('path')}:{c.get('line')})")
+    if ans.get("truncated"):
+        print("  ... candidate list truncated by the server")
+
+
+def gate(ans, label):
+    """Print the not-indexed / ambiguous / not-found verdicts; return their exit code, else 0."""
+    if ans.get("indexed") is False:
+        print(f"NOT INDEXED (this is not 'no {label}'): {ans.get('message')}")
+        return 4
+    if ans.get("status") == "ambiguous":
+        show_candidates(ans)
+        return 3
+    if ans.get("status") == "not_found":
+        print(f"NOT FOUND: no graph node for {ans.get('symbol')!r}")
+        return 5
+    return 0
+
+
+def print_walk(ans, label):
+    skip = set(ans.get("seed_ids") or []) | {ans.get("root_id")}
+    reached = [n for n in ans.get("reached", []) if n not in skip]
+    print(f"root: {ans.get('root_id')}  scope: {ans.get('source_scope')}")
+    print(f"{label}: {len(reached)} (depth {ans.get('depth_reached')}/{ans.get('max_depth')})")
+    for node in reached[:LIMIT]:
+        print(f"  {node}")
+    if len(reached) > LIMIT:
+        print(f"  ... {len(reached) - LIMIT} more (use --json)")
+    if ans.get("depth_capped"):
+        print(f"DEPTH CAPPED: {len(ans.get('depth_capped_frontier') or [])} frontier nodes not expanded")
+    print(f"edges resolved: {ans.get('resolved_edge_count')}  unresolved: {ans.get('unresolved_edge_count')}")
+
+
+def run_impact(args, expected, depth, label):
+    ans = get("/impact", symbol=args.symbol, max_depth=depth, expected_commit=expected)
+    return ans, lambda: print_walk(ans, label), label
+
+
+def match(items, key, needle):
+    return [i for i in items if needle in (i.get(key) or "")]
+
+
+def with_provenance(ans, expected):
+    """decl/imports answers carry no build commit; take it from an impact probe (same graph, same record)."""
+    probe = get("/impact", symbol=PROBE, expected_commit=expected)
+    for key in ("indexed_at_commit", "indexed_at", "index_root", "freshness", "stale"):
+        ans[key] = probe.get(key)
+    if probe.get("indexed") is False:
+        ans["indexed"], ans["message"] = False, probe.get("message")
+    return ans
+
+
+def run_decl(args, expected):
+    ans = get("/declarations", source_id=source_id(), declaration_type=args.type)
+    hits = [d for d in ans.get("declarations", []) if d.get("name") == args.name]
+    hits = hits or match(ans.get("declarations", []), "name", args.name)
+
+    def show():
+        print(f"declarations matching {args.name!r}: {len(hits)} of {ans.get('total_count')} indexed")
+        for d in hits[:LIMIT]:
+            print(f"  {d.get('type')} {d.get('name')}  {d.get('file_path')}:{d.get('line_number')}")
+
+    if ans.get("total_count") == 0:
+        ans["indexed"], ans["message"] = False, "the declaration index holds no rows for this source"
+    return with_provenance(ans, expected), show, "declarations"
+
+
+def run_imports(args, expected):
+    ans = get("/analytics/import-tree", source_id=source_id())
+    files = match(ans.get("import_tree", []), "path", args.module)
+
+    def show():
+        print(f"files matching {args.module!r}: {len(files)}  (storage: {ans.get('storage_type')})")
+        for f in files[:10]:
+            print(f"  {f['path']}: imports {len(f['imports'])}, imported by {len(f['imported_by'])}")
+            for rel in f["imported_by"][:LIMIT]:
+                print(f"    <- {rel.get('file') or rel.get('path') or rel}")
+
+    if ans.get("storage_type") == "live_walk":
+        ans["indexed"], ans["message"] = False, "no indexed import data; the server fell back to a live walk"
+    return with_provenance(ans, expected), show, "importers"
+
+
+def run_status(args, expected):
+    job = get("/index/current", source_id=source_id())
+    ans = get("/impact", symbol=PROBE, expected_commit=expected)
+    ans["status"] = "probe" if ans.get("status") == "not_found" else ans.get("status")
+
+    def show():
+        print(f"index job: {job.get('status')}  active: {job.get('has_active_job')}  {job.get('message') or ''}")
+        print(f"graph indexed_at: {ans.get('indexed_at')}  root: {ans.get('index_root')}")
+
+    return ans, show, "status"
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="codegraph", description=__doc__.split("\n")[0])
+    p.add_argument("--commit", help="commit to compare against (default: git rev-parse origin/main)")
+    p.add_argument("--json", action="store_true", help="print the raw answer")
+    p.add_argument("--fail-stale", action="store_true", help="exit 6 when the graph is stale")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("impact", "callers"):
+        sub.add_parser(name).add_argument("symbol")
+    sub.choices["impact"].add_argument("--depth", type=int)
+    sub.add_parser("decl").add_argument("name")
+    sub.choices["decl"].add_argument("--type", help="function | class | variable")
+    sub.add_parser("imports").add_argument("module", help="module or path fragment")
+    sub.add_parser("status")
+    return p
+
+
+def dispatch(args, expected):
+    if args.cmd == "impact":
+        return run_impact(args, expected, args.depth, "affected")
+    if args.cmd == "callers":
+        return run_impact(args, expected, 1, "direct callers")
+    return {"decl": run_decl, "imports": run_imports, "status": run_status}[args.cmd](args, expected)
+
+
+def main(argv):
+    args = build_parser().parse_args(argv)
+    expected = expected_commit(args.commit)
+    try:
+        ans, show, label = dispatch(args, expected)
+    except Config as exc:
+        print(f"codegraph: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(ans, indent=2))
+    print(freshness_line(ans, expected))
+    code = gate(ans, label)
+    if code == 0 and not args.json:
+        show()
+    if code == 0 and args.fail_stale and ans.get("stale"):
+        print("STALE: the graph was built at a different commit than expected")
+        return 6
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

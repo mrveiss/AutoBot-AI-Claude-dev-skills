@@ -45,6 +45,8 @@ If the caller specified a different format, follow theirs exactly.
 
 These produce confident-looking wrong answers. Guard against each:
 
+- **A code-graph miss is not a grep miss.** Locate symbols with `scripts/codegraph` first, grep second;
+  quote `indexed_at_commit`/`freshness`, and report `NOT INDEXED`, `AMBIGUOUS` or `STALE` as that, never `NONE`.
 - **`statusCheckRollup` order is not chronological.** Sort check-runs by `started_at` and take
   the last per check name. A check that was red, got fixed and went green keeps the stale
   FAILURE entry visible next to the SUCCESS.
