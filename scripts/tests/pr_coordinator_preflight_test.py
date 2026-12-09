@@ -51,8 +51,7 @@ class SlotPhase(unittest.TestCase):
     def setUp(self):
         self.p, self.seen, self.log, self.att, self.merged = pr([]), {}, [], [], []
         self.rows = []
-        patches = [mock.patch.object(PC, "PREFLIGHT", True), mock.patch.object(PC, "_update_step", return_value=False),
-                   mock.patch.object(PC, "dispatch_ci", return_value=True),
+        patches = [mock.patch.object(PC, "PREFLIGHT", True), mock.patch.object(PC, "dispatch_ci", return_value=True),
                    mock.patch.object(PC, "_recheck_step", return_value=False),
                    mock.patch.object(PC, "sh", side_effect=self.fake_sh),
                    mock.patch.object(PC, "head_check_rows", side_effect=lambda h: self.rows),

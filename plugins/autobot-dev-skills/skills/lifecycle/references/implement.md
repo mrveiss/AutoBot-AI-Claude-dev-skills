@@ -87,7 +87,8 @@ gh pr create --base main --title "<type>(scope): <title> (#<n>)" --body-file <fi
 ## Step 9 — CI
 - `gh pr checks <PR>` — nothing PENDING and `smoke-test` SUCCESS before hand-off. Never busy-poll: one wakeup or Monitor, no sleep loops.
 - Dedupe check-runs to the latest push; sort by `startedAt` — rollup order is not chronological.
-- Merge gates (red never merges, 0 behind, `BLOCKED` resting state, `--admin` scope) — see `/autobot-dev-skills:review review` (Merge Decision). Implementers never merge.
+- Merge gates (red never merges, `BLOCKED` resting state, `--admin` scope) — see
+  `/autobot-dev-skills:review review` (Merge Decision). Implementers never merge.
 
 ## Step 10 — Hand off
 - Landing: give the PR number and head to the PR coordinator; the rules are in `references/pr.md` Step 5.
@@ -121,7 +122,7 @@ gh issue view <n> --json state            # Closes fired at merge; Refs → clos
 - [ ] `security` issue: all 5 Step 5 gates passed, else fix withheld (`Refs`, failed gate on the issue)
 - [ ] CI green (tests, lint, types); no `print(`/`console.` violations
 - [ ] Commit format correct, no trailers, `git commit` never skips hooks
-- [ ] PR targets `main` with the four required headings; smoke-test green; not behind base
+- [ ] PR targets `main` with the four required headings; smoke-test green; behind base is fine (no CI for a sync)
 - [ ] Every new module has ≥1 caller, or a wire-in issue is filed and referenced
 - [ ] Handed to the PR coordinator (PR number + head); `Closes` only if every AC is delivered, else `Refs`; AC evidence posted after merge
 

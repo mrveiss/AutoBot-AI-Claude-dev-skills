@@ -1,6 +1,7 @@
-"""One gate for every PR-head CI dispatch (dev-skills #129, owner 2026-12-09): a head behind main is synced
-(update-branch) and NOT dispatched this tick; a base_sha that is not an ancestor of the head is refused;
-scripts/preflight-dispatch refuses a behind head with exit 2."""
+"""One gate for every PR-head CI dispatch (owner 2026-12-09: a sync from main needs no CI; CI is required only to
+update main): a head behind main is dispatched as it is, never synced for CI's sake; a conflict and a base_sha that
+is not an ancestor of the head are still refused; a head that differs from a green pre-flight head only by pure-sync
+merges is pre-flight-green (no new dispatch, in pr-coordinator and in scripts/preflight-dispatch)."""
 import importlib.machinery, importlib.util, os, stat, subprocess, tempfile, unittest
 from pathlib import Path
 from unittest import mock
@@ -42,13 +43,13 @@ class Gate(unittest.TestCase):
         log = []
         return PC.dispatch_workflow(7, P, wf, "issue-7-x", "k", BASE, "", {}, log, [], **kw), log
 
-    def test_behind_head_syncs_and_does_not_dispatch(self):
+    def test_behind_head_is_dispatched_not_synced(self):
         self.behind = 169
         res, log = self.dispatch()
-        self.assertEqual(res, "behind")
-        self.assertEqual(len(self.puts), 1)
-        self.assertTrue(any("update-branch #7" in l for l in log))
-        self.assertEqual(self.posts, [])
+        self.assertEqual(res, "ok")
+        self.assertEqual(self.puts, [])
+        self.assertFalse(any("update-branch" in l for l in log))
+        self.assertEqual(len(self.posts), 1)
 
     def test_zero_behind_head_dispatches(self):
         res, _ = self.dispatch()
@@ -90,16 +91,61 @@ class Gate(unittest.TestCase):
         self.assertEqual(self.dispatch("pr-template-check.yml", sync=False)[0], "bad-base")
 
     def test_dispatch_all_stops_at_the_first_refusal(self):
-        self.behind = 3
+        self.status = "diverged"
         p = dict(P, labels={"nodes": []}, title="t", body="b")
         with mock.patch.object(PC, "_decide", return_value="go"):
             PC._dispatch_all(7, p, "issue-7-x", BASE, [], 0, {}, [], [])
         self.assertEqual(self.posts, [])
-        self.assertEqual(len(self.puts), 1)       # one update-branch, not one per workflow
+        self.assertEqual(self.puts, [])
+
+
+class Carry(unittest.TestCase):
+    """pr-coordinator treats a head that is a green pre-flight head plus pure-sync merges as pre-flight-green."""
+    def setUp(self):
+        self.dispatches, self.carry = [], "c" * 40
+        for k, v in dict(PREFLIGHT=True, carried_preflight=lambda n, h: self.carry,
+                         dispatch_ci=lambda *a, **k: self.dispatches.append(a) or True).items():
+            p = mock.patch.object(PC, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_carried_head_is_green_and_dispatches_nothing(self):
+        seen, log = {}, []
+        self.assertFalse(PC.slot_ci_phase(7, P, False, seen, log, []))   # False = on to the landing phase
+        self.assertEqual(self.dispatches, [])
+        self.assertEqual(PC.preflight_carried(P, seen), self.carry)
+        self.assertEqual(PC.ci_gate_text(7, P, seen), "GREEN")
+        self.assertTrue(any("pre-flight carried from" in l for l in log))
+
+    def test_carry_is_logged_once_per_head(self):
+        seen, log = {}, []
+        PC.slot_ci_phase(7, P, False, seen, log, [])
+        PC.slot_ci_phase(7, P, False, seen, log, [])
+        self.assertEqual(sum("pre-flight carried" in l for l in log), 1)
+
+    def test_no_carry_falls_through_to_the_normal_dispatch(self):
+        self.carry = ""
+        seen = {}
+        with mock.patch.object(PC, "sh", return_value=""):
+            PC.slot_ci_phase(7, P, False, seen, [], [])
+        self.assertEqual(len(self.dispatches), 1)
+        self.assertEqual(PC.preflight_carried(P, seen), "")
+
+    def test_a_behind_head_is_never_updated_for_ci(self):
+        self.carry = ""
+        self.puts = []
+        def sh(*a, **k):
+            if "update-branch" in " ".join(a):
+                self.puts.append(a)
+            return ""
+        with mock.patch.object(PC, "sh", side_effect=sh):
+            PC.slot_ci_phase(7, P, False, {}, [], [])
+        self.assertEqual(self.puts, [])
+        self.assertFalse(hasattr(PC, "_update_step"))
 
 
 class Helper(unittest.TestCase):
-    def run_helper(self, behind, mergeable="MERGEABLE"):
+    def run_helper(self, behind, mergeable="MERGEABLE", carried=""):
         with tempfile.TemporaryDirectory() as d:
             gh = Path(d, "gh")
             gh.write_text(f"""#!/usr/bin/env bash
@@ -112,15 +158,30 @@ case "$*" in
 esac
 """, encoding="utf-8")
             gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
+            # the carry check is pr-coordinator's: a stub next to a copy of the script under test
+            s = Path(d, "scripts")
+            s.mkdir()
+            for name in ("preflight-dispatch",):
+                (s / name).write_text((SCRIPTS / name).read_text(encoding="utf-8"), encoding="utf-8")
+                (s / name).chmod(0o755)
+            body = f"#!/usr/bin/env bash\n[ -n '{carried}' ] && echo {carried}\n[ -n '{carried}' ]\n"
+            (s / "pr-coordinator").write_text(body, encoding="utf-8")
+            (s / "pr-coordinator").chmod(0o755)
             env = dict(os.environ, PATH=f"{d}:{os.environ['PATH']}", REPO="o/r")
-            r = subprocess.run([str(SCRIPTS / "preflight-dispatch"), "7"], env=env, capture_output=True, text=True)
+            r = subprocess.run([str(s / "preflight-dispatch"), "7"], env=env, capture_output=True, text=True)
             posts = Path(d, "posts").read_text(encoding="utf-8") if Path(d, "posts").exists() else ""
             return r, posts
 
-    def test_helper_refuses_a_behind_head(self):
+    def test_helper_does_not_refuse_a_behind_head(self):
         r, posts = self.run_helper(12)
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("behind=12: sync first", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("sync first", r.stdout)
+        self.assertIn("workflows/ci.yml/dispatches", posts)
+
+    def test_helper_says_so_and_dispatches_nothing_when_the_preflight_is_carried(self):
+        r, posts = self.run_helper(12, carried="d" * 40)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pre-flight carried from ddddddddd", r.stdout)
         self.assertEqual(posts, "")
 
     def test_helper_refuses_conflicting_and_unknown(self):

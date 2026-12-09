@@ -3,7 +3,11 @@
 # ONLY if the commits it is missing touch none of the files the PR changes.
 # Prints one line per PR: "OK behind=0" | "UPDATE behind=N reason=... | overlap=<files>".
 #
-# OWNER RULE 2026-10-02: "if a branch is behind you update it so it's 0 behind."
+# OWNER RULE 2026-12-09: a sync from main needs no CI and CI is required only to update main, so nothing that starts or
+# gates CI (pr-coordinator, preflight-dispatch, ci-gate) calls this any more; only safe-merge's hand-merge path does.
+#
+# OWNER RULE 2026-10-02 (merge verdict only, no longer a CI rule):
+# "if a branch is behind you update it so it's 0 behind."
 # NOTHING merges behind any more, so the disjointness allowance is WITHDRAWN as a
 # merge verdict. Every behind>0 now returns UPDATE.
 #

@@ -131,12 +131,13 @@ class Memos(unittest.TestCase):
             PC.dispatched_runs(H1)
             self.assertEqual(rc.call_count, 2)
 
-    def test_behind_verdict_read_once_per_main(self):
+    def test_carried_preflight_computed_once_per_head(self):
         seen = {}
-        with mock.patch.object(PC, "sh", return_value="#7 OK behind=0") as sh:
-            PC.behind_verdict(7, pr(7), seen)
-            PC.behind_verdict(7, pr(7), seen)
-            self.assertEqual(sh.call_count, 1)
+        with mock.patch.object(PC, "PREFLIGHT", True), \
+                mock.patch.object(PC, "carried_preflight", return_value="c" * 40) as cp:
+            self.assertTrue(PC._carried_green(7, pr(7), seen, []))
+            self.assertTrue(PC._carried_green(7, pr(7), seen, []))
+            self.assertEqual(cp.call_count, 1)
 
     def test_prune_ages_out_memos(self):
         old = {"v": 1, "ts": 1}
