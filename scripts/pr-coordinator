@@ -1,58 +1,34 @@
 #!/usr/bin/env python3
-"""pr-coordinator [--dry] — one tick of the cross-session PR traffic light (owner rules 2026-11-18).
+"""pr-coordinator [--dry] — one tick of the cross-session PR traffic light.
 
-  1 FIFO: PRs are admitted strictly in ARRIVAL order (ascending PR number = creation order; owner 2026-11-28), after the
-    unblocker lane (batch=unblocker) and with deps.json pins kept; the milestone no longer orders anything, it is only displayed. A PR that is draft, conflicting or red keeps
-    its place but gets no CI slot; once fixed it is ahead of everything submitted after it.
-    Approval of an external PR (ledger approve; --fork-approved for forks) is recorded by an OWNER-side session after a reviewer pass; this tool's own identity never approves.
-    A release promotion (any PR with base `release`; owner 2026-11-30) is always last, takes no CI slot and no CI dispatch. External (fork) PRs are slotted like own PRs (owner 2026-11-27:
-    "we are owners, we do not need approval, we do the approval"); every landing gate still applies.
-    ~/.claude/state/pr-coordinator/order.json (JSON PR-number array, owner 2026-12-05 "stick strictly this order"):
-    listed PRs land first in that order (unblocker lane ahead of it, never dropped). Empty = FIFO.
-    ADMISSION (CI slots): a red/draft/held listed PR yields to the next eligible one; unlisted PRs are admitted only
-    when no listed PR is eligible or pin-waiting; a slot holder is never pre-empted. Invalid file = page, no admission
-    this tick. LANDING never yields (owner 2026-12-05 strict defined order, one by one): only the first slot PR in
-    landing order may merge, so a red/blocked front slot PR holds every later one back until it merges or leaves its
-    slot (landing_blocked). A slot driven by another session (hold not ours) is never driven by us (it lands itself),
-    but while its holder is LIVE (ledger alive beat) and the hold unexpired it COUNTS AS AHEAD and blocks every later
-    landing (owner 2026-12-08, strict arrival order); only a stale hold (expired, or holder session gone) is
-    skipped. Approved PRs of EVERY owner join the order after order.json's, by arrival (ledger_order).
-  2 Pre-flight CI is UNCAPPED by default (PR_COORDINATOR_PREFLIGHT_WIDTH="all"; owner 2026-12-08 "do not limit ci
-    limit pr count": every eligible PR holds a slot); landing is capped by stack-land's STACK_MAX and strictly in
-    order. Without pre-flight (or when main's ci.yml has no `tier` input) at most WIDTH PRs hold CI (env
-    PR_COORDINATOR_WIDTH, integer >=1, default 4: owner 2026-12-06).
-    LANDING PRIORITY (owner 2026-12-09, routing not a limit): runner compute goes 1 the PR/stack run that is landing,
-    2 the next PR to land (land-next, queue order), 3 every other pre-flight. land-next orders
-    the stack only; it never gates pre-flight admission. While a tier 1 or 2 run is queued or
-    running, tier-3 queued pre-flights yield via ci-cancel and get no new dispatch; they are re-run the first tick no
-    tier 1/2 run is active. Tier 2 dispatches normally beside tier 1. Width stays "all"; nothing is dropped.
-    DISPATCH PACING: pacing, not a limit: every PR gets CI, spread across ticks (#22968, owner 2026-12-09). At most
-    PR_COORDINATOR_DISPATCH_BUDGET (default 20) new workflow dispatches per tick, counting cancelled-run reruns and
-    update-branch of tier-3 PRs; a PR's ci.yml + 5 check workflows cost 6. A spent budget DEFERS the rest (no dispatch
-    key is written; the next tick picks them up in landing order). Tier 1/2 dispatches, stack-land, the findings
-    gate and release promotion are exempt and never wait on it.
-    Per-tick cost follows what CHANGED: a slot PR
-    with a running run and an unchanged (head, main) that is not next to land is skipped (slot_unchanged).
-    Slots are ledger holds `ci-slot:N` (other sessions' holds count).
-    A granted slot is kept through red and conflict until the PR merges, closes or gets a ledger hold
-    (owner 2026-11-28: finish one landing before taking the next); a red slot PR is reported, never replaced.
-    CI is DISPATCHED by this tool for slot PRs (workflow_dispatch; dual mode with the legacy path until main's ci.yml
-    loses `pull_request`; PR_COORDINATOR_DISPATCH=0 is the kill switch). Parking holds BEFORE cutover (every
-    non-slot ready PR is drafted + `ci-parked`); after cutover it is over and existing ones are unparked once. A draft without that label is the author's own.
-    A ledger approve is required for EXTERNAL PRs only (fork or non-owner author); own PRs merge on quality.
-    A release promotion promotes a main commit whose post-merge CI already passed, so it is never given a slot and never gets
-    CI dispatched. It still gets release'"'"'s required metadata checks dispatched at its head, and is merged through safe-merge
-    once ci-gate reports GREEN for it (main'"'"'s own ci.yml push run at that sha succeeded; dev-skills #90).
-    Every other PR's in-flight Actions runs are cancelled through ci-cancel. A slot PR that is behind
-    main is NOT updated for CI (owner 2026-12-09: a sync needs no CI; the stack run is the gate for updating main);
-    its cancelled runs are re-run. Only the oldest slot PR may land.
-  3 CodeRabbit threads awaiting a reply are reported for EVERY open PR, at once, regardless of CI.
-  4 A red check at a PR's head cancels that PR's remaining runs and pages its creator session.
-    Exception: a check that failed on runner infrastructure (INFRA_PATTERNS) is re-run once per
-    (PR, head, job) and logged INFRA-RERUN; a second failure or any other failure is red as above.
+The rules live in ONE place, docs/landing-rules.md in the dev-skills repo; this text names the mechanics and cites rule
+IDs, it does not restate them. Current model: CI runs only on the stack landing on main, up to 8 PRs per stack
+(L4.1, L4.2, L3.2); there are no per-PR pre-flights and no CI on main pushes or main-to-branch syncs (L3.4, L4.2).
+
+  1 ORDER (L1.1 to L1.10): PRs are queued in arrival order after the unblocker lane, with deps.json pins kept and
+    ~/.claude/state/pr-coordinator/order.json (JSON PR-number array) lists PRs that land first, in that order; an
+    empty file means arrival order. A draft, conflicting or red PR keeps its place but stays out of the stack (L1.9). A
+    release promotion is parked last, with no slot and no CI dispatch (L1.8, L6.10). A LIVE foreign hold counts as ahead
+    and a stale one is skipped (L1.7). Landing never yields: only the first PR in landing order may merge (L1.1, L6.2),
+    so a red or blocked front PR holds the later ones back (landing_blocked). An invalid order.json pages and admits
+    nothing this tick.
+  2 ADMISSION (L3.1, L3.5, L2.1): a PR is admitted to a stack only when it is open, ready, mergeable, un-held, approved
+    at its head and not ci-red. `land-next` slot labels only ORDER the stack; stack-land --plan/--build owns the
+    stack (L3.2 to L3.12) and stack-land --land merges it (L6.1 to L6.4). Approval of an external PR is recorded by an
+    owner-side session, never by this tool's identity (L3.11); the review and carry rules are L2.3 and L3.6.
+  3 PER-PR CI IS OFF by default (PR_COORDINATOR_PER_PR_CI unset or 0; L4.1). With it off the tick dispatches no per-PR
+    CI at all: no tier-3 fill, no land-next pre-flight, no recheck, no cancelled-run rerun (dispatch_ci, slot_ci_phase,
+    landing_priority_phase). The code for those paths (slot holds `ci-slot:N`, PR_COORDINATOR_WIDTH,
+    PR_COORDINATOR_PREFLIGHT_WIDTH, the routing tiers of L4.8 and the dispatch budget) stays wired behind
+    PR_COORDINATOR_PER_PR_CI=1 for diagnosis only; its defaults (width 4, pre-flight uncapped) are NOT the current
+    model (L4.1, L4.9) and are not to be relied on. Deleting it needs the owner's word.
+  4 STILL DONE EVERY TICK: label sync (land-next orders the stack), unresolved CodeRabbit threads reported for every
+    open PR (L2.5), red-check paging of the creator session, infra-failure re-run once per (PR, head, job) (L5.6,
+    INFRA_PATTERNS), the proof gate (L2.2; --proof-check), the coordinator-owned metadata dispatches (L3.9, L4.7) and
+    cancels only through ci-cancel (L4.6). A PR behind main is not synced or re-run to be 0-behind (L3.5).
 No active trainmaster is assumed; when one is active (ledger hold `trainmaster`), this tool reports only.
 Prints the queue + an ATTENTION block (JSON lines) the coordinator session relays to owners.
-State: ~/.claude/state/pr-coordinator/ (notified keys, queue.md).
+State: ~/.claude/state/pr-coordinator/ (notified keys, queue.md). PR state is read through scripts/pr_state.py (L9.5).
 """
 import datetime, fcntl, functools, hashlib, importlib.machinery, importlib.util, json, os, re, subprocess, sys
 import tempfile, threading, time
@@ -143,11 +119,13 @@ USAGE = """usage: pr-coordinator [--dry | --proof-check PR | --dispatch PR | --f
   (no args)           one live coordinator pass (takes the pass lock)
   --dry               read-only pass, no lock
   --proof-check PR    validate PR's requirement-proof table, no lock
-  --dispatch PR       dispatch CI for one slot PR's head now (push-and-park); 3 = PR holds no slot
-  --findings-gate PR  dispatch pr-blocking-findings for the head and wait (safe-merge); 0 ok, 1 fail, 3 not applicable
-  --carried-preflight PR  print the SHA whose green pre-flight carries to PR's head (pure-sync only); 0 yes, 1 no
-  --preflight-admit PR  0 when PR may get a pre-flight (signed, non-draft, not held, none for this head;
-                      land-next plays no part), else 2 and the reason
+  --dispatch PR       legacy per-PR CI (L4.1: stack runs only): dispatch CI for one slot PR's head;
+                      3 = PR holds no slot
+  --findings-gate PR  dispatch pr-blocking-findings for the head and wait (safe-merge, stack-land --land; L6.1);
+                      0 ok, 1 fail, 3 not applicable
+  --carried-preflight PR  legacy per-PR CI: print the SHA whose green pre-flight carries to PR's head; 0 yes, 1 no
+  --preflight-admit PR  legacy per-PR CI: 0 when PR may get a pre-flight, else 2 and the reason (always 2 when
+                      PR_COORDINATOR_PER_PR_CI is off)
   -h, --help          this text
 Rules for landing, CI and PRs: docs/landing-rules.md in the dev-skills repo (the one canonical rulebook)."""
 # Owner 2026-11-23: a head pushed after this instant needs a valid requirement-proof table in the PR body before CI starts.
@@ -167,11 +145,36 @@ NEGATIVE_VERDICT = re.compile(r"(fail|fails|failed|does not hold|doesn['\u2019]t
 POSITIVE_VERDICT = re.compile(r"(holds|verified)\b", re.I)   # "holds" / "holds at <sha>" / "verified"
 
 
-def reviewer_verdict_ok(cell):
-    """True when the cell STARTS (after emphasis and an optional reviewer signer) with a positive verdict."""
+# The Reviewer verdict is a closed enum (owner 2026-12-09). `out-of-scope` marks an acceptance criterion the PR honestly
+# does not meet; it needs the follow-up issue named in the Argument cell. The legacy "holds at <sha> as OUT OF SCOPE"
+# form maps to out-of-scope and stays accepted without that naming (existing bodies). proofs=ok = every row holds or
+# is out-of-scope.
+REVIEWER_VERDICTS = ("holds", "out-of-scope", "pending", "fails")
+OUT_OF_SCOPE = re.compile(r"out[\s-]+of[\s-]+scope\b", re.I)
+FOLLOW_UP_ISSUE = re.compile(r"(?<![\w/])#\d+\b|/issues/\d+")
+
+
+def _verdict_text(cell):
     rest = re.sub("^" + VERDICT_LEAD, "", cell)
-    rest = re.sub("^" + VERDICT_LEAD, "", REVIEWER_SIGNER.sub("", rest, 1))
-    return not NEGATIVE_VERDICT.match(rest) and bool(POSITIVE_VERDICT.match(rest))
+    return re.sub("^" + VERDICT_LEAD, "", REVIEWER_SIGNER.sub("", rest, 1))
+
+
+def reviewer_verdict(cell):
+    """(verdict, legacy): verdict is one of REVIEWER_VERDICTS, or "" when the cell's leading word is none of them;
+    legacy is True for the old "holds ... as OUT OF SCOPE" spelling. Only the LEADING verdict counts."""
+    rest = _verdict_text(cell)
+    if NEGATIVE_VERDICT.match(rest):
+        return "fails", False
+    if OUT_OF_SCOPE.match(rest):
+        return "out-of-scope", False
+    if POSITIVE_VERDICT.match(rest):
+        return ("out-of-scope", True) if OUT_OF_SCOPE.search(rest) else ("holds", False)
+    return ("pending" if re.match(r"pending\b", rest, re.I) else ""), False
+
+
+def reviewer_verdict_ok(cell):
+    """True when the cell's verdict is holds or out-of-scope (the follow-up naming is checked per row, not here)."""
+    return reviewer_verdict(cell)[0] in ("holds", "out-of-scope")
 PROOF_COLUMNS = ["ac", "precondition", "postcondition", "establishing lines", "argument", "reviewer"]
 RED = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ERROR", "ACTION_REQUIRED"}
 # Contexts that go red BECAUSE a PR is parked: ci-dispatch-watchdog fails any head with no executed CI
@@ -1765,12 +1768,17 @@ def proof_table_reason(body):
         return "table has no data row"
     for k, row in enumerate(table[2:], 1):
         cells = _cells(row)
+        if len(cells) > len(PROOF_COLUMNS):
+            return f"row {k} has {len(cells)} cells: a literal '|' inside a cell must be written \\|"
         if len(cells) != len(PROOF_COLUMNS) or not all(cells):
             return f"row {k} has an empty cell or the wrong cell count"
         if cells[-1].lower() in UNSIGNED_REVIEWER:
             return f"row {k}: Reviewer not signed"
-        if not reviewer_verdict_ok(cells[-1]):
-            return f"row {k}: Reviewer verdict is not 'holds'"
+        verdict, legacy = reviewer_verdict(cells[-1])
+        if verdict not in ("holds", "out-of-scope"):
+            return f"row {k}: Reviewer verdict is not 'holds' or 'out-of-scope' (got {verdict or 'none'})"
+        if verdict == "out-of-scope" and not legacy and not FOLLOW_UP_ISSUE.search(cells[4]):
+            return f"row {k}: out-of-scope needs the follow-up issue (#N) named in the Argument cell"
     return ""
 
 

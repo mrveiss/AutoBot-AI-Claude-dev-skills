@@ -83,10 +83,36 @@ class Table(unittest.TestCase):
         t = "| AC | Precondition | Postcondition | Establishing lines | Argument |\n|---|---|---|---|---|\n| 1 | a | b | c | d |"
         self.assertIn("header", PC.proof_table_reason(body(t)))
 
+    def row(self, arg, reviewer):
+        return PC.proof_table_reason(body(HEAD + f"| AC1 | a | b | f.py:1 | {arg} | {reviewer} |"))
+
+    def test_reviewer_verdict_is_a_closed_enum(self):
+        for cell, want in (("reviewer: holds at abc", ("holds", False)), ("verified", ("holds", False)),
+                           ("reviewer: out-of-scope", ("out-of-scope", False)),
+                           ("out of scope", ("out-of-scope", False)),
+                           ("holds at abc1234 as OUT OF SCOPE", ("out-of-scope", True)),
+                           ("pending", ("pending", False)), ("fails: x", ("fails", False)), ("lgtm", ("", False))):
+            self.assertEqual(PC.reviewer_verdict(cell), want, cell)
+
+    def test_out_of_scope_needs_the_follow_up_issue_in_the_argument_cell(self):
+        self.assertIn("follow-up issue", self.row("not done here", "reviewer: out-of-scope"))
+        self.assertEqual(self.row("deferred to #4242", "reviewer: out-of-scope"), "")
+        self.assertEqual(self.row("deferred to #4242", "out-of-scope"), "")
+
+    def test_legacy_holds_as_out_of_scope_still_passes_without_naming_an_issue(self):
+        self.assertEqual(self.row("not done here", "reviewer: holds at abc1234 as OUT OF SCOPE"), "")
+
+    def test_pending_and_fails_do_not_pass(self):
+        self.assertIn("not signed", self.row("x", "pending"))
+        self.assertIn("verdict is not 'holds'", self.row("x", "fails: nope"))
+
     def test_escaped_pipe_cell_both_directions(self):
         self.assertEqual(PC.proof_table_reason(body(HEAD + "| AC1 | a \\| b | y | f.py:1 | c \\| d | reviewer: holds |")), "")
         self.assertEqual(PC._cells("| a \\| b | c |"), ["a | b", "c"])
-        self.assertIn("empty", PC.proof_table_reason(body(HEAD + "| AC1 | a | b | f.py:1 | c | d | reviewer: holds |")))
+        seven = body(HEAD + "| AC1 | a | b | f.py:1 | c | d | reviewer: holds |")
+        self.assertIn("literal '|'", PC.proof_table_reason(seven))
+        five = body(HEAD + "| AC1 | a | b | f.py:1 | reviewer: holds |")
+        self.assertIn("empty", PC.proof_table_reason(five))
 
     def test_table_under_another_heading(self):
         self.assertIn("heading", PC.proof_table_reason("## Notes\n\n" + HEAD + ROW))
