@@ -631,10 +631,24 @@ def _rollup(n, head=None):
         return None
 
 
+def parking_artifacts() -> set:
+    """Check names that are parking artifacts, not CI verdicts (declared once in pr_state.py)."""
+    return _load_pr_state().PARKING_ARTIFACTS
+
+
 def failing(n, head=None):
-    """Comma-joined names of failed checks, "" when none failed, None when GitHub could not answer."""
+    """Comma-joined names of failed checks (never a parking artifact), "" when none failed, None when GitHub could
+    not answer."""
     rows = _rollup(n, head)
-    return None if rows is None else ",".join(x["name"] for x in rows if x["state"] in FAIL_STATES)[:300]
+    skip = parking_artifacts()
+    return None if rows is None else ",".join(
+        x["name"] for x in rows if x["state"] in FAIL_STATES and x["name"] not in skip)[:300]
+
+
+def only_parking_artifacts(n, head=None) -> bool:
+    """True when the rollup has rows and every one is a parking artifact: no real CI has a verdict yet."""
+    rows = _rollup(n, head)
+    return bool(rows) and all(x["name"] in parking_artifacts() for x in rows)
 
 
 def only_cancelled(n, head=None) -> bool:
@@ -678,14 +692,23 @@ def thread_counts(p) -> tuple:
     return str(len(open_)), str(len(cr))
 
 
+def _unparked(ci, n, head) -> tuple:
+    """(ci, parked): a red/green rollup made only of parking artifacts is no verdict, so ci is "none"."""
+    parked = ci in ("green", "red") and only_parking_artifacts(n, head)
+    return ("none" if parked else ci), parked
+
+
 def update_pr(r, p) -> None:
     n, key = str(p["number"]), f"lg:pr:{p['number']}"
     old = r.hgetall(key)
     state = (p["commits"]["nodes"][0]["commit"].get("statusCheckRollup") or {}).get("state") if p["commits"]["nodes"] else None
     ci, head = CI.get(state or "", "none"), p["headRefOid"]
+    ci, parked = _unparked(ci, n, head)
     new = {"title": p["title"][:120], "head": head, "state": "OPEN", "ci": ci, "updated": now(),
            "ci_sha": head, "ci_ts": now(), "mergeable": p.get("mergeable") or "UNKNOWN"}
     new["threads"], new["threads_coderabbit"] = thread_counts(p)
+    if parked:
+        new["fails"] = ""
     if ci == "green" and old.get("req_ok") != head:
         gap = required_gap(n, head)
         if gap:
@@ -697,15 +720,23 @@ def update_pr(r, p) -> None:
         ci = refresh_red(n, old, new, head)
     r.hset(key, mapping=new)
     r.persist(key)
-    if not old.get("head"):
-        return
+    if old.get("head"):
+        _pr_events(r, n, old, new, head, ci)
+
+
+def _names(fails) -> set:
+    return set(filter(None, (fails or "").split(",")))
+
+
+def _pr_events(r, n, old, new, head, ci) -> None:
+    """Events for a PR already known to the ledger: head moved, ci turned green/red, failing set changed."""
     who = {"owner": pr_owner(r, n), "merger": old.get("merger")}
     if old["head"] != head:
         stale = "stale" if old.get("review_sha") and not head.startswith(old["review_sha"]) else None
         ev(r, "pr.head_moved", pr=n, head=head[:9], prev=old["head"][:9], review=stale, **who)
     if old.get("ci") != ci and ci in ("green", "red"):
         ev(r, f"pr.{ci}", pr=n, head=head[:9], fails=new.get("fails"), **who)
-    elif ci == "red" and old.get("head") == head and set(filter(None, (old.get("fails") or "").split(","))) != set(filter(None, new["fails"].split(","))):
+    elif ci == "red" and old.get("head") == head and _names(old.get("fails")) != _names(new["fails"]):
         ev(r, "pr.red", pr=n, head=head[:9], fails=new["fails"], note="failing set changed", **who)
 
 

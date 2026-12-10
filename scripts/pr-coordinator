@@ -179,8 +179,16 @@ PROOF_COLUMNS = ["ac", "precondition", "postcondition", "establishing lines", "a
 RED = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ERROR", "ACTION_REQUIRED"}
 # Contexts that go red BECAUSE a PR is parked: ci-dispatch-watchdog fails any head with no executed CI
 # (#12823/#13045). For a parked PR that is the queue working, not a defect; counting it as red would bar
-# the PR from ever getting the slot that would clear it.
-PARKING_ARTIFACTS = {"ci-dispatch-watchdog"}
+# the PR from ever getting the slot that would clear it. Declared once, in pr_state.py (shared with ledger).
+def _parking_artifacts():
+    path = Path(__file__).resolve().parent / "pr_state.py"
+    loader = importlib.machinery.SourceFileLoader("pr_state_for_coordinator", str(path))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_state_for_coordinator", loader))
+    loader.exec_module(mod)
+    return mod.PARKING_ARTIFACTS
+
+
+PARKING_ARTIFACTS = _parking_artifacts()
 # Contexts that fail on MAIN itself because of a tracked defect: {context: fix PR}. A PR red only on these
 # is not at fault and must not lose its FIFO place; once it next holds a slot it is updated to main and
 # reruns. Remove an entry once its fix has landed and the stale reds have cycled through.
@@ -1861,6 +1869,8 @@ def proof_status(p, seen=None):
     """Empty string when CI may start for this head; else why not (requirement-proof gate, owner 2026-11-23).
     The exemption verdict is persisted per (PR, head) in `seen` (notified.json) so the commit and timeline API
     calls are made once per head, not every tick."""
+    if p.get("baseRefName") == RELEASE_BASE:
+        return ""   # out of scope: base=release (owner-merged sync PR, no CI, body rewritten by sync, #22872)
     reason = proof_table_reason(p.get("body"))
     if not reason:
         return ""

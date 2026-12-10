@@ -23,6 +23,16 @@ def body(table, heading="## Requirement proofs"):
     return f"Summary\n\n{heading}\n\n{table}\n\nMore text"
 
 
+class ReleaseBase(unittest.TestCase):
+    def test_release_sync_pr_needs_no_proof_table(self):
+        p = {"number": 5, "headRefOid": "a" * 40, "body": "sync body", "baseRefName": "release"}
+        self.assertEqual(PC.proof_status(p, {}), "")
+
+    def test_non_release_base_still_requires_the_table(self):
+        p = {"number": 5, "headRefOid": "a" * 40, "body": "sync body", "baseRefName": "main"}
+        self.assertNotEqual(PC.proof_status(p, {"5:proof-exempt:" + "a" * 40: 0}), "")
+
+
 class Table(unittest.TestCase):
     def test_valid(self):
         self.assertEqual(PC.proof_table_reason(body(HEAD + ROW)), "")
