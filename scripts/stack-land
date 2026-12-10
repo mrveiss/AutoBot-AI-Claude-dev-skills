@@ -882,7 +882,11 @@ def cmd_precheck_only(ref):
 # `git worktree add --detach` a throwaway, run only the tests the PR touches in the newest EXISTING venv.
 # Never a clone, never a venv build, never pip: a missing mirror or venv is `skipped <reason>`.
 TARGETED_MAX = int(os.environ.get("STACK_LAND_TARGETED_MAX", "40"))   # test files per PR, else skipped too-many
-TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   # seconds, per PR
+TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   # seconds, per PR (all groups)
+TARGETED_GROUP_TAIL = 40     # output lines surfaced for a group that ends in a collection/usage error (rc not 0/1)
+# The mirror is bare: it has refs/heads/main (fetched by the merge check) but no origin/main, which the ratchet and
+# reach-floor tests (repo_tests/_ratchet_base.py, via AUTOBOT_RATCHET_BASE_REF; _reach_base.py reuses its base) need.
+TARGETED_BASE_REF = "refs/heads/main"
 # Guard tests that watch a path the PR changed but that no sibling-name rule finds: (fnmatch on the changed path, test).
 GUARD_TESTS = (
     ("pipeline-scripts/preboard_guard_lane_skips.py", "repo_tests/preboard_guard_lane_21359_test.py"),
@@ -954,6 +958,29 @@ echo "@@MERGE $MR"
 '''
 
 
+def targeted_groups_script():
+    """Remote part: one pytest session per top-level root (ci.yml #13084: autobot-backend and autobot-slm-backend must
+    not share a session), the SLM group on the SLM interpreter, rc = worst group, all FAILED ids, and the last
+    TARGETED_GROUP_TAIL lines of any group that ended in a collection/usage error (rc not 0/1)."""
+    return f'''echo "@@SEL ${{#SEL[@]}}"; export PATH="$V/bin:$PATH"; S=$SECONDS
+export AUTOBOT_RATCHET_BASE_REF={TARGETED_BASE_REF}
+SLM_PY="$V/bin/python"; [ -x "$R/venvs/slm/bin/python" ] && SLM_PY="$R/venvs/slm/bin/python"
+declare -A GRP; for f in "${{SEL[@]}}"; do g="${{f%%/*}}"; case "$f" in */*) ;; *) g=.;; esac; GRP[$g]+="$f"$'\n'; done
+RC=0; GI=0
+for g in $(printf '%s\n' "${{!GRP[@]}}" | sort); do
+  mapfile -t G < <(printf '%s' "${{GRP[$g]}}"); GI=$((GI+1)); PY=python; [ "$g" = autobot-slm-backend ] && PY="$SLM_PY"
+  B=$(({TARGETED_TIMEOUT}-(SECONDS-S))); GL="$W.$GI.log"
+  if [ "$B" -le 0 ]; then r=124; : >"$GL"; else
+    timeout "$B" nice -n 19 ionice -c3 "$PY" -m pytest "${{G[@]}}" -q -p no:cacheprovider -rfE >"$GL" 2>&1; r=$?; fi
+  echo "@@GROUP $g rc=$r n=${{#G[@]}}"
+  grep -E '^(FAILED|ERROR) ' "$GL" | sed 's/^/@@FAIL /'
+  if [ "$r" -ne 0 ] && [ "$r" -ne 1 ]; then tail -n {TARGETED_GROUP_TAIL} "$GL" | sed "s|^|@@PTAIL [$g] |"; fi
+  [ "$r" -gt "$RC" ] && RC=$r; rm -f "$GL"
+done
+echo "@@PYTEST rc=$RC seconds=$((SECONDS-S))"
+'''
+
+
 def targeted_script(n, cands, tag, merge_sha, head_sha):
     """Remote script: busy guard, fetch refs/pull/N/merge (the PR merged onto main) and main into the EXISTING
     mirror, verify parent1 == main tip, parent2 == PR head, ref == API merge_commit_sha, throwaway detached worktree,
@@ -974,13 +1001,7 @@ V=""; for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null); do case "$d" in *.tmp-*) con
 cd "$W"; SEL=(); for f in {" ".join(q(c) for c in cands)}; do [ -f "$f" ] && SEL+=("$f"); done
 [ "${{#SEL[@]}}" -gt 0 ] || {{ echo "@@SKIP no-tests"; exit 0; }}
 [ "${{#SEL[@]}}" -le {TARGETED_MAX} ] || {{ echo "@@SKIP too-many"; exit 0; }}
-echo "@@SEL ${{#SEL[@]}}"; export PATH="$V/bin:$PATH"; S=$SECONDS
-timeout {TARGETED_TIMEOUT} nice -n 19 ionice -c3 python -m pytest "${{SEL[@]}}" -q -p no:cacheprovider -rfE \\
-  >"$W.log" 2>&1
-echo "@@PYTEST rc=$? seconds=$((SECONDS-S))"
-grep -E '^(FAILED|ERROR) ' "$W.log" | sed 's/^/@@FAIL /'; tail -n {PRECHECK_TAIL} "$W.log" | sed 's/^/@@PTAIL /'
-rm -f "$W.log"
-'''
+{targeted_groups_script()}'''
 
 
 def targeted_verdict(out):
@@ -997,8 +1018,9 @@ def targeted_verdict(out):
     if res["pytest_rc"] == 0:
         return "pass", dirty
     ids = [re.sub(r"^(?:FAILED|ERROR) (\S+).*$", r"\1", f) for f in res["fails"]]
+    broken = [f"{g}:rc={r}" for g, r in re.findall(r"^@@GROUP (\S+) rc=(\d+)", out, re.M) if r not in ("0", "1")]
     why = "timeout" if res["pytest_rc"] == 124 else f"rc={res['pytest_rc']}"
-    return "fail " + (" ".join(ids) if ids else why), dirty
+    return "fail " + (" ".join(ids + broken) if ids or broken else why), dirty
 
 
 def targeted_one(n):
@@ -1017,6 +1039,9 @@ def targeted_one(n):
     if rc == 255:
         precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
     verdict, dirty = targeted_verdict(out)
+    if verdict.startswith("fail"):
+        for line in parse_precheck(out)["ptail"]:
+            print(f"#{n} {line}")
     for w in dirty:
         print(f"WARNING #{n}: throwaway worktree {w} is DIRTY and was NOT removed (no --force)", file=sys.stderr)
     return verdict

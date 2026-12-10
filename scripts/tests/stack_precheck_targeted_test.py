@@ -59,6 +59,72 @@ class Script(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+class Groups(unittest.TestCase):
+    """One pytest session per root (ci.yml #13084), rc aggregated, base ref exported, rc!=0/1 tails surfaced."""
+    def script(self):
+        return SL.targeted_script(7, ["autobot-backend/a_test.py", "autobot-slm-backend/b_test.py",
+                                      "repo_tests/c_test.py"], "t", "m" * 40, "h" * 40)
+
+    def test_one_pytest_session_per_root_not_one_mixed_session(self):
+        s = self.script()
+        self.assertEqual(s.count("-m pytest"), 1)               # one call site, inside the per-group loop
+        self.assertIn('GRP[$g]+=', s)
+        self.assertNotIn('pytest "${SEL[@]}"', s)
+        self.assertIn('"$PY" -m pytest "${G[@]}"', s)
+        self.assertIn('[ "$g" = autobot-slm-backend ] && PY="$SLM_PY"', s)
+
+    def test_env_var_and_tail_in_script(self):
+        s = self.script()
+        self.assertIn("export AUTOBOT_RATCHET_BASE_REF=refs/heads/main", s)
+        self.assertIn(f"tail -n {SL.TARGETED_GROUP_TAIL}", s)
+        self.assertEqual(SL.TARGETED_GROUP_TAIL, 40)
+
+    def run_groups(self, fake_rc):
+        """Execute the grouping loop for real with a fake `python` whose rc depends on the group's first arg."""
+        import tempfile
+        s = self.script()
+        a, b = s.index("SLM_PY="), s.index('echo "@@PYTEST')
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "bin").mkdir()
+            fake = Path(d) / "bin" / "python"
+            fake.write_text('#!/bin/bash\necho "session: $*" >&2\ncase "$3" in\n' + "".join(
+                f'  {k}/*) echo "FAILED {k}/x::t - boom"; echo tail-of-{k}; exit {v};;\n' for k, v in fake_rc.items())
+                + "  *) exit 0;;\nesac\n")
+            fake.chmod(0o755)
+            prog = (f'W={d}/w; V={d}; R={d}; S=$SECONDS; SEL=(autobot-backend/a_test.py autobot-slm-backend/b_test.py '
+                    f'repo_tests/c_test.py repo_tests/d_test.py); PATH={d}/bin:$PATH\n' + s[a:b]
+                    + 'echo "RC=$RC"\n')
+            r = subprocess.run(["bash", "-c", prog], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_each_root_is_its_own_session_and_rc_is_worst_group(self):
+        out = self.run_groups({"autobot-backend": 1, "autobot-slm-backend": 4})
+        self.assertIn("@@GROUP autobot-backend rc=1 n=1", out)
+        self.assertIn("@@GROUP autobot-slm-backend rc=4 n=1", out)
+        self.assertIn("@@GROUP repo_tests rc=0 n=2", out)         # both repo_tests files in ONE session
+        self.assertIn("RC=4", out)
+        self.assertIn("@@FAIL FAILED autobot-backend/x::t - boom", out)
+        self.assertIn("@@PTAIL [autobot-slm-backend] tail-of-autobot-slm-backend", out)
+        self.assertNotIn("@@PTAIL [autobot-backend]", out)         # rc=1 is an ordinary test failure: no tail
+
+    def test_all_groups_pass_rc_zero(self):
+        self.assertIn("RC=0", self.run_groups({}))
+
+    def test_verdict_names_a_group_that_failed_without_ids(self):
+        out = "@@SEL 3\n@@GROUP repo_tests rc=4 n=2\n@@GROUP autobot-backend rc=0 n=1\n@@PYTEST rc=4 seconds=3\n"
+        self.assertEqual(SL.targeted_verdict(out)[0], "fail repo_tests:rc=4")
+
+    def test_tail_is_printed_for_failures_only(self):
+        out = "@@GROUP g rc=4 n=1\n@@PYTEST rc=4 seconds=1\n@@PTAIL [g] usage error\n"
+        with mock.patch.dict(os.environ, ENV), \
+                mock.patch.object(SL, "pr_changed_files", return_value=["g/a_test.py"]), \
+                mock.patch.object(SL, "pr_merge_info", return_value=("m", "h", "")), \
+                mock.patch.object(SL, "ssh_run", return_value=(0, out)), mock.patch("builtins.print") as pr:
+            self.assertEqual(SL.targeted_one(9), "fail g:rc=4")
+        self.assertIn("#9 [g] usage error", "\n".join(str(c.args[0]) for c in pr.call_args_list if c.args))
+
+
 class MergeRef(unittest.TestCase):
     def info(self, rc, out):
         with mock.patch.object(SL, "gh_api", return_value=(rc, out, "")):
