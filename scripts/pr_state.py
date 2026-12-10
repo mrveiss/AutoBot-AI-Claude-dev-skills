@@ -25,6 +25,10 @@ RUN_LOOKUPS = int(os.environ.get("LEDGER_PRS_RUN_LOOKUPS", "10"))   # single-run
 BOT = "github-actions[bot]"
 RED = ("failure", "timed_out", "startup_failure", "action_required")
 SHA = re.compile(r"^[0-9a-f]{7,40}$")
+# Contexts that go red BECAUSE a PR is parked (ci-dispatch-watchdog fails any head with no executed CI, and after
+# AutoBot-AI #23032 posts success): a parking artifact, never a CI verdict. The ONE declaration; pr-coordinator and
+# ledger both read it from here.
+PARKING_ARTIFACTS = {"ci-dispatch-watchdog"}
 
 # ---- THE schema: closed sets for every status column --------------------------------------------
 CI_STATES = ("none", "running", "green", "red", "stale", "cancelled")
