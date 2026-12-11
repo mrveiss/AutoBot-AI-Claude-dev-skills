@@ -106,7 +106,12 @@ def merge_chain(base, prs, conflict_files=None):
     """No-ff merge of each PR head into the running tip, as GitHub's 'Create a merge commit' does.
     Returns (steps, conflict) where conflict is None or (pr, reason); steps cover the PRs that merged cleanly.
     `conflict_files`, if given (a list), receives the unmerged paths of the conflicting merge."""
-    git("checkout", "-q", "--detach", base, check=True)
+    # The scratch repo is stack-land's own: an interrupted build (killed mid merge/checkout) leaves it dirty and
+    # every later build refuses on checkout. Its content is always rebuildable from fetched refs, so start clean.
+    git("merge", "--abort")
+    git("reset", "--hard", "-q")
+    # -f: untracked leftovers of a half-done checkout (files the target tree itself carries) block a plain one.
+    git("checkout", "-q", "-f", "--detach", base, check=True)
     steps = []
     for n, head in prs:
         f = pr_facts(n)
@@ -1084,7 +1089,15 @@ def prebuild_prechecks(ok, dry, precheck, targeted):
     return ok
 
 
-def cmd_build(nums, mx, dry, precheck=False, targeted=False):
+def chained_base(on):
+    """--on SID (owner 2026-12-11, "keep the pace"): build ON a running stack's tip, merge-queue style, so
+    this run proves the tree main will have once SID lands. Returns (base sha, base tree)."""
+    parent = load(on)
+    git("fetch", "-q", "origin", f"+refs/heads/{parent['branch']}:refs/remotes/origin/{parent['branch']}", check=True)
+    return parent["tip"], parent["tip_tree"]
+
+
+def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None):
     refused = []
     ok, stop = plan_prs(nums, mx, refused)
     if (stop or len(ok) != len(nums[:mx])) and not dry:
@@ -1094,6 +1107,10 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False):
     ok = prebuild_prechecks(ok, dry, precheck, targeted)
     ensure_scratch()
     base = git("rev-parse", "origin/main")[1]
+    base_tree = git("rev-parse", "origin/main^{tree}")[1]
+    diff_base = base   # ci.yml requires base_sha on main: a chained run diffs the parent's changes AND its own
+    if on:
+        base, base_tree = chained_base(on)
     prs = ok if not dry else [(n, pr_facts(n)["headRefOid"]) for n in nums[:mx]]
     if not dry:
         prs = sync_members(prs)
@@ -1107,8 +1124,8 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False):
     sid = new_id()
     state = {"id": sid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "base": base, "prs": steps,
              "tip": tip, "tip_tree": tree, "branch": f"stack/{sid}", "run_id": None, "landed": [],
-             "ours": stack_ours([x["pr"] for x in steps])}
-    state["precheck"] = precheck
+             "ours": stack_ours([x["pr"] for x in steps]), "base_tree": base_tree, "parent": on,
+             "diff_base": diff_base, "precheck": precheck}
     return finish_build(state, dry)
 
 
@@ -1176,7 +1193,7 @@ def finish_build(st, dry):
     if not gate_precheck(st):
         die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (PRECHECK FAILED): fix every failure listed "
             "above, then rebuild", 3)
-    st["run_id"] = dispatch_stack(st["id"], st["tip"], st["base"], ours=st["ours"])
+    st["run_id"] = dispatch_stack(st["id"], st["tip"], st.get("diff_base") or st["base"], ours=st["ours"])
     save(st)
     print(f"stack {st['id']} pushed and dispatched; run {st['run_id']}. Next: stack-land --status {st['id']}")
     return 0
@@ -1247,10 +1264,14 @@ def land_preconditions(st):
     if (status, concl, sha) != ("completed", "success", st["tip"]):
         die(f"refused by gate stack-run: run is {status}/{concl} at {sha[:9]}, "
             f"need completed/success at tip {st['tip'][:9]}")
-    if live_main() != st["base"]:
+    live = live_main()
+    resumed = bool(st.get("landed")) and live == st.get("expected_main")
+    if live != st["base"] and not resumed and not chained_base_reached(st, live):
         die("refused by gate main-moved: main is not at the stack base, rebuild")
     had = {}
     for s in st["prs"]:
+        if s["pr"] in st.get("landed", []):
+            continue   # resume after a partial landing: this one is already on main
         f = pr_facts(s["pr"])
         if f["headRefOid"] != s["head"]:
             die(f"refused by gate head-moved: #{s['pr']} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}")
@@ -1274,6 +1295,26 @@ def merge_refusal(s, expected):
     return ""
 
 
+def chained_base_reached(st, live):
+    """A stack built --on another: its base is that stack's tip, which never becomes main's SHA (landing re-merges each
+    PR). Main has reached it when main's TREE is the base tree the run proved on; then main's SHA is the start point."""
+    if not st.get("parent") or not st.get("base_tree"):
+        return False
+    git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True)
+    if git("rev-parse", "origin/main")[1] != live or git("rev-parse", "origin/main^{tree}")[1] != st["base_tree"]:
+        return False
+    st["chain_start"] = live
+    return True
+
+
+def merged_despite_error(n, head):
+    """A 5xx from `gh pr merge` can come back after GitHub merged the PR: count it as landed only when the PR is MERGED
+    at exactly the head we asked for (2026-12-11, #22503 merged behind a 502 and the stack could not resume)."""
+    rc, out, _ = pc().sh_rc("gh", "pr", "view", str(n), "--repo", REPO, "--json", "state,headRefOid",
+                            "--jq", '.state + " " + .headRefOid')
+    return rc == 0 and out.strip() == f"MERGED {head}"
+
+
 def land_one(st, s):
     n = s["pr"]
     expected = st.get("expected_main") or st["base"]
@@ -1284,7 +1325,7 @@ def land_one(st, s):
     # CI is not bypassed: the stack run is green, the findings gate passed, and the tree check follows.
     rc, _, err = pc().sh_rc("gh", "pr", "merge", str(n), "--repo", REPO, "--admin", "--merge",
                             "--match-head-commit", s["head"])
-    if rc:
+    if rc and not merged_despite_error(n, s["head"]):
         return f"#{n} refused by gate merge (gh pr merge): {err[:200]}"
     st["landed"].append(n)                  # merged on GitHub NOW: nothing after this may re-label it as unmerged
     st["expected_main"] = live_main()
@@ -1350,9 +1391,12 @@ def cmd_land(sid):
     for n in had:   # first, so the sync workflow cannot move heads; restored below for every PR that does not merge
         pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--remove-label", SLOT_LABEL)
     problem, warn, restored, failed = None, [], [], []
-    st["expected_main"] = st["base"]
+    if not st.get("landed"):
+        st["expected_main"] = st.get("chain_start") or st["base"]
     try:
         for s in st["prs"]:
+            if s["pr"] in st["landed"]:
+                continue
             problem = land_one(st, s)
             if problem:
                 break
@@ -1378,7 +1422,7 @@ def probe_start(st, m):
     tip = st["prs"][m - 1]["merge_sha"]
     branch = probe_branch(st, m)
     git("push", "-f", "origin", f"{tip}:refs/heads/{branch}", check=True)
-    rid = dispatch_stack(st["id"], tip, st["base"], branch, ours=st.get("ours", False))
+    rid = dispatch_stack(st["id"], tip, st.get("diff_base") or st["base"], branch, ours=st.get("ours", False))
     st["bisect"]["probes"][str(m)] = {"run_id": rid, "tip": tip, "branch": branch}
     save(st)
     print(f"probe prefix {m} (PRs {[s['pr'] for s in st['prs'][:m]]}) dispatched on {branch}, run {rid}")
@@ -1608,6 +1652,7 @@ def build_parser():
                     "a no-op; PR_COORDINATOR_PREFLIGHT=0 restores the legacy gate)")
     ap.add_argument("--max", type=int, default=STACK_MAX)  # owner 2026-12-08: stacks of up to 8 (env STACK_LAND_MAX)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--on", metavar="ID", help="with --build: build on stack ID's tip (merge-queue chaining)")
     ap.add_argument("--precheck", action="store_true", help="run the sidepiece pre-check first (opt-in, #152)")
     ap.add_argument("--no-precheck", action="store_true", help="accepted no-op alias (the pre-check is off by default)")
     ap.add_argument("prs", nargs="*", type=int)
@@ -1634,7 +1679,7 @@ def main():
         if not a.prs:
             die("give PR numbers in landing order")
         return cmd_plan(a.prs, a.max) if a.plan else cmd_build(a.prs, a.max, a.dry_run,
-                                              a.precheck and not a.no_precheck, a.precheck_targeted)
+                                              a.precheck and not a.no_precheck, a.precheck_targeted, a.on)
     if a.split:
         return cmd_split_cleanup(a.split) if a.cleanup else cmd_split(a.split)
     return cmd_status(a.status) if a.status else cmd_land(a.land)
