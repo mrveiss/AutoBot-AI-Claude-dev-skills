@@ -484,6 +484,38 @@ class FindingsGate(Base):
         PC.time.sleep = lambda s: None
         self.assertEqual(PC._wait_findings(7, HEAD, time.time() - 1, 5), 0)
 
+    def _clocked_wait(self, states):
+        """Run _wait_findings over a scripted run-state list with a fake clock that advances 10s per poll."""
+        mk = lambda st, c: {"id": 5, "path": ".github/workflows/pr-blocking-findings.yml", "status": st,
+                            "conclusion": c, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(0))}
+        seq = iter(states)
+        clock = [1000.0]
+        orig_runs, orig_time, orig_sleep = PC._dispatched_runs, PC.time.time, PC.time.sleep
+        self.addCleanup(setattr, PC, "_dispatched_runs", orig_runs)
+        self.addCleanup(setattr, PC.time, "time", orig_time)
+        self.addCleanup(setattr, PC.time, "sleep", orig_sleep)
+        PC._dispatched_runs = lambda sha: [mk(*next(seq))]
+        PC.time.time = lambda: clock[0]
+        PC.time.sleep = lambda secs: clock.__setitem__(0, clock[0] + secs)
+        return PC._wait_findings(7, HEAD, 0, 5)
+
+    def test_a_run_queued_past_the_run_bound_still_lands_when_it_succeeds(self):
+        """#176: a deep Actions queue refused a green stack at FINDINGS_WAIT_SECS while the run was still queued."""
+        self.addCleanup(setattr, PC, "FINDINGS_WAIT_SECS", PC.FINDINGS_WAIT_SECS)
+        PC.FINDINGS_WAIT_SECS = 30
+        states = [("queued", None)] * 60 + [("in_progress", None), ("completed", "success")]
+        self.assertEqual(self._clocked_wait(states), 0)
+
+    def test_a_run_that_never_starts_times_out_at_the_queue_bound(self):
+        self.addCleanup(setattr, PC, "FINDINGS_QUEUE_SECS", PC.FINDINGS_QUEUE_SECS)
+        PC.FINDINGS_QUEUE_SECS = 100
+        self.assertEqual(self._clocked_wait([("queued", None)] * 50), 1)
+
+    def test_a_started_run_that_stalls_times_out_at_the_run_bound(self):
+        self.addCleanup(setattr, PC, "FINDINGS_WAIT_SECS", PC.FINDINGS_WAIT_SECS)
+        PC.FINDINGS_WAIT_SECS = 30
+        self.assertEqual(self._clocked_wait([("in_progress", None)] * 50), 1)
+
     def test_before_cutover_and_kill_switch_are_not_applicable(self):
         self.cut = False
         self.assertEqual(self.run_gate("failure"), 3)
