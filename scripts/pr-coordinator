@@ -934,6 +934,9 @@ RELEASE_CHECK_WORKFLOWS = (FINDINGS_WORKFLOW, "no-commit-trailers.yml")   # rele
 DISPATCH_GRACE_SECS = int(os.environ.get("PR_COORDINATOR_DISPATCH_GRACE_SECS", "180"))
 DISPATCH_MAX_TRIES = int(os.environ.get("PR_COORDINATOR_DISPATCH_MAX_TRIES", "3"))
 FINDINGS_WAIT_SECS = int(os.environ.get("PR_COORDINATOR_FINDINGS_WAIT_SECS", "300"))
+#: How long a dispatched findings run may sit QUEUED before the gate gives up (#176): a deep Actions queue is
+#: not a stall, so the queue gets its own generous bound and FINDINGS_WAIT_SECS bounds only a STARTED run.
+FINDINGS_QUEUE_SECS = int(os.environ.get("PR_COORDINATOR_FINDINGS_QUEUE_SECS", "7200"))
 LOCK_RETRIES, LOCK_RETRY_SLEEP = 10, 2                              # dispatch_cli waits ~20s for the pass lock
 SEEN_MAX_AGE_SECS = 14 * 86400
 MIRROR_PREFIX = "ci/pr-"
@@ -1676,23 +1679,39 @@ def findings_gate_cli(n):
     return _wait_findings(n, p["headRefOid"], t0, (seen.get("k") or {}).get("run_id"))
 
 
-def _wait_findings(n, sha, t0, run_id=None):
-    """Wait for THE run this gate dispatched (by id), else the newest findings run at this head created after t0.
+def _newest_findings_run(sha, t0, run_id):
+    """THE run this gate dispatched (by id), else the newest findings run at this head created after t0.
     Polls `_dispatched_runs` directly: the tick memo would return the pre-dispatch list forever."""
-    deadline = time.time() + FINDINGS_WAIT_SECS
-    while time.time() < deadline:
-        runs = [r for r in (_dispatched_runs(sha) or []) if (r.get("path") or "").endswith("/" + FINDINGS_WORKFLOW)
-                and r.get("created_at", "9") >= _iso(t0 - 5)]
-        if run_id:
-            runs = [r for r in runs if r.get("id") == run_id] or runs
-        newest = max(runs, key=lambda r: r.get("created_at", ""), default=None)
-        if newest and newest.get("status") == "completed":
+    runs = [r for r in (_dispatched_runs(sha) or []) if (r.get("path") or "").endswith("/" + FINDINGS_WORKFLOW)
+            and r.get("created_at", "9") >= _iso(t0 - 5)]
+    if run_id:
+        runs = [r for r in runs if r.get("id") == run_id] or runs
+    return max(runs, key=lambda r: r.get("created_at", ""), default=None)
+
+
+def _wait_findings(n, sha, t0, run_id=None):
+    """Wait for the dispatched findings run's conclusion, bounded by its progress, not the wall clock (#176).
+
+    A run not yet started (absent or queued) waits up to FINDINGS_QUEUE_SECS; once it is in progress it has
+    FINDINGS_WAIT_SECS to finish. A green stack is no longer refused because the hosted queue was deep."""
+    queue_deadline, run_deadline = time.time() + FINDINGS_QUEUE_SECS, None
+    while True:
+        newest = _newest_findings_run(sha, t0, run_id)
+        status = (newest or {}).get("status")
+        if status == "completed":
             concl = newest.get("conclusion")
             print(f"#{n} findings gate: {concl}")
             return 0 if concl == "success" else 1
+        now = time.time()
+        if status == "in_progress" and run_deadline is None:
+            run_deadline = now + FINDINGS_WAIT_SECS
+        if run_deadline is not None and now >= run_deadline:
+            print(f"#{n} findings gate: no conclusion within {FINDINGS_WAIT_SECS}s of starting")
+            return 1
+        if run_deadline is None and now >= queue_deadline:
+            print(f"#{n} findings gate: run not started within {FINDINGS_QUEUE_SECS}s")
+            return 1
         time.sleep(10)
-    print(f"#{n} findings gate: no conclusion within {FINDINGS_WAIT_SECS}s")
-    return 1
 
 
 def _main_status(sha):
