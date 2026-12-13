@@ -1113,6 +1113,7 @@ def chained_base(on):
     """--on SID (owner 2026-12-11, "keep the pace"): build ON a running stack's tip, merge-queue style, so
     this run proves the tree main will have once SID lands. Returns (base sha, base tree)."""
     parent = load(on)
+    need_branch(parent, "building on it (--on)")
     git("fetch", "-q", "origin", f"+refs/heads/{parent['branch']}:refs/remotes/origin/{parent['branch']}", check=True)
     return parent["tip"], parent["tip_tree"]
 
@@ -1195,6 +1196,12 @@ def gate_precheck(st):
     return True
 
 
+def retire_failed_precheck(st):
+    """The branch was pushed but never dispatched: retire it; a failure names the retry command."""
+    warn = retire_branches(st, {st["branch"]: st["tip"]}, "pre-check failed, never dispatched")
+    warn_out(warn + [f"{st['id']}: retry: stack-land --split {st['id']} --cleanup"] * bool(warn))
+
+
 def finish_build(st, dry):
     steps = [(s['pr'], s['head'][:9], s['merge_sha'][:9], s['tree'][:9]) for s in st["prs"]]
     print(json.dumps({k: v for k, v in st.items() if k != "prs"} | {"prs": steps}))
@@ -1211,7 +1218,7 @@ def finish_build(st, dry):
     git("push", "origin", f"{st['tip']}:refs/heads/{st['branch']}", check=True)
     save(st)
     if not gate_precheck(st):
-        warn_out(retire_branches(st, {st["branch"]: st["tip"]}, "pre-check failed, never dispatched"))
+        retire_failed_precheck(st)
         die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (PRECHECK FAILED): fix every failure listed "
             "above, then rebuild", 3)
     st["run_id"] = dispatch_stack(st["id"], st["tip"], st.get("diff_base") or st["base"], ours=st["ours"])
@@ -1271,26 +1278,50 @@ def try_lock():
     return f
 
 
-def retire_on_status(sid, status, concl):
-    """--status retires a concluded stack (#183) only while it holds the stack lock, so it cannot race a --split saving
-    the same state file; a held lock skips retirement this time (never blocks: status must not hang, #174). The state
-    is re-read under the lock."""
-    if status != "completed" or concl == "success":
-        return
+def with_stack_lock(fn):
+    """Run fn() holding the stack lock. A held lock skips it with a named warning: status must never hang (#174)."""
     lock = try_lock()
     if lock is None:
         print("WARNING: retire skipped: stack lock held (build/land/split running)", file=sys.stderr)
         return
     try:
-        st = load(sid)
-        warn_out(retire_if_concluded(st, status, concl, lambda: run_ended_at(st)))
+        fn()
     finally:
         lock.close()
+
+
+def retire_on_status(sid, status, concl):
+    """--status retires a concluded stack (#183) only under the stack lock, so it cannot race a --split saving the same
+    state file. Both the state and the run are read again under the lock: the decision is made on the fresh status,
+    conclusion and re-run flag, never on what was read before a --split could have run."""
+    if status != "completed" or concl == "success":
+        return
+
+    def go():
+        st = load(sid)
+        fresh, fresh_concl, _, _ = run_info(st)
+        warn_out(retire_if_concluded(st, fresh, fresh_concl, lambda: run_ended_at(st)))
+    with_stack_lock(go)
+
+
+def retry_unfinished_retire(sid, st):
+    """A stack with no run (its pre-check failed, nothing dispatched) can still hold branches a retire left behind:
+    retry them under the lock and report the result."""
+    rec = st.get("retired") or {}
+    if not rec or rec.get("done"):
+        return
+
+    def go():
+        cur = load(sid)
+        warn_out(retire_branches(cur, cur["retired"]["tips"], cur["retired"]["reason"]))
+        print(f"retire retried for stack {sid}: done={cur['retired']['done']}")
+    with_stack_lock(go)
 
 
 def cmd_status(sid):
     st = load(sid)
     if not st.get("run_id"):
+        retry_unfinished_retire(sid, st)
         die("stack has no recorded run id")
     status, concl, sha, url = run_info(st)
     tip = "tip" if sha == st["tip"] else "NOT the recorded tip " + st["tip"][:9]
@@ -1766,6 +1797,17 @@ def main_ci_ok(sha):
     return not main_ci_why(sha)
 
 
+def need_branch(st, why):
+    """What needs a stack's own branch (`why`) dies with a named message when a retire already deleted it, naming the
+    recorded tip and the restore command. An unreadable remote is left to the caller's own git call."""
+    rec = st.get("retired")
+    if not rec or remote_tip(st["branch"], []) != "":
+        return
+    tip = rec["tips"].get(st["branch"], st["tip"])
+    die(f"stack {st['id']} was retired ({rec['reason']}): {st['branch']} is gone and {why} needs it. "
+        f"restore: git push origin {tip}:refs/heads/{st['branch']}")
+
+
 def split_gate(st):
     """Preconditions for bisecting, in order: run completed (else wait, rc 2), red conclusion (else refuse), red twice
     (re-run once), main green at the stack base. Returns an rc to stop with, or None to go on."""
@@ -1778,6 +1820,7 @@ def split_gate(st):
     if concl not in RED_CONCLUSIONS:
         die(f"stack run ended {concl}: not a red verdict, nothing to bisect")
     if not st.get("rerun"):
+        need_branch(st, "re-running the stack run (gh run rerun --failed)")
         rerun_run(st["run_id"])
         st["rerun"] = True
         save(st)

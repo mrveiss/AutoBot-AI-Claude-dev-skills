@@ -306,6 +306,40 @@ class Supersede(FakeRemote):
         self.assertEqual(self.deleted(), ["stack/20261213-1200"])
 
 
+class NeedBranch(FakeRemote):
+    """What needs a retired stack's own branch dies with the recorded tip and the restore command."""
+    def retired(self):
+        return stack(rerun=False, retired={"reason": "grace over", "tips": {"stack/20261213-1400": B}, "done": True})
+
+    def die_msg(self, fn):
+        with mock.patch("builtins.print") as pr, self.assertRaises(SystemExit):
+            fn()
+        return str(pr.call_args.args[0])
+
+    def test_split_gate_on_a_retired_stack_with_the_branch_gone_names_the_restore_command(self):
+        with mock.patch.object(SL, "run_info", return_value=("completed", "failure", A, "u")), \
+                mock.patch.object(SL, "rerun_run") as rr:
+            msg = self.die_msg(lambda: SL.split_gate(self.retired()))
+        rr.assert_not_called()
+        self.assertIn(f"restore: git push origin {B}:refs/heads/stack/20261213-1400", msg)
+        self.assertIn("re-running the stack run", msg)
+
+    def test_chained_build_on_a_retired_parent_names_the_restore_command(self):
+        with mock.patch.object(SL, "load", return_value=self.retired()):
+            msg = self.die_msg(lambda: SL.chained_base("20261213-1400"))
+        self.assertIn(f"restore: git push origin {B}:refs/heads/stack/20261213-1400", msg)
+
+    def test_a_retired_stack_whose_branch_exists_or_an_unretired_one_is_not_blocked(self):
+        self.remote["stack/20261213-1400"] = B
+        self.assertIsNone(SL.need_branch(self.retired(), "x"))
+        self.remote.clear()
+        self.assertIsNone(SL.need_branch(stack(), "x"))
+
+    def test_an_unreadable_remote_is_left_to_the_callers_own_git_call(self):
+        self.ls_rc = (1, "", "boom")
+        self.assertIsNone(SL.need_branch(self.retired(), "x"))
+
+
 class CallSites(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -365,6 +399,49 @@ class CallSites(unittest.TestCase):
             held.close()
             self.assertNotIn(mock.call("WARNING: retire skipped: stack lock held (build/land/split running)",
                                        file=SL.sys.stderr), pr.call_args_list)
+
+    def half_retired(self):
+        return stack(run_id=None, retired={"reason": "pre-check failed", "tips": {"stack/20261213-1400": A},
+                                           "gone": [], "done": False})
+
+    def test_status_of_a_precheck_failed_half_retired_stack_retries_the_retire_then_keeps_the_die(self):
+        st = self.half_retired()
+        with mock.patch.object(SL, "load", return_value=st), mock.patch("builtins.print"), \
+                mock.patch.object(SL, "retire_branches", return_value=[]) as rb, self.assertRaises(SystemExit):
+            SL.cmd_status(st["id"])
+        rb.assert_called_once_with(st, {"stack/20261213-1400": A}, "pre-check failed")
+
+    def test_status_of_a_precheck_failed_stack_with_the_lock_held_skips_with_the_warning(self):
+        st = self.half_retired()
+        held = open(Path(self.tmp.name) / ".lock", "w")
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with mock.patch.object(SL, "load", return_value=st), mock.patch("builtins.print") as pr, \
+                mock.patch.object(SL, "retire_branches") as rb, self.assertRaises(SystemExit):
+            SL.cmd_status(st["id"])
+        rb.assert_not_called()
+        pr.assert_any_call("WARNING: retire skipped: stack lock held (build/land/split running)", file=SL.sys.stderr)
+
+    def test_status_decides_on_the_run_read_under_the_lock_not_the_one_before(self):
+        st = stack(rerun=True)
+        reads = [("completed", "failure", A, "u"), ("in_progress", "", A, "u")]   # a re-run started in between
+        with mock.patch.object(SL, "load", return_value=st), mock.patch.object(SL, "run_info", side_effect=reads), \
+                mock.patch.object(SL, "failing_jobs", return_value=[]), mock.patch.object(SL, "red_hints"), \
+                mock.patch.object(SL, "retire_branches") as rb, mock.patch("builtins.print"):
+            SL.cmd_status(st["id"])
+        rb.assert_not_called()
+
+    def test_precheck_failure_warning_names_the_retry_command(self):
+        st = stack("20261213-1500", run_id=None, base=B, ours=False)
+        st["prs"] = [{"pr": 1, "head": "h", "merge_sha": A, "tree": B}]
+        with mock.patch.object(SL, "gate_precheck", return_value=False), \
+                mock.patch.object(SL, "dispatch_metadata", return_value=[]), mock.patch.object(SL, "git"), \
+                mock.patch.object(SL, "save"), mock.patch.object(SL, "STATE", Path(self.tmp.name)), \
+                mock.patch.object(SL, "retire_branches", return_value=["stack/x: boom"]), \
+                mock.patch("builtins.print") as pr, self.assertRaises(SystemExit):
+            SL.finish_build(st, False)
+        pr.assert_any_call("WARNING: 20261213-1500: retry: stack-land --split 20261213-1500 --cleanup",
+                           file=SL.sys.stderr)
 
     def test_precheck_failure_in_finish_build_retires_the_pushed_branch(self):
         st = stack("20261213-1500", run_id=None, base=B, ours=False)
