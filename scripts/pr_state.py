@@ -363,36 +363,76 @@ def fetch_runs(repo, ids, known):
     return merged
 
 
-# ---- pure-sync verification (stack-land's check, run in its scratch repo) -------------------------
+# ---- pure-sync verification (stack-land's check, run in the verifier's OWN scratch repo) ---------
+# #174: the verifier never touches stack-land's state lock or scratch repo; a slow fetch cannot block a build.
+VERIFY_DIR = "verify-scratch"   # under stack-land's state root; holds only the verifier's repo and its own lock
+SYNC_VERIFY_FETCH_TIMEOUT = float(os.environ.get("LEDGER_SYNC_VERIFY_FETCH_TIMEOUT", "120"))   # seconds per git call
+
+
+def run_git(args, timeout):
+    """git with a hard timeout and no credential prompt: stdout, RuntimeError(stderr) on a non-zero exit, and
+    subprocess.TimeoutExpired (the child is killed) when it takes longer than `timeout`."""
+    r = subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout,
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip()[:200])
+    return r.stdout.strip()
+
+
 class SyncVerifier:
-    """True only for a commit stack-land.pure_sync_merge verifies. Fails closed: when the scratch repo is busy (a
-    stack build holds its lock and moves its HEAD) or git fails, nothing is verified and `why` says so."""
+    """True only for a commit stack-land.pure_sync_merge verifies, computed in a scratch repo that belongs to this
+    verifier alone. Fails closed: when another verifier holds that repo (non-blocking lock), a git call times out or
+    fails, nothing is verified and `why` says so."""
 
     def __init__(self, verified):
-        self.verified, self.why, self.ready, self.lock = verified, "", False, None
+        self.verified, self.why, self.ready, self.lock, self.saved_scratch = verified, "", False, None, None
+
+    def _lock(self, root):
+        """True when this verifier owns `root`; sets `why` and returns False when it is busy or unusable."""
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            self.lock = open(root / ".lock", "w")
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.why = "another ledger prs is verifying (verifier scratch lock held)"
+        except OSError as e:
+            self.why = f"verifier scratch unavailable: {e}"
+        else:
+            return True
+        self.release()
+        return False
+
+    def _sync(self, sl, repo, prs):
+        t = SYNC_VERIFY_FETCH_TIMEOUT
+        if not (repo / ".git").exists():
+            url = run_git(["-C", str(sl.MAIN_CHECKOUT), "remote", "get-url", "origin"], t)
+            run_git(["clone", "-q", "--no-checkout", "--reference", str(sl.MAIN_CHECKOUT), url, str(repo)], t)
+        run_git(["-C", str(repo), "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main"], t)
+        refs = [f"+refs/pull/{n}/head:refs/stack-pr/{n}" for n in sorted(prs)]
+        run_git(["-C", str(repo), "fetch", "-q", "origin", *refs], t)
 
     def prepare(self, prs):
         if self.ready or not prs:
             return
         sl = stack_land()
-        try:
-            Path(sl.STATE).mkdir(parents=True, exist_ok=True)
-            self.lock = open(Path(sl.STATE) / ".lock", "w")
-            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            self.why = "stack-land busy"
+        root = Path(sl.STATE) / VERIFY_DIR
+        if not self._lock(root):
             return
+        self.saved_scratch, sl.SCRATCH = getattr(sl, "SCRATCH", None), root / "repo"
         try:
-            sl.ensure_scratch()
-            refs = [f"+refs/pull/{n}/head:refs/stack-pr/{n}" for n in sorted(prs)]
-            sl.git("fetch", "-q", "origin", *refs, check=True)
+            self._sync(sl, root / "repo", prs)
             self.ready = True
+        except subprocess.TimeoutExpired as e:
+            self.why = f"sync unverified: a git clone/fetch timed out after {e.timeout:g}s"
         except (Exception, SystemExit) as e:
             self.why = f"scratch unavailable: {e}"
 
     def release(self):
+        if self.saved_scratch is not None:
+            stack_land().SCRATCH, self.saved_scratch = self.saved_scratch, None
         if self.lock:
             self.lock.close()
+            self.lock = None
 
     def ok(self, sha, parents) -> bool:
         if self.verified.get(sha) is True:
