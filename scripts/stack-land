@@ -89,10 +89,29 @@ def die(msg, rc=1):
 
 
 # ------------------------------------------------ scratch repo (merge computation, no worktree of the main checkout)
-def git(*a, check=False):
+# time.monotonic() deadline for every scratch git call, or None (the default: no bound). The ledger's sync verifier
+# sets it around one pure_sync_merge so a hung checkout/merge ends as TimeoutExpired, not a hung `ledger prs` (#174).
+GIT_DEADLINE = None
+
+
+def git_timeout(timeout):
+    """The seconds a scratch git call may take: `timeout` if given, else what is left of GIT_DEADLINE, else None."""
+    if timeout is None and GIT_DEADLINE is not None:
+        return GIT_DEADLINE - time.monotonic()
+    return timeout
+
+
+def git(*a, check=False, timeout=None):
     ident = ["-c", "user.name=mrveiss", "-c", "user.email=mrveiss@users.noreply.github.com",
              "-c", "core.hooksPath=/dev/null"]
-    rc, out, err = pc().sh_rc("git", "-C", str(SCRATCH), *ident, *a)
+    cmd, limit = ["git", "-C", str(SCRATCH), *ident, *a], git_timeout(timeout)
+    if limit is None:
+        rc, out, err = pc().sh_rc(*cmd)
+    else:
+        if limit <= 0:
+            raise subprocess.TimeoutExpired(cmd, 0)
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=limit)
+        rc, out, err = p.returncode, p.stdout.strip(), p.stderr.strip()
     if check and rc:
         die(f"git {' '.join(a[:3])} failed: {err[:300]}")
     return rc, out, err
