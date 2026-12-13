@@ -5,9 +5,13 @@
 # moment main moves, not on the train's turn. safe-merge runs this after every merge.
 # Git 2.34 here: uses the 3-arg `git merge-tree` and counts +<<<<<<< markers (no --write-tree).
 #
+# Exit codes: 0 = scan finished, or skipped because another scan holds the scratch lock (named on stdout);
+# 3 = a bounded step failed or timed out (clone, fetch of main, gh pr list), named on stderr. A later scan retries.
 # #186: runs in its OWN scratch repo (CONFLICT_SCAN_SCRATCH), never in the caller's checkout, so a landing from the
 # coordinator's read-only main tree leaves that tree alone. Every git and gh call has a deadline (#185) and git never
 # prompts for credentials. CONFLICT lines and a final summary go to stdout (stack-land redirects them to a log).
+#   (scratch change: it used to fetch into the caller's checkout; callers that want the cheap first clone pass
+#    CONFLICT_SCAN_REFERENCE, as stack-land and safe-merge do. One scan at a time per scratch: flock on <scratch>.lock.)
 #   CONFLICT_SCAN_SCRATCH    scratch repo dir (default: $XDG_STATE_HOME or ~/.local/state, conflict-scan/repo)
 #   CONFLICT_SCAN_REFERENCE  a checkout whose objects the first clone borrows (default: none)
 #   CONFLICT_SCAN_URL        remote to clone (default: the reference's origin, else github.com/$REPO)
@@ -29,23 +33,26 @@ ensure_scratch() {
   [ -d "$SCR/.git" ] && return 0
   local url=${CONFLICT_SCAN_URL:-}
   if [ -z "$url" ] && [ -n "$REF" ]; then
-    url=$(timeout "$LOCAL_T" git -C "$REF" remote get-url origin 2>/dev/null)
+    url=$(timeout -k 5 "$LOCAL_T" git -C "$REF" remote get-url origin 2>/dev/null)
   fi
   url=${url:-https://github.com/$REPO.git}
   mkdir -p "$(dirname "$SCR")" || fail "cannot create $(dirname "$SCR")"
   local ref_args=()
   [ -n "$REF" ] && ref_args=(--reference "$REF")
-  timeout "$GIT_T" git clone -q --no-checkout ${ref_args[@]+"${ref_args[@]}"} "$url" "$SCR" \
+  timeout -k 5 "$GIT_T" git clone -q --no-checkout ${ref_args[@]+"${ref_args[@]}"} "$url" "$SCR" \
     || { rm -rf "$SCR"; fail "scratch clone failed or timed out after ${GIT_T}s"; }
 }
 
-g() { timeout "$LOCAL_T" git -C "$SCR" "$@"; }
-gnet() { timeout "$GIT_T" git -C "$SCR" "$@"; }
+g() { timeout -k 5 "$LOCAL_T" git -C "$SCR" "$@"; }
+gnet() { timeout -k 5 "$GIT_T" git -C "$SCR" "$@"; }
 
+mkdir -p "$(dirname "$SCR")" || fail "cannot create $(dirname "$SCR")"
+exec 9>"$SCR.lock"
+flock -n 9 || { echo "conflict-scan: another scan holds $SCR.lock; skipped (it lists the same conflicts)"; exit 0; }
 ensure_scratch
 gnet fetch -q origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null \
   || fail "fetch of main failed or timed out after ${GIT_T}s"
-list=$(timeout "$GH_T" gh pr list --repo $REPO --state open --base main --limit 200 --json number,headRefName \
+list=$(timeout -k 5 "$GH_T" gh pr list --repo $REPO --state open --base main --limit 200 --json number,headRefName \
   -q '.[]|"\(.number) \(.headRefName)"') || fail "gh pr list failed or timed out after ${GH_T}s"
 # shellcheck disable=SC2046
 gnet fetch -q origin $(awk '{print "+refs/heads/"$2":refs/remotes/origin/"$2}' <<<"$list" | tr '\n' ' ') 2>/dev/null \
@@ -64,7 +71,7 @@ while read -r n b; do
   [ "$c" -gt 0 ] || continue
   found=$((found+1))
   files=$(awk '/^changed in both/{getline; getline; print $4}' <<<"$mt" | sort -u | head -5 | tr '\n' ' ')
-  owner=$(timeout "$GH_T" "$HERE/ledger" who pr "$n" 2>/dev/null | awk '{print $3}' | head -1)
+  owner=$(timeout -k 5 "$GH_T" "$HERE/ledger" who pr "$n" 2>/dev/null | awk '{print $3}' | head -1)
   echo "CONFLICT #$n behind=$(g rev-list --count "$h..origin/main") hunks=$c owner=${owner:-unclaimed} $b :: $files"
 done <<<"$list"
 if [ "$found" -eq 0 ]; then

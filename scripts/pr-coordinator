@@ -321,17 +321,47 @@ def kill_group(p):
         os.killpg(p.pid, signal.SIGKILL)
 
 
+KILL_DRAIN = float(os.environ.get("PR_COORDINATOR_KILL_DRAIN", "5"))   # seconds to collect output after a group kill
+STEP_TIMEOUT = [None]    # default deadline for sh/sh_rc/gql calls that pass none; set by step_deadline()
+
+
+@contextlib.contextmanager
+def step_deadline(secs):
+    """Every sh/sh_rc/gql call inside that passes no timeout of its own gets `secs`: one switch bounds a whole phase
+    (stack-land's pre-merge gates) without threading a timeout through every helper."""
+    saved, STEP_TIMEOUT[0] = STEP_TIMEOUT[0], secs
+    try:
+        yield
+    finally:
+        STEP_TIMEOUT[0] = saved
+
+
+def _text(x):
+    return x.decode("utf-8", "replace") if isinstance(x, bytes) else (x or "")
+
+
+def drain_after_kill(p):
+    """(stdout, stderr) collected for at most KILL_DRAIN seconds after the group kill; a grandchild that left the
+    group and still holds a pipe cannot hang the caller: the pipes are closed and the partial output is kept."""
+    try:
+        return p.communicate(timeout=KILL_DRAIN)
+    except subprocess.TimeoutExpired as e:
+        for f in (p.stdout, p.stderr):
+            f.close()
+        return _text(e.output), _text(e.stderr)
+
+
 def run_bounded(cmd, timeout):
     """(returncode, stdout, stderr) of `cmd` run in its own process group; on expiry the group is killed and
-    subprocess.TimeoutExpired raised."""
+    subprocess.TimeoutExpired raised, carrying whatever output the child had produced."""
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
                           env=_child_env(cmd), start_new_session=True) as p:
         try:
             out, err = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             kill_group(p)
-            p.communicate()
-            raise
+            out, err = drain_after_kill(p)
+            raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err) from None
     return p.returncode, out, err
 
 
@@ -344,6 +374,7 @@ def sh_rc(*cmd, timeout=None):
         return hit
     check_read_budget()
     count_call(cmd)
+    timeout = STEP_TIMEOUT[0] if timeout is None else timeout
     if timeout is None:
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=_child_env(cmd))
         rc, so, se = p.returncode, p.stdout, p.stderr
@@ -355,18 +386,23 @@ def sh_rc(*cmd, timeout=None):
     return out
 
 
-def sh(*cmd, check=False):
+def sh(*cmd, check=False, timeout=None):
     hit = read_cache_get("sh", cmd)
     if hit is not None:
         return hit
     check_read_budget()
     count_call(cmd)
-    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
-    if check and p.returncode:
-        raise SystemExit(f"{cmd[0]} failed: {p.stderr.strip()[:300]}")
-    if p.returncode == 0:
-        read_cache_put("sh", cmd, p.stdout.strip())
-    return p.stdout.strip()
+    timeout = STEP_TIMEOUT[0] if timeout is None else timeout
+    if timeout is None:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        rc, so, se = p.returncode, p.stdout, p.stderr
+    else:
+        rc, so, se = run_bounded(cmd, timeout)
+    if check and rc:
+        raise SystemExit(f"{cmd[0]} failed: {se.strip()[:300]}")
+    if rc == 0:
+        read_cache_put("sh", cmd, so.strip())
+    return so.strip()
 
 
 @functools.lru_cache(maxsize=None)
@@ -379,11 +415,11 @@ def ledger_mod():
     return mod
 
 
-def gql(query, **var):
+def gql(query, timeout=None, **var):
     args = ["gh", "api", "graphql", "-f", f"query={query}"] + [x for k, v in var.items() for x in ("-f", f"{k}={v}")]
     for attempt in range(3):                  # a heavy page can come back truncated; retry before failing
         try:
-            return json.loads(sh(*args, check=True))["data"]
+            return json.loads(sh(*args, check=True, timeout=timeout))["data"]
         except (ValueError, KeyError, TypeError, SystemExit):
             if attempt == 2:
                 raise
@@ -1891,7 +1927,7 @@ def _force_push_times(n):
     count_call(("gh",))
     proc = subprocess.run(["gh", "api", f"repos/{REPO}/issues/{n}/timeline?per_page=100", "--paginate", "--jq",
                            '.[]|select(.event=="head_ref_force_pushed")|.created_at'],
-                          capture_output=True, text=True, encoding="utf-8")
+                          capture_output=True, text=True, encoding="utf-8", timeout=STEP_TIMEOUT[0])
     return proc.returncode == 0, proc.stdout.split()
 
 

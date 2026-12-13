@@ -12,6 +12,7 @@ loader.exec_module(SL)
 
 class FakePC:
     def __init__(self, test): self.t = test
+    def step_deadline(self, secs): return contextlib.nullcontext()
     def sh_rc(self, *a, **kw):
         self.t.calls.append(a)
         if "--findings-gate" in a:

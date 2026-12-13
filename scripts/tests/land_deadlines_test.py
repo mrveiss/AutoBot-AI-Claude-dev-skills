@@ -17,6 +17,8 @@ def load(name, fname):
 
 PC = load("pr_coordinator_dl", "pr-coordinator")
 SL = load("stack_land_dl", "stack-land")
+REAL = {k: getattr(SL, k) for k in ("ensure_scratch", "check_pr", "git")}
+GQL_NO_THREADS = '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}'
 
 
 def alive(pid):
@@ -70,6 +72,27 @@ class Runner(unittest.TestCase):
         with self.assertRaises(PC.ReadBudgetSpent):
             PC.sh_rc("true", timeout=5)
 
+    def test_a_grandchild_that_left_the_group_cannot_hang_the_kill_and_partial_output_is_kept(self):
+        started = time.monotonic()
+        with mock.patch.object(PC, "KILL_DRAIN", 1), self.assertRaises(subprocess.TimeoutExpired) as cm:
+            PC.sh_rc("sh", "-c", "echo partial; setsid sleep 20 & sleep 300", timeout=1)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertEqual(cm.exception.output.strip(), "partial")
+
+    def test_step_deadline_bounds_sh_rc_and_sh_and_is_restored(self):
+        with PC.step_deadline(1):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                PC.sh_rc("sleep", "300")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                PC.sh("sleep", "300")
+        self.assertIsNone(PC.STEP_TIMEOUT[0])
+        self.assertEqual(PC.sh_rc("true"), (0, "", ""))
+
+    def test_gql_passes_its_timeout_to_the_one_runner(self):
+        with mock.patch.object(PC, "run_bounded", return_value=(0, '{"data": {"x": 1}}', "")) as rb:
+            self.assertEqual(PC.gql("query{x}", timeout=7), {"x": 1})
+        self.assertEqual(rb.call_args.args[1], 7)
+
     def test_a_gh_call_is_still_counted(self):
         before = PC.API_CALLS["n"]
         with mock.patch.object(PC, "run_bounded", return_value=(0, "", "")):
@@ -83,10 +106,20 @@ class FakePC:
     def __init__(self, test):
         self.t = test
 
+    def step_deadline(self, secs):
+        return contextlib.nullcontext()
+
     def sh_rc(self, *a, **kw):
         self.t.calls.append((a, kw))
         if any(m in " ".join(a) for m in self.t.hang):
+            if a[:3] == ("gh", "pr", "merge") and int(a[3]) in self.t.merge_lands:
+                self.t.really_merged.add(int(a[3]))              # the merge call timed out AFTER GitHub merged it
             raise subprocess.TimeoutExpired(list(a), kw.get("timeout"))
+        if a[:3] == ("gh", "pr", "view") and "state,headRefOid" in a:
+            n = int(a[3])
+            return (0, f"MERGED h{n}" if n in self.t.really_merged else f"OPEN h{n}", "")
+        if "mergeCommit" in a:
+            return (0, self.t.merge_commit, "") if self.t.merge_commit else (1, "", "no")
         return (0, "ok", "")
 
 
@@ -98,6 +131,10 @@ class LandBase(unittest.TestCase):
         (self.root / "scripts").mkdir()
         self.scan_stub("exit 0")
         self.calls, self.hang, self.push = [], set(), (0, "", "")
+        self.really_merged, self.merge_lands, self.merge_commit, self.tree = set(), set(), "mc123", "treeX"
+        p = mock.patch.object(SL, "MERGE_REREAD_BACKOFF", 0)
+        p.start()
+        self.addCleanup(p.stop)
         self.st = {"id": "s1", "branch": "stack/s1", "tip": "tiptip", "tip_tree": "treeX", "base": "base",
                    "prs": [{"pr": n, "head": f"h{n}", "tree": "treeX"} for n in (1, 2)], "landed": []}
         patches = {"load": lambda sid: self.st, "ensure_scratch": lambda: None, "live_main": lambda: "base",
@@ -121,7 +158,7 @@ class LandBase(unittest.TestCase):
         self.calls.append((("git",) + a, k))
         if a[0] in self.hang:
             raise subprocess.TimeoutExpired(["git", *a], k.get("timeout"))
-        return self.push if a[0] == "push" else (0, "treeX", "")
+        return self.push if a[0] == "push" else (0, self.tree, "")
 
     def land(self):
         out, err = io.StringIO(), io.StringIO()
@@ -156,15 +193,6 @@ class CleanupDeadlines(LandBase):
                 self.assertIsNotNone(kw.get("timeout"), call)
         self.assertEqual({kw["timeout"] for c, kw in self.calls if "unhold" in c}, {SL.UNHOLD_STEP_TIMEOUT})
         self.assertEqual({kw["timeout"] for c, kw in self.calls if c[:2] == ("git", "push")}, {SL.PUSH_STEP_TIMEOUT})
-
-    def test_a_timed_out_tree_check_skips_cleanup_with_a_warning_not_a_die(self):
-        calls_before = len(self.calls)
-        slow = []
-        with mock.patch.object(SL, "cleanup_main_tree", side_effect=subprocess.TimeoutExpired(["git", "fetch"], 60)):
-            self.assertIsNone(SL.land_cleanup(self.st, [], slow))
-        self.assertEqual(len(slow), 1)
-        self.assertIn("cleanup tree check", slow[0])
-        self.assertEqual(len(self.calls), calls_before)         # nothing was unheld or deleted on an unchecked tree
 
     def test_a_timeout_before_any_merge_is_a_named_die_and_nothing_merged(self):
         self.hang = {"--findings-gate"}
@@ -281,6 +309,140 @@ class DetachedScan(LandBase):
         self.assertEqual(slow, ["conflict-scan not started: no nice"])
 
 
+class GateBounds(LandBase):
+    """#185: the PRE-merge gates (admission, review, threads, proof-check, scratch clone, chained base) are bounded too:
+    the real pr-coordinator runs, its unbounded subprocess path is made to fail, and every call is recorded."""
+    def test_every_subprocess_of_the_pre_merge_gates_carries_a_timeout(self):
+        recorded = []
+
+        def run_bounded(cmd, timeout):
+            recorded.append((tuple(cmd), timeout))
+            return (0, GQL_NO_THREADS if "graphql" in cmd else "", "")
+        redis = mock.Mock()
+        redis.exists.return_value = 0
+        redis.hgetall.return_value = {"review_verdict": "approve", "review_sha": "h"}
+        facts = lambda n: {"state": "OPEN", "isDraft": False, "baseRefName": "main", "mergeable": "MERGEABLE",
+                           "headRefOid": f"h{n}", "labels": []}
+        patches = (mock.patch.object(PC, "run_bounded", run_bounded), mock.patch.object(PC, "_redis", lambda: redis),
+                   mock.patch.object(PC.subprocess, "run", side_effect=AssertionError("unbounded subprocess")),
+                   mock.patch.object(PC, "PER_PR_CI", False), mock.patch.object(SL, "_PC", [PC]),
+                   mock.patch.object(SL, "SCRATCH", self.root / "scratch"), mock.patch.object(SL, "pr_facts", facts),
+                   mock.patch.object(SL, "metadata_problems", lambda head: []),
+                   mock.patch.object(SL, "ensure_scratch", REAL["ensure_scratch"]),
+                   mock.patch.object(SL, "check_pr", REAL["check_pr"]), mock.patch.object(SL, "git", REAL["git"]))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        red, had = SL.land_gates(self.st)
+        with PC.step_deadline(SL.GH_STEP_TIMEOUT):
+            SL.chained_base_reached({"parent": "p", "base_tree": "bt"}, "x")
+            SL.check_rows("h1")
+        self.assertEqual((red, had), (None, []))
+        seen = " ".join(" ".join(c) for c, _ in recorded)
+        for part in ("clone", "get-url", "--proof-check", "graphql", "--findings-gate", "rev-parse", "check-runs"):
+            self.assertIn(part, seen)
+        self.assertEqual([c for c, t in recorded if t is None], [])
+
+
+class Reconcile(LandBase):
+    def test_a_merge_that_timed_out_but_merged_is_recorded_after_a_bounded_reread(self):
+        self.hang, self.merge_lands = {"pr merge"}, {1}
+        rc, out, _ = self.land()
+        self.assertEqual(self.st["landed"], [1])                 # #1 merged behind the timeout; #2 really did not
+        self.assertIn("merged #1 (", out)
+        self.assertIn("refused by gate merge", out)
+        self.assertIn("check #2 on GitHub", out)
+        self.assertEqual(len([a for a, _ in self.calls if a[:3] == ("gh", "pr", "view") and a[3] == "2"]),
+                         SL.MERGE_REREAD_TRIES + 1)              # the retry is bounded; +1 is restore_labels' look
+        self.assertEqual(rc, 1)
+
+    def test_a_merge_that_really_failed_is_still_refused(self):
+        self.hang = {"pr merge"}
+        rc, out, _ = self.land()
+        self.assertEqual((rc, self.st["landed"]), (1, []))
+        self.assertIn("refused by gate merge", out)
+
+    def test_resume_records_a_merged_pr_instead_of_dying_main_moved(self):
+        self.really_merged = {1}
+        rc, out, _ = self.land()
+        self.assertEqual((rc, self.st["landed"]), (0, [1, 2]))
+        self.assertIn("reconciled: merged [1]", out)
+
+    def test_resume_refuses_when_main_holds_a_tree_this_stack_did_not_build(self):
+        self.really_merged, self.tree = {1}, "someone-elses"
+        rc, _, err = self.land()
+        self.assertEqual(rc, 1)
+        self.assertIn("refused by gate resume-reconcile", err)
+        self.assertEqual(self.st["landed"], [])
+
+    def test_restore_labels_leaves_a_pr_that_is_merged_after_all(self):
+        self.really_merged = {2}
+        self.assertEqual(SL.restore_labels(self.st, [1, 2]), ([1], []))
+        added = [a for a, _ in self.calls if a[:3] == ("gh", "pr", "edit") and "--add-label" in a]
+        self.assertEqual([a[3] for a in added], ["1"])
+
+    def test_main_after_merge_falls_back_to_the_merge_commit_when_live_main_times_out(self):
+        def slow():
+            raise subprocess.TimeoutExpired(["gh", "api"], 120)
+        with mock.patch.object(SL, "live_main", slow):
+            self.assertEqual(SL.main_after_merge(1), "mc123")
+
+    def test_an_unreadable_main_tip_marks_expected_main_stale_and_resume_re_derives_it(self):
+        self.merge_commit = ""
+        with mock.patch.object(SL, "live_main", side_effect=subprocess.TimeoutExpired(["gh"], 1)):
+            why = SL.merged_checks(self.st, self.st["prs"][0], 1)
+        self.assertIn("re-run --land to reconcile", why)
+        self.assertTrue(self.st["expected_main_stale"])
+        self.st["landed"] = [1]
+        SL.reconcile_merged(self.st)
+        self.assertEqual((self.st["expected_main"], self.st["expected_main_stale"]), ("base", False))
+
+    def test_a_timeout_after_the_merge_is_recorded_and_flags_the_resume(self):
+        self.hang = {"fetch"}
+        rc, out, _ = self.land()
+        self.assertEqual(self.st["landed"], [1])
+        self.assertTrue(self.st["expected_main_stale"])
+        self.assertIn("re-run --land to reconcile", out)
+
+
+class Entry(LandBase):
+    def test_a_tree_check_timeout_still_unholds_and_scans_and_names_the_skipped_delete(self):
+        slow, warn = [], []
+        self.st["landed"] = [1, 2]
+        with mock.patch.object(SL, "cleanup_main_tree", side_effect=subprocess.TimeoutExpired(["git", "fetch"], 60)):
+            self.assertIsNone(SL.land_cleanup(self.st, warn, slow))
+        self.assertEqual(warn, [])
+        self.assertEqual(len([a for a, _ in self.calls if "unhold" in a]), 2)
+        self.assertEqual(self.pushes(), [])                       # the branch is kept as evidence
+        self.assertTrue(list((self.root / "conflict-scan").glob("*-s1.log")))
+        self.assertTrue(any("cleanup tree check" in w for w in slow))
+        skipped = [w for w in slow if "skipped" in w]
+        self.assertEqual(len(skipped), 1)
+        self.assertIn("git push --delete stack/s1", skipped[0])
+        self.assertIn("re-run --land to retry cleanup", skipped[0])
+
+    def test_gh_api_honours_the_remaining_deadline(self):
+        with mock.patch.object(SL, "GIT_DEADLINE", time.monotonic() - 1):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                SL.gh_api("repos/x")
+        self.assertEqual(self.calls, [])
+        with mock.patch.object(SL, "GIT_DEADLINE", time.monotonic() + 5):
+            SL.gh_api("repos/x")
+        self.assertLessEqual(self.calls[0][1]["timeout"], 5)
+        self.calls.clear()
+        SL.gh_api("repos/x")
+        self.assertEqual(self.calls[0][1]["timeout"], SL.GH_STEP_TIMEOUT)
+
+    def test_a_timeout_escaping_a_command_becomes_a_named_die(self):
+        err = io.StringIO()
+        with mock.patch.object(SL, "build_parser"), mock.patch.object(SL, "dispatch",
+                side_effect=subprocess.TimeoutExpired(["gh", "api", "x"], 120)), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                SL.main()
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("stack-land: step timed out: gh api x timed out after 120s", err.getvalue())
+
+
 class ConflictScanScript(unittest.TestCase):
     """The real bash script against a local origin: its own scratch repo, bounded calls, no prompt."""
     def setUp(self):
@@ -348,6 +510,18 @@ class ConflictScanScript(unittest.TestCase):
         self.assertEqual(r.returncode, 3)
         self.assertIn("fetch of main failed or timed out after 1s", r.stderr)
         self.assertEqual(set(marker.read_text(encoding="utf-8").split()), {"0"})
+
+    def test_a_second_scan_on_the_same_scratch_skips_by_name(self):
+        import fcntl
+        lock = self.root / "scratch" / "repo.lock"
+        lock.parent.mkdir(parents=True)
+        with open(lock, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            r = self.run_scan()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("another scan holds", r.stdout)
+        self.assertNotIn("CONFLICT", r.stdout)
+        self.assertFalse((self.root / "scratch" / "repo" / ".git").exists())
 
     def test_a_hung_gh_call_ends_in_a_named_failure(self):
         self.stub(self.bin / "gh", "exec sleep 60")

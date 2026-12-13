@@ -46,6 +46,9 @@ GIT_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_GIT_TIMEOUT", "60"))        
 PUSH_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_PUSH_TIMEOUT", "60"))      # push --delete
 UNHOLD_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_UNHOLD_TIMEOUT", "30"))  # ledger unhold
 GH_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_GH_TIMEOUT", "120"))         # each gh call
+CLONE_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_CLONE_TIMEOUT", "600"))    # first scratch clone
+MERGE_REREAD_TRIES = int(os.environ.get("STACK_LAND_MERGE_REREAD_TRIES", "3"))   # re-reads after a merge timeout
+MERGE_REREAD_BACKOFF = float(os.environ.get("STACK_LAND_MERGE_REREAD_BACKOFF", "2"))   # seconds, grows per try
 SCAN_SCRATCH = STATE / "_scratch" / "scan"      # conflict-scan's own repo: never the caller's checkout
 SCAN_LOGS = STATE / "conflict-scan"
 RED_LABEL = os.environ.get("STACK_LAND_RED_LABEL", "ci-red")
@@ -86,8 +89,18 @@ def pc():
     return _PC[0]
 
 
+def gh_limit():
+    """GH_STEP_TIMEOUT, cut to what is left of GIT_DEADLINE (the ledger's verification budget) when one is set."""
+    if GIT_DEADLINE is None:
+        return GH_STEP_TIMEOUT
+    return min(GH_STEP_TIMEOUT, GIT_DEADLINE - time.monotonic())
+
+
 def gh_api(path, *extra):
-    return pc().sh_rc("gh", "api", path, *extra, timeout=GH_STEP_TIMEOUT)
+    limit = gh_limit()
+    if limit <= 0:
+        raise subprocess.TimeoutExpired(["gh", "api", path], 0)
+    return pc().sh_rc("gh", "api", path, *extra, timeout=limit)
 
 
 def die(msg, rc=1):
@@ -123,9 +136,9 @@ def git(*a, check=False, timeout=None):
 def ensure_scratch():
     if not (SCRATCH / ".git").exists():
         SCRATCH.parent.mkdir(parents=True, exist_ok=True)
-        url = pc().sh("git", "-C", str(MAIN_CHECKOUT), "remote", "get-url", "origin")
+        url = pc().sh("git", "-C", str(MAIN_CHECKOUT), "remote", "get-url", "origin", timeout=GIT_STEP_TIMEOUT)
         rc, _, err = pc().sh_rc("git", "clone", "-q", "--no-checkout", "--reference", str(MAIN_CHECKOUT), url,
-                                str(SCRATCH))
+                                str(SCRATCH), timeout=CLONE_STEP_TIMEOUT)
         if rc:
             die(f"scratch clone failed: {err[:300]}")
     git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True, timeout=GIT_STEP_TIMEOUT)
@@ -268,7 +281,7 @@ def admission_problems(n, f):
         why.append("ledger hold pr:%d is set" % n)
     if not pc().review_ok(n, {"headRefOid": head}):
         why.append(f"no ledger approve at head {head[:9]}")
-    if pc().sh_rc(str(S / "pr-coordinator"), "--proof-check", str(n))[0]:
+    if pc().sh_rc(str(S / "pr-coordinator"), "--proof-check", str(n), timeout=GH_STEP_TIMEOUT)[0]:
         why.append("pr-coordinator --proof-check failed")
     return why + thread_problems(n) + red_label_problems(n, f)
 
@@ -1370,6 +1383,7 @@ def land_preconditions(st):
     if (status, concl, sha) != ("completed", "success", st["tip"]):
         die(f"refused by gate stack-run: run is {status}/{concl} at {sha[:9]}, "
             f"need completed/success at tip {st['tip'][:9]}")
+    reconcile_merged(st)
     live = live_main()
     resumed = bool(st.get("landed")) and live == st.get("expected_main")
     if live != st["base"] and not resumed and not chained_base_reached(st, live):
@@ -1406,8 +1420,9 @@ def chained_base_reached(st, live):
     PR). Main has reached it when main's TREE is the base tree the run proved on; then main's SHA is the start point."""
     if not st.get("parent") or not st.get("base_tree"):
         return False
-    git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True)
-    if git("rev-parse", "origin/main")[1] != live or git("rev-parse", "origin/main^{tree}")[1] != st["base_tree"]:
+    git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True, timeout=GIT_STEP_TIMEOUT)
+    if (git("rev-parse", "origin/main", timeout=GIT_STEP_TIMEOUT)[1] != live
+            or git("rev-parse", "origin/main^{tree}", timeout=GIT_STEP_TIMEOUT)[1] != st["base_tree"]):
         return False
     st["chain_start"] = live
     return True
@@ -1440,27 +1455,87 @@ def timed(slow, name, fn, *a, **k):
         return None
 
 
+def merged_after_timeout(n, head):
+    """True when PR n shows MERGED at `head` within a short bounded retry (a merge call that timed out may have landed).
+    A re-read that itself times out is retried; the caller reports a final False by name."""
+    for i in range(MERGE_REREAD_TRIES):
+        try:
+            if merged_despite_error(n, head):
+                return True
+        except subprocess.TimeoutExpired:
+            pass
+        if i + 1 < MERGE_REREAD_TRIES:
+            time.sleep(MERGE_REREAD_BACKOFF * (i + 1))
+    return False
+
+
 def merge_pr(n, head):
     """None when PR n is merged at `head`, else why not. A merge call that timed out is re-read: it may have landed."""
+    reread = merged_despite_error
     try:
         rc, _, err = pc().sh_rc("gh", "pr", "merge", str(n), "--repo", REPO, "--admin", "--merge",
                                 "--match-head-commit", head, timeout=GH_STEP_TIMEOUT)
     except subprocess.TimeoutExpired as e:
-        rc, err = 124, step_timeout_msg(e)
-    if rc and not merged_despite_error(n, head):
+        rc, reread = 124, merged_after_timeout
+        err = f"{step_timeout_msg(e)}; check #{n} on GitHub before re-running (it may have merged)"
+    if rc and not reread(n, head):
         return f"#{n} refused by gate merge (gh pr merge): {err[:200]}"
     return None
 
 
+def main_after_merge(n):
+    """Main's tip after PR n merged: live main (read twice at most), else the PR's merge commit; None if unreadable."""
+    for _ in range(2):
+        try:
+            return live_main()
+        except subprocess.TimeoutExpired:
+            continue
+    rc, out, _ = pc().sh_rc("gh", "pr", "view", str(n), "--repo", REPO, "--json", "mergeCommit", "--jq",
+                            ".mergeCommit.oid", timeout=GH_STEP_TIMEOUT)
+    return out.strip() if rc == 0 and out.strip() else None
+
+
 def merged_checks(st, s, n):
     """After the merge is recorded: remember main's new tip and check its tree. None when fine, else why not."""
-    st["expected_main"] = live_main()
+    tip = main_after_merge(n)
+    if tip is None:
+        st["expected_main_stale"] = True
+        save(st)
+        return f"#{n} merged (recorded), but main's tip could not be read; re-run --land to reconcile"
+    st["expected_main"], st["expected_main_stale"] = tip, False
     save(st)
     git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True, timeout=GIT_STEP_TIMEOUT)
     tree = git("rev-parse", "origin/main^{tree}", timeout=GIT_STEP_TIMEOUT)[1]
     if tree == s["tree"]:
         return None
     return f"#{n} merged, then refused by gate tree-check: main's tree {tree[:9]} != recorded step tree {s['tree'][:9]}"
+
+
+def reconcile_merged(st):
+    """Resume after a timed-out merge call or main read: the PRs, in order, that GitHub shows MERGED at their recorded
+    head join `landed`, and expected_main is re-derived, but only when main's tree equals the last such PR's recorded
+    step tree (anything else is a named die: main holds something this stack did not build)."""
+    landed = st.get("landed", [])
+    merged = []
+    for s in st["prs"]:
+        if s["pr"] in landed:
+            continue
+        if not merged_despite_error(s["pr"], s["head"]):
+            break
+        merged.append(s)
+    last = merged[-1] if merged else next((s for s in reversed(st["prs"]) if s["pr"] in landed), None)
+    if last is None or not (merged or st.get("expected_main_stale")):
+        return
+    live = live_main()
+    git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True, timeout=GIT_STEP_TIMEOUT)
+    tree = git("rev-parse", "origin/main^{tree}", timeout=GIT_STEP_TIMEOUT)[1]
+    if tree != last["tree"]:
+        die(f"refused by gate resume-reconcile: #{last['pr']} is merged but main's tree {tree[:9]} != recorded step "
+            f"tree {last['tree'][:9]}; rebuild")
+    st["landed"] = landed + [s["pr"] for s in merged]
+    st["expected_main"], st["expected_main_stale"] = live, False
+    save(st)
+    say(f"reconciled: merged {[s['pr'] for s in merged]} recorded, expected main {live[:9]}")
 
 
 def land_one(st, s):
@@ -1477,7 +1552,9 @@ def land_one(st, s):
     try:
         why = merged_checks(st, s, n)
     except subprocess.TimeoutExpired as e:
-        return f"#{n} merged (recorded), then a step timed out: {step_timeout_msg(e)}; verify main by hand"
+        st["expected_main_stale"] = True
+        save(st)
+        return f"#{n} merged (recorded), then a step timed out: {step_timeout_msg(e)}; re-run --land to reconcile"
     say(f"merged #{n} ({st['expected_main'][:9]})")
     return why
 
@@ -1500,10 +1577,14 @@ def land_report(st, problem, restored=(), failed=(), warn=(), slow=()):
 
 def restore_labels(st, had):
     """The label is only taken off to freeze head syncs while merging: put it back on every PR that did not merge.
-    Returns (restored, failed): `failed` are the PRs where the re-add did not succeed (a timeout counts as failed)."""
+    Returns (restored, failed): `failed` are the PRs where the re-add did not succeed (a timeout counts as failed). A
+    PR that GitHub shows merged after all (a timed-out merge call) is left alone."""
     restored, failed = [], []
+    heads = {s["pr"]: s["head"] for s in st["prs"]}
     for n in (n for n in had if n not in st["landed"]):
         try:
+            if merged_despite_error(n, heads[n]):
+                continue
             rc, _, _ = pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", SLOT_LABEL,
                                   timeout=GH_STEP_TIMEOUT)
         except subprocess.TimeoutExpired:
@@ -1559,10 +1640,16 @@ def start_scan(st, slow):
 
 def land_cleanup(st, warn, slow=None):
     """After the last merge: tree check, unhold the merged PRs' slots, delete the stack branch, start the conflict
-    scan. A failed step is appended to `warn` (named), a timed-out one to `slow` (named, rc unchanged)."""
+    scan. A failed step is appended to `warn` (named), a timed-out one to `slow` (named, rc unchanged). When the tree
+    check itself times out, unhold and the scan (safe: the merges are recorded) still run; the branch delete, which
+    needs the verified tree, is skipped by name."""
     slow = [] if slow is None else slow
     tree = timed(slow, "cleanup tree check", cleanup_main_tree)
     if tree is None:
+        unhold_merged(st, warn, slow)
+        start_scan(st, slow)
+        slow.append(f"git push --delete {st['branch']} skipped (tree not verified, branch kept): "
+                    "re-run --land to retry cleanup")
         return None
     if tree != st["tip_tree"]:
         return "refused by gate cleanup-tree-check: main's tree != stack tip tree after the last merge"
@@ -1575,10 +1662,11 @@ def land_cleanup(st, warn, slow=None):
 def land_gates(st):
     """(red conclusion or None, had): the pre-merge reads. A timeout here is a named die: nothing has merged yet."""
     try:
-        ensure_scratch()
-        status, concl, _, _ = run_info(st)
-        red = concl if status == "completed" and concl in RED_CONCLUSIONS else None
-        return red, ([] if red else land_preconditions(st))
+        with pc().step_deadline(GH_STEP_TIMEOUT):   # bounds every helper call the gates make (review, threads, proof)
+            ensure_scratch()
+            status, concl, _, _ = run_info(st)
+            red = concl if status == "completed" and concl in RED_CONCLUSIONS else None
+            return red, ([] if red else land_preconditions(st))
     except subprocess.TimeoutExpired as e:
         die(f"refused by gate step-timeout: {step_timeout_msg(e)}; nothing merged")
 
@@ -2027,7 +2115,13 @@ def build_parser():
 def main():
     sys.stdout.reconfigure(line_buffering=True)   # progress lines reach a pipe or log as they happen (#186)
     ap = build_parser()
-    a = ap.parse_args()
+    try:
+        return dispatch(ap, ap.parse_args())
+    except subprocess.TimeoutExpired as e:    # a bounded step outside --land's own handling: named, not a traceback
+        die(f"stack-land: step timed out: {step_timeout_msg(e)}")
+
+
+def dispatch(ap, a):
     if not (a.plan or a.build or a.status or a.land or a.split or a.precheck_only or a.precheck_targeted):
         ap.error("one of --plan --build --status --land --split --precheck-only --precheck-targeted is required")
     if a.precheck_targeted and not a.build:
