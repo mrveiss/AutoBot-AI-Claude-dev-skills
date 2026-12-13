@@ -358,6 +358,8 @@ def record_carry(r, pr, approved, head, main_parent, exclude=()) -> str:
 
 
 def cmd_carry(r, a):
+    """Record a carried approve. With --exclude the caller (stack-land) MUST already have proven that the tree main
+    reaches by merging `head` equals the tree the stack tested: the excluded files are not diffed here at all."""
     # The identity check is nominal (`--as` is free to set): the real guard is record_carry's re-verification of the
     # merge (parents + diff) and of the recorded approve, never the caller's arguments or claimed identity.
     if not is_coordinator(me(r)):

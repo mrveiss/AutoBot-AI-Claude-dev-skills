@@ -1966,7 +1966,8 @@ def generated_files():
 
 def _merge_diff(args, exclude=()):
     """Normalised diff of `args`; `exclude` (stack-land's regenerated files, #180) are left out of it. Only literal
-    members of GENERATED_FILES are accepted: no glob, no pathspec magic."""
+    members of GENERATED_FILES are accepted: no glob, no pathspec magic. A caller passing `exclude` MUST have proven
+    tree equality itself (stack-land: the tree main reaches equals the tested tree): excluded bytes are not compared."""
     bad = [p for p in exclude if p not in generated_files()]
     if bad:
         raise ValueError(f"--exclude {bad[:3]} is not a generated file")

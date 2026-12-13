@@ -205,6 +205,30 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L10.11 | Never edit /opt/autobot/ or run repo code on the workstation. | Deployment differs | M |
 | L10.12 | Never tick an AC without code evidence from base. | A tick is a claim | M |
 | L10.13 | Never reconstruct an identifier to fill a field; look it up. | A wrong id executes | M |
+## Generated-file regeneration trust model (stack-land, #180)
+
+A member whose only conflict is a `GENERATED_FILES` entry is merged and regenerated, not deferred. The target repo's
+recipe is trusted; the merged tree (PR content) is not, and the recipe never runs with the owner's credentials:
+
+- The recipe and its optional node dir list are read from the TRUSTED base (stack base on build, main on landing sync);
+  a member editing them is refused. Missing or non-executable at base: regen is off for the whole stack (one
+  `REGEN DISABLED` line) and generated-only conflicts defer as before.
+- The merged tree is exported without `.git`; the recipe runs there under `unshare -rnm` (no network, tmpfs over
+  `$HOME`, `/mnt`, `/run/user`, `/tmp`, toolchain dirs bound back read-only) with an allowlisted env and a temp HOME.
+  Only the `GENERATED_FILES` bytes are copied back; every other write is discarded. No `unshare`: the member is
+  deferred, the recipe never runs unsandboxed.
+- `node_modules` is built outside the sandbox from the BASE lockfile (`npm ci --ignore-scripts`, cached by lockfile hash
+  under `$XDG_CACHE_HOME/stack-land-regen`) and bound in read-only; a tree editing a declared `package.json` or
+  lockfile is refused. Never regenerated at a position whose tree holds a fork member (that member is deferred).
+- Landing: a regenerated member is pushed a sync commit and merges only after the tree main would reach equals the
+  tree the stack tested, then its approve is carried. The phase (`pushed`, `head-seen`, `carried`) is persisted, so a
+  retry never pushes twice and never merges before the carry.
+
+Target repo contract: an executable `.stack-land/regen` (run from the repo root, rewrites the generated files, exit 0)
+and, only when it needs node deps, `.stack-land/regen.nodedirs` (one repo-relative dir per line, each holding
+`package.json` and `package-lock.json`, e.g. `autobot-frontend`). Toolchain binds: derived from the running venv,
+`python3` and `node`; override with `STACK_LAND_REGEN_RO_BINDS` (`os.pathsep` list; never `/` or a dir holding `$HOME`).
+
 ## Glossary
 
 | Term | Meaning |

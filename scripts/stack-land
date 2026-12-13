@@ -101,7 +101,9 @@ def fetch_heads(prs):
 def regen_mod():
     """stack_regen.py loaded once: the generated-file merge + the target repo's regen recipe (#180)."""
     if "sr" not in _MODS:
-        loader = importlib.machinery.SourceFileLoader("stack_regen_for_stack", str(S / "stack_regen.py"))
+        # beside this file, exactly as ledger and pr-coordinator load it: ONE GENERATED_FILES list at carry time
+        loader = importlib.machinery.SourceFileLoader("stack_regen_for_stack",
+                                                      str(Path(__file__).resolve().parent / "stack_regen.py"))
         mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_regen_for_stack", loader))
         loader.exec_module(mod)
         _MODS["sr"] = mod
@@ -111,30 +113,37 @@ def regen_mod():
 GENERATED_FILES = regen_mod().GENERATED_FILES      # ONE home: stack_regen.py (ledger + pr-coordinator read it too)
 
 
-def regen_policy(regen, steps, last):
+def regen_policy(regen, steps, last, usable):
     """When the recipe runs at a position: never in a plan; at a resolved conflict; and at the tip of a stack that
-    resolved one (ONE regen on the tip, the tree CI tests)."""
+    resolved one (ONE regen on the tip, the tree CI tests). `usable` False (no recipe at base, or a fork member in
+    this position's tree): DEFER, and None (the member is deferred) when the tip needs a regen it cannot have."""
     sr = regen_mod()
-    return sr.ALWAYS if regen and last and any(s["regen"] for s in steps) else sr.RESOLVED if regen else sr.NEVER
+    tip = regen and last and any(s["regen"] for s in steps)
+    if not usable:
+        return None if tip else sr.DEFER
+    return sr.ALWAYS if tip else sr.RESOLVED if regen else sr.NEVER
 
 
 def merge_chain(base, prs, conflict_files=None, regen=False):
     """No-ff merge of each PR head into the running tip, as GitHub's 'Create a merge commit' does. A conflict
     confined to GENERATED_FILES is resolved (never hand-merged) and, with `regen`, the target repo's recipe is run
-    (#180). Returns (steps, conflict) where conflict is None or (pr, reason); steps cover the PRs that merged.
-    `conflict_files`, if given (a list), receives the unmerged paths of the conflicting merge."""
+    (#180); a member that cannot be regenerated is refused/deferred, not fatal. Returns (steps, conflict) where
+    conflict is None or (pr, reason): a plain str, or a stack_regen.Refusal for a refused/deferred member."""
     # The scratch repo is stack-land's own: an interrupted build (killed mid merge/checkout) leaves it dirty and
     # every later build refuses on checkout. Its content is always rebuildable from fetched refs, so start clean.
     git("merge", "--abort")
-    git("reset", "--hard", "-q")
+    git("reset", "-q", "--hard")
     # -f: untracked leftovers of a half-done checkout (files the target tree itself carries) block a plain one.
     git("checkout", "-q", "-f", "--detach", base, check=True)
-    steps = []
+    sr, steps, tainted = regen_mod(), [], False
+    problem = sr.recipe_problem(git, base)
+    sr.announce_disabled(problem, base)
     for i, (n, head) in enumerate(prs):
         f = pr_facts(n)
+        tainted = tainted or bool(f.get("isCrossRepository"))
         msg = f"Merge pull request #{n} from {f['headRepositoryOwner']['login']}/{f['headRefName']}\n\n{f['title']}"
-        policy = regen_policy(regen, steps, i == len(prs) - 1)
-        state, info = merge_or_die(head, msg, policy, base)
+        policy = regen_policy(regen, steps, i == len(prs) - 1, not (problem or tainted))
+        state, info = merge_or_refuse(head, msg, policy, base)
         if state != "merged":
             files, text = info or ([], "head is already contained in the running tip (nothing to merge)")
             if conflict_files is not None:
@@ -145,14 +154,17 @@ def merge_chain(base, prs, conflict_files=None, regen=False):
     return steps, None
 
 
-def merge_or_die(head, msg, policy, base):
-    """stack_regen.merge_member on the scratch tip, the recipe read from the stack `base`; a missing/failing/edited
-    recipe is a loud build refusal."""
+def merge_or_refuse(head, msg, policy, base):
+    """stack_regen.merge_member on the scratch tip, the recipe read from the stack `base`. Any RegenError (recipe or
+    lockfile edit, no-op or failing recipe, no sandbox, fork-tainted position) is that member's ("refused", ...)."""
     sr = regen_mod()
     try:
+        if policy is None:
+            raise sr.RegenError("this position's tree holds a fork member and needs a regen: never regenerated there",
+                                gate="regen-fork", defer=True)
         return sr.merge_member(git, SCRATCH, GENERATED_FILES, head, msg, policy, base)
     except sr.RegenError as e:
-        die(f"refused by gate {e.gate}: {e}")
+        return "refused", ([], sr.refusal(e))
 
 
 # ---------------------------------------------------------------- per-PR checks
@@ -381,10 +393,18 @@ def plan_prs(nums, mx, refused=None):
 
 
 def plan_chain(base, ok):
-    """merge_chain over the members: a conflict confined to generated files is resolved (regenerated at build), so
-    only a hand-written conflict stops the plan. Returns (kept, conflict): conflict is None or (pr, reason)."""
-    steps, conflict = merge_chain(base, ok)
-    return (ok, None) if not conflict else (ok[:len(steps)], conflict)
+    """merge_chain over the members: a conflict confined to generated files is resolved (regenerated at build), a
+    refused/deferred member is reported and left out, and only a hand-written conflict stops the plan. Returns
+    (kept, conflict): conflict is None or (pr, reason)."""
+    ok = list(ok)
+    while True:
+        steps, conflict = merge_chain(base, ok)
+        if not conflict:
+            return ok, None
+        if not isinstance(conflict[1], regen_mod().Refusal):
+            return ok[:len(steps)], conflict
+        print(regen_mod().refusal_line(*conflict))
+        ok = [(m, h) for m, h in ok if m != conflict[0]]
 
 
 def cmd_plan(nums, mx):
@@ -412,6 +432,12 @@ def merge_dropping_conflicts(base, prs):
         if not conflict:
             return steps, prs
         n, why = conflict
+        if isinstance(why, regen_mod().Refusal):       # refused/deferred member: left out, the build goes on
+            print(regen_mod().refusal_line(n, why))
+            prs = [(m, h) for m, h in prs if m != n]
+            if not prs:
+                return [], prs
+            continue
         head = dict(prs)[n]
         alone, _ = merge_chain(base, [(n, head)])
         if not alone:
@@ -1347,35 +1373,61 @@ def build_sync(n, s, f, live):
 def sync_generated(st, s, expected):
     """Landing a member whose build position was regenerated (#180): push a sync commit (merge main + regen) to its
     branch, and go on ONLY when the tree main reaches by merging it equals the tree the stack tested at this position
-    (s['tree']); the approve then carries. Everything is proven against `expected`, and main is re-read once more
-    after the push and the carry. "" or a refusal naming the gate. Nothing is pushed on a tree difference."""
+    (s['tree']); the approve then carries. The member's persisted `phase` (pushed -> head-seen -> carried) makes every
+    step resumable: a retry never pushes twice and never merges before the carry. "" when phase is `carried` and main
+    is where it was proven, else a refusal naming the gate. Nothing is pushed on a tree difference."""
     f = pr_facts(s["pr"])
     if f.get("isCrossRepository"):
         return f"#{s['pr']} refused by gate regen-sync: fork head has no branch to push the sync commit to"
     old = s["head"]
-    new, why = build_sync(s["pr"], s, f, expected)
-    why = why or publish_sync(st, s, f, new) or merge_refusal(s, expected)
+    why = "" if s.get("phase") else push_sync(st, s, f, expected)
+    why = why or advance_sync(st, s) or merge_refusal(s, expected)
     return f"{why} (branch already advanced to {s['head'][:9]})" if why and s["head"] != old else why
 
 
-def publish_sync(st, s, f, new):
+def push_sync(st, s, f, expected):
+    """Build + prove + push the sync commit; record `phase: pushed` the moment the push succeeds (the pushed sha is
+    then the member's head even when GitHub is slow to report it). A head already holding main needs no sync."""
     n, old = s["pr"], s["head"]
+    new, why = build_sync(n, s, f, expected)
+    if why:
+        return why
     if new == old:
+        s["phase"] = "carried"
         return ""
     rc, _, err = git("push", "origin", f"{new}:refs/heads/{f['headRefName']}")
-    if rc or not wait_for_head(n, new):
-        return f"#{n} refused by gate regen-sync: push of {new[:9]} did not land ({err[:120]})"
-    pr_state_mod().forget(REPO, n)
-    why = carry_generated(n, old, new)
-    s["head"] = new
+    if rc:
+        return f"#{n} refused by gate regen-sync: push of {new[:9]} failed ({err[:120]})"
+    s.update(head=new, synced_from=old, phase="pushed")
     save(st)
-    return why
+    return ""
+
+
+def advance_sync(st, s):
+    """pushed -> head-seen (GitHub reports the pushed head) -> carried (the approve carried across the sync commit);
+    saved after each. "" once `carried`, else the refusal; a retry resumes at the saved phase."""
+    n, new = s["pr"], s["head"]
+    if s["phase"] == "pushed":
+        if not wait_for_head(n, new):
+            return f"#{n} refused by gate regen-sync: push done, GitHub not yet reporting the head {new[:9]}; retry"
+        pr_state_mod().forget(REPO, n)
+        s["phase"] = "head-seen"
+        save(st)
+    if s["phase"] == "head-seen":
+        why = carry_generated(n, s["synced_from"], new)
+        if why:
+            return why
+        s["phase"] = "carried"
+        save(st)
+    return ""
 
 
 def land_one(st, s):
     n = s["pr"]
     expected = st.get("expected_main") or st["base"]
     why = merge_refusal(s, expected) or (s.get("regen") and sync_generated(st, s, expected)) or ""
+    if not why and s.get("regen") and s.get("phase") != "carried":
+        why = f"#{n} refused by gate regen-carry: the approve is not carried to {s['head'][:9]}"
     if why:
         return why
     # --admin = the owner's bypass of the external-contributor review ruleset, as safe-merge merges (owner 2026-12-07);
