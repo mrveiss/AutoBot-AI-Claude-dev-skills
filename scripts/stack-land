@@ -44,11 +44,6 @@ SLOT_LABEL = "land-next"
 RED_LABEL = os.environ.get("STACK_LAND_RED_LABEL", "ci-red")
 STACK_MAX = int(os.environ.get("STACK_LAND_MAX", "8"))   # stack size, separate from the pre-flight slot width
 LANDING_RULES_POINTER = "Rules for landing, CI and PRs: docs/landing-rules.md (dev-skills repo; the rulebook)."
-# Regenerated shared files (#158, #180): two members that both change one conflict by construction, and a hand merge
-# of a generated file is wrong anyway. A conflict confined to these is resolved and the TARGET repo's regen recipe
-# (stack_regen.RECIPE_REL) rewrites them; a hand-written conflict still drops/refuses the member.
-GENERATED_FILES = ("autobot-frontend/src/types/generated/api.ts", "autobot-slm-frontend/src/types/generated/api.ts",
-                   "openapi.json")
 _PC = []
 _MODS = {}
 
@@ -113,6 +108,9 @@ def regen_mod():
     return _MODS["sr"]
 
 
+GENERATED_FILES = regen_mod().GENERATED_FILES      # ONE home: stack_regen.py (ledger + pr-coordinator read it too)
+
+
 def regen_policy(regen, steps, last):
     """When the recipe runs at a position: never in a plan; at a resolved conflict; and at the tip of a stack that
     resolved one (ONE regen on the tip, the tree CI tests)."""
@@ -136,7 +134,7 @@ def merge_chain(base, prs, conflict_files=None, regen=False):
         f = pr_facts(n)
         msg = f"Merge pull request #{n} from {f['headRepositoryOwner']['login']}/{f['headRefName']}\n\n{f['title']}"
         policy = regen_policy(regen, steps, i == len(prs) - 1)
-        state, info = merge_or_die(head, msg, policy)
+        state, info = merge_or_die(head, msg, policy, base)
         if state != "merged":
             files, text = info or ([], "head is already contained in the running tip (nothing to merge)")
             if conflict_files is not None:
@@ -147,13 +145,14 @@ def merge_chain(base, prs, conflict_files=None, regen=False):
     return steps, None
 
 
-def merge_or_die(head, msg, policy):
-    """stack_regen.merge_member on the scratch tip; a missing/failing recipe is a loud build refusal."""
+def merge_or_die(head, msg, policy, base):
+    """stack_regen.merge_member on the scratch tip, the recipe read from the stack `base`; a missing/failing/edited
+    recipe is a loud build refusal."""
     sr = regen_mod()
     try:
-        return sr.merge_member(git, SCRATCH, GENERATED_FILES, head, msg, policy)
+        return sr.merge_member(git, SCRATCH, GENERATED_FILES, head, msg, policy, base)
     except sr.RegenError as e:
-        die(f"refused by gate regen: {e}")
+        die(f"refused by gate {e.gate}: {e}")
 
 
 # ---------------------------------------------------------------- per-PR checks
@@ -1329,7 +1328,8 @@ def carry_generated(n, old, new):
 
 
 def build_sync(n, s, f, live):
-    """(sync commit, "") or ("", refusal): merge main into the member head and regenerate, in the scratch repo."""
+    """(sync commit, "") or ("", refusal): merge `live` (the one main sha the landing proved against) into the member
+    head and regenerate with main's recipe, in the scratch repo."""
     sr = regen_mod()
     fetch_heads([(n, s["head"])])
     git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True)
@@ -1339,26 +1339,23 @@ def build_sync(n, s, f, live):
         if state == "conflict":
             return "", f"#{n} refused by gate regen-sync: hand-written conflict with main: {new[1][:200]}"
         new = s["head"] if state == "contained" else new
-        return new, "" if sr.reached_tree(git, live, new) == s["tree"] else regen_tree_refusal(s, new, live)
+        return new, sr.tree_refusal(git, s, new, live)
     except sr.RegenError as e:
-        return "", f"#{n} refused by gate regen-sync: {e}"
+        return "", f"#{n} refused by gate {'regen-sync' if e.gate == 'regen' else e.gate}: {e}"
 
 
-def regen_tree_refusal(s, new, live):
-    got = regen_mod().reached_tree(git, live, new)
-    return (f"#{s['pr']} refused by gate regen-tree: main would reach {got[:9]} != tree {s['tree'][:9]} the stack "
-            "tested at this position (the regenerated file differs from the tested one)")
-
-
-def sync_generated(st, s):
+def sync_generated(st, s, expected):
     """Landing a member whose build position was regenerated (#180): push a sync commit (merge main + regen) to its
     branch, and go on ONLY when the tree main reaches by merging it equals the tree the stack tested at this position
-    (s['tree']); the approve then carries. "" or a refusal naming the gate. Nothing is pushed on a difference."""
+    (s['tree']); the approve then carries. Everything is proven against `expected`, and main is re-read once more
+    after the push and the carry. "" or a refusal naming the gate. Nothing is pushed on a tree difference."""
     f = pr_facts(s["pr"])
     if f.get("isCrossRepository"):
         return f"#{s['pr']} refused by gate regen-sync: fork head has no branch to push the sync commit to"
-    new, why = build_sync(s["pr"], s, f, live_main())
-    return why or publish_sync(st, s, f, new)
+    old = s["head"]
+    new, why = build_sync(s["pr"], s, f, expected)
+    why = why or publish_sync(st, s, f, new) or merge_refusal(s, expected)
+    return f"{why} (branch already advanced to {s['head'][:9]})" if why and s["head"] != old else why
 
 
 def publish_sync(st, s, f, new):
@@ -1378,7 +1375,7 @@ def publish_sync(st, s, f, new):
 def land_one(st, s):
     n = s["pr"]
     expected = st.get("expected_main") or st["base"]
-    why = merge_refusal(s, expected) or (s.get("regen") and sync_generated(st, s)) or ""
+    why = merge_refusal(s, expected) or (s.get("regen") and sync_generated(st, s, expected)) or ""
     if why:
         return why
     # --admin = the owner's bypass of the external-contributor review ruleset, as safe-merge merges (owner 2026-12-07);

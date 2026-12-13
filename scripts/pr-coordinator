@@ -1954,9 +1954,23 @@ def _carried_at(rv, head):
     return bool(rv.get("carried_sha")) and head.startswith(rv["carried_sha"])
 
 
+@functools.lru_cache(maxsize=1)
+def generated_files():
+    """GENERATED_FILES from their one home, stack_regen.py (stack-land and ledger read the same list)."""
+    path = Path(__file__).resolve().parent / "stack_regen.py"
+    loader = importlib.machinery.SourceFileLoader("stack_regen_for_coordinator", str(path))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_regen_for_coordinator", loader))
+    loader.exec_module(mod)
+    return tuple(mod.GENERATED_FILES)
+
+
 def _merge_diff(args, exclude=()):
-    """Normalised diff of `args`; `exclude` paths (stack-land's regenerated files, #180) are left out of it."""
-    spec = ("--", *(f":(exclude){p}" for p in exclude)) if exclude else ()
+    """Normalised diff of `args`; `exclude` (stack-land's regenerated files, #180) are left out of it. Only literal
+    members of GENERATED_FILES are accepted: no glob, no pathspec magic."""
+    bad = [p for p in exclude if p not in generated_files()]
+    if bad:
+        raise ValueError(f"--exclude {bad[:3]} is not a generated file")
+    spec = ("--", *(f":(exclude,literal){p}" for p in exclude)) if exclude else ()
     rc, diff, _ = _pgit("diff", "--no-color", "--binary", "--full-index", *args, *spec)
     return _normalise_diff(diff) if rc == 0 and diff else b""
 

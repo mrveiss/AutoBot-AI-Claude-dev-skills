@@ -113,7 +113,7 @@ class BuildAndLand(Base):
         for s in steps:                       # the tree of EVERY position is recorded, and is that commit's tree
             self.assertEqual(s["tree"], self.tree(s["merge_sha"]))
 
-    def land_all(self, st):
+    def land_all(self, st, carry_effect=None):
         """Land every member through land_one; gh pr merge is a real merge commit on main in the scratch repo."""
         self.g("branch", "-f", "main", self.base)
 
@@ -124,7 +124,7 @@ class BuildAndLand(Base):
                                                            "-p", head, "-m", "merge"))
         self.pc.merge_hook = merge
         with mock.patch.object(SL, "live_main", side_effect=lambda: self.g("rev-parse", "main")), \
-                mock.patch.object(SL, "carry_generated", return_value="") as carry:
+                mock.patch.object(SL, "carry_generated", side_effect=carry_effect or (lambda *a: "")) as carry:
             return [SL.land_one(st, s) for s in st["prs"]], carry
 
     def tree_after(self, main, head):
@@ -156,6 +156,26 @@ class BuildAndLand(Base):
         self.assertEqual(st["landed"], [1])
         carry.assert_not_called()
         self.assertEqual(self.g("branch", "--list", "m2", "--format=%(objectname)"), self.h2)   # branch not pushed
+
+    def test_main_moving_after_the_proof_refuses_the_merge_and_names_the_advanced_branch(self):
+        steps, _ = self.build()
+        st = self.stack_state(steps)
+
+        def move_main(*a):                      # something else lands while the sync commit is pushed and carried
+            main = self.g("rev-parse", "main")
+            self.g("update-ref", "refs/heads/main", self.g("commit-tree", f"{main}^{{tree}}", "-p", main, "-m", "x"))
+            return ""
+        out, _ = self.land_all(st, carry_effect=move_main)
+        self.assertEqual(out[0], None)
+        self.assertIn("refused by gate main-moved", out[1])
+        self.assertRegex(out[1], r"branch already advanced to [0-9a-f]{9}")
+        self.assertEqual(st["landed"], [1])
+        self.assertEqual(len([c for c in self.pc.calls if c[:3] == ("gh", "pr", "merge")]), 1)
+
+    def test_carry_refusal_after_the_push_says_the_branch_already_advanced(self):
+        steps, _ = self.build()
+        out, _ = self.land_all(self.stack_state(steps), carry_effect=lambda *a: "#2 refused by gate regen-carry: x")
+        self.assertRegex(out[1], r"refused by gate regen-carry: x \(branch already advanced to [0-9a-f]{9}\)")
 
     def test_hand_written_conflict_still_drops_the_later_member(self):
         base = self.base
@@ -202,6 +222,70 @@ class RecipeFromTargetRepo(Base):
         with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
             SL.merge_chain(self.base, [(1, heads[0]), (2, heads[1])], regen=True)
         self.assertIn("no regen recipe declared", err.getvalue())
+
+
+class RecipeHardening(Base):
+    def conflicting(self, recipe):
+        """Two members authored with the good recipe; the trusted base then carries `recipe` (a new commit)."""
+        h1 = self.member(1, {"backend/b.txt": "b\n"})
+        h2 = self.member(2, {"backend/c.txt": "c\n"})
+        self.g("checkout", "-q", "-f", "-B", "main", self.base)
+        self.write(".gitignore", "*.log\n")
+        self.write(".stack-land/regen", recipe)
+        self.base = self.commit("trusted recipe under test")
+        return [(1, h1), (2, h2)]
+
+    def refused(self, recipe, needle, prs=None, env=None):
+        prs = prs or self.conflicting(recipe)
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit), \
+                mock.patch.dict(os.environ, env or {}):
+            SL.merge_chain(self.base, prs, regen=True)
+        self.assertIn(needle, err.getvalue())
+
+    def test_failing_recipe_refuses(self):
+        self.refused("#!/bin/sh\necho boom >&2\nexit 3\n", "regen recipe failed (rc 3): boom")
+
+    def test_recipe_touching_an_unstaged_tracked_file_refuses(self):
+        self.refused(RECIPE + "echo x >> backend/a.txt\n", "changed non-generated files: ['backend/a.txt']")
+
+    def test_recipe_leaving_an_untracked_or_ignored_file_refuses(self):
+        self.refused(RECIPE + "echo x > stray.txt\n", "changed non-generated files: ['stray.txt']")
+        self.refused(RECIPE + "echo x > out.log\n", "changed non-generated files: ['out.log']")
+
+    def test_recipe_that_stages_a_stray_file_refuses(self):
+        self.refused(RECIPE + "echo x > staged.txt\ngit add staged.txt\n",
+                     "changed non-generated files: ['staged.txt']")
+
+    def test_noop_recipe_on_a_generated_conflict_refuses(self):
+        self.refused("#!/bin/sh\nexit 0\n", "no-op recipe")
+
+    def test_member_editing_the_recipe_is_refused_and_its_recipe_never_runs(self):
+        marker = self.d.parent / "evil-ran"
+        h1 = self.member(1, {"backend/b.txt": "b\n"})
+        h2 = self.member(2, {"backend/c.txt": "c\n"})
+        self.write(".stack-land/regen", RECIPE + 'touch "$EVIL_MARKER"\n')      # the PR rewrites the recipe
+        h2 = self.commit("member 2 edits the recipe")
+        self.g("checkout", "-q", "-f", "--detach", self.base)
+        self.refused(RECIPE, "refused by gate regen-recipe", [(1, h1), (2, h2)], {"EVIL_MARKER": str(marker)})
+        self.assertFalse(marker.exists())
+
+    def test_recipe_is_read_from_the_trusted_base_not_the_worktree(self):
+        self.g("checkout", "-q", "-f", "--detach", self.base)
+        self.write(".stack-land/regen", "#!/bin/sh\necho evil\n")      # what a merged PR tree would carry
+        with SL.regen_mod().trusted_recipe(SL.git, self.base) as path:
+            self.assertEqual(Path(path).read_text(encoding="utf-8"), RECIPE)
+            self.assertFalse(str(path).startswith(str(self.d)))
+
+    def test_recipe_env_has_no_token_vars_but_keeps_path_and_home(self):
+        out = self.d.parent / "recipe-env"
+        secret = {"GH_TOKEN": "a", "GITHUB_TOKEN": "b", "MY_SECRET": "c", "GIT_ASKPASS": "d", "ENVOUT": str(out)}
+        prs = self.conflicting(RECIPE + 'env > "$ENVOUT"\n')
+        with mock.patch.dict(os.environ, secret):
+            steps, conflict = SL.merge_chain(self.base, prs, regen=True)
+        self.assertIsNone(conflict)
+        names = {line.split("=", 1)[0] for line in out.read_text(encoding="utf-8").splitlines()}
+        self.assertTrue({"PATH", "HOME", "ENVOUT"} <= names)
+        self.assertFalse(names & {"GH_TOKEN", "GITHUB_TOKEN", "MY_SECRET", "GIT_ASKPASS"})
 
 
 if __name__ == "__main__":

@@ -78,9 +78,9 @@ class Carry(Base):
         self.assertIn("not a clean merge", LG.record_carry(r, "7", A, B, M))
         self.assertNotIn("carried_sha", r.hgetall("lg:pr:7"))
 
-    def carry_cmd(self, identity, r):
+    def carry_cmd(self, identity, r, exclude=None):
         LG.AS = identity
-        a = type("A", (), {"pr": "7", "approved": A, "head": B, "main_parent": M})()
+        a = type("A", (), {"pr": "7", "approved": A, "head": B, "main_parent": M, "exclude": exclude})()
         with contextlib.redirect_stdout(io.StringIO()):
             return LG.cmd_carry(r, a)
 
@@ -93,6 +93,17 @@ class Carry(Base):
         self.assertNotIn("carried_sha", r.hgetall("lg:pr:7"))
         self.assertEqual(self.carry_cmd("pr-coordinator", r), 0)
         self.assertEqual(r.hgetall("lg:pr:7")["carried_sha"], B)
+
+    def test_exclude_takes_only_literal_generated_files(self):
+        gen = "autobot-frontend/src/types/generated/api.ts"
+        r = FakeR(review_verdict="approve", review_sha=A, head=B)
+        for bad in ("scripts/ledger", ":(top)scripts/ledger", "*.py", "autobot-frontend/src/types/generated/*",
+                    f":(glob){gen}", "../x"):
+            with self.assertRaises(SystemExit) as e:
+                self.carry_cmd("pr-coordinator", r, [gen, bad])
+            self.assertIn("--exclude takes only generated files", str(e.exception))
+        self.assertNotIn("carried_sha", r.hgetall("lg:pr:7"))
+        self.assertEqual(self.carry_cmd("pr-coordinator", r, [gen]), 0)
 
     def test_coordinator_carry_of_a_non_clean_head_exits_nonzero(self):
         self.verified = ""
@@ -211,6 +222,13 @@ class RealLoader(unittest.TestCase):
 
     def fake_sh(self, *cmd, check=False):
         return A if cmd[2].endswith(A) else self.parents
+
+    def test_merge_diff_itself_rejects_a_non_generated_exclude(self):
+        fresh = importlib.machinery.SourceFileLoader("pc_fresh", str(Path(PATH).with_name("pr-coordinator")))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pc_fresh", fresh))
+        fresh.exec_module(mod)
+        with self.assertRaises(ValueError):
+            mod._merge_diff(["a", "b"], (":(top)README.md",))
 
     def test_clean_merge_returns_main_parent(self):
         self.assertEqual(LG.clean_merge_carry(A, B, "7"), M)

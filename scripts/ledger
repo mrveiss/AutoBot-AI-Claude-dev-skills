@@ -366,7 +366,11 @@ def cmd_carry(r, a):
                  "(it verifies the merge); other sessions record a fresh `review`")
     if not all(SHA.match(x) for x in (a.approved, a.head, a.main_parent)):
         sys.exit("ledger carry: approved, head and main-parent must be 7-40 hex shas")
-    why = record_carry(r, a.pr, a.approved, a.head, a.main_parent, tuple(getattr(a, "exclude", None) or ()))
+    exclude = tuple(getattr(a, "exclude", None) or ())
+    bad = [p for p in exclude if p not in _load_pr_coordinator().generated_files()]
+    if bad:
+        sys.exit(f"ledger carry: --exclude takes only generated files (literal paths); rejected: {bad[:3]}")
+    why = record_carry(r, a.pr, a.approved, a.head, a.main_parent, exclude)
     if why:
         sys.exit(f"ledger carry: #{a.pr}: {why}")
     print(f"#{a.pr}: approve at {a.approved[:9]} carried to {a.head[:9]} (main parent {a.main_parent[:9]})")
