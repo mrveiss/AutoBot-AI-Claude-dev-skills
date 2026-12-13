@@ -54,6 +54,13 @@ class Script(unittest.TestCase):
         self.assertIn("m" * 40, s)
         self.assertIn("h" * 40, s)
 
+    def test_basetemp_is_on_disk_beside_the_worktree_and_removed_on_exit(self):
+        """#175: pytest's basetemp must not sit on the host tmpfs (/tmp), and the trap removes it on any exit."""
+        s = self.script()
+        self.assertIn('--basetemp="$W.bt/$GI"', s)
+        self.assertIn('cleanup() { rm -rf "$W.bt";', s)
+        self.assertNotIn("/tmp", s.replace("$R/work", ""))
+
     def test_bash_syntax_is_valid(self):
         r = subprocess.run(["bash", "-n"], input=self.script(), capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)

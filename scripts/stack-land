@@ -756,7 +756,7 @@ def precheck_setup_script(ref, tag):
     q = shlex.quote
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/{tag}"; M="$R/mirror.git"; mkdir -p "$R/work" "$R/venvs"
-trap 'rm -rf "$W" "$R"/venvs/*.tmp-{tag}' EXIT
+trap 'rm -rf "$W" "$W.bt" "$R"/venvs/*.tmp-{tag}' EXIT
 [ -d "$M" ] || git clone -q --mirror https://github.com/{REPO}.git "$M" \
   || {{ echo "@@SETUP mirror clone failed"; exit 3; }}
 git -C "$M" fetch -q --prune origin '+refs/heads/*:refs/heads/*' || {{ echo "@@SETUP fetch failed"; exit 3; }}
@@ -781,7 +781,8 @@ def precheck_run_script():
     failure in one run). xdist when the venv has it."""
     t = PRECHECK_TIMEOUT
     return f'''N=""; python -c 'import xdist' 2>/dev/null && N="-n $((($(nproc)+1)/2))"; S=$SECONDS
-timeout {t} nice -n 19 python -m pytest repo_tests -q -p no:cacheprovider -rfE $N >"$W.pytest.log" 2>&1; P=$?
+timeout {t} nice -n 19 python -m pytest repo_tests -q -p no:cacheprovider --basetemp="$W.bt" \\
+  -rfE $N >"$W.pytest.log" 2>&1; P=$?
 echo "@@PYTEST rc=$P seconds=$((SECONDS-S)) xdist=${{N:-no}}"
 grep -E '^(FAILED|ERROR) ' "$W.pytest.log" | sed 's/^/@@FAIL /'
 tail -n {PRECHECK_TAIL} "$W.pytest.log" | sed 's/^/@@PTAIL /'; S=$SECONDS
@@ -982,7 +983,8 @@ echo "@@MERGE $MR"
 def targeted_groups_script():
     """Remote part: one pytest session per top-level root (ci.yml #13084: autobot-backend and autobot-slm-backend must
     not share a session), the SLM group on the SLM interpreter, rc = worst group, all FAILED ids, and the last
-    TARGETED_GROUP_TAIL lines of any group that ended in a collection/usage error (rc not 0/1)."""
+    TARGETED_GROUP_TAIL lines of any group that ended in a collection/usage error (rc not 0/1). pytest's basetemp is on
+    disk beside the worktree (never the host tmpfs, #175) and removed by the caller's trap."""
     return f'''echo "@@SEL ${{#SEL[@]}}"; export PATH="$V/bin:$PATH"; S=$SECONDS
 export AUTOBOT_RATCHET_BASE_REF={TARGETED_BASE_REF}
 SLM_PY="$V/bin/python"; [ -x "$R/venvs/slm/bin/python" ] && SLM_PY="$R/venvs/slm/bin/python"
@@ -992,7 +994,8 @@ for g in $(printf '%s\n' "${{!GRP[@]}}" | sort); do
   mapfile -t G < <(printf '%s' "${{GRP[$g]}}"); GI=$((GI+1)); PY=python; [ "$g" = autobot-slm-backend ] && PY="$SLM_PY"
   B=$(({TARGETED_TIMEOUT}-(SECONDS-S))); GL="$W.$GI.log"
   if [ "$B" -le 0 ]; then r=124; : >"$GL"; else
-    timeout "$B" nice -n 19 ionice -c3 "$PY" -m pytest "${{G[@]}}" -q -p no:cacheprovider -rfE >"$GL" 2>&1; r=$?; fi
+    timeout "$B" nice -n 19 ionice -c3 "$PY" -m pytest "${{G[@]}}" -q -p no:cacheprovider --basetemp="$W.bt/$GI" \\
+      -rfE >"$GL" 2>&1; r=$?; fi
   echo "@@GROUP $g rc=$r n=${{#G[@]}}"
   grep -E '^(FAILED|ERROR) ' "$GL" | sed 's/^/@@FAIL /'
   if [ "$r" -ne 0 ] && [ "$r" -ne 1 ]; then tail -n {TARGETED_GROUP_TAIL} "$GL" | sed "s|^|@@PTAIL [$g] |"; fi
@@ -1010,7 +1013,8 @@ def targeted_script(n, cands, tag, merge_sha, head_sha):
     q = shlex.quote
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/targeted-{tag}"; M="$R/mirror.git"; export PYTHONDONTWRITEBYTECODE=1
-cleanup() {{ if [ -d "$W" ]; then git -C "$M" worktree remove "$W" >/dev/null 2>&1 || echo "@@DIRTY $W"; fi
+cleanup() {{ rm -rf "$W.bt";
+  if [ -d "$W" ]; then git -C "$M" worktree remove "$W" >/dev/null 2>&1 || echo "@@DIRTY $W"; fi
   git -C "$M" worktree prune >/dev/null 2>&1; }}
 trap cleanup EXIT
 [ -d "$M" ] || {{ echo "@@SKIP mirror-missing"; exit 0; }}
