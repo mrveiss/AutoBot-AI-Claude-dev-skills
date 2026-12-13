@@ -42,6 +42,7 @@ class Pass(unittest.TestCase):
         with mock.patch.object(SL, "gate_precheck", return_value=True), \
                 mock.patch.object(SL, "dispatch_metadata", return_value=[]), \
                 mock.patch.object(SL, "git"), mock.patch.object(SL, "save"), \
+                mock.patch.object(SL, "supersede_older", return_value=[]), \
                 mock.patch.object(SL, "STATE", Path("/tmp")), mock.patch("builtins.print"), \
                 mock.patch.object(SL, "dispatch_stack", return_value=9) as d:
             SL.finish_build(dict(st, prs=[dict(p, merge_sha="m" * 40, tree="t" * 40) for p in ST["prs"]]), False)

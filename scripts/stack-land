@@ -1211,10 +1211,14 @@ def finish_build(st, dry):
     git("push", "origin", f"{st['tip']}:refs/heads/{st['branch']}", check=True)
     save(st)
     if not gate_precheck(st):
+        for w in retire_branches(st, {st["branch"]: st["tip"]}, "pre-check failed, never dispatched"):
+            print(f"WARNING: stack branch not retired ({w})", file=sys.stderr)
         die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (PRECHECK FAILED): fix every failure listed "
             "above, then rebuild", 3)
     st["run_id"] = dispatch_stack(st["id"], st["tip"], st.get("diff_base") or st["base"], ours=st["ours"])
     save(st)
+    for w in supersede_older(st):
+        print(f"WARNING: superseded stack branch not retired ({w})")
     print(f"stack {st['id']} pushed and dispatched; run {st['run_id']}. Next: stack-land --status {st['id']}")
     return 0
 
@@ -1268,6 +1272,8 @@ def cmd_status(sid):
     jobs = failing_jobs(st["run_id"])
     for j in jobs:
         print("  FAILING:", j)
+    for w in retire_if_concluded(st, status, concl):
+        print(f"WARNING: stack branch not retired ({w})")
     if concl and concl != "success":
         print("RED: the tool only reports; the coordinator decides whom to drop. PR footprints:")
         red_hints(st)
@@ -1517,6 +1523,63 @@ def eject_red(st, culprit, jobs):
     return bad
 
 
+def remote_tip(branch):
+    """The sha `branch` has on origin, "" when it is gone (or unreadable: then nothing is deleted)."""
+    rc, out, _ = git("ls-remote", "origin", f"refs/heads/{branch}")
+    return out.split()[0] if not rc and out.strip() else ""
+
+
+def stack_tips(st):
+    """Every branch stack-land pushed for this stack (the stack branch and its probes), mapped to the tip it pushed."""
+    tips = {st["branch"]: st["tip"]}
+    tips.update({p["branch"]: p["tip"] for p in st.get("bisect", {}).get("probes", {}).values()})
+    return tips
+
+
+def retire_branches(st, tips, reason):
+    """Retire stack-land's own scratch branches (#183). The tips go into the state file FIRST (restore with
+    `git push origin <tip>:refs/heads/<branch>`); a branch is deleted only if it is a stack/ ref whose remote tip is
+    still the one stack-land pushed, never a ref someone else made or moved. Returns the named warnings."""
+    rec = st.setdefault("retired", {"reason": reason, "at": datetime.datetime.now().isoformat(timespec="seconds"),
+                                    "tips": {}})
+    rec["tips"].update(tips)
+    save(st)
+    warn = []
+    for br, tip in tips.items():
+        live = remote_tip(br)
+        if not live:
+            continue
+        if not br.startswith("stack/") or live != tip:
+            warn.append(f"{br}: remote tip {live[:9]} is not the {tip[:9]} stack-land pushed, left alone")
+            continue
+        warn += delete_branches([br])
+    return warn
+
+
+def retire_if_concluded(st, status, concl):
+    """A run that concluded non-green leaves no reason for its branch (#183). A queued or in-progress run, a stack
+    already retired, and a stack being bisected (its probes and re-runs need the branch) are left alone."""
+    if status != "completed" or concl == "success" or st.get("retired") or st.get("bisect"):
+        return []
+    return retire_branches(st, {st["branch"]: st["tip"]}, f"run concluded {concl or 'without a conclusion'}")
+
+
+def supersede_older(new):
+    """A rebuild supersedes every older, unlanded stack that carries one of the same PRs, once that stack's own run is
+    completed (a queued or in-progress run, and a stack mid-bisect, are never touched). Returns the named warnings."""
+    mine, warn = {s["pr"] for s in new["prs"]}, []
+    for f in sorted(STATE.glob("*.json")):
+        old = json.loads(f.read_text(encoding="utf-8"))
+        if old["id"] == new["id"] or old.get("retired") or old.get("landed") or old.get("bisect") \
+                or not old.get("run_id"):
+            continue
+        if mine & {s["pr"] for s in old["prs"]}:
+            status, concl, _, _ = run_info(old)
+            if status == "completed":
+                warn += retire_branches(old, stack_tips(old), f"superseded by stack {new['id']}")
+    return warn
+
+
 def delete_branches(names):
     """Delete scratch branches on origin; an already-gone ref is fine, any other failure is returned."""
     bad = []
@@ -1549,7 +1612,7 @@ def scratch_after(st, done):
         print(f"KEPT scratch branches {scratch_branches(st)}: the split did not finish; fix it (or rebuild a stack of "
               f"the remaining PRs), then `stack-land --split {st['id']} --cleanup` deletes them")
         return 0
-    bad = delete_branches(scratch_branches(st))
+    bad = retire_branches(st, stack_tips(st), "split finished")
     for e in bad:
         print(f"WARNING: scratch branch not deleted ({e}): re-run --split {st['id']} --cleanup")
     return 1 if bad else 0
@@ -1650,7 +1713,8 @@ def cmd_split(sid):
 
 def cmd_split_cleanup(sid):
     """Delete every scratch branch of a split (stack + probes); rc 1 when any delete failed."""
-    bad = delete_branches(scratch_branches(load(sid)))
+    st = load(sid)
+    bad = retire_branches(st, stack_tips(st), "split --cleanup")
     print("\n".join(f"NOT deleted: {e}" for e in bad) or "scratch branches deleted")
     return 1 if bad else 0
 
