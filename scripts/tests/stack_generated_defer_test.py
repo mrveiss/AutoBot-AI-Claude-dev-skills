@@ -81,31 +81,13 @@ class DefaultMax(unittest.TestCase):
         self.assertEqual(SL.build_parser().parse_args(["--plan", "1"]).max, 8)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
-class PhaseGate(unittest.TestCase):
-    """A member with a persisted landing sync merges only once `carried` (#180; the sync itself is #181)."""
-    S = {"pr": 4, "head": "f" * 40}
-
-    def test_no_phase_goes(self):
-        self.assertEqual(SL.phase_refusal(self.S), "")
-
-    def test_carried_goes(self):
-        self.assertEqual(SL.phase_refusal({**self.S, "phase": "carried"}), "")
-
-    def test_pushed_and_head_seen_refuse_before_the_merge(self):
-        for phase in ("pushed", "head-seen"):
-            self.assertIn("refused by gate regen-carry", SL.phase_refusal({**self.S, "phase": phase}))
-
-    def test_land_one_never_merges_an_uncarried_member(self):
-        st = {"base": "m", "landed": []}
-        with mock.patch.object(SL, "live_main", return_value="m"), mock.patch.object(SL, "pc") as pc:
-            why = SL.land_one(st, {**self.S, "phase": "pushed"})
-        self.assertIn("regen-carry", why)
-        pc.return_value.sh_rc.assert_not_called()
-
+class SingleHome(unittest.TestCase):
     def test_generated_files_have_one_home(self):
         ns = load("sr_home", "stack_regen.py")
         self.assertEqual(SL.GENERATED_FILES, ns.GENERATED_FILES)
+
+
+if __name__ == "__main__":
+    unittest.main()

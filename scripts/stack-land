@@ -46,7 +46,7 @@ STACK_MAX = int(os.environ.get("STACK_LAND_MAX", "8"))   # stack size, separate 
 LANDING_RULES_POINTER = "Rules for landing, CI and PRs: docs/landing-rules.md (dev-skills repo; the rulebook)."
 # Regenerated shared files (#158): two members that both change one conflict by construction, and a hand merge of a
 # generated file is wrong anyway. A conflict confined to these defers the LATER member to the next stack (regen
-# execution is off until #181). ONE home: stack_regen.py, which ledger carry and pr-coordinator read too.
+# execution is off until #181). ONE home: stack_regen.py.
 _PC = []
 _MODS = {}
 
@@ -1306,15 +1306,6 @@ def merge_refusal(s, expected):
     return ""
 
 
-def phase_refusal(s):
-    """A member with a persisted landing sync (`phase`: pushed -> head-seen -> carried) merges only once `carried`:
-    never before the approve is carried across the sync commit. "" = go (no sync recorded, or carried). Nothing writes
-    a phase while regen execution is off (#181); the gate stays so a resumed state can never merge early."""
-    if s.get("phase") and s["phase"] != "carried":
-        return f"#{s['pr']} refused by gate regen-carry: the approve is not carried to {s['head'][:9]} ({s['phase']})"
-    return ""
-
-
 def chained_base_reached(st, live):
     """A stack built --on another: its base is that stack's tip, which never becomes main's SHA (landing re-merges each
     PR). Main has reached it when main's TREE is the base tree the run proved on; then main's SHA is the start point."""
@@ -1338,7 +1329,7 @@ def merged_despite_error(n, head):
 def land_one(st, s):
     n = s["pr"]
     expected = st.get("expected_main") or st["base"]
-    why = merge_refusal(s, expected) or phase_refusal(s)
+    why = merge_refusal(s, expected)
     if why:
         return why
     # --admin = the owner's bypass of the external-contributor review ruleset, as safe-merge merges (owner 2026-12-07);

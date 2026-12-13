@@ -205,24 +205,10 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L10.11 | Never edit /opt/autobot/ or run repo code on the workstation. | Deployment differs | M |
 | L10.12 | Never tick an AC without code evidence from base. | A tick is a claim | M |
 | L10.13 | Never reconstruct an identifier to fill a field; look it up. | A wrong id executes | M |
-## Generated-file regeneration (stack-land, #180, #181)
+## Generated-file conflicts (stack-land, #158, #180, #181)
 
-Regen EXECUTION is OFF until #181. A member whose only conflict is a `GENERATED_FILES` entry (one home:
-`scripts/stack_regen.py`) is DEFERRED to the next stack (`DEFERRED #N: shares generated <file> with #M; next stack
-after regen`), as in #158; a hand-written conflict is still DROPPED or REFUSED. The list is also the only thing
-`ledger carry --exclude` accepts (literal paths, nothing else). A member with a persisted landing `phase` merges only
-once it is `carried`. The reviewed execution code lives on branch `issue-181-hardened-regen-sandbox`.
-
-Trust model (#181's design, not active): the target repo's recipe is trusted, the merged tree (PR content) is not.
-
-- The recipe (`.stack-land/regen`) and its optional node dir list are read from the TRUSTED base; a member editing them
-  or a lockfile is refused. Never regenerated at a position whose tree holds a fork member.
-- The merged tree is exported without `.git` and the recipe runs in an empty-root, no-network, no-capability sandbox
-  (new tmpfs root, read-only toolchain binds, `pivot_root`, old root unmounted, `setpriv --no-new-privs`), with an
-  allowlisted env and a temp HOME. Only the `GENERATED_FILES` bytes are copied back. No sandbox: defer.
-- Landing: the member is pushed a sync commit and merges only after the tree main would reach equals the tree the stack
-  tested, then its approve is carried; the phase (`pushed`, `head-seen`, `carried`) is persisted so a retry never
-  pushes twice and never merges before the carry.
+A member whose only conflict is a `GENERATED_FILES` entry is deferred to the next stack (#158). `GENERATED_FILES` has
+one home: `scripts/stack_regen.py`. In-stack regeneration is tracked in #181.
 
 ## Glossary
 

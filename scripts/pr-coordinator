@@ -1954,38 +1954,19 @@ def _carried_at(rv, head):
     return bool(rv.get("carried_sha")) and head.startswith(rv["carried_sha"])
 
 
-@functools.lru_cache(maxsize=1)
-def generated_files():
-    """GENERATED_FILES from their one home, stack_regen.py (stack-land and ledger read the same list)."""
-    path = Path(__file__).resolve().parent / "stack_regen.py"
-    loader = importlib.machinery.SourceFileLoader("stack_regen_for_coordinator", str(path))
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_regen_for_coordinator", loader))
-    loader.exec_module(mod)
-    return tuple(mod.GENERATED_FILES)
-
-
-def _merge_diff(args, exclude=()):
-    """Normalised diff of `args`; `exclude` (stack-land's regenerated files, #180) are left out of it. Only literal
-    members of GENERATED_FILES are accepted: no glob, no pathspec magic. A caller passing `exclude` MUST have proven
-    tree equality itself (stack-land: the tree main reaches equals the tested tree): excluded bytes are not compared."""
-    bad = [p for p in exclude if p not in generated_files()]
-    if bad:
-        raise ValueError(f"--exclude {bad[:3]} is not a generated file")
-    spec = ("--", *(f":(exclude,literal){p}" for p in exclude)) if exclude else ()
-    rc, diff, _ = _pgit("diff", "--no-color", "--binary", "--full-index", *args, *spec)
+def _merge_diff(args):
+    rc, diff, _ = _pgit("diff", "--no-color", "--binary", "--full-index", *args)
     return _normalise_diff(diff) if rc == 0 and diff else b""
 
 
-def clean_merge_carry(approved, head, pr=None, exclude=()):
-    exclude = tuple(exclude)
-    return read_memo(("merge-carry", approved, head, exclude), lambda: _clean_merge_carry(approved, head, pr, exclude))
+def clean_merge_carry(approved, head, pr=None):
+    return read_memo(("merge-carry", approved, head), lambda: _clean_merge_carry(approved, head, pr))
 
 
-def _clean_merge_carry(approved, head, pr=None, exclude=()):
+def _clean_merge_carry(approved, head, pr=None):
     """Owner 2026-12-08: the main-side parent sha when `head` is a merge whose parents are exactly (the approved head,
     a commit on main) and adds nothing beyond that merge: `git diff <main-parent> <head>` equals
-    `git diff <main-parent>...<approved>` (compared through _normalise_diff, as _same_patch does). `exclude` paths are
-    left out of both diffs: only stack-land passes them, for the regenerated files, after proving the tree (#180).
+    `git diff <main-parent>...<approved>` (compared through _normalise_diff, as _same_patch does).
     "" for anything else: that head needs a fresh review."""
     try:
         parents = sh("gh", "api", f"repos/{REPO}/commits/{head}", "--jq", ".parents|map(.sha)|join(\",\")").split(",")
@@ -1994,8 +1975,8 @@ def _clean_merge_carry(approved, head, pr=None, exclude=()):
             return ""
         if not (_fetch_commit(head, pr) and _fetch_commit(full, pr)):
             return ""
-        main_side = _merge_diff([parents[1], head], exclude)
-        return parents[1] if main_side and main_side == _merge_diff([f"{parents[1]}...{full}"], exclude) else ""
+        main_side = _merge_diff([parents[1], head])
+        return parents[1] if main_side and main_side == _merge_diff([f"{parents[1]}...{full}"]) else ""
     except Exception as e:                    # a tick must never abort on the carry path: fail closed
         _plog(f"clean_merge_carry failing closed on {type(e).__name__}: {str(e)[:200]}")
         return ""

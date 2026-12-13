@@ -31,7 +31,7 @@ class Base(unittest.TestCase):
         self.addCleanup(setattr, LG, "AS", self._as)
         self.verified = M                      # what the merge re-verification answers; "" = not a clean merge
         self._cmc = LG.clean_merge_carry
-        LG.clean_merge_carry = lambda approved, head, pr, exclude=(): self.verified
+        LG.clean_merge_carry = lambda approved, head, pr: self.verified
         self.addCleanup(setattr, LG, "clean_merge_carry", self._cmc)
 
 
@@ -78,9 +78,9 @@ class Carry(Base):
         self.assertIn("not a clean merge", LG.record_carry(r, "7", A, B, M))
         self.assertNotIn("carried_sha", r.hgetall("lg:pr:7"))
 
-    def carry_cmd(self, identity, r, exclude=None):
+    def carry_cmd(self, identity, r):
         LG.AS = identity
-        a = type("A", (), {"pr": "7", "approved": A, "head": B, "main_parent": M, "exclude": exclude})()
+        a = type("A", (), {"pr": "7", "approved": A, "head": B, "main_parent": M})()
         with contextlib.redirect_stdout(io.StringIO()):
             return LG.cmd_carry(r, a)
 
@@ -93,17 +93,6 @@ class Carry(Base):
         self.assertNotIn("carried_sha", r.hgetall("lg:pr:7"))
         self.assertEqual(self.carry_cmd("pr-coordinator", r), 0)
         self.assertEqual(r.hgetall("lg:pr:7")["carried_sha"], B)
-
-    def test_exclude_takes_only_literal_generated_files(self):
-        gen = "autobot-frontend/src/types/generated/api.ts"
-        r = FakeR(review_verdict="approve", review_sha=A, head=B)
-        for bad in ("scripts/ledger", ":(top)scripts/ledger", "*.py", "autobot-frontend/src/types/generated/*",
-                    f":(glob){gen}", "../x"):
-            with self.assertRaises(SystemExit) as e:
-                self.carry_cmd("pr-coordinator", r, [gen, bad])
-            self.assertIn("--exclude takes only generated files", str(e.exception))
-        self.assertNotIn("carried_sha", r.hgetall("lg:pr:7"))
-        self.assertEqual(self.carry_cmd("pr-coordinator", r, [gen]), 0)
 
     def test_coordinator_carry_of_a_non_clean_head_exits_nonzero(self):
         self.verified = ""
@@ -215,20 +204,13 @@ class RealLoader(unittest.TestCase):
         self.mod.sh = self.fake_sh
         self.mod.merges_only_main = lambda others: self.merged_ok
         self.mod._fetch_commit = lambda sha, pr=None: True
-        self.mod._merge_diff = lambda args, exclude=(): self.main_diff if len(args) == 2 else self.side_diff
+        self.mod._merge_diff = lambda args: self.main_diff if len(args) == 2 else self.side_diff
         orig = LG._load_pr_coordinator
         LG._load_pr_coordinator = lambda: self.mod
         self.addCleanup(setattr, LG, "_load_pr_coordinator", orig)
 
     def fake_sh(self, *cmd, check=False):
         return A if cmd[2].endswith(A) else self.parents
-
-    def test_merge_diff_itself_rejects_a_non_generated_exclude(self):
-        fresh = importlib.machinery.SourceFileLoader("pc_fresh", str(Path(PATH).with_name("pr-coordinator")))
-        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pc_fresh", fresh))
-        fresh.exec_module(mod)
-        with self.assertRaises(ValueError):
-            mod._merge_diff(["a", "b"], (":(top)README.md",))
 
     def test_clean_merge_returns_main_parent(self):
         self.assertEqual(LG.clean_merge_carry(A, B, "7"), M)
