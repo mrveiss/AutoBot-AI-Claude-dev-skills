@@ -27,7 +27,10 @@ for p in "$@"; do
 done
 # Owner rule 2026-09-19: main moving must surface new conflicts in every open PR at once.
 # conflict-scan keeps its own scratch repo; borrow this checkout's objects so its first run is not a full clone.
-export CONFLICT_SCAN_REFERENCE="${CONFLICT_SCAN_REFERENCE:-$(git rev-parse --show-toplevel 2>/dev/null)}"
+# The MAIN checkout (git-common-dir's parent), never a worktree that may be removed later (its objects dir is borrowed).
+if common=$(git rev-parse --git-common-dir 2>/dev/null) && main_co=$(cd "$common/.." 2>/dev/null && pwd); then
+  export CONFLICT_SCAN_REFERENCE="${CONFLICT_SCAN_REFERENCE:-$main_co}"
+fi
 [ -n "${merged:-}" ] && nice -n 19 $S/conflict-scan
 # Owner rule 2026-09-19: the PR that lands next gets CI priority. The auto-update bot starts a
 # run on some later PR after every main push; hand the pool back to the head of the landing order

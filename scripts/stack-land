@@ -1487,9 +1487,11 @@ def main_after_merge(n):
     """Main's tip after PR n merged: live main (read twice at most), else the PR's merge commit; None if unreadable."""
     for _ in range(2):
         try:
-            return live_main()
+            tip = live_main()
         except subprocess.TimeoutExpired:
             continue
+        if tip:                         # live_main() is "" on a gh failure that is not a timeout (e.g. a 502)
+            return tip
     rc, out, _ = pc().sh_rc("gh", "pr", "view", str(n), "--repo", REPO, "--json", "mergeCommit", "--jq",
                             ".mergeCommit.oid", timeout=GH_STEP_TIMEOUT)
     return out.strip() if rc == 0 and out.strip() else None
@@ -1498,7 +1500,7 @@ def main_after_merge(n):
 def merged_checks(st, s, n):
     """After the merge is recorded: remember main's new tip and check its tree. None when fine, else why not."""
     tip = main_after_merge(n)
-    if tip is None:
+    if not tip:
         st["expected_main_stale"] = True
         save(st)
         return f"#{n} merged (recorded), but main's tip could not be read; re-run --land to reconcile"
@@ -1527,6 +1529,8 @@ def reconcile_merged(st):
     if last is None or not (merged or st.get("expected_main_stale")):
         return
     live = live_main()
+    if not live:
+        die("refused by gate resume-reconcile: main's tip could not be read; re-run --land")
     git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True, timeout=GIT_STEP_TIMEOUT)
     tree = git("rev-parse", "origin/main^{tree}", timeout=GIT_STEP_TIMEOUT)[1]
     if tree != last["tree"]:

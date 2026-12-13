@@ -93,6 +93,27 @@ class Runner(unittest.TestCase):
             self.assertEqual(PC.gql("query{x}", timeout=7), {"x": 1})
         self.assertEqual(rb.call_args.args[1], 7)
 
+    def test_a_timeout_in_the_clean_merge_carry_is_raised_not_read_as_no_approve(self):
+        with mock.patch.object(PC, "sh", side_effect=subprocess.TimeoutExpired(["gh", "api"], 5)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                PC._clean_merge_carry("a" * 40, "b" * 40, 1)
+        with mock.patch.object(PC, "sh", side_effect=ValueError("boom")), mock.patch.object(PC, "_plog"):
+            self.assertEqual(PC._clean_merge_carry("a" * 40, "b" * 40, 1), "")   # other errors still fail closed
+
+    def test_the_ledger_connection_gets_socket_timeouts_from_a_constant(self):
+        client = mock.Mock()
+        client.connection_pool.connection_kwargs = {}
+        saved = list(PC._REDIS)
+        self.addCleanup(PC._REDIS.__setitem__, slice(None), saved)
+        PC._REDIS[:] = []
+        with mock.patch.object(PC, "ledger_mod", return_value=mock.Mock(conn=lambda: client)):
+            self.assertIs(PC._redis(), client)
+        t = PC.LEDGER_SOCKET_TIMEOUT
+        self.assertEqual(client.connection_pool.connection_kwargs, {"socket_timeout": t, "socket_connect_timeout": t})
+        client.connection_pool.disconnect.assert_called_once()
+        with mock.patch.dict(os.environ, {"PR_COORDINATOR_LEDGER_SOCKET_TIMEOUT": "3"}):
+            self.assertEqual(load("pr_coordinator_dl_env", "pr-coordinator").LEDGER_SOCKET_TIMEOUT, 3.0)
+
     def test_a_gh_call_is_still_counted(self):
         before = PC.API_CALLS["n"]
         with mock.patch.object(PC, "run_bounded", return_value=(0, "", "")):
@@ -397,6 +418,18 @@ class Reconcile(LandBase):
         SL.reconcile_merged(self.st)
         self.assertEqual((self.st["expected_main"], self.st["expected_main_stale"]), ("base", False))
 
+    def test_an_empty_live_main_is_unreadable_not_stored_as_the_tip(self):
+        with mock.patch.object(SL, "live_main", return_value=""):
+            self.assertEqual(SL.main_after_merge(1), "mc123")      # falls back to the PR's merge commit
+            self.merge_commit = ""
+            why = SL.merged_checks(self.st, self.st["prs"][0], 1)
+        self.assertIn("re-run --land to reconcile", why)
+        self.assertTrue(self.st["expected_main_stale"])
+        self.assertNotIn("expected_main", self.st)                 # "" was never written as the tip
+        self.st["landed"] = [1]
+        SL.reconcile_merged(self.st)
+        self.assertEqual((self.st["expected_main"], self.st["expected_main_stale"]), ("base", False))
+
     def test_a_timeout_after_the_merge_is_recorded_and_flags_the_resume(self):
         self.hang = {"fetch"}
         rc, out, _ = self.land()
@@ -522,6 +555,21 @@ class ConflictScanScript(unittest.TestCase):
         self.assertIn("another scan holds", r.stdout)
         self.assertNotIn("CONFLICT", r.stdout)
         self.assertFalse((self.root / "scratch" / "repo" / ".git").exists())
+
+    def test_a_scratch_whose_reference_checkout_was_removed_is_recloned_by_name(self):
+        ref = self.root / "ref"
+        self.git(self.root, "clone", "-q", str(self.origin), str(ref))
+        r = self.run_scan(CONFLICT_SCAN_REFERENCE=str(ref))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        alt = self.root / "scratch" / "repo" / ".git" / "objects" / "info" / "alternates"
+        self.assertTrue(alt.exists())
+        shutil.rmtree(ref)
+        again = self.run_scan(CONFLICT_SCAN_REFERENCE=str(ref))
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("an alternate of", again.stderr)
+        self.assertIn("re-cloning the scratch", again.stderr)
+        self.assertIn("CONFLICT #5", again.stdout)
+        self.assertFalse(alt.exists())
 
     def test_a_hung_gh_call_ends_in_a_named_failure(self):
         self.stub(self.bin / "gh", "exec sleep 60")

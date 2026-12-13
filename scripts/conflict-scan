@@ -29,8 +29,18 @@ started=$SECONDS
 
 fail() { echo "conflict-scan: $*" >&2; exit 3; }
 
+alternates_ok() {
+  local f="$SCR/.git/objects/info/alternates" a
+  [ -f "$f" ] || return 0
+  while read -r a; do [ -z "$a" ] || [ -d "$a" ] || return 1; done <"$f"
+}
+
 ensure_scratch() {
-  [ -d "$SCR/.git" ] && return 0
+  if [ -d "$SCR/.git" ]; then
+    alternates_ok && return 0
+    echo "conflict-scan: an alternate of $SCR is gone (its reference checkout was removed); re-cloning the scratch" >&2
+    rm -rf "$SCR"       # this script owns the scratch repo
+  fi
   local url=${CONFLICT_SCAN_URL:-}
   if [ -z "$url" ] && [ -n "$REF" ]; then
     url=$(timeout -k 5 "$LOCAL_T" git -C "$REF" remote get-url origin 2>/dev/null)
@@ -38,7 +48,7 @@ ensure_scratch() {
   url=${url:-https://github.com/$REPO.git}
   mkdir -p "$(dirname "$SCR")" || fail "cannot create $(dirname "$SCR")"
   local ref_args=()
-  [ -n "$REF" ] && ref_args=(--reference "$REF")
+  [ -n "$REF" ] && [ -d "$REF" ] && ref_args=(--reference "$REF")
   timeout -k 5 "$GIT_T" git clone -q --no-checkout ${ref_args[@]+"${ref_args[@]}"} "$url" "$SCR" \
     || { rm -rf "$SCR"; fail "scratch clone failed or timed out after ${GIT_T}s"; }
 }

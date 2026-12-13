@@ -1060,9 +1060,17 @@ def cutover_done():
     return cutover_state() is True
 
 
+LEDGER_SOCKET_TIMEOUT = float(os.environ.get("PR_COORDINATOR_LEDGER_SOCKET_TIMEOUT", "10"))   # seconds per redis op
+
+
 def _redis():
     if not _REDIS:
-        _REDIS.append(ledger_mod().conn())
+        r = ledger_mod().conn()
+        pool = r.connection_pool
+        pool.connection_kwargs.update(socket_timeout=LEDGER_SOCKET_TIMEOUT,
+                                      socket_connect_timeout=LEDGER_SOCKET_TIMEOUT)
+        pool.disconnect()               # connections opened before the kwargs existed are redialled with them
+        _REDIS.append(r)
     return _REDIS[0]
 
 
@@ -2044,6 +2052,8 @@ def _clean_merge_carry(approved, head, pr=None):
             return ""
         main_side = _merge_diff([parents[1], head])
         return parents[1] if main_side and main_side == _merge_diff([f"{parents[1]}...{full}"]) else ""
+    except subprocess.TimeoutExpired:
+        raise                                 # a deadline is not a verdict: the caller names it (land_gates' die)
     except Exception as e:                    # a tick must never abort on the carry path: fail closed
         _plog(f"clean_merge_carry failing closed on {type(e).__name__}: {str(e)[:200]}")
         return ""

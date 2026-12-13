@@ -12,7 +12,7 @@ def stub(path, body):
 
 
 class SafeMerge(unittest.TestCase):
-    def run_merge(self, findings_rc):
+    def run_merge(self, findings_rc, cwd=None, scan="exit 0"):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(subprocess.run, ["rm", "-rf", str(tmp)])
         s, b = tmp / ".claude" / "scripts", tmp / "bin"
@@ -21,10 +21,10 @@ class SafeMerge(unittest.TestCase):
         stub(b / "gh", f'echo "gh $*" >> {log}\n[ "$2" = view ] && echo {SHA}\nexit 0\n')
         stub(s / "ci-gate", f'echo "#7 {SHA[:9]} GREEN"')
         stub(s / "behind-ok", 'echo "#7 OK behind=0"')
-        stub(s / "conflict-scan", "exit 0")
+        stub(s / "conflict-scan", scan)
         stub(s / "pr-coordinator", f'echo "findings $*" >> {log}; echo findings-output; exit {findings_rc}')
         env = {**os.environ, "HOME": str(tmp), "PATH": f"{b}:{os.environ['PATH']}"}
-        out = subprocess.run(["bash", str(SAFE), "7"], env=env, capture_output=True, text=True).stdout
+        out = subprocess.run(["bash", str(SAFE), "7"], env=env, capture_output=True, text=True, cwd=cwd).stdout
         return out, log.read_text(encoding="utf-8")
 
     def merged(self, calls):
@@ -40,6 +40,17 @@ class SafeMerge(unittest.TestCase):
         self.assertNotIn("MERGED", out)
         self.assertIn("SKIP findings gate", out)
         self.assertFalse(self.merged(calls))
+
+    def test_the_scan_borrows_the_main_checkout_not_the_worktree_it_runs_from(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(root)])
+        main, wt, seen = root / "main", root / "wt", root / "seen"
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run([*git, "init", "-q", str(main)], check=True)
+        subprocess.run([*git, "-C", str(main), "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        subprocess.run([*git, "-C", str(main), "worktree", "add", "-q", str(wt)], check=True)
+        self.run_merge(0, cwd=wt, scan=f'echo "$CONFLICT_SCAN_REFERENCE" > {seen}')
+        self.assertEqual(Path(seen.read_text(encoding="utf-8").strip()).resolve(), main.resolve())
 
     def test_not_applicable_before_cutover_keeps_current_behaviour(self):
         out, calls = self.run_merge(3)
