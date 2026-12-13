@@ -46,6 +46,7 @@ GIT_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_GIT_TIMEOUT", "60"))        
 PUSH_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_PUSH_TIMEOUT", "60"))      # push --delete
 UNHOLD_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_UNHOLD_TIMEOUT", "30"))  # ledger unhold
 GH_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_GH_TIMEOUT", "120"))         # each gh call
+TIP_READ_PAUSE = float(os.environ.get("STACK_LAND_TIP_READ_PAUSE", "1"))   # seconds between the two main-tip reads
 CLONE_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_CLONE_TIMEOUT", "600"))    # first scratch clone
 MERGE_REREAD_TRIES = int(os.environ.get("STACK_LAND_MERGE_REREAD_TRIES", "3"))   # re-reads after a merge timeout
 MERGE_REREAD_BACKOFF = float(os.environ.get("STACK_LAND_MERGE_REREAD_BACKOFF", "2"))   # seconds, grows per try
@@ -1385,6 +1386,8 @@ def land_preconditions(st):
             f"need completed/success at tip {st['tip'][:9]}")
     reconcile_merged(st)
     live = live_main()
+    if not live:
+        die("refused by gate main-tip-unreadable: main tip unreadable; re-run --land")
     resumed = bool(st.get("landed")) and live == st.get("expected_main")
     if live != st["base"] and not resumed and not chained_base_reached(st, live):
         die("refused by gate main-moved: main is not at the stack base, rebuild")
@@ -1485,7 +1488,9 @@ def merge_pr(n, head):
 
 def main_after_merge(n):
     """Main's tip after PR n merged: live main (read twice at most), else the PR's merge commit; None if unreadable."""
-    for _ in range(2):
+    for attempt in range(2):
+        if attempt:
+            time.sleep(TIP_READ_PAUSE)  # a 502 or a slow gh rarely clears in the same instant
         try:
             tip = live_main()
         except subprocess.TimeoutExpired:

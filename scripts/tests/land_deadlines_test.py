@@ -108,11 +108,19 @@ class Runner(unittest.TestCase):
         PC._REDIS[:] = []
         with mock.patch.object(PC, "ledger_mod", return_value=mock.Mock(conn=lambda: client)):
             self.assertIs(PC._redis(), client)
+            self.assertIs(PC.ledger_client(), client)             # the one helper both paths use
         t = PC.LEDGER_SOCKET_TIMEOUT
         self.assertEqual(client.connection_pool.connection_kwargs, {"socket_timeout": t, "socket_connect_timeout": t})
-        client.connection_pool.disconnect.assert_called_once()
+        self.assertEqual(client.connection_pool.disconnect.call_count, 2)
         with mock.patch.dict(os.environ, {"PR_COORDINATOR_LEDGER_SOCKET_TIMEOUT": "3"}):
             self.assertEqual(load("pr_coordinator_dl_env", "pr-coordinator").LEDGER_SOCKET_TIMEOUT, 3.0)
+
+    def test_the_ticks_own_client_is_built_by_the_same_helper(self):
+        class Stop(Exception):
+            pass
+        with mock.patch.object(PC, "tick_clock_start"), mock.patch.object(PC, "ledger_client", side_effect=Stop):
+            with self.assertRaises(Stop):
+                PC.main()
 
     def test_a_gh_call_is_still_counted(self):
         before = PC.API_CALLS["n"]
@@ -153,9 +161,10 @@ class LandBase(unittest.TestCase):
         self.scan_stub("exit 0")
         self.calls, self.hang, self.push = [], set(), (0, "", "")
         self.really_merged, self.merge_lands, self.merge_commit, self.tree = set(), set(), "mc123", "treeX"
-        p = mock.patch.object(SL, "MERGE_REREAD_BACKOFF", 0)
-        p.start()
-        self.addCleanup(p.stop)
+        for name in ("MERGE_REREAD_BACKOFF", "TIP_READ_PAUSE"):
+            p = mock.patch.object(SL, name, 0)
+            p.start()
+            self.addCleanup(p.stop)
         self.st = {"id": "s1", "branch": "stack/s1", "tip": "tiptip", "tip_tree": "treeX", "base": "base",
                    "prs": [{"pr": n, "head": f"h{n}", "tree": "treeX"} for n in (1, 2)], "landed": []}
         patches = {"load": lambda sid: self.st, "ensure_scratch": lambda: None, "live_main": lambda: "base",
@@ -430,6 +439,22 @@ class Reconcile(LandBase):
         SL.reconcile_merged(self.st)
         self.assertEqual((self.st["expected_main"], self.st["expected_main_stale"]), ("base", False))
 
+    def test_the_two_main_tip_reads_are_separated_by_the_env_backed_pause(self):
+        reads = iter(["", "tip9"])
+        with mock.patch.object(SL, "live_main", lambda: next(reads)), mock.patch.object(SL, "TIP_READ_PAUSE", 1.5), \
+                mock.patch.object(SL.time, "sleep") as sleep:
+            self.assertEqual(SL.main_after_merge(1), "tip9")
+        sleep.assert_called_once_with(1.5)
+        with mock.patch.dict(os.environ, {"STACK_LAND_TIP_READ_PAUSE": "4"}):
+            self.assertEqual(load("stack_land_dl_pause", "stack-land").TIP_READ_PAUSE, 4.0)
+
+    def test_an_unreadable_main_tip_at_preconditions_is_named_not_main_moved(self):
+        with mock.patch.object(SL, "live_main", return_value=""):
+            rc, _, err = self.land()
+        self.assertEqual(rc, 1)
+        self.assertIn("main tip unreadable; re-run --land", err)
+        self.assertNotIn("main-moved", err)
+
     def test_a_timeout_after_the_merge_is_recorded_and_flags_the_resume(self):
         self.hang = {"fetch"}
         rc, out, _ = self.land()
@@ -570,6 +595,21 @@ class ConflictScanScript(unittest.TestCase):
         self.assertIn("re-cloning the scratch", again.stderr)
         self.assertIn("CONFLICT #5", again.stdout)
         self.assertFalse(alt.exists())
+
+    def test_a_dir_without_the_marker_is_never_removed(self):
+        ref = self.root / "ref"
+        self.git(self.root, "clone", "-q", str(self.origin), str(ref))
+        self.assertEqual(self.run_scan(CONFLICT_SCAN_REFERENCE=str(ref)).returncode, 0)
+        scratch = self.root / "scratch" / "repo"
+        self.assertTrue((scratch / ".conflict-scan-scratch").exists())      # written at clone time
+        (scratch / ".conflict-scan-scratch").unlink()                       # now it looks like someone's checkout
+        (scratch / "precious.txt").write_text("keep\n", encoding="utf-8")
+        shutil.rmtree(ref)
+        r = self.run_scan(CONFLICT_SCAN_REFERENCE=str(ref))
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("no .conflict-scan-scratch", r.stderr)
+        self.assertIn("refusing to remove", r.stderr)
+        self.assertEqual((scratch / "precious.txt").read_text(encoding="utf-8"), "keep\n")
 
     def test_a_hung_gh_call_ends_in_a_named_failure(self):
         self.stub(self.bin / "gh", "exec sleep 60")

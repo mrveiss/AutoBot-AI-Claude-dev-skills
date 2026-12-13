@@ -1063,14 +1063,20 @@ def cutover_done():
 LEDGER_SOCKET_TIMEOUT = float(os.environ.get("PR_COORDINATOR_LEDGER_SOCKET_TIMEOUT", "10"))   # seconds per redis op
 
 
+def ledger_client():
+    """THE ledger redis client (the tick's and every helper's), with socket timeouts: a hung ledger socket fails the
+    call instead of blocking. No call on it blocks by design (scan_iter, hget, hgetall, exists, hold writes: all short),
+    so one constant covers every use."""
+    r = ledger_mod().conn()
+    pool = r.connection_pool
+    pool.connection_kwargs.update(socket_timeout=LEDGER_SOCKET_TIMEOUT, socket_connect_timeout=LEDGER_SOCKET_TIMEOUT)
+    pool.disconnect()                   # connections opened before the kwargs existed are redialled with them
+    return r
+
+
 def _redis():
     if not _REDIS:
-        r = ledger_mod().conn()
-        pool = r.connection_pool
-        pool.connection_kwargs.update(socket_timeout=LEDGER_SOCKET_TIMEOUT,
-                                      socket_connect_timeout=LEDGER_SOCKET_TIMEOUT)
-        pool.disconnect()               # connections opened before the kwargs existed are redialled with them
-        _REDIS.append(r)
+        _REDIS.append(ledger_client())
     return _REDIS[0]
 
 
@@ -3639,7 +3645,7 @@ def guarded_pr_pass(p, r, lg, ctx, seen, log, attention, eligible):
 def main():
     tick_clock_start()
     lg = ledger_mod()
-    r = lg.conn()
+    r = ledger_client()
     _REDIS[:] = [r]
     STATE.mkdir(parents=True, exist_ok=True)
     seen_path = STATE / "notified.json"
@@ -3745,8 +3751,7 @@ def main():
 def degraded_tick(err):
     """GraphQL refused (secondary rate limit): keep rule 2 alive on REST alone. Slots stay as held;
     every other open PR's runs are cancelled. No pages, no slot moves, no merges until GraphQL returns."""
-    lg = ledger_mod()
-    r = lg.conn()
+    r = ledger_client()
     STATE.mkdir(parents=True, exist_ok=True)
     recent_path = STATE / "recent-cancels.json"
     if recent_path.exists():

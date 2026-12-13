@@ -25,6 +25,7 @@ LOCAL_T=${CONFLICT_SCAN_LOCAL_TIMEOUT:-60}   # merge-base / merge-tree / rev-par
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCR=${CONFLICT_SCAN_SCRATCH:-${XDG_STATE_HOME:-$HOME/.local/state}/conflict-scan/repo}
 REF=${CONFLICT_SCAN_REFERENCE:-}
+MARKER=.conflict-scan-scratch    # written at clone time; the only thing that makes a scratch dir removable
 started=$SECONDS
 
 fail() { echo "conflict-scan: $*" >&2; exit 3; }
@@ -38,9 +39,14 @@ alternates_ok() {
 ensure_scratch() {
   if [ -d "$SCR/.git" ]; then
     alternates_ok && return 0
+    # Only a repo this script cloned (it wrote the marker) may be removed: CONFLICT_SCAN_SCRATCH is the caller's input.
+    [ -f "$SCR/$MARKER" ] \
+      || fail "an alternate of $SCR is gone but it has no $MARKER (not a conflict-scan scratch); refusing to remove it"
     echo "conflict-scan: an alternate of $SCR is gone (its reference checkout was removed); re-cloning the scratch" >&2
-    rm -rf "$SCR"       # this script owns the scratch repo
+    rm -rf "$SCR"
   fi
+  local existed=0
+  [ -e "$SCR" ] && existed=1
   local url=${CONFLICT_SCAN_URL:-}
   if [ -z "$url" ] && [ -n "$REF" ]; then
     url=$(timeout -k 5 "$LOCAL_T" git -C "$REF" remote get-url origin 2>/dev/null)
@@ -50,7 +56,8 @@ ensure_scratch() {
   local ref_args=()
   [ -n "$REF" ] && [ -d "$REF" ] && ref_args=(--reference "$REF")
   timeout -k 5 "$GIT_T" git clone -q --no-checkout ${ref_args[@]+"${ref_args[@]}"} "$url" "$SCR" \
-    || { rm -rf "$SCR"; fail "scratch clone failed or timed out after ${GIT_T}s"; }
+    || { [ "$existed" -eq 0 ] && rm -rf "$SCR"; fail "scratch clone failed or timed out after ${GIT_T}s"; }
+  : >"$SCR/$MARKER" || fail "cannot write $SCR/$MARKER"
 }
 
 g() { timeout -k 5 "$LOCAL_T" git -C "$SCR" "$@"; }

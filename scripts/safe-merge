@@ -28,7 +28,9 @@ done
 # Owner rule 2026-09-19: main moving must surface new conflicts in every open PR at once.
 # conflict-scan keeps its own scratch repo; borrow this checkout's objects so its first run is not a full clone.
 # The MAIN checkout (git-common-dir's parent), never a worktree that may be removed later (its objects dir is borrowed).
-if common=$(git rev-parse --git-common-dir 2>/dev/null) && main_co=$(cd "$common/.." 2>/dev/null && pwd); then
+# Unset when that parent is not a checkout (a bare-repo layout): the scan then clones without --reference.
+if common=$(git rev-parse --git-common-dir 2>/dev/null) && main_co=$(cd "$common/.." 2>/dev/null && pwd) \
+    && [ -e "$main_co/.git" ]; then
   export CONFLICT_SCAN_REFERENCE="${CONFLICT_SCAN_REFERENCE:-$main_co}"
 fi
 [ -n "${merged:-}" ] && nice -n 19 $S/conflict-scan

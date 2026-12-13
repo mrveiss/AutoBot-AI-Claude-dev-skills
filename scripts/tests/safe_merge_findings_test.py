@@ -52,6 +52,18 @@ class SafeMerge(unittest.TestCase):
         self.run_merge(0, cwd=wt, scan=f'echo "$CONFLICT_SCAN_REFERENCE" > {seen}')
         self.assertEqual(Path(seen.read_text(encoding="utf-8").strip()).resolve(), main.resolve())
 
+    def test_a_bare_repo_layout_leaves_the_reference_unset(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(root)])
+        main, bare, wt, seen = root / "main", root / "bare.git", root / "wt", root / "seen"
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run([*git, "init", "-q", str(main)], check=True)
+        subprocess.run([*git, "-C", str(main), "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        subprocess.run([*git, "clone", "-q", "--bare", str(main), str(bare)], check=True)
+        subprocess.run([*git, "-C", str(bare), "worktree", "add", "-q", "--detach", str(wt)], check=True)
+        self.run_merge(0, cwd=wt, scan=f'echo "ref=[$CONFLICT_SCAN_REFERENCE]" > {seen}')
+        self.assertEqual(seen.read_text(encoding="utf-8").strip(), "ref=[]")
+
     def test_not_applicable_before_cutover_keeps_current_behaviour(self):
         out, calls = self.run_merge(3)
         self.assertIn("MERGED", out)
