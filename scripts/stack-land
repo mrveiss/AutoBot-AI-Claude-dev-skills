@@ -45,11 +45,27 @@ RED_LABEL = os.environ.get("STACK_LAND_RED_LABEL", "ci-red")
 STACK_MAX = int(os.environ.get("STACK_LAND_MAX", "8"))   # stack size, separate from the pre-flight slot width
 LANDING_RULES_POINTER = "Rules for landing, CI and PRs: docs/landing-rules.md (dev-skills repo; the rulebook)."
 # Regenerated shared files (#158): two members that both change one conflict by construction, and a hand merge of a
-# generated file is wrong anyway. A conflict confined to these defers the LATER member to the next stack (after regen).
-GENERATED_FILES = ("autobot-frontend/src/types/generated/api.ts", "autobot-slm-frontend/src/types/generated/api.ts",
-                   "openapi.json")
+# generated file is wrong anyway. A conflict confined to these defers the LATER member to the next stack (regen
+# execution is off until #181). ONE home: stack_regen.py.
 _PC = []
 _MODS = {}
+
+
+def generated_files(path=None):
+    """GENERATED_FILES from stack_regen.py beside this file; refuses an empty or malformed list (it would silently
+    turn the #158 defer off)."""
+    path = path or str(Path(__file__).resolve().parent / "stack_regen.py")
+    loader = importlib.machinery.SourceFileLoader("stack_regen_for_stack", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_regen_for_stack", loader))
+    loader.exec_module(mod)
+    files = getattr(mod, "GENERATED_FILES", None)
+    if not isinstance(files, (tuple, list)) or not files or not all(isinstance(f, str) and f for f in files):
+        raise SystemExit(f"stack-land: GENERATED_FILES in {path} must be a non-empty tuple/list of strings "
+                         f"(an empty list turns the #158 generated-file defer off); got {files!r}")
+    return tuple(files)
+
+
+GENERATED_FILES = generated_files()
 
 
 def pc():
