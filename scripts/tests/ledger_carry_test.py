@@ -31,7 +31,7 @@ class Base(unittest.TestCase):
         self.addCleanup(setattr, LG, "AS", self._as)
         self.verified = M                      # what the merge re-verification answers; "" = not a clean merge
         self._cmc = LG.clean_merge_carry
-        LG.clean_merge_carry = lambda approved, head, pr: self.verified
+        LG.clean_merge_carry = lambda approved, head, pr, exclude=(): self.verified
         self.addCleanup(setattr, LG, "clean_merge_carry", self._cmc)
 
 
@@ -204,7 +204,7 @@ class RealLoader(unittest.TestCase):
         self.mod.sh = self.fake_sh
         self.mod.merges_only_main = lambda others: self.merged_ok
         self.mod._fetch_commit = lambda sha, pr=None: True
-        self.mod._merge_diff = lambda args: self.main_diff if len(args) == 2 else self.side_diff
+        self.mod._merge_diff = lambda args, exclude=(): self.main_diff if len(args) == 2 else self.side_diff
         orig = LG._load_pr_coordinator
         LG._load_pr_coordinator = lambda: self.mod
         self.addCleanup(setattr, LG, "_load_pr_coordinator", orig)

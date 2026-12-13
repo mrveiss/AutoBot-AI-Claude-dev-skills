@@ -52,7 +52,7 @@ class Harness(unittest.TestCase):
         PC.DRY, PC.LOW_QUOTA = True, False
         PC._REDIS[:] = [FakeR()]
         self.addCleanup(lambda: PC._REDIS.clear())
-        PC._clean_merge_carry = lambda a, h, pr=None: self.read("carry", h) or ""
+        PC._clean_merge_carry = lambda a, h, pr=None, exclude=(): self.read("carry", h) or ""
         PC._review_carries = lambda s, h, pr=None: self.read("same", h) or int(h, 16) % 4 == 1
         PC._head_is_exempt = lambda p: self.read("exempt", p["headRefOid"]) or True
         PC._fork_runs_raw = lambda p: bool(self.read("fork", p["headRefOid"]))
@@ -111,7 +111,7 @@ class WritesStaySerialAndOrdered(Harness):
 
 class OneFailedReadDegradesOnlyThatPr(Harness):
     def failing(self, exc):
-        def boom(a, h, pr=None):
+        def boom(a, h, pr=None, exclude=()):
             if h == SHAS[3]:
                 raise exc
             return ""

@@ -1954,19 +1954,23 @@ def _carried_at(rv, head):
     return bool(rv.get("carried_sha")) and head.startswith(rv["carried_sha"])
 
 
-def _merge_diff(args):
-    rc, diff, _ = _pgit("diff", "--no-color", "--binary", "--full-index", *args)
+def _merge_diff(args, exclude=()):
+    """Normalised diff of `args`; `exclude` paths (stack-land's regenerated files, #180) are left out of it."""
+    spec = ("--", *(f":(exclude){p}" for p in exclude)) if exclude else ()
+    rc, diff, _ = _pgit("diff", "--no-color", "--binary", "--full-index", *args, *spec)
     return _normalise_diff(diff) if rc == 0 and diff else b""
 
 
-def clean_merge_carry(approved, head, pr=None):
-    return read_memo(("merge-carry", approved, head), lambda: _clean_merge_carry(approved, head, pr))
+def clean_merge_carry(approved, head, pr=None, exclude=()):
+    exclude = tuple(exclude)
+    return read_memo(("merge-carry", approved, head, exclude), lambda: _clean_merge_carry(approved, head, pr, exclude))
 
 
-def _clean_merge_carry(approved, head, pr=None):
+def _clean_merge_carry(approved, head, pr=None, exclude=()):
     """Owner 2026-12-08: the main-side parent sha when `head` is a merge whose parents are exactly (the approved head,
     a commit on main) and adds nothing beyond that merge: `git diff <main-parent> <head>` equals
-    `git diff <main-parent>...<approved>` (compared through _normalise_diff, as _same_patch does).
+    `git diff <main-parent>...<approved>` (compared through _normalise_diff, as _same_patch does). `exclude` paths are
+    left out of both diffs: only stack-land passes them, for the regenerated files, after proving the tree (#180).
     "" for anything else: that head needs a fresh review."""
     try:
         parents = sh("gh", "api", f"repos/{REPO}/commits/{head}", "--jq", ".parents|map(.sha)|join(\",\")").split(",")
@@ -1975,8 +1979,8 @@ def _clean_merge_carry(approved, head, pr=None):
             return ""
         if not (_fetch_commit(head, pr) and _fetch_commit(full, pr)):
             return ""
-        main_side = _merge_diff([parents[1], head])
-        return parents[1] if main_side and main_side == _merge_diff([f"{parents[1]}...{full}"]) else ""
+        main_side = _merge_diff([parents[1], head], exclude)
+        return parents[1] if main_side and main_side == _merge_diff([f"{parents[1]}...{full}"], exclude) else ""
     except Exception as e:                    # a tick must never abort on the carry path: fail closed
         _plog(f"clean_merge_carry failing closed on {type(e).__name__}: {str(e)[:200]}")
         return ""

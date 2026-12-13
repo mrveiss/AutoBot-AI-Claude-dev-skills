@@ -8,8 +8,9 @@ Usage:  ledger iam <name> [--takeover OLD]              register this session's 
         ledger beat [--quiet]                               refresh my claims' heartbeat + mark me alive (activity hook, #19452)
         ledger heartbeat <kind> <id> | ledger orphan <kind> <id> --snapshot DIR [--owner N]   reaper liveness + orphan event (#19452)
         ledger review <pr> <sha> approve|blocked [--note T]  a verdict for THAT head; a head move makes it stale
-        ledger carry <pr> <approved-sha> <head-sha> <main-parent-sha>   carry an approve to a clean merge-from-main
-        head; pr-coordinator identity only, re-verifies parents + diff itself; names both parents;
+        ledger carry <pr> <approved-sha> <head-sha> <main-parent-sha> [--exclude PATH]   carry an approve to a clean
+        merge-from-main head (--exclude: regenerated paths left out of the diff check, stack-land #180);
+        pr-coordinator identity only, re-verifies parents + diff itself; names both parents;
         a new `review` clears it
         ledger set <pr> [--batch B] [--merger NAME] [--owner NAME] [--fork-approved SHA]
         (--fork-approved is a HUMAN action: it records the caller as fork_approved_by and is refused for pr-coordinator)
@@ -330,13 +331,13 @@ def _load_pr_coordinator():
     return mod
 
 
-def clean_merge_carry(approved, head, pr) -> str:
+def clean_merge_carry(approved, head, pr, exclude=()) -> str:
     """The main-side parent when `head` is a clean merge of main into `approved` (parents + diff), else "". The check
     lives in pr-coordinator (its patch clone and gh helpers); loaded here so a carry never rests on caller arguments."""
-    return _load_pr_coordinator().clean_merge_carry(approved, head, pr)
+    return _load_pr_coordinator().clean_merge_carry(approved, head, pr, exclude)
 
 
-def record_carry(r, pr, approved, head, main_parent) -> str:
+def record_carry(r, pr, approved, head, main_parent, exclude=()) -> str:
     """Record that the approve at `approved` carries to `head`, a clean merge of `main_parent` (a main commit).
     Re-verifies the merge itself (clean_merge_carry: parents + diff) instead of trusting the arguments, and that an
     approve at `approved` exists. Returns "" or why not."""
@@ -346,7 +347,7 @@ def record_carry(r, pr, approved, head, main_parent) -> str:
     if d.get("review_verdict") != "approve" or not any(x.startswith(approved) or approved.startswith(x)
                                                        for x in covered):
         return f"no approve at {approved[:9]} to carry"
-    verified = clean_merge_carry(approved, head, pr)
+    verified = clean_merge_carry(approved, head, pr, exclude)
     if not verified or not (verified.startswith(main_parent) or main_parent.startswith(verified)):
         return f"{head[:9]} is not a clean merge of main into {approved[:9]} (parents/diff check failed)"
     r.hset(key, mapping={"carried_sha": head, "carried_from": approved, "carried_main_parent": verified,
@@ -365,7 +366,7 @@ def cmd_carry(r, a):
                  "(it verifies the merge); other sessions record a fresh `review`")
     if not all(SHA.match(x) for x in (a.approved, a.head, a.main_parent)):
         sys.exit("ledger carry: approved, head and main-parent must be 7-40 hex shas")
-    why = record_carry(r, a.pr, a.approved, a.head, a.main_parent)
+    why = record_carry(r, a.pr, a.approved, a.head, a.main_parent, tuple(getattr(a, "exclude", None) or ()))
     if why:
         sys.exit(f"ledger carry: #{a.pr}: {why}")
     print(f"#{a.pr}: approve at {a.approved[:9]} carried to {a.head[:9]} (main parent {a.main_parent[:9]})")
@@ -812,7 +813,7 @@ def main() -> int:
     add("orphan", cmd_orphan, (("kind",), {"choices": KINDS}), (("id",), {}), (("--owner",), {}), (("--snapshot",), {"required": True}))
     add("review", cmd_review, (("pr",), {"type": _pr_number}), (("sha",), {}), (("verdict",), {"choices": ("approve", "blocked")}), (("--note",), {}))
     add("carry", cmd_carry, (("pr",), {"type": _pr_number}), (("approved",), {}), (("head",), {}),
-        (("main_parent",), {}))
+        (("main_parent",), {}), (("--exclude",), {"action": "append"}))
     add("set", cmd_set, (("pr",), {}), (("--batch",), {}), (("--merger",), {}), (("--owner",), {}), (("--fork-approved",), {}))
     add("pr", cmd_pr, (("n",), {}))
     add("prs", cmd_prs, *PRS_ARGS)
