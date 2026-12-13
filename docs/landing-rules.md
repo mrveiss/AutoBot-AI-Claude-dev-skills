@@ -205,6 +205,7 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L10.11 | Never edit /opt/autobot/ or run repo code on the workstation. | Deployment differs | M |
 | L10.12 | Never tick an AC without code evidence from base. | A tick is a claim | M |
 | L10.13 | Never reconstruct an identifier to fill a field; look it up. | A wrong id executes | M |
+
 ## Generated-file conflicts (stack-land, #158, #180, #181)
 
 A member whose only conflict is a `GENERATED_FILES` entry is deferred to the next stack (#158). `GENERATED_FILES` has

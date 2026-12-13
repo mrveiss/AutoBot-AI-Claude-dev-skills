@@ -81,12 +81,21 @@ class DefaultMax(unittest.TestCase):
         self.assertEqual(SL.build_parser().parse_args(["--plan", "1"]).max, 8)
 
 
-
-
 class SingleHome(unittest.TestCase):
     def test_generated_files_have_one_home(self):
         ns = load("sr_home", "stack_regen.py")
         self.assertEqual(SL.GENERATED_FILES, ns.GENERATED_FILES)
+        self.assertNotIn("GENERATED_FILES = (", (SCRIPTS / "stack-land").read_text(encoding="utf-8"))
+
+    def test_empty_or_malformed_list_is_refused(self):
+        import tempfile
+        for body in ("GENERATED_FILES = ()", "GENERATED_FILES = []", "GENERATED_FILES = 'a.ts'",
+                     "GENERATED_FILES = (1, 2)", "X = 1"):
+            with tempfile.TemporaryDirectory() as d:
+                f = Path(d) / "stack_regen.py"
+                f.write_text(body + "\n", encoding="utf-8")
+                with self.assertRaises(SystemExit, msg=body):
+                    SL.generated_files(str(f))
 
 
 if __name__ == "__main__":

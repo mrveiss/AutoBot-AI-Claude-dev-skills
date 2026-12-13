@@ -51,13 +51,18 @@ _PC = []
 _MODS = {}
 
 
-def generated_files():
-    """GENERATED_FILES from stack_regen.py beside this file."""
-    path = str(Path(__file__).resolve().parent / "stack_regen.py")
+def generated_files(path=None):
+    """GENERATED_FILES from stack_regen.py beside this file; refuses an empty or malformed list (it would silently
+    turn the #158 defer off)."""
+    path = path or str(Path(__file__).resolve().parent / "stack_regen.py")
     loader = importlib.machinery.SourceFileLoader("stack_regen_for_stack", path)
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_regen_for_stack", loader))
     loader.exec_module(mod)
-    return tuple(mod.GENERATED_FILES)
+    files = getattr(mod, "GENERATED_FILES", None)
+    if not isinstance(files, (tuple, list)) or not files or not all(isinstance(f, str) and f for f in files):
+        raise SystemExit(f"stack-land: GENERATED_FILES in {path} must be a non-empty tuple/list of strings "
+                         f"(an empty list turns the #158 generated-file defer off); got {files!r}")
+    return tuple(files)
 
 
 GENERATED_FILES = generated_files()
