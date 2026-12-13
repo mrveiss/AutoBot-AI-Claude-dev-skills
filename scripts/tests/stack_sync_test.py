@@ -23,7 +23,7 @@ class FakePC:
     def __init__(self, behind, put=(0, "", ""), approve=True):
         self.behind, self.put, self.approve, self.calls, self.heads = dict(behind), put, approve, [], [OLD]
     def _compare_ahead(self, head, seen=None, strict=False): return self.behind.get(head, 0)
-    def sh_rc(self, *a):
+    def sh_rc(self, *a, **kw):
         self.calls.append(a)
         if self.put[0] == 0:
             self.heads.append(NEW)
@@ -98,7 +98,7 @@ class Sync(unittest.TestCase):
 
     def test_head_never_moving_times_out(self):
         pcm = FakePC({OLD: 5})
-        pcm.sh_rc = lambda *a: (0, "", "")          # PUT accepted, head stays
+        pcm.sh_rc = lambda *a, **kw: (0, "", "")          # PUT accepted, head stays
         with mock.patch.object(SL, "SYNC_WAIT", -1):
             new, why = run(pcm)
         self.assertEqual(new, "")
@@ -134,7 +134,7 @@ class ApproveCarriesUpdateBranchMerge(unittest.TestCase):
                 mock.patch.object(pc, "_fetch_commit", return_value=True), \
                 mock.patch.object(pc, "merges_only_main", return_value=True), \
                 mock.patch.object(pc, "_merge_diff", return_value="same-diff"), \
-                mock.patch.object(pc, "sh_rc", side_effect=lambda *a: recorded.append(a) or (0, "", "")):
+                mock.patch.object(pc, "sh_rc", side_effect=lambda *a, **kw: recorded.append(a) or (0, "", "")):
             red.return_value.hgetall.return_value = rv
             pc._REVIEW_MEMO.clear()
             self.assertTrue(pc.review_ok(7, {"headRefOid": NEW}))

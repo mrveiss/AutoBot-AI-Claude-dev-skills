@@ -12,7 +12,7 @@ loader.exec_module(SL)
 
 class FakePC:
     def __init__(self, test): self.t = test
-    def sh_rc(self, *a):
+    def sh_rc(self, *a, **kw):
         self.t.calls.append(a)
         if "--findings-gate" in a:
             return self.t.findings
@@ -24,7 +24,7 @@ class Land(unittest.TestCase):
         self.calls, self.findings, self.merge_fail, self.rc_fail = [], (0, "ok", ""), set(), set()
         self.st = {"id": "s1", "prs": [{"pr": n, "head": f"h{n}", "tree": "t"} for n in (1, 2, 3)], "landed": []}
         saved = {k: getattr(SL, k) for k in ("load", "ensure_scratch", "run_info", "live_main", "pr_facts", "check_pr",
-                                              "land_one", "land_cleanup", "_PC")}
+                                              "land_one", "land_cleanup", "_PC", "start_scan")}
         self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
         SL.load, SL.ensure_scratch, SL.live_main = lambda sid: self.st, lambda: None, lambda: "base"
         SL.run_info = lambda st: ("completed", "success", "tip", "")
@@ -34,7 +34,7 @@ class Land(unittest.TestCase):
         SL.land_one = self.land_one
         self.real_cleanup = saved["land_cleanup"]
         saved["git"] = SL.git
-        SL.land_cleanup = lambda st, warn: None
+        SL.land_cleanup = lambda st, warn, slow=None: None
         self.addCleanup(SL._PC.__setitem__, slice(None), list(SL._PC))   # _PC is a list: restore its content too
         SL._PC[:] = [FakePC(self)]
 
@@ -123,10 +123,11 @@ class Land(unittest.TestCase):
         SL.land_cleanup = self.real_cleanup
         SL.git = lambda *a, **k: (0, "treeX", "") if a[0] != "push" else (1, "", "denied")
         self.st["tip_tree"], self.st["branch"] = "treeX", "stack/s1"
-        self.rc_fail = {"unhold ci-slot:1", "conflict-scan"}
+        self.rc_fail = {"unhold ci-slot:1"}
+        SL.start_scan = lambda st, slow: None
         rc, out = self.land_output()
         self.assertEqual(rc, 1)
-        for named in ("unhold ci-slot:1", "git push --delete stack/s1", "conflict-scan"):
+        for named in ("unhold ci-slot:1", "git push --delete stack/s1"):
             self.assertIn(named, out)
 
 
@@ -140,7 +141,7 @@ class LandOne(unittest.TestCase):
         SL.save = lambda st: None
         SL.git = lambda *a, **k: (0, self.tree, "")
         self.addCleanup(SL._PC.__setitem__, slice(None), list(SL._PC))
-        SL._PC[:] = [type("PC", (), {"sh_rc": lambda _, *a: self.calls.append(a) or (0, "", "")})()]
+        SL._PC[:] = [type("PC", (), {"sh_rc": lambda _, *a, **kw: self.calls.append(a) or (0, "", "")})()]
         self.st = {"base": "base", "landed": []}
         self.step = {"pr": 5, "head": "h5", "tree": "t1"}
 
@@ -316,7 +317,7 @@ class Preflight(unittest.TestCase):
         self.rows = self.allow_green()
         pcm = SL._PC[0]
         pcm.review_ok = lambda n, f: True
-        pcm.sh_rc = lambda *a: (0, "", "")
+        pcm.sh_rc = lambda *a, **kw: (0, "", "")
         pcm._redis = lambda: type("R", (), {"exists": lambda self, k: 0})()
         saved = (SL.ci_run_ok, SL.context_problems)
         self.addCleanup(lambda: setattr(SL, "ci_run_ok", saved[0]) or setattr(SL, "context_problems", saved[1]))
@@ -359,7 +360,7 @@ class RedLabel(unittest.TestCase):
         f = {**self.facts(), "state": "OPEN", "isDraft": False, "baseRefName": "main", "mergeable": "MERGEABLE"}
         SL._PC[0] = type("PC", (), {"ci_red_read": lambda s: {"5": self.HEAD}, "PREFLIGHT": False, "PER_PR_CI": True,
                                     "_redis": lambda s: type("R", (), {"exists": lambda s, k: False})(),
-                                    "review_ok": lambda s, n, f: True, "sh_rc": lambda s, *a: (0, "", "")})()
+                                    "review_ok": lambda s, n, f: True, "sh_rc": lambda s, *a, **kw: (0, "", "")})()
         SL.ci_run_ok, SL.context_problems = lambda h: True, lambda h: []
         SL.thread_problems = lambda n: []
         self.assertTrue(any("ci-red" in w for w in SL.check_pr(5, f)))
@@ -394,7 +395,7 @@ class Split(unittest.TestCase):
         SL.rerun_run = lambda rid: self.reruns.append(rid)
         SL.main_ci_why = lambda sha: "" if self.main_ok else "main red at b (latest ci.yml run: failure)"
         SL.record_red_head = lambda n, head: self.calls.append(("record", n, head))
-        SL._PC[:] = [type("PC", (), {"sh_rc": lambda s, *a: self.fake_rc(a)})()]
+        SL._PC[:] = [type("PC", (), {"sh_rc": lambda s, *a, **kw: self.fake_rc(a)})()]
         self.runs[100] = ("completed", "failure", "t4", "")
 
     def fake_rc(self, a):

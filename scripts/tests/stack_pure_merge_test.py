@@ -14,7 +14,7 @@ ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COM
 
 
 class RealPC:
-    def sh_rc(self, *cmd):
+    def sh_rc(self, *cmd, **kw):
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=ENV)
         return p.returncode, p.stdout.strip(), p.stderr.strip()
 

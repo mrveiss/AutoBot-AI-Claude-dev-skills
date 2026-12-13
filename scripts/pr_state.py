@@ -367,6 +367,14 @@ def fetch_runs(repo, ids, known):
 # #174: the verifier never touches stack-land's state lock or scratch repo; a slow fetch cannot block a build.
 VERIFY_DIR = "verify-scratch"   # under stack-land's state root; holds only the verifier's repo and its own lock
 SYNC_VERIFY_FETCH_TIMEOUT = float(os.environ.get("LEDGER_SYNC_VERIFY_FETCH_TIMEOUT", "120"))   # seconds per git call
+# Seconds ONE `ledger prs` run may spend on sync verification in total (#185): the per-call timeout bounds a call, this
+# bounds the run, so N PRs times 120 s cannot add up to a hang. PRs past it are reported unverified.
+SYNC_VERIFY_BUDGET = float(os.environ.get("LEDGER_SYNC_VERIFY_BUDGET", "600"))
+BUDGET_SPENT = "budget spent"
+
+
+class BudgetSpent(Exception):
+    """The run-level verification budget ran out."""
 
 
 def run_git(args, timeout):
@@ -386,7 +394,11 @@ class SyncVerifier:
 
     def __init__(self, verified):
         self.verified, self.why, self.ready, self.lock, self.saved_scratch = verified, "", False, None, None
-        self.repo = None
+        self.repo, self.deadline = None, None
+
+    def left(self):
+        """Seconds of the run-level budget left (infinite before the first verification starts)."""
+        return float("inf") if self.deadline is None else self.deadline - time.monotonic()
 
     def _lock(self, root):
         """True when this verifier owns `root`; sets `why` and returns False when it is busy or unusable."""
@@ -417,12 +429,18 @@ class SyncVerifier:
             raise
 
     def _sync(self, sl, repo, prs):
-        t = SYNC_VERIFY_FETCH_TIMEOUT
         if not (repo / ".git").exists():
-            self._clone(sl, repo, t)
-        run_git(["-C", str(repo), "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main"], t)
+            self._clone(sl, repo, self._call_timeout())
+        run_git(["-C", str(repo), "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main"],
+                self._call_timeout())
         refs = [f"+refs/pull/{n}/head:refs/stack-pr/{n}" for n in sorted(prs)]
-        run_git(["-C", str(repo), "fetch", "-q", "origin", *refs], t)
+        run_git(["-C", str(repo), "fetch", "-q", "origin", *refs], self._call_timeout())
+
+    def _call_timeout(self):
+        """The per-call timeout, cut to what is left of the run budget; BudgetSpent when nothing is left."""
+        if self.left() <= 0:
+            raise BudgetSpent(BUDGET_SPENT)
+        return min(SYNC_VERIFY_FETCH_TIMEOUT, self.left())
 
     def prepare(self, prs):
         if self.ready or not prs:
@@ -432,11 +450,15 @@ class SyncVerifier:
         if not self._lock(root):
             return
         self.saved_scratch, sl.SCRATCH, self.repo = getattr(sl, "SCRATCH", None), root / "repo", root / "repo"
+        self.deadline = time.monotonic() + SYNC_VERIFY_BUDGET   # one deadline for _sync and every ok()
         try:
             self._sync(sl, root / "repo", prs)
             self.ready = True
+        except BudgetSpent:
+            self.why = BUDGET_SPENT
         except subprocess.TimeoutExpired as e:
-            self.why = f"sync unverified: a git clone/fetch timed out after {e.timeout:g}s"
+            self.why = (BUDGET_SPENT if self.left() <= 0 else
+                        f"sync unverified: a git clone/fetch timed out after {e.timeout:g}s")
         except (Exception, SystemExit) as e:
             self.why = f"scratch unavailable: {e}"
 
@@ -459,12 +481,18 @@ class SyncVerifier:
             return True
         if not self.ready:
             return False
+        if self.left() <= 0:
+            self.why = BUDGET_SPENT
+            return False
         sl = stack_land()
-        sl.GIT_DEADLINE = time.monotonic() + SYNC_VERIFY_FETCH_TIMEOUT   # bounds every git call of this one check
+        # bounds every git call of this one check, and never past the run budget
+        sl.GIT_DEADLINE = time.monotonic() + min(SYNC_VERIFY_FETCH_TIMEOUT, self.left())
         try:
             good = bool(sl.pure_sync_merge(sha, parents))
         except subprocess.TimeoutExpired:
             good = self.timed_out()
+            if self.left() <= 0:
+                self.why = BUDGET_SPENT
         except (Exception, SystemExit):
             good = False
         finally:

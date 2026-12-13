@@ -30,8 +30,8 @@ No active trainmaster is assumed; when one is active (ledger hold `trainmaster`)
 Prints the queue + an ATTENTION block (JSON lines) the coordinator session relays to owners.
 State: ~/.claude/state/pr-coordinator/ (notified keys, queue.md). PR state is read through scripts/pr_state.py (L9.5).
 """
-import datetime, fcntl, functools, hashlib, importlib.machinery, importlib.util, json, os, re, subprocess, sys
-import tempfile, threading, time
+import contextlib, datetime, fcntl, functools, hashlib, importlib.machinery, importlib.util, json, os, re
+import signal, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -310,16 +310,47 @@ def check_read_budget():
         raise ReadBudgetSpent("read budget spent")
 
 
-def sh_rc(*cmd):
-    """(returncode, stdout, stderr): for the calls whose failure must be read, not swallowed."""
+def _child_env(cmd):
+    """Every git call runs with no credential prompt: a prompt on a closed stdin hangs instead of failing."""
+    return {**os.environ, "GIT_TERMINAL_PROMPT": "0"} if cmd and cmd[0] == "git" else None
+
+
+def kill_group(p):
+    """SIGKILL the child's whole process group (it is its own session leader): no orphaned grandchild survives."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(p.pid, signal.SIGKILL)
+
+
+def run_bounded(cmd, timeout):
+    """(returncode, stdout, stderr) of `cmd` run in its own process group; on expiry the group is killed and
+    subprocess.TimeoutExpired raised."""
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                          env=_child_env(cmd), start_new_session=True) as p:
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_group(p)
+            p.communicate()
+            raise
+    return p.returncode, out, err
+
+
+def sh_rc(*cmd, timeout=None):
+    """(returncode, stdout, stderr): for the calls whose failure must be read, not swallowed. `timeout` (seconds)
+    bounds the call: its process group is killed and subprocess.TimeoutExpired raised (a timed-out call is never
+    cached)."""
     hit = read_cache_get("rc", cmd)
     if hit is not None:
         return hit
     check_read_budget()
     count_call(cmd)
-    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
-    out = (p.returncode, p.stdout.strip(), p.stderr.strip())
-    if p.returncode == 0:
+    if timeout is None:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=_child_env(cmd))
+        rc, so, se = p.returncode, p.stdout, p.stderr
+    else:
+        rc, so, se = run_bounded(cmd, timeout)
+    out = (rc, so.strip(), se.strip())
+    if rc == 0:
         read_cache_put("rc", cmd, out)
     return out
 

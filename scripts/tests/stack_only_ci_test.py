@@ -79,7 +79,7 @@ class StackAdmission(unittest.TestCase):
         self.addCleanup(SL._PC.__setitem__, slice(None), list(SL._PC))
         pcm = load("pc_adm", "pr-coordinator")
         pcm.review_ok = lambda n, f: self.signed
-        pcm.sh_rc = lambda *a: (self.proof_rc, "", "")
+        pcm.sh_rc = lambda *a, **kw: (self.proof_rc, "", "")
         pcm._redis = lambda: type("R", (), {"exists": lambda s, k: self.held})()
         SL._PC[:] = [pcm]
         self.signed, self.proof_rc, self.held, self.rows = True, 0, False, []
@@ -116,7 +116,7 @@ class BuildMetadata(unittest.TestCase):
         for k in ("pr_facts", "gh_api"):
             self.addCleanup(setattr, SL, k, getattr(SL, k))
         self.addCleanup(SL._PC.__setitem__, slice(None), list(SL._PC))
-        SL._PC[:] = [type("PC", (), {"sh_rc": lambda s, *a: self.calls.append(a) or (0, "", "")})()]
+        SL._PC[:] = [type("PC", (), {"sh_rc": lambda s, *a, **kw: self.calls.append(a) or (0, "", "")})()]
         self.facts = dict(FACTS, labels=[])
         SL.pr_facts = lambda n: self.facts
         SL.gh_api = lambda path, *x: self.calls.append((path,) + x) or (0, "basesha", "")
