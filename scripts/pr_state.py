@@ -12,7 +12,7 @@ SYSTEM OF RECORD per field; everything else is a projection rebuilt on every rea
   ready, bucket, blockers          derived from the fields above (never stored)
 Every status value is a member of a closed set below, or `unknown:<reason>` (reason from REASONS); never blank.
 """
-import fcntl, importlib.machinery, importlib.util, json, os, re, subprocess, sys, time
+import fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess, sys, time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -363,46 +363,112 @@ def fetch_runs(repo, ids, known):
     return merged
 
 
-# ---- pure-sync verification (stack-land's check, run in its scratch repo) -------------------------
+# ---- pure-sync verification (stack-land's check, run in the verifier's OWN scratch repo) ---------
+# #174: the verifier never touches stack-land's state lock or scratch repo; a slow fetch cannot block a build.
+VERIFY_DIR = "verify-scratch"   # under stack-land's state root; holds only the verifier's repo and its own lock
+SYNC_VERIFY_FETCH_TIMEOUT = float(os.environ.get("LEDGER_SYNC_VERIFY_FETCH_TIMEOUT", "120"))   # seconds per git call
+
+
+def run_git(args, timeout):
+    """git with a hard timeout and no credential prompt: stdout, RuntimeError(stderr) on a non-zero exit, and
+    subprocess.TimeoutExpired (the child is killed) when it takes longer than `timeout`."""
+    r = subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout,
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip()[:200])
+    return r.stdout.strip()
+
+
 class SyncVerifier:
-    """True only for a commit stack-land.pure_sync_merge verifies. Fails closed: when the scratch repo is busy (a
-    stack build holds its lock and moves its HEAD) or git fails, nothing is verified and `why` says so."""
+    """True only for a commit stack-land.pure_sync_merge verifies, computed in a scratch repo that belongs to this
+    verifier alone. Fails closed: when another verifier holds that repo (non-blocking lock), a git call times out or
+    fails, nothing is verified and `why` says so."""
 
     def __init__(self, verified):
-        self.verified, self.why, self.ready, self.lock = verified, "", False, None
+        self.verified, self.why, self.ready, self.lock, self.saved_scratch = verified, "", False, None, None
+        self.repo = None
+
+    def _lock(self, root):
+        """True when this verifier owns `root`; sets `why` and returns False when it is busy or unusable."""
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            self.lock = open(root / ".lock", "w")
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.why = "another ledger prs is verifying (verifier scratch lock held)"
+        except OSError as e:
+            self.why = f"verifier scratch unavailable: {e}"
+        else:
+            return True
+        self.release()
+        return False
+
+    def _clone(self, sl, repo, t):
+        """Clone into a temporary name and rename on success: a clone that times out or fails leaves no `repo/.git`
+        behind to be mistaken for a finished one (the directory is this verifier's own, so removing it is fine)."""
+        tmp = repo.with_name(repo.name + ".tmp")
+        shutil.rmtree(tmp, ignore_errors=True)       # a leftover of an earlier killed run
+        try:
+            url = run_git(["-C", str(sl.MAIN_CHECKOUT), "remote", "get-url", "origin"], t)
+            run_git(["clone", "-q", "--no-checkout", "--reference", str(sl.MAIN_CHECKOUT), url, str(tmp)], t)
+            os.replace(tmp, repo)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+
+    def _sync(self, sl, repo, prs):
+        t = SYNC_VERIFY_FETCH_TIMEOUT
+        if not (repo / ".git").exists():
+            self._clone(sl, repo, t)
+        run_git(["-C", str(repo), "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main"], t)
+        refs = [f"+refs/pull/{n}/head:refs/stack-pr/{n}" for n in sorted(prs)]
+        run_git(["-C", str(repo), "fetch", "-q", "origin", *refs], t)
 
     def prepare(self, prs):
         if self.ready or not prs:
             return
         sl = stack_land()
-        try:
-            Path(sl.STATE).mkdir(parents=True, exist_ok=True)
-            self.lock = open(Path(sl.STATE) / ".lock", "w")
-            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            self.why = "stack-land busy"
+        root = Path(sl.STATE) / VERIFY_DIR
+        if not self._lock(root):
             return
+        self.saved_scratch, sl.SCRATCH, self.repo = getattr(sl, "SCRATCH", None), root / "repo", root / "repo"
         try:
-            sl.ensure_scratch()
-            refs = [f"+refs/pull/{n}/head:refs/stack-pr/{n}" for n in sorted(prs)]
-            sl.git("fetch", "-q", "origin", *refs, check=True)
+            self._sync(sl, root / "repo", prs)
             self.ready = True
+        except subprocess.TimeoutExpired as e:
+            self.why = f"sync unverified: a git clone/fetch timed out after {e.timeout:g}s"
         except (Exception, SystemExit) as e:
             self.why = f"scratch unavailable: {e}"
 
     def release(self):
+        if self.saved_scratch is not None:
+            stack_land().SCRATCH, self.saved_scratch = self.saved_scratch, None
         if self.lock:
             self.lock.close()
+            self.lock = None
+
+    def timed_out(self):
+        """A check hung: later PRs fail fast (not ready) and the repo, possibly mid-merge, is dropped to be recloned."""
+        self.ready = False
+        self.why = f"sync unverified: a git check timed out after {SYNC_VERIFY_FETCH_TIMEOUT:g}s"
+        shutil.rmtree(self.repo, ignore_errors=True)
+        return False
 
     def ok(self, sha, parents) -> bool:
         if self.verified.get(sha) is True:
             return True
         if not self.ready:
             return False
+        sl = stack_land()
+        sl.GIT_DEADLINE = time.monotonic() + SYNC_VERIFY_FETCH_TIMEOUT   # bounds every git call of this one check
         try:
-            good = bool(stack_land().pure_sync_merge(sha, parents))
+            good = bool(sl.pure_sync_merge(sha, parents))
+        except subprocess.TimeoutExpired:
+            good = self.timed_out()
         except (Exception, SystemExit):
             good = False
+        finally:
+            sl.GIT_DEADLINE = None
         if good:
             self.verified[sha] = True
         return good
@@ -534,8 +600,8 @@ def pr_states(repo, redis_get, owner_of, refresh=False) -> tuple:
     runs = fetch_runs(repo, ids, c.get("runs") or {}) if ids and prs else {}
     verified = c.get("sync_ok") or {}
     ver = SyncVerifier(verified)
-    ver.prepare(candidates(prs, redis_get, stacks))
     try:
+        ver.prepare(candidates(prs, redis_get, stacks))
         out = [state_of(p, redis_get(n), owner_of(n), stacks, runs, ver.ok, age) for n, p in prs.items()]
     finally:
         ver.release()

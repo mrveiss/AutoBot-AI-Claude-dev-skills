@@ -409,6 +409,9 @@ class Split(unittest.TestCase):
         if a[:2] == ("push", "origin") and "--delete" in a:
             self.deleted.append(a[-1])
             return self.git_rc.get(a[-1], (0, "", ""))
+        if a[:1] == ("ls-remote",):    # the remote still holds exactly what stack-land pushed (#183)
+            br = a[-1].replace("refs/heads/", "")
+            return (0, f"{SL.stack_tips(self.states.get('s', self.st)).get(br, '')}\t{a[-1]}", "")
         return (0, "", "")
 
     def dispatch(self, sid, tip, base, branch=None, ours=False):

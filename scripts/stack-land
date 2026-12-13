@@ -89,10 +89,29 @@ def die(msg, rc=1):
 
 
 # ------------------------------------------------ scratch repo (merge computation, no worktree of the main checkout)
-def git(*a, check=False):
+# time.monotonic() deadline for every scratch git call, or None (the default: no bound). The ledger's sync verifier
+# sets it around one pure_sync_merge so a hung checkout/merge ends as TimeoutExpired, not a hung `ledger prs` (#174).
+GIT_DEADLINE = None
+
+
+def git_timeout(timeout):
+    """The seconds a scratch git call may take: `timeout` if given, else what is left of GIT_DEADLINE, else None."""
+    if timeout is None and GIT_DEADLINE is not None:
+        return GIT_DEADLINE - time.monotonic()
+    return timeout
+
+
+def git(*a, check=False, timeout=None):
     ident = ["-c", "user.name=mrveiss", "-c", "user.email=mrveiss@users.noreply.github.com",
              "-c", "core.hooksPath=/dev/null"]
-    rc, out, err = pc().sh_rc("git", "-C", str(SCRATCH), *ident, *a)
+    cmd, limit = ["git", "-C", str(SCRATCH), *ident, *a], git_timeout(timeout)
+    if limit is None:
+        rc, out, err = pc().sh_rc(*cmd)
+    else:
+        if limit <= 0:
+            raise subprocess.TimeoutExpired(cmd, 0)
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=limit)
+        rc, out, err = p.returncode, p.stdout.strip(), p.stderr.strip()
     if check and rc:
         die(f"git {' '.join(a[:3])} failed: {err[:300]}")
     return rc, out, err
@@ -756,7 +775,7 @@ def precheck_setup_script(ref, tag):
     q = shlex.quote
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/{tag}"; M="$R/mirror.git"; mkdir -p "$R/work" "$R/venvs"
-trap 'rm -rf "$W" "$R"/venvs/*.tmp-{tag}' EXIT
+trap 'rm -rf "$W" "$W.bt" "$R"/venvs/*.tmp-{tag}' EXIT
 [ -d "$M" ] || git clone -q --mirror https://github.com/{REPO}.git "$M" \
   || {{ echo "@@SETUP mirror clone failed"; exit 3; }}
 git -C "$M" fetch -q --prune origin '+refs/heads/*:refs/heads/*' || {{ echo "@@SETUP fetch failed"; exit 3; }}
@@ -781,7 +800,8 @@ def precheck_run_script():
     failure in one run). xdist when the venv has it."""
     t = PRECHECK_TIMEOUT
     return f'''N=""; python -c 'import xdist' 2>/dev/null && N="-n $((($(nproc)+1)/2))"; S=$SECONDS
-timeout {t} nice -n 19 python -m pytest repo_tests -q -p no:cacheprovider -rfE $N >"$W.pytest.log" 2>&1; P=$?
+timeout {t} nice -n 19 python -m pytest repo_tests -q -p no:cacheprovider --basetemp="$W.bt" \\
+  -rfE $N >"$W.pytest.log" 2>&1; P=$?
 echo "@@PYTEST rc=$P seconds=$((SECONDS-S)) xdist=${{N:-no}}"
 grep -E '^(FAILED|ERROR) ' "$W.pytest.log" | sed 's/^/@@FAIL /'
 tail -n {PRECHECK_TAIL} "$W.pytest.log" | sed 's/^/@@PTAIL /'; S=$SECONDS
@@ -982,7 +1002,8 @@ echo "@@MERGE $MR"
 def targeted_groups_script():
     """Remote part: one pytest session per top-level root (ci.yml #13084: autobot-backend and autobot-slm-backend must
     not share a session), the SLM group on the SLM interpreter, rc = worst group, all FAILED ids, and the last
-    TARGETED_GROUP_TAIL lines of any group that ended in a collection/usage error (rc not 0/1)."""
+    TARGETED_GROUP_TAIL lines of any group that ended in a collection/usage error (rc not 0/1). pytest's basetemp is on
+    disk beside the worktree (never the host tmpfs, #175) and removed by the caller's trap."""
     return f'''echo "@@SEL ${{#SEL[@]}}"; export PATH="$V/bin:$PATH"; S=$SECONDS
 export AUTOBOT_RATCHET_BASE_REF={TARGETED_BASE_REF}
 SLM_PY="$V/bin/python"; [ -x "$R/venvs/slm/bin/python" ] && SLM_PY="$R/venvs/slm/bin/python"
@@ -992,7 +1013,8 @@ for g in $(printf '%s\n' "${{!GRP[@]}}" | sort); do
   mapfile -t G < <(printf '%s' "${{GRP[$g]}}"); GI=$((GI+1)); PY=python; [ "$g" = autobot-slm-backend ] && PY="$SLM_PY"
   B=$(({TARGETED_TIMEOUT}-(SECONDS-S))); GL="$W.$GI.log"
   if [ "$B" -le 0 ]; then r=124; : >"$GL"; else
-    timeout "$B" nice -n 19 ionice -c3 "$PY" -m pytest "${{G[@]}}" -q -p no:cacheprovider -rfE >"$GL" 2>&1; r=$?; fi
+    timeout "$B" nice -n 19 ionice -c3 "$PY" -m pytest "${{G[@]}}" -q -p no:cacheprovider --basetemp="$W.bt/$GI" \\
+      -rfE >"$GL" 2>&1; r=$?; fi
   echo "@@GROUP $g rc=$r n=${{#G[@]}}"
   grep -E '^(FAILED|ERROR) ' "$GL" | sed 's/^/@@FAIL /'
   if [ "$r" -ne 0 ] && [ "$r" -ne 1 ]; then tail -n {TARGETED_GROUP_TAIL} "$GL" | sed "s|^|@@PTAIL [$g] |"; fi
@@ -1010,7 +1032,8 @@ def targeted_script(n, cands, tag, merge_sha, head_sha):
     q = shlex.quote
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/targeted-{tag}"; M="$R/mirror.git"; export PYTHONDONTWRITEBYTECODE=1
-cleanup() {{ if [ -d "$W" ]; then git -C "$M" worktree remove "$W" >/dev/null 2>&1 || echo "@@DIRTY $W"; fi
+cleanup() {{ rm -rf "$W.bt";
+  if [ -d "$W" ]; then git -C "$M" worktree remove "$W" >/dev/null 2>&1 || echo "@@DIRTY $W"; fi
   git -C "$M" worktree prune >/dev/null 2>&1; }}
 trap cleanup EXIT
 [ -d "$M" ] || {{ echo "@@SKIP mirror-missing"; exit 0; }}
@@ -1109,6 +1132,7 @@ def chained_base(on):
     """--on SID (owner 2026-12-11, "keep the pace"): build ON a running stack's tip, merge-queue style, so
     this run proves the tree main will have once SID lands. Returns (base sha, base tree)."""
     parent = load(on)
+    need_branch(parent, "building on it (--on)")
     git("fetch", "-q", "origin", f"+refs/heads/{parent['branch']}:refs/remotes/origin/{parent['branch']}", check=True)
     return parent["tip"], parent["tip_tree"]
 
@@ -1191,6 +1215,12 @@ def gate_precheck(st):
     return True
 
 
+def retire_failed_precheck(st):
+    """The branch was pushed but never dispatched: retire it; a failure names the retry command."""
+    warn = retire_branches(st, {st["branch"]: st["tip"]}, "pre-check failed, never dispatched")
+    warn_out(warn + [f"{st['id']}: retry: stack-land --split {st['id']} --cleanup"] * bool(warn))
+
+
 def finish_build(st, dry):
     steps = [(s['pr'], s['head'][:9], s['merge_sha'][:9], s['tree'][:9]) for s in st["prs"]]
     print(json.dumps({k: v for k, v in st.items() if k != "prs"} | {"prs": steps}))
@@ -1207,10 +1237,12 @@ def finish_build(st, dry):
     git("push", "origin", f"{st['tip']}:refs/heads/{st['branch']}", check=True)
     save(st)
     if not gate_precheck(st):
+        retire_failed_precheck(st)
         die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (PRECHECK FAILED): fix every failure listed "
             "above, then rebuild", 3)
     st["run_id"] = dispatch_stack(st["id"], st["tip"], st.get("diff_base") or st["base"], ours=st["ours"])
     save(st)
+    warn_out(supersede_older(st))
     print(f"stack {st['id']} pushed and dispatched; run {st['run_id']}. Next: stack-land --status {st['id']}")
     return 0
 
@@ -1253,9 +1285,63 @@ def red_hints(st):
         print(f"  #{s['pr']}: {len(out.splitlines())} files in {', '.join(dirs)}" + note)
 
 
+def try_lock():
+    """The build/land/split lock, non-blocking: the open file when taken, None when another process holds it."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    f = open(STATE / ".lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def retire_under_lock(fn):
+    """Run a retire step fn() holding the stack lock. A held lock skips it with a named warning: status must never
+    hang (#174)."""
+    lock = try_lock()
+    if lock is None:
+        print("WARNING: retire skipped: stack lock held (build/land/split running)", file=sys.stderr)
+        return
+    try:
+        fn()
+    finally:
+        lock.close()
+
+
+def retire_on_status(sid, status, concl):
+    """--status retires a concluded stack (#183) only under the stack lock, so it cannot race a --split saving the same
+    state file. Both the state and the run are read again under the lock: the decision is made on the fresh status,
+    conclusion and re-run flag, never on what was read before a --split could have run."""
+    if status != "completed" or concl == "success":
+        return
+
+    def go():
+        st = load(sid)
+        fresh, fresh_concl, _, _ = run_info(st)
+        warn_out(retire_if_concluded(st, fresh, fresh_concl, lambda: run_ended_at(st)))
+    retire_under_lock(go)
+
+
+def retry_unfinished_retire(sid, st):
+    """A stack with no run (its pre-check failed, nothing dispatched) can still hold branches a retire left behind:
+    retry them under the lock and report the result."""
+    rec = st.get("retired") or {}
+    if not rec or rec.get("done"):
+        return
+
+    def go():
+        cur = load(sid)
+        warn_out(retire_branches(cur, cur["retired"]["tips"], cur["retired"]["reason"]))
+        print(f"retire retried for stack {sid}: done={cur['retired']['done']}")
+    retire_under_lock(go)
+
+
 def cmd_status(sid):
     st = load(sid)
     if not st.get("run_id"):
+        retry_unfinished_retire(sid, st)
         die("stack has no recorded run id")
     status, concl, sha, url = run_info(st)
     tip = "tip" if sha == st["tip"] else "NOT the recorded tip " + st["tip"][:9]
@@ -1264,6 +1350,7 @@ def cmd_status(sid):
     jobs = failing_jobs(st["run_id"])
     for j in jobs:
         print("  FAILING:", j)
+    retire_on_status(sid, status, concl)
     if concl and concl != "success":
         print("RED: the tool only reports; the coordinator decides whom to drop. PR footprints:")
         red_hints(st)
@@ -1513,13 +1600,140 @@ def eject_red(st, culprit, jobs):
     return bad
 
 
-def delete_branches(names):
-    """Delete scratch branches on origin; an already-gone ref is fine, any other failure is returned."""
+def remote_tip(branch, warn):
+    """The sha `branch` has on origin; "" when it is gone; None (and a named warning) when ls-remote itself failed,
+    so an unreadable remote is never taken for a deleted branch."""
+    rc, out, err = git("ls-remote", "origin", f"refs/heads/{branch}")
+    if rc:
+        warn.append(f"{branch}: ls-remote failed: {err[:120]}")
+        return None
+    return out.split()[0] if out.strip() else ""
+
+
+def stack_tips(st):
+    """Every branch stack-land pushed for this stack (the stack branch and its probes), mapped to the tip it pushed."""
+    tips = {st["branch"]: st["tip"]}
+    tips.update({p["branch"]: p["tip"] for p in st.get("bisect", {}).get("probes", {}).values()})
+    return tips
+
+
+def retire_one(br, tip, warn):
+    """True once `br` is gone from origin. Deleted only if it is a stack/ ref still at the tip stack-land pushed, and
+    the delete itself is leased on that tip, so a ref moved after the check survives."""
+    live = remote_tip(br, warn)
+    if live is None or not live:
+        return live == ""
+    if not br.startswith("stack/") or live != tip:
+        warn.append(f"{br}: remote tip {live[:9]} is not the {tip[:9]} stack-land pushed, left alone")
+        return False
+    bad = delete_branches([br], {br: tip})
+    warn += bad
+    return not bad
+
+
+def retire_branches(st, tips, reason, recheck=False):
+    """Retire stack-land's own scratch branches (#183). The tips go into the state file FIRST (restore with
+    `git push origin <tip>:refs/heads/<branch>`), then each branch's outcome is recorded; the stack counts as
+    retired (`retired.done`) only when every branch is gone, so a later --status retries what remains. Returns the
+    named warnings. `recheck` ignores the recorded `gone` list and looks at every branch again (a cleanup: a branch
+    of that name may have been recreated; the lease still guards the delete)."""
+    rec = st.setdefault("retired", {"reason": reason, "at": datetime.datetime.now().isoformat(timespec="seconds"),
+                                    "tips": {}, "gone": [], "done": False})
+    rec["tips"].update(tips)
+    save(st)
+    warn = []
+    for br, tip in tips.items():
+        if recheck and br in rec["gone"]:
+            rec["gone"].remove(br)
+        if br not in rec["gone"] and retire_one(br, tip, warn):
+            rec["gone"].append(br)
+    rec["done"] = all(b in rec["gone"] for b in rec["tips"])
+    save(st)
+    return warn
+
+
+def warn_out(warns):
+    """Every retire warning goes to stderr, named."""
+    for w in warns:
+        print(f"WARNING: {w}", file=sys.stderr)
+
+
+# A red run nobody re-runs, splits or supersedes would keep its stack/* branch forever: after this long it retires.
+RETIRE_GRACE_HOURS = float(os.environ.get("STACK_RETIRE_GRACE_HOURS", "24"))
+
+
+def run_ended_at(st):
+    """Epoch seconds the stack's run last updated (= completed, for a completed run); None when unreadable."""
+    rc, out, _ = gh_api(f"repos/{REPO}/actions/runs/{st['run_id']}", "--jq", ".updated_at")
+    try:
+        return None if rc else datetime.datetime.fromisoformat(out.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def red_grace_over(st, ended):
+    """For a red run whose one re-run is still to come: ([] to retire now / a reason list to wait). `ended()` gives
+    the run's completion time; without it (or while inside the grace period) the branch stays."""
+    if ended is None:
+        return ["wait"]
+    t = ended()
+    if t is None:
+        return [f"{st['branch']}: red run's completion time unreadable, branch kept"]
+    return [] if time.time() - t >= RETIRE_GRACE_HOURS * 3600 else ["wait"]
+
+
+def retire_if_concluded(st, status, concl, ended=None):
+    """A run that concluded non-green leaves no reason for its branch (#183). Left alone: a queued or in-progress
+    run, a green one, a stack being bisected (its probes need the branch), and a red run whose one re-run
+    (`split_gate`, gh run rerun --failed) is still to come, until RETIRE_GRACE_HOURS after it completed. A stack with
+    branches left from an earlier attempt is retried."""
+    rec = st.get("retired") or {}
+    if rec.get("done") or st.get("bisect"):
+        return []
+    if rec:
+        return retire_branches(st, rec["tips"], rec["reason"])
+    if status != "completed" or concl == "success":
+        return []
+    if concl in RED_CONCLUSIONS and not st.get("rerun") and (wait := red_grace_over(st, ended)):
+        return [w for w in wait if w != "wait"]
+    return retire_branches(st, {st["branch"]: st["tip"]}, f"run concluded {concl or 'without a conclusion'}")
+
+
+def supersede_one(new, mine, f):
+    """Retire the stack in state file `f` if it is strictly older than `new`, shares a PR with it, has landed nothing,
+    is not mid-bisect and its run concluded non-green. A green stack is never superseded: it may still land."""
+    old = json.loads(f.read_text(encoding="utf-8"))
+    if old["id"] >= new["id"] or (old.get("retired") or {}).get("done") or old.get("landed") \
+            or old.get("bisect") or not old.get("run_id") or not mine & {s["pr"] for s in old["prs"]}:
+        return []
+    status, concl, _, _ = run_info(old)
+    if status != "completed" or concl == "success":
+        return []
+    return retire_branches(old, stack_tips(old), f"superseded by stack {new['id']}")
+
+
+def supersede_older(new):
+    """A rebuild supersedes older non-green stacks (see supersede_one). The build holds the exclusive stack lock, so no
+    --land runs meanwhile. One unreadable stack is a named warning and the rest go on: the dispatch already happened."""
+    mine, warn = {s["pr"] for s in new["prs"]}, []
+    for f in sorted(STATE.glob("*.json")):
+        try:
+            warn += supersede_one(new, mine, f)
+        except (Exception, SystemExit) as e:
+            warn.append(f"{f.stem}: not superseded: {e}")
+    return warn
+
+
+def delete_branches(names, tips=None):
+    """Delete scratch branches on origin; an already-gone ref is fine, any other failure is returned. With `tips`
+    ({branch: sha}) the delete is leased on that sha: a ref moved since it was checked is rejected, not deleted."""
     bad = []
     for br in names:
-        rc, _, err = git("push", "origin", "--delete", br)
+        lease = [f"--force-with-lease=refs/heads/{br}:{tips[br]}"] if tips else []
+        rc, _, err = git("push", "origin", *lease, "--delete", br)
         if rc and "does not exist" not in err and "unable to delete" not in err:
-            bad.append(f"{br}: {err[:120]}")
+            why = "moved since the check (lease rejected), left alone" if "stale info" in err else err[:120]
+            bad.append(f"{br}: {why}")
     return bad
 
 
@@ -1545,9 +1759,10 @@ def scratch_after(st, done):
         print(f"KEPT scratch branches {scratch_branches(st)}: the split did not finish; fix it (or rebuild a stack of "
               f"the remaining PRs), then `stack-land --split {st['id']} --cleanup` deletes them")
         return 0
-    bad = delete_branches(scratch_branches(st))
-    for e in bad:
-        print(f"WARNING: scratch branch not deleted ({e}): re-run --split {st['id']} --cleanup")
+    bad = retire_branches(st, stack_tips(st), "split finished", recheck=True)
+    warn_out(bad)
+    if bad:
+        print(f"re-run --split {st['id']} --cleanup to retry the branches above", file=sys.stderr)
     return 1 if bad else 0
 
 
@@ -1602,6 +1817,17 @@ def main_ci_ok(sha):
     return not main_ci_why(sha)
 
 
+def need_branch(st, why):
+    """What needs a stack's own branch (`why`) dies with a named message when a retire already deleted it, naming the
+    recorded tip and the restore command. An unreadable remote is left to the caller's own git call."""
+    rec = st.get("retired")
+    if not rec or remote_tip(st["branch"], []) != "":
+        return
+    tip = rec["tips"].get(st["branch"], st["tip"])
+    die(f"stack {st['id']} was retired ({rec['reason']}): {st['branch']} is gone and {why} needs it. "
+        f"restore: git push origin {tip}:refs/heads/{st['branch']}")
+
+
 def split_gate(st):
     """Preconditions for bisecting, in order: run completed (else wait, rc 2), red conclusion (else refuse), red twice
     (re-run once), main green at the stack base. Returns an rc to stop with, or None to go on."""
@@ -1614,6 +1840,7 @@ def split_gate(st):
     if concl not in RED_CONCLUSIONS:
         die(f"stack run ended {concl}: not a red verdict, nothing to bisect")
     if not st.get("rerun"):
+        need_branch(st, "re-running the stack run (gh run rerun --failed)")
         rerun_run(st["run_id"])
         st["rerun"] = True
         save(st)
@@ -1646,7 +1873,8 @@ def cmd_split(sid):
 
 def cmd_split_cleanup(sid):
     """Delete every scratch branch of a split (stack + probes); rc 1 when any delete failed."""
-    bad = delete_branches(scratch_branches(load(sid)))
+    st = load(sid)
+    bad = retire_branches(st, stack_tips(st), "split --cleanup", recheck=True)
     print("\n".join(f"NOT deleted: {e}" for e in bad) or "scratch branches deleted")
     return 1 if bad else 0
 
@@ -1687,8 +1915,10 @@ def main():
     if a.preflight:
         pc().PREFLIGHT = True
     STATE.mkdir(parents=True, exist_ok=True)
-    lock = open(STATE / ".lock", "w")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB) if (a.build or a.land or a.split) else None
+    needs_lock = a.build or a.land or a.split
+    lock = try_lock() if needs_lock else None   # kept open for the whole command: closing it releases the lock
+    if needs_lock and lock is None:
+        die("stack lock held by another build/land/split; retry when it finishes")
     if a.precheck_only:
         return cmd_precheck_only(a.precheck_only)
     if a.plan or a.build:

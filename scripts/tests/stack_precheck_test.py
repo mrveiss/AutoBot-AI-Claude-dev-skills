@@ -42,6 +42,7 @@ class Pass(unittest.TestCase):
         with mock.patch.object(SL, "gate_precheck", return_value=True), \
                 mock.patch.object(SL, "dispatch_metadata", return_value=[]), \
                 mock.patch.object(SL, "git"), mock.patch.object(SL, "save"), \
+                mock.patch.object(SL, "supersede_older", return_value=[]), \
                 mock.patch.object(SL, "STATE", Path("/tmp")), mock.patch("builtins.print"), \
                 mock.patch.object(SL, "dispatch_stack", return_value=9) as d:
             SL.finish_build(dict(st, prs=[dict(p, merge_sha="m" * 40, tree="t" * 40) for p in ST["prs"]]), False)
@@ -71,6 +72,8 @@ class Fail(unittest.TestCase):
         s = SL.precheck_setup_script("main", "t") + SL.precheck_run_script()
         self.assertNotRegex(s, r"pytest[^\n]* -x\b")
         self.assertIn("repo_tests -q -p no:cacheprovider", s)
+        self.assertIn('--basetemp="$W.bt"', s)                      # #175: disk, not the host tmpfs
+        self.assertIn('"$W.bt"', SL.precheck_setup_script("main", "t").split("trap")[1].split("EXIT")[0])
         self.assertIn("--dead-surface --fail-on-unwired", s)
         self.assertIn("--baseline scripts/api_wiring_baseline.txt", s)
 
