@@ -1,5 +1,5 @@
 """stack-land targeted pre-check (dev-skills #157): selection, transport script, verdicts, wiring. ssh/gh are fakes."""
-import importlib.machinery, importlib.util, os, subprocess, unittest
+import importlib.machinery, importlib.util, os, re, subprocess, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -59,7 +59,8 @@ class Script(unittest.TestCase):
         s = self.script()
         self.assertIn('--basetemp="$W.bt/$GI"', s)
         self.assertIn('cleanup() { rm -rf "$W.bt";', s)
-        self.assertNotIn("/tmp", s.replace("$R/work", ""))
+        self.assertEqual(re.findall(r'--basetemp="([^"]+)"', s), ["$W.bt/$GI"])   # only that path, never a literal dir
+        self.assertIn('W="$R/work/targeted-', s)                                  # $W is on disk under $R/work
 
     def test_bash_syntax_is_valid(self):
         r = subprocess.run(["bash", "-n"], input=self.script(), capture_output=True, text=True)

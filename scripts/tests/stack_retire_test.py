@@ -1,4 +1,5 @@
-"""#183: stack-land retires its own stack/* branches (non-green run, rebuild, failed pre-check), tips recorded first."""
+"""#183: stack-land retires its own stack/* branches (non-green run, rebuild, failed pre-check), tips recorded first,
+deletes leased on the recorded tip, outcomes recorded per branch."""
 import importlib.machinery, importlib.util, json, tempfile, unittest
 from pathlib import Path
 from unittest import mock
@@ -14,46 +15,135 @@ def load(name, fname):
 
 
 SL = load("sl_retire", "stack-land")
+A, B, C = "a" * 40, "b" * 40, "c" * 40
 
 
-def stack(sid="s", prs=(1, 2), **kw):
-    return {"id": sid, "branch": f"stack/{sid}", "tip": "a" * 40, "run_id": 7, "landed": [],
+def stack(sid="20261213-1400", prs=(1, 2), **kw):
+    return {"id": sid, "branch": f"stack/{sid}", "tip": A, "run_id": 7, "landed": [],
             "prs": [{"pr": n} for n in prs], **kw}
 
 
-class Retire(unittest.TestCase):
+class FakeRemote(unittest.TestCase):
+    """git() against an in-memory origin: ls-remote, leased delete, plain delete."""
     def setUp(self):
-        self.remote, self.events, self.rc = {"stack/s": "a" * 40}, [], {}
-        patches = [mock.patch.object(SL, "git", side_effect=self.git),
-                   mock.patch.object(SL, "save", side_effect=lambda st: self.events.append(("save", dict(st))))]
-        for p in patches:
+        self.remote, self.events, self.rc, self.ls_rc, self.move_after_check = {}, [], {}, None, False
+        for p in (mock.patch.object(SL, "git", side_effect=self.git),
+                  mock.patch.object(SL, "save", side_effect=lambda st: self.events.append(("save", json.dumps(st))))):
             p.start()
             self.addCleanup(p.stop)
 
     def git(self, *a, **k):
         if a[0] == "ls-remote":
-            br = a[-1].replace("refs/heads/", "")
-            return (0, f"{self.remote[br]}\t{a[-1]}" if br in self.remote else "", "")
+            return self.ls_remote(a[-1].replace("refs/heads/", ""))
         if a[:2] == ("push", "origin") and "--delete" in a:
-            self.events.append(("delete", a[-1]))
-            return self.rc.get(a[-1], (0, "", ""))
+            return self.delete(a)
         return (0, "", "")
 
+    def ls_remote(self, br):
+        if self.ls_rc:
+            return self.ls_rc
+        out = f"{self.remote[br]}\trefs/heads/{br}" if br in self.remote else ""
+        if self.move_after_check and br in self.remote:
+            self.remote[br] = C            # force-pushed between the check and the delete
+        return (0, out, "")
+
+    def delete(self, a):
+        br, lease = a[-1], [x for x in a if x.startswith("--force-with-lease=")]
+        if lease and lease[0] != f"--force-with-lease=refs/heads/{br}:{self.remote.get(br)}":
+            self.events.append(("rejected", br))
+            return (1, "", "! [rejected] (stale info)")
+        if br in self.rc:
+            return self.rc[br]
+        self.events.append(("delete", br, bool(lease)))
+        self.remote.pop(br, None)
+        return (0, "", "")
+
+    def deleted(self):
+        return [e[1] for e in self.events if e[0] == "delete"]
+
+    def saved(self):
+        return [json.loads(e[1]) for e in self.events if e[0] == "save"]
+
+
+class Retire(FakeRemote):
+    def setUp(self):
+        super().setUp()
+        self.remote = {"stack/20261213-1400": A}
+
     def test_red_run_records_the_tip_before_deleting(self):
-        st = stack()
+        st = stack(rerun=True)
         self.assertEqual(SL.retire_if_concluded(st, "completed", "failure"), [])
         kinds = [e[0] for e in self.events]
-        self.assertEqual(kinds, ["save", "delete"])
-        self.assertEqual(self.events[0][1]["retired"]["tips"], {"stack/s": "a" * 40})
-        self.assertEqual(self.events[1], ("delete", "stack/s"))
+        self.assertLess(kinds.index("save"), kinds.index("delete"))
+        self.assertEqual(self.saved()[0]["retired"]["tips"], {"stack/20261213-1400": A})
+        self.assertTrue(st["retired"]["done"])
 
-    def test_cancelled_run_is_non_green_too(self):
+    def test_delete_is_leased_on_the_recorded_tip(self):
+        SL.retire_if_concluded(stack(rerun=True), "completed", "failure")
+        self.assertEqual(self.events[-2][:3], ("delete", "stack/20261213-1400", True))
+
+    def test_ref_moved_after_the_check_is_rejected_by_the_lease_as_a_named_warning(self):
+        self.move_after_check = True
+        st = stack(rerun=True)
+        warn = SL.retire_if_concluded(st, "completed", "failure")
+        self.assertEqual(self.deleted(), [])
+        self.assertEqual(self.remote["stack/20261213-1400"], C)
+        self.assertEqual(len(warn), 1)
+        self.assertIn("stack/20261213-1400: moved since the check (lease rejected)", warn[0])
+        self.assertFalse(st["retired"]["done"])
+
+    def test_ls_remote_failure_is_a_warning_not_a_gone_ref(self):
+        self.ls_rc = (128, "", "fatal: unable to access")
+        st = stack(rerun=True)
+        warn = SL.retire_if_concluded(st, "completed", "failure")
+        self.assertEqual(warn, ["stack/20261213-1400: ls-remote failed: fatal: unable to access"])
+        self.assertFalse(st["retired"]["done"])
+        self.assertEqual(st["retired"]["gone"], [])
+
+    def test_remote_tip_distinguishes_gone_from_unreadable(self):
+        w = []
+        self.assertEqual(SL.remote_tip("stack/nope", w), "")
+        self.assertEqual(w, [])
+        self.ls_rc = (1, "", "boom")
+        self.assertIsNone(SL.remote_tip("stack/x", w))
+        self.assertEqual(w, ["stack/x: ls-remote failed: boom"])
+
+    def test_failed_branch_is_retried_on_the_next_status(self):
+        self.rc = {"stack/20261213-1400": (1, "", "permission denied")}
+        st = stack(rerun=True)
+        warn = SL.retire_if_concluded(st, "completed", "failure")
+        self.assertEqual(warn, ["stack/20261213-1400: permission denied"])
+        self.assertFalse(st["retired"]["done"])
+        self.rc = {}
+        self.assertEqual(SL.retire_if_concluded(st, "completed", "failure"), [])
+        self.assertTrue(st["retired"]["done"])
+        self.assertEqual(self.deleted(), ["stack/20261213-1400"])
+        self.assertEqual(SL.retire_if_concluded(st, "completed", "failure"), [])
+        self.assertEqual(self.deleted(), ["stack/20261213-1400"])         # done: never touched again
+
+    def test_only_the_remaining_branch_is_retried(self):
+        st = stack(rerun=True)
+        self.remote["stack/p"] = B
+        self.rc = {"stack/p": (1, "", "denied")}
+        SL.retire_branches(st, {"stack/20261213-1400": A, "stack/p": B}, "t")
+        self.assertEqual(st["retired"]["gone"], ["stack/20261213-1400"])
+        self.rc = {}
+        SL.retire_if_concluded(st, "completed", "failure")
+        self.assertEqual(self.deleted(), ["stack/20261213-1400", "stack/p"])
+        self.assertTrue(st["retired"]["done"])
+
+    def test_cancelled_run_is_non_green_and_has_no_rerun_to_wait_for(self):
         SL.retire_if_concluded(stack(), "completed", "cancelled")
-        self.assertIn(("delete", "stack/s"), self.events)
+        self.assertEqual(self.deleted(), ["stack/20261213-1400"])
+
+    def test_red_run_whose_one_rerun_is_still_to_come_keeps_its_branch(self):
+        for concl in SL.RED_CONCLUSIONS:
+            self.assertEqual(SL.retire_if_concluded(stack(), "completed", concl), [])
+        self.assertEqual(self.events, [])
 
     def test_queued_or_in_progress_run_is_never_deleted(self):
         for status in ("queued", "in_progress", "waiting"):
-            self.assertEqual(SL.retire_if_concluded(stack(), status, ""), [])
+            self.assertEqual(SL.retire_if_concluded(stack(rerun=True), status, ""), [])
         self.assertEqual(self.events, [])
 
     def test_green_run_keeps_the_branch_for_land(self):
@@ -61,90 +151,160 @@ class Retire(unittest.TestCase):
         self.assertEqual(self.events, [])
 
     def test_bisecting_stack_keeps_its_branch(self):
-        SL.retire_if_concluded(stack(bisect={"probes": {}}), "completed", "failure")
+        SL.retire_if_concluded(stack(rerun=True, bisect={"probes": {}}), "completed", "failure")
         self.assertEqual(self.events, [])
 
-    def test_already_retired_is_not_retired_twice(self):
-        SL.retire_if_concluded(stack(retired={"tips": {}}), "completed", "failure")
+    def test_a_fully_retired_stack_is_not_retired_twice(self):
+        SL.retire_if_concluded(stack(retired={"tips": {}, "done": True}), "completed", "cancelled")
         self.assertEqual(self.events, [])
-
-    def test_failed_delete_is_a_named_warning(self):
-        self.rc = {"stack/s": (1, "", "permission denied")}
-        warn = SL.retire_if_concluded(stack(), "completed", "failure")
-        self.assertEqual(len(warn), 1)
-        self.assertTrue(warn[0].startswith("stack/s: permission denied"))
 
     def test_a_moved_branch_is_not_ours_and_is_left_alone(self):
-        self.remote["stack/s"] = "b" * 40
-        warn = SL.retire_if_concluded(stack(), "completed", "failure")
-        self.assertNotIn(("delete", "stack/s"), self.events)
+        self.remote["stack/20261213-1400"] = B
+        warn = SL.retire_if_concluded(stack(rerun=True), "completed", "failure")
+        self.assertEqual(self.deleted(), [])
         self.assertIn("left alone", warn[0])
 
     def test_a_branch_outside_stack_prefix_is_never_deleted(self):
-        self.remote["feature/x"] = "a" * 40
-        warn = SL.retire_branches(stack(), {"feature/x": "a" * 40}, "test")
-        self.assertNotIn(("delete", "feature/x"), self.events)
+        self.remote["feature/x"] = A
+        warn = SL.retire_branches(stack(), {"feature/x": A}, "test")
+        self.assertEqual(self.deleted(), [])
         self.assertEqual(len(warn), 1)
 
     def test_an_already_gone_branch_is_not_a_failure(self):
         self.remote.clear()
-        self.assertEqual(SL.retire_if_concluded(stack(), "completed", "failure"), [])
-        self.assertNotIn(("delete", "stack/s"), self.events)
+        st = stack(rerun=True)
+        self.assertEqual(SL.retire_if_concluded(st, "completed", "failure"), [])
+        self.assertEqual(self.deleted(), [])
+        self.assertTrue(st["retired"]["done"])
 
     def test_probes_are_retired_with_their_recorded_tips(self):
-        st = stack(bisect={"probes": {"1": {"branch": "stack/s-p1", "tip": "c" * 40}}})
-        self.remote["stack/s-p1"] = "c" * 40
+        st = stack(bisect={"probes": {"1": {"branch": "stack/20261213-1400-p1", "tip": C}}})
+        self.remote["stack/20261213-1400-p1"] = C
         SL.retire_branches(st, SL.stack_tips(st), "split finished")
-        self.assertEqual([e[1] for e in self.events if e[0] == "delete"], ["stack/s", "stack/s-p1"])
-        self.assertEqual(self.events[0][1]["retired"]["tips"]["stack/s-p1"], "c" * 40)
+        self.assertEqual(self.deleted(), ["stack/20261213-1400", "stack/20261213-1400-p1"])
+        self.assertEqual(self.saved()[0]["retired"]["tips"]["stack/20261213-1400-p1"], C)
+
+    def test_warnings_go_to_stderr(self):
+        with mock.patch("builtins.print") as pr:
+            SL.warn_out(["stack/x: boom"])
+        pr.assert_called_once_with("WARNING: stack/x: boom", file=SL.sys.stderr)
 
 
-class Supersede(unittest.TestCase):
+class Supersede(FakeRemote):
     def setUp(self):
+        super().setUp()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.retired, self.run = [], {}
+        self.run, self.remote = {}, {}
         for p in (mock.patch.object(SL, "STATE", Path(self.tmp.name)),
-                  mock.patch.object(SL, "run_info", side_effect=self.info),
-                  mock.patch.object(SL, "retire_branches", side_effect=self.record)):
+                  mock.patch.object(SL, "run_info", side_effect=self.info)):
             p.start()
             self.addCleanup(p.stop)
 
     def info(self, st):
-        return self.run.get(st["id"], ("completed", "failure", "", ""))
+        r = self.run.get(st["id"], ("completed", "failure", "", ""))
+        if r == "die":
+            raise SystemExit(1)
+        return r
 
-    def record(self, st, tips, reason):
-        self.retired.append((st["id"], reason))
-        return []
-
-    def put(self, st):
+    def put(self, st, push=True):
         (Path(self.tmp.name) / f"{st['id']}.json").write_text(json.dumps(st), encoding="utf-8")
+        if push:
+            self.remote[st["branch"]] = st["tip"]
 
-    def test_older_stack_with_a_shared_pr_is_retired(self):
-        self.put(stack("old", (1, 9)))
-        SL.supersede_older(stack("new", (1, 2)))
-        self.assertEqual(self.retired, [("old", "superseded by stack new")])
+    def new(self, prs=(1, 2)):
+        return stack("20261213-1500", prs)
+
+    def test_older_red_stack_with_a_shared_pr_is_retired_through_the_real_helper(self):
+        self.put(stack("20261213-1400", (1, 9)))
+        self.assertEqual(SL.supersede_older(self.new()), [])
+        self.assertEqual(self.deleted(), ["stack/20261213-1400"])
+        self.assertEqual(self.saved()[0]["retired"]["tips"], {"stack/20261213-1400": A})
+        self.assertEqual(self.saved()[0]["retired"]["reason"], "superseded by stack 20261213-1500")
+
+    def test_a_green_stack_is_never_superseded(self):
+        self.put(stack("20261213-1400", (1,)))
+        self.run["20261213-1400"] = ("completed", "success", "", "")
+        SL.supersede_older(self.new())
+        self.assertEqual(self.events, [])
+
+    def test_a_newer_or_equal_stack_is_never_superseded(self):
+        self.put(stack("20261213-1600", (1,)))
+        self.put(stack("20261213-1500", (1,)))
+        SL.supersede_older(self.new())
+        self.assertEqual(self.events, [])
 
     def test_disjoint_pr_sets_are_left_alone(self):
-        self.put(stack("old", (8, 9)))
-        SL.supersede_older(stack("new", (1, 2)))
-        self.assertEqual(self.retired, [])
+        self.put(stack("20261213-1400", (8, 9)))
+        SL.supersede_older(self.new())
+        self.assertEqual(self.events, [])
 
     def test_a_run_still_in_progress_is_never_retired(self):
-        self.put(stack("old", (1,)))
-        self.run["old"] = ("in_progress", "", "", "")
-        SL.supersede_older(stack("new", (1,)))
-        self.assertEqual(self.retired, [])
+        self.put(stack("20261213-1400", (1,)))
+        self.run["20261213-1400"] = ("in_progress", "", "", "")
+        SL.supersede_older(self.new())
+        self.assertEqual(self.events, [])
 
     def test_landed_retired_bisecting_and_undispatched_stacks_are_skipped(self):
-        self.put(stack("a", (1,), landed=[1]))
-        self.put(stack("b", (1,), retired={"tips": {}}))
-        self.put(stack("c", (1,), bisect={"probes": {}}))
-        self.put(stack("d", (1,), run_id=None))
-        SL.supersede_older(stack("new", (1,)))
-        self.assertEqual(self.retired, [])
+        self.put(stack("20261213-1001", (1,), landed=[1]))
+        self.put(stack("20261213-1002", (1,), retired={"tips": {}, "done": True}))
+        self.put(stack("20261213-1003", (1,), bisect={"probes": {}}))
+        self.put(stack("20261213-1004", (1,), run_id=None))
+        SL.supersede_older(self.new())
+        self.assertEqual(self.events, [])
 
-    def test_the_new_stack_never_retires_itself(self):
-        self.put(stack("new", (1,)))
-        SL.supersede_older(stack("new", (1,)))
-        self.assertEqual(self.retired, [])
+    def test_a_corrupt_or_unreadable_stack_is_a_named_warning_and_the_rest_go_on(self):
+        (Path(self.tmp.name) / "20261213-1000.json").write_text("{not json", encoding="utf-8")
+        self.put(stack("20261213-1100", (1,)))
+        self.run["20261213-1100"] = "die"
+        self.put(stack("20261213-1200", (1,)))
+        warn = SL.supersede_older(self.new())
+        self.assertEqual(len(warn), 2)
+        self.assertTrue(warn[0].startswith("20261213-1000: not superseded"))
+        self.assertTrue(warn[1].startswith("20261213-1100: not superseded"))
+        self.assertEqual(self.deleted(), ["stack/20261213-1200"])
+
+
+class CallSites(unittest.TestCase):
+    def status(self, st, run):
+        with mock.patch.object(SL, "load", return_value=st), mock.patch.object(SL, "run_info", return_value=run), \
+                mock.patch.object(SL, "failing_jobs", return_value=[]), mock.patch.object(SL, "red_hints"), \
+                mock.patch.object(SL, "retire_branches", return_value=["stack/x: boom"]) as rb, \
+                mock.patch("builtins.print") as pr:
+            SL.cmd_status(st["id"])
+        return rb, pr
+
+    def test_status_of_a_red_stack_with_its_rerun_spent_reaches_the_retire_helper(self):
+        st = stack(rerun=True)
+        rb, pr = self.status(st, ("completed", "failure", A, "u"))
+        rb.assert_called_once_with(st, {st["branch"]: A}, "run concluded failure")
+        pr.assert_any_call("WARNING: stack/x: boom", file=SL.sys.stderr)
+
+    def test_status_of_a_red_stack_awaiting_its_rerun_does_not(self):
+        rb, _ = self.status(stack(), ("completed", "failure", A, "u"))
+        rb.assert_not_called()
+
+    def test_precheck_failure_in_finish_build_retires_the_pushed_branch(self):
+        st = stack("20261213-1500", run_id=None, base=B, ours=False)
+        st["prs"] = [{"pr": 1, "head": "h", "merge_sha": A, "tree": B}]
+        with mock.patch.object(SL, "gate_precheck", return_value=False), \
+                mock.patch.object(SL, "dispatch_metadata", return_value=[]), mock.patch.object(SL, "git"), \
+                mock.patch.object(SL, "save"), mock.patch.object(SL, "STATE", Path(tempfile.gettempdir())), \
+                mock.patch.object(SL, "retire_branches", return_value=[]) as rb, \
+                mock.patch("builtins.print"), self.assertRaises(SystemExit):
+            SL.finish_build(st, False)
+        rb.assert_called_once_with(st, {st["branch"]: A}, "pre-check failed, never dispatched")
+
+    def test_the_dispatched_line_prints_even_when_a_superseded_stack_is_corrupt(self):
+        st = stack("20261213-1500", run_id=None, base=B, ours=False)
+        st["prs"] = [{"pr": 1, "head": "h", "merge_sha": A, "tree": B}]
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "20261213-1000.json").write_text("{not json", encoding="utf-8")
+            with mock.patch.object(SL, "gate_precheck", return_value=True), \
+                    mock.patch.object(SL, "dispatch_metadata", return_value=[]), mock.patch.object(SL, "git"), \
+                    mock.patch.object(SL, "save"), mock.patch.object(SL, "STATE", Path(d)), \
+                    mock.patch.object(SL, "dispatch_stack", return_value=9), mock.patch("builtins.print") as pr:
+                self.assertEqual(SL.finish_build(st, False), 0)
+        out = [str(c.args[0]) for c in pr.call_args_list if c.args]
+        self.assertTrue(any("pushed and dispatched; run 9" in o for o in out))
+        self.assertTrue(any(o.startswith("WARNING: 20261213-1000: not superseded") for o in out))
