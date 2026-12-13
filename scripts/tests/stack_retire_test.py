@@ -400,6 +400,18 @@ class CallSites(unittest.TestCase):
             self.assertNotIn(mock.call("WARNING: retire skipped: stack lock held (build/land/split running)",
                                        file=SL.sys.stderr), pr.call_args_list)
 
+    def test_a_second_build_while_the_lock_is_held_dies_with_a_named_message_and_no_traceback(self):
+        held = open(Path(self.tmp.name) / ".lock", "w")
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for argv in (["--build", "1"], ["--land", "x"], ["--split", "x"]):
+            with mock.patch.object(SL.sys, "argv", ["stack-land", *argv]), mock.patch("builtins.print") as pr, \
+                    self.assertRaises(SystemExit) as cm:
+                SL.main()
+            self.assertEqual(cm.exception.code, 1)
+            pr.assert_called_once_with("stack lock held by another build/land/split; retry when it finishes",
+                                       file=SL.sys.stderr)
+
     def half_retired(self):
         return stack(run_id=None, retired={"reason": "pre-check failed", "tips": {"stack/20261213-1400": A},
                                            "gone": [], "done": False})

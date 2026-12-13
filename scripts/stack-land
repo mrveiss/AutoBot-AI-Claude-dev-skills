@@ -1278,8 +1278,9 @@ def try_lock():
     return f
 
 
-def with_stack_lock(fn):
-    """Run fn() holding the stack lock. A held lock skips it with a named warning: status must never hang (#174)."""
+def retire_under_lock(fn):
+    """Run a retire step fn() holding the stack lock. A held lock skips it with a named warning: status must never
+    hang (#174)."""
     lock = try_lock()
     if lock is None:
         print("WARNING: retire skipped: stack lock held (build/land/split running)", file=sys.stderr)
@@ -1301,7 +1302,7 @@ def retire_on_status(sid, status, concl):
         st = load(sid)
         fresh, fresh_concl, _, _ = run_info(st)
         warn_out(retire_if_concluded(st, fresh, fresh_concl, lambda: run_ended_at(st)))
-    with_stack_lock(go)
+    retire_under_lock(go)
 
 
 def retry_unfinished_retire(sid, st):
@@ -1315,7 +1316,7 @@ def retry_unfinished_retire(sid, st):
         cur = load(sid)
         warn_out(retire_branches(cur, cur["retired"]["tips"], cur["retired"]["reason"]))
         print(f"retire retried for stack {sid}: done={cur['retired']['done']}")
-    with_stack_lock(go)
+    retire_under_lock(go)
 
 
 def cmd_status(sid):
@@ -1895,8 +1896,10 @@ def main():
     if a.preflight:
         pc().PREFLIGHT = True
     STATE.mkdir(parents=True, exist_ok=True)
-    lock = open(STATE / ".lock", "w")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB) if (a.build or a.land or a.split) else None
+    needs_lock = a.build or a.land or a.split
+    lock = try_lock() if needs_lock else None   # kept open for the whole command: closing it releases the lock
+    if needs_lock and lock is None:
+        die("stack lock held by another build/land/split; retry when it finishes")
     if a.precheck_only:
         return cmd_precheck_only(a.precheck_only)
     if a.plan or a.build:
