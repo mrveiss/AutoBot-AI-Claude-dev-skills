@@ -1,6 +1,6 @@
 """#183: stack-land retires its own stack/* branches (non-green run, rebuild, failed pre-check), tips recorded first,
 deletes leased on the recorded tip, outcomes recorded per branch."""
-import importlib.machinery, importlib.util, json, tempfile, unittest
+import fcntl, importlib.machinery, importlib.util, json, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -184,6 +184,47 @@ class Retire(FakeRemote):
         self.assertEqual(self.deleted(), ["stack/20261213-1400", "stack/20261213-1400-p1"])
         self.assertEqual(self.saved()[0]["retired"]["tips"]["stack/20261213-1400-p1"], C)
 
+    def test_cleanup_rechecks_a_branch_recorded_as_gone_and_recreated(self):
+        st = stack(rerun=True)
+        SL.retire_branches(st, {"stack/20261213-1400": A}, "t")
+        self.assertEqual(st["retired"]["gone"], ["stack/20261213-1400"])
+        self.remote["stack/20261213-1400"] = A                    # recreated under the same name
+        SL.retire_branches(st, {"stack/20261213-1400": A}, "t")
+        self.assertEqual(self.deleted(), ["stack/20261213-1400"])  # trusting `gone`: not looked at again
+        SL.retire_branches(st, {"stack/20261213-1400": A}, "t", recheck=True)
+        self.assertEqual(self.deleted(), ["stack/20261213-1400"] * 2)
+
+    def test_cleanup_recheck_still_leases_a_branch_recreated_elsewhere(self):
+        st = stack(rerun=True)
+        SL.retire_branches(st, {"stack/20261213-1400": A}, "t")
+        self.remote["stack/20261213-1400"] = B                    # someone else's branch of the same name
+        warn = SL.retire_branches(st, {"stack/20261213-1400": A}, "t", recheck=True)
+        self.assertEqual(self.deleted(), ["stack/20261213-1400"])      # only the first retire deleted anything
+        self.assertIn("left alone", warn[0])
+        self.assertEqual(self.remote["stack/20261213-1400"], B)
+        self.assertFalse(st["retired"]["done"])
+
+    def test_red_run_inside_the_grace_period_keeps_its_branch(self):
+        now, grace = 1_000_000.0, 3600 * SL.RETIRE_GRACE_HOURS
+        with mock.patch.object(SL.time, "time", return_value=now):
+            self.assertEqual(SL.retire_if_concluded(stack(), "completed", "failure", lambda: now - grace + 1), [])
+        self.assertEqual(self.events, [])
+
+    def test_red_run_at_the_grace_boundary_is_retired(self):
+        now, grace = 1_000_000.0, 3600 * SL.RETIRE_GRACE_HOURS
+        with mock.patch.object(SL.time, "time", return_value=now):
+            self.assertEqual(SL.retire_if_concluded(stack(), "completed", "failure", lambda: now - grace), [])
+        self.assertEqual(self.deleted(), ["stack/20261213-1400"])
+
+    def test_unreadable_completion_time_keeps_the_branch_with_a_warning(self):
+        warn = SL.retire_if_concluded(stack(), "completed", "failure", lambda: None)
+        self.assertEqual(self.events, [])
+        self.assertIn("completion time unreadable", warn[0])
+
+    def test_grace_hours_come_from_the_environment(self):
+        src = (SCRIPTS / "stack-land").read_text(encoding="utf-8")
+        self.assertIn('RETIRE_GRACE_HOURS = float(os.environ.get("STACK_RETIRE_GRACE_HOURS", "24"))', src)
+
     def test_warnings_go_to_stderr(self):
         with mock.patch("builtins.print") as pr:
             SL.warn_out(["stack/x: boom"])
@@ -266,9 +307,17 @@ class Supersede(FakeRemote):
 
 
 class CallSites(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = mock.patch.object(SL, "STATE", Path(self.tmp.name))
+        p.start()
+        self.addCleanup(p.stop)
+
     def status(self, st, run):
         with mock.patch.object(SL, "load", return_value=st), mock.patch.object(SL, "run_info", return_value=run), \
                 mock.patch.object(SL, "failing_jobs", return_value=[]), mock.patch.object(SL, "red_hints"), \
+                mock.patch.object(SL, "run_ended_at", return_value=1.0), \
                 mock.patch.object(SL, "retire_branches", return_value=["stack/x: boom"]) as rb, \
                 mock.patch("builtins.print") as pr:
             SL.cmd_status(st["id"])
@@ -280,9 +329,42 @@ class CallSites(unittest.TestCase):
         rb.assert_called_once_with(st, {st["branch"]: A}, "run concluded failure")
         pr.assert_any_call("WARNING: stack/x: boom", file=SL.sys.stderr)
 
-    def test_status_of_a_red_stack_awaiting_its_rerun_does_not(self):
-        rb, _ = self.status(stack(), ("completed", "failure", A, "u"))
+    def test_status_of_an_abandoned_red_stack_past_the_grace_period_retires_it(self):
+        st = stack()                                        # run_ended_at is epoch 1: far past any grace period
+        rb, _ = self.status(st, ("completed", "failure", A, "u"))
+        rb.assert_called_once_with(st, {st["branch"]: A}, "run concluded failure")
+
+    def test_status_of_a_red_stack_awaiting_its_rerun_inside_the_grace_period_does_not(self):
+        with mock.patch.object(SL, "run_ended_at", return_value=SL.time.time()):
+            rb, _ = self.status_noended(stack())
         rb.assert_not_called()
+
+    def status_noended(self, st):
+        with mock.patch.object(SL, "load", return_value=st), \
+                mock.patch.object(SL, "run_info", return_value=("completed", "failure", A, "u")), \
+                mock.patch.object(SL, "failing_jobs", return_value=[]), mock.patch.object(SL, "red_hints"), \
+                mock.patch.object(SL, "retire_branches", return_value=[]) as rb, mock.patch("builtins.print") as pr:
+            SL.cmd_status(st["id"])
+        return rb, pr
+
+    def test_status_skips_retirement_with_a_warning_while_the_stack_lock_is_held(self):
+        st = stack(rerun=True)
+        held = open(Path(self.tmp.name) / ".lock", "w")
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rb, pr = self.status(st, ("completed", "failure", A, "u"))
+        rb.assert_not_called()
+        pr.assert_any_call("WARNING: retire skipped: stack lock held (build/land/split running)", file=SL.sys.stderr)
+        self.assertTrue(any(str(c.args[0]).startswith("stack ") for c in pr.call_args_list if c.args))  # report printed
+
+    def test_status_does_not_take_the_lock_for_a_green_or_running_stack(self):
+        for run in (("completed", "success", A, "u"), ("in_progress", "", A, "u")):
+            held = open(Path(self.tmp.name) / ".lock", "w")
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _, pr = self.status(stack(rerun=True), run)
+            held.close()
+            self.assertNotIn(mock.call("WARNING: retire skipped: stack lock held (build/land/split running)",
+                                       file=SL.sys.stderr), pr.call_args_list)
 
     def test_precheck_failure_in_finish_build_retires_the_pushed_branch(self):
         st = stack("20261213-1500", run_id=None, base=B, ours=False)

@@ -601,7 +601,6 @@ class Split(unittest.TestCase):
         self.deleted.clear()
         self.assertEqual(SL.cmd_split_cleanup("s"), 0)
         self.assertEqual(sorted(self.deleted), ["stack/s", "stack/s-p2"])
-        self.st.pop("retired")                                   # branches are back on origin: a fresh retire
         self.git_rc = {"stack/s": (1, "", "denied")}
         self.assertEqual(SL.cmd_split_cleanup("s"), 1)
 

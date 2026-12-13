@@ -1259,6 +1259,35 @@ def red_hints(st):
         print(f"  #{s['pr']}: {len(out.splitlines())} files in {', '.join(dirs)}" + note)
 
 
+def try_lock():
+    """The build/land/split lock, non-blocking: the open file when taken, None when another process holds it."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    f = open(STATE / ".lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def retire_on_status(sid, status, concl):
+    """--status retires a concluded stack (#183) only while it holds the stack lock, so it cannot race a --split saving
+    the same state file; a held lock skips retirement this time (never blocks: status must not hang, #174). The state
+    is re-read under the lock."""
+    if status != "completed" or concl == "success":
+        return
+    lock = try_lock()
+    if lock is None:
+        print("WARNING: retire skipped: stack lock held (build/land/split running)", file=sys.stderr)
+        return
+    try:
+        st = load(sid)
+        warn_out(retire_if_concluded(st, status, concl, lambda: run_ended_at(st)))
+    finally:
+        lock.close()
+
+
 def cmd_status(sid):
     st = load(sid)
     if not st.get("run_id"):
@@ -1270,7 +1299,7 @@ def cmd_status(sid):
     jobs = failing_jobs(st["run_id"])
     for j in jobs:
         print("  FAILING:", j)
-    warn_out(retire_if_concluded(st, status, concl))
+    retire_on_status(sid, status, concl)
     if concl and concl != "success":
         print("RED: the tool only reports; the coordinator decides whom to drop. PR footprints:")
         red_hints(st)
@@ -1551,17 +1580,20 @@ def retire_one(br, tip, warn):
     return not bad
 
 
-def retire_branches(st, tips, reason):
+def retire_branches(st, tips, reason, recheck=False):
     """Retire stack-land's own scratch branches (#183). The tips go into the state file FIRST (restore with
     `git push origin <tip>:refs/heads/<branch>`), then each branch's outcome is recorded; the stack counts as
     retired (`retired.done`) only when every branch is gone, so a later --status retries what remains. Returns the
-    named warnings."""
+    named warnings. `recheck` ignores the recorded `gone` list and looks at every branch again (a cleanup: a branch
+    of that name may have been recreated; the lease still guards the delete)."""
     rec = st.setdefault("retired", {"reason": reason, "at": datetime.datetime.now().isoformat(timespec="seconds"),
                                     "tips": {}, "gone": [], "done": False})
     rec["tips"].update(tips)
     save(st)
     warn = []
     for br, tip in tips.items():
+        if recheck and br in rec["gone"]:
+            rec["gone"].remove(br)
         if br not in rec["gone"] and retire_one(br, tip, warn):
             rec["gone"].append(br)
     rec["done"] = all(b in rec["gone"] for b in rec["tips"])
@@ -1575,18 +1607,44 @@ def warn_out(warns):
         print(f"WARNING: {w}", file=sys.stderr)
 
 
-def retire_if_concluded(st, status, concl):
+# A red run nobody re-runs, splits or supersedes would keep its stack/* branch forever: after this long it retires.
+RETIRE_GRACE_HOURS = float(os.environ.get("STACK_RETIRE_GRACE_HOURS", "24"))
+
+
+def run_ended_at(st):
+    """Epoch seconds the stack's run last updated (= completed, for a completed run); None when unreadable."""
+    rc, out, _ = gh_api(f"repos/{REPO}/actions/runs/{st['run_id']}", "--jq", ".updated_at")
+    try:
+        return None if rc else datetime.datetime.fromisoformat(out.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def red_grace_over(st, ended):
+    """For a red run whose one re-run is still to come: ([] to retire now / a reason list to wait). `ended()` gives
+    the run's completion time; without it (or while inside the grace period) the branch stays."""
+    if ended is None:
+        return ["wait"]
+    t = ended()
+    if t is None:
+        return [f"{st['branch']}: red run's completion time unreadable, branch kept"]
+    return [] if time.time() - t >= RETIRE_GRACE_HOURS * 3600 else ["wait"]
+
+
+def retire_if_concluded(st, status, concl, ended=None):
     """A run that concluded non-green leaves no reason for its branch (#183). Left alone: a queued or in-progress
     run, a green one, a stack being bisected (its probes need the branch), and a red run whose one re-run
-    (`split_gate`, gh run rerun --failed) is still to come. A stack with branches left from an earlier attempt is
-    retried."""
+    (`split_gate`, gh run rerun --failed) is still to come, until RETIRE_GRACE_HOURS after it completed. A stack with
+    branches left from an earlier attempt is retried."""
     rec = st.get("retired") or {}
     if rec.get("done") or st.get("bisect"):
         return []
     if rec:
         return retire_branches(st, rec["tips"], rec["reason"])
-    if status != "completed" or concl == "success" or (concl in RED_CONCLUSIONS and not st.get("rerun")):
+    if status != "completed" or concl == "success":
         return []
+    if concl in RED_CONCLUSIONS and not st.get("rerun") and (wait := red_grace_over(st, ended)):
+        return [w for w in wait if w != "wait"]
     return retire_branches(st, {st["branch"]: st["tip"]}, f"run concluded {concl or 'without a conclusion'}")
 
 
@@ -1650,7 +1708,7 @@ def scratch_after(st, done):
         print(f"KEPT scratch branches {scratch_branches(st)}: the split did not finish; fix it (or rebuild a stack of "
               f"the remaining PRs), then `stack-land --split {st['id']} --cleanup` deletes them")
         return 0
-    bad = retire_branches(st, stack_tips(st), "split finished")
+    bad = retire_branches(st, stack_tips(st), "split finished", recheck=True)
     warn_out(bad)
     if bad:
         print(f"re-run --split {st['id']} --cleanup to retry the branches above", file=sys.stderr)
@@ -1753,7 +1811,7 @@ def cmd_split(sid):
 def cmd_split_cleanup(sid):
     """Delete every scratch branch of a split (stack + probes); rc 1 when any delete failed."""
     st = load(sid)
-    bad = retire_branches(st, stack_tips(st), "split --cleanup")
+    bad = retire_branches(st, stack_tips(st), "split --cleanup", recheck=True)
     print("\n".join(f"NOT deleted: {e}" for e in bad) or "scratch branches deleted")
     return 1 if bad else 0
 
