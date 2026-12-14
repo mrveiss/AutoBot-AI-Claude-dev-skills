@@ -93,7 +93,8 @@ class Stack:
             shim.chmod(0o755)
             self.log = Path(d, "log")
             self.log.write_text("", encoding="utf-8")
-            prelude = f'set -u\nR={d}/r; W={repo}; V={d}/v; mkdir -p "$R"; cd "$W"; export PATH="$V/bin:$PATH"\n'
+            prelude = (f'set -u\nR={d}/r; W={repo}; BT={d}/bt; V={d}/v; SLM_PY={d}/v/bin/python; '
+                       'mkdir -p "$R"; cd "$W"; export PATH="$V/bin:$PATH"\n')
             def real(script, timeout=None):
                 r = subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True,
                                    env={**os.environ, "LOG": str(self.log), "MISSING": "", **env})

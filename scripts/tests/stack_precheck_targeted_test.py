@@ -57,9 +57,9 @@ class Script(unittest.TestCase):
     def test_basetemp_is_on_disk_beside_the_worktree_and_removed_on_exit(self):
         """#175: pytest's basetemp must not sit on the host tmpfs (/tmp), and the trap removes it on any exit."""
         s = self.script()
-        self.assertIn('--basetemp="$W.bt/$GI"', s)
-        self.assertIn('cleanup() { rm -rf "$W.bt";', s)
-        self.assertEqual(re.findall(r'--basetemp="([^"]+)"', s), ["$W.bt/$GI"])   # only that path, never a literal dir
+        self.assertIn('--basetemp="$BT/$GI"', s)
+        self.assertIn('cleanup() { rm -rf "$BT";', s)
+        self.assertEqual(re.findall(r'--basetemp="([^"]+)"', s), ["$BT/$GI"])   # only that path, never a literal dir
         self.assertIn('W="$R/work/targeted-', s)                                  # $W is on disk under $R/work
 
     def test_bash_syntax_is_valid(self):
@@ -99,7 +99,7 @@ class Groups(unittest.TestCase):
                 f'  {k}/*) echo "FAILED {k}/x::t - boom"; echo tail-of-{k}; exit {v};;\n' for k, v in fake_rc.items())
                 + "  *) exit 0;;\nesac\n")
             fake.chmod(0o755)
-            prog = (f'W={d}/w; V={d}; R={d}; S=$SECONDS; SLM_PY={d}/bin/python; '
+            prog = (f'W={d}/w; BT={d}/bt; V={d}; R={d}; S=$SECONDS; SLM_PY={d}/bin/python; '
                     f'SEL=(autobot-backend/a_test.py autobot-slm-backend/b_test.py '
                     f'repo_tests/c_test.py repo_tests/d_test.py); PATH={d}/bin:$PATH\n' + s[a:b]
                     + 'echo "RC=$RC"\n')

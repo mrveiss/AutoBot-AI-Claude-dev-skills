@@ -72,10 +72,18 @@ class Fail(unittest.TestCase):
         s = SL.precheck_setup_script("main", "t") + SL.precheck_run_script()
         self.assertNotRegex(s, r"pytest[^\n]* -x\b")
         self.assertIn("repo_tests -q -p no:cacheprovider", s)
-        self.assertIn('--basetemp="$W.bt"', s)                      # #175: disk, not the host tmpfs
-        self.assertIn('"$W.bt"', SL.precheck_setup_script("main", "t").split("trap")[1].split("EXIT")[0])
+        self.assertIn('--basetemp="$BT"', s)                      # #175: disk, not the host tmpfs
+        self.assertIn('"$BT"', SL.precheck_setup_script("main", "t").split("trap")[1].split("EXIT")[0])
         self.assertIn("--dead-surface --fail-on-unwired", s)
         self.assertIn("--baseline scripts/api_wiring_baseline.txt", s)
+
+    def test_the_precheck_shell_has_what_a_ci_runner_has(self):
+        """#205: GITHUB_WORKSPACE, node at the .nvmrc major, and a basetemp short enough for an AF_UNIX path."""
+        s = SL.precheck_setup_script("main", "t")
+        self.assertIn('export GITHUB_WORKSPACE="${W:?}"', s)
+        self.assertIn(f"nodejs-wheel-binaries=={SL.NODE_WHEEL_VERSION}", s)
+        self.assertIn('BT="${R:?}/bt/${BTK:?}"', s)
+        self.assertNotIn('$W.bt', s + SL.precheck_run_script())    # under $W the socket path is ~125 bytes, limit 107
 
     def test_audit_failure_alone_fails(self):
         res = SL.parse_precheck(GREEN.replace("@@AUDIT rc=0", "@@AUDIT rc=1"))
