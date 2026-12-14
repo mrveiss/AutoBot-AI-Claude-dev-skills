@@ -5,9 +5,9 @@
 # Uses --match-head-commit so a head that moves between check and merge is refused by GitHub.
 set -u
 REPO=mrveiss/AutoBot-AI; S=~/.claude/scripts
-# GitHub's wording for a refusal that waiting or retrying cannot fix: base-branch policy, rulesets, required reviews.
-POLICY_RE='base branch policy|ruleset|repository rule|required (status check|review)|review is required'
-POLICY_RE="$POLICY_RE|approving review"
+# GitHub's wording for a refusal that waiting or retrying cannot fix: base-branch policy, rulesets, required approvals.
+# A "required status check ... expected/pending" refusal is transient, so it is NOT here: it counts as a retry.
+POLICY_RE='base branch policy|ruleset|repository rule|approving review'
 for p in "$@"; do
   sha=$(gh pr view "$p" --repo $REPO --json headRefOid -q .headRefOid) || { echo "#$p ? no PR"; continue; }
   g=$($S/ci-gate "$p"); case "$g" in *" ${sha:0:9} GREEN") ;; *) echo "#$p SKIP gate: $g"; continue;; esac
