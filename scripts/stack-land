@@ -987,7 +987,7 @@ def precheck_setup_script(ref, tag, slm_cond="true"):
     """Remote part 1: a FULL-HISTORY clone of <ref> from a cached mirror (never git archive: the ratchets need
     merge-base and git ls-files, #102), then the venv cached by a hash of the requirement files."""
     q = shlex.quote
-    return f"set -u\nrenice -n {TARGETED_NICE} $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
+    return f"set -u\nrenice -n {PRECHECK_NICE} $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/{tag}"; {bt_sh()}M="$R/mirror.git"; mkdir -p "$R/work" "$R/venvs"
 {evidence_sweep_script()}trap 'rm -rf "$W" "$BT" "$W.sc.sh" "$W.sc.log"' EXIT
 [ -d "$M" ] || git clone -q --mirror https://github.com/{REPO}.git "$M" \
@@ -1035,7 +1035,7 @@ def precheck_run_script(members=1, base=""):
     t = PRECHECK_TIMEOUT
     return fblk_function(members) + ratchet_base_export(base) + f'''E="$R/evidence/${{W##*/}}"
 N=""; python -c 'import xdist' 2>/dev/null && N="-n $((($(nproc)+1)/2))"; S=$SECONDS
-timeout {t} nice -n {TARGETED_NICE} python -m pytest repo_tests -q -p no:cacheprovider --basetemp="$BT" \\
+timeout {t} nice -n {PRECHECK_NICE} python -m pytest repo_tests -q -p no:cacheprovider --basetemp="$BT" \\
   -rfE $N >"$W.pytest.log" 2>&1; P=$?
 echo "@@PYTEST rc=$P seconds=$((SECONDS-S)) xdist=${{N:-no}}"
 grep -E '^(FAILED|ERROR) ' "$W.pytest.log" | sed 's/^/@@FAIL /'
@@ -1337,7 +1337,7 @@ grep -q '[^[:space:]]' "$SC" \\
   || {{ echo "@@SETUP no run body for step '{SHORT_CHECK_STEP}' of job {SHORT_CHECK_JOB}"; exit 3; }}
 echo "@@SC lines=$(wc -l <"$SC")"; mkdir -p "$BT"
 {ratchet_base_export(base)}export PYTEST_ADDOPTS="-rfE --basetemp=$BT"
-timeout {PRECHECK_TIMEOUT} nice -n {TARGETED_NICE} bash -eo pipefail "$SC" >"$W.sc.log" 2>&1; P=$?
+timeout {PRECHECK_TIMEOUT} nice -n {PRECHECK_NICE} bash -eo pipefail "$SC" >"$W.sc.log" 2>&1; P=$?
 echo "@@PYTEST rc=$P seconds=$((SECONDS-S))"; rm -f "$SC"
 grep -E '^(FAILED|ERROR) ' "$W.sc.log" | sed 's/^/@@FAIL /'
 tail -n {PRECHECK_TAIL} "$W.sc.log" | sed 's/^/@@PTAIL /'
@@ -1447,7 +1447,7 @@ def guard_run_function():
     return f'''{GPY_SH}GRUN() {{ local name="$1" n="$2" r B L; shift 2; GI=$((GI+1)); L="$W.g$GI.log"; GLOGS+=("$L")
   B=$((GBUDGET-(SECONDS-GS)))
   if [ "$B" -le 0 ]; then r=124; : >"$L"; echo "@@INFRA budget-exhausted before $name"; else
-    timeout "$B" nice -n {TARGETED_NICE} ionice -c3 "${{GPY:-python}}" -m pytest "$@" \\
+    timeout "$B" nice -n {PRECHECK_NICE} ionice -c3 "${{GPY:-python}}" -m pytest "$@" \\
       -q -p no:cacheprovider --basetemp="$BT/g$GI" \\
       -rfE >"$L" 2>&1; r=$?; fi
   [ "$r" -eq 5 ] && r=0
@@ -1488,7 +1488,7 @@ def scan_passes_sh():
     return f'''    : >"$W.sc.out"; r=0; for py in python "$SLM_PY"; do SEL=(); for u in "${{PRESENT[@]}}"; do
       [ "$(gpy "${{u%%::*}}")" = "$py" ] && SEL+=("$u"); done; [ "${{#SEL[@]}}" -gt 0 ] || continue
       B=$(({GUARD_SCAN_TIMEOUT}-(SECONDS-SS))); [ "$B" -gt 0 ] || {{ r=124; break; }}
-      timeout "$B" nice -n {TARGETED_NICE} "$py" -m pytest "${{SEL[@]}}" \\
+      timeout "$B" nice -n {PRECHECK_NICE} "$py" -m pytest "${{SEL[@]}}" \\
       -q -p no:cacheprovider --basetemp="$BT/s$i" -rfE \\
         >>"$W.sc.out" 2>&1; rr=$?; [ "$rr" -ne 5 ] || rr=0
       [ "$rr" -le "$r" ] || r=$rr; [ "$rr" -ne 124 ] || break; done'''
@@ -1516,7 +1516,7 @@ for i in "${{!SHAS[@]}}"; do
   for d in ${{CD[@]+"${{CD[@]}}"}}; do [ -d "$d" ] || continue
     B=$(({GUARD_SCAN_TIMEOUT}-(SECONDS-SS)))
     [ "$B" -gt 0 ] || {{ echo "@@INFRA scan-timeout: step $i collect of $d did not start"; exit 0; }}
-    timeout "$B" nice -n {TARGETED_NICE} "$(gpy "$d")" -m pytest --collect-only \\
+    timeout "$B" nice -n {PRECHECK_NICE} "$(gpy "$d")" -m pytest --collect-only \\
       -q -p no:cacheprovider "$d" >/dev/null 2>&1; r=$?
     [ "$r" -ne 124 ] || {{ echo "@@INFRA scan-timeout: step $i collect of $d did not finish"; exit 0; }}
     [ "$r" -eq 0 ] || [ "$r" -eq 5 ] || echo "@@SF collect:$d"; done
@@ -1807,7 +1807,8 @@ TARGETED_FE_HEAP_MB = int(os.environ.get("STACK_LAND_TARGETED_FE_HEAP_MB", "4096
 TARGETED_FE_MAX_IDS = int(os.environ.get("STACK_LAND_TARGETED_FE_MAX_IDS", "20"))   # failing ids named, then `+N more`
 TARGETED_FE_NODE_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_NODE_TIMEOUT", "300"))   # s, node tarball
 TARGETED_FE_EXTRACT_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_EXTRACT_TIMEOUT", "120"))   # s, tar -x
-TARGETED_NICE = int(os.environ.get("STACK_LAND_TARGETED_NICE", "19"))   # niceness of every remote pre-check process
+PRECHECK_NICE = int(os.environ.get("STACK_LAND_PRECHECK_NICE", os.environ.get("STACK_LAND_TARGETED_NICE", "19")))
+# ^ niceness of every remote pre-check process (STACK_LAND_TARGETED_NICE is the older name, still accepted)
 TARGETED_FE_STEPS = 4   # `timeout -k` steps of the frontend half: node download, extraction, npm ci, vitest
 TARGETED_OVERHEAD = (2 * TARGETED_FETCH_TIMEOUT
                      + (VENV_STEPS + NODE_VENV_STEPS + TARGETED_FE_STEPS) * VENV_KILL_GRACE + 30)
@@ -1973,7 +1974,7 @@ for g in $([ "${{#GRP[@]}}" -eq 0 ] || printf '%s\n' "${{!GRP[@]}}" | sort); do
   mapfile -t G < <(printf '%s' "${{GRP[$g]}}"); GI=$((GI+1)); PY=python; [ "$g" = autobot-slm-backend ] && PY="$SLM_PY"
   B=$(({TARGETED_TIMEOUT}-(SECONDS-S))); GL="$W.$GI.log"
   if [ "$B" -le 0 ]; then r=124; : >"$GL"; else
-    timeout "$B" nice -n {TARGETED_NICE} ionice -c3 "$PY" -m pytest "${{G[@]}}" \\
+    timeout "$B" nice -n {PRECHECK_NICE} ionice -c3 "$PY" -m pytest "${{G[@]}}" \\
       -q -p no:cacheprovider --basetemp="$BT/$GI" \\
       -rfE >"$GL" 2>&1; r=$?; fi
   echo "@@GROUP $g rc=$r n=${{#G[@]}}"
@@ -2213,13 +2214,14 @@ fe_run() { local d f; echo "@@FSEL ${#FSEL[@]}"
 
 def fe_node_dist(raw=None):
     """The node download base, validated and normalised: https only (any case), a host, no userinfo (an `@` in the
-    netloc hides the real host), no query or fragment, no trailing `/` (the URL is `<base>/v<ver>/...`). A bad value
-    is a named exit, never a download."""
+    netloc hides the real host), no params, query, fragment or whitespace, no trailing `/` (the URL is
+    `<base>/v<ver>/...`). A bad value is a named exit, never a download."""
     raw = FE_NODE_DIST if raw is None else raw
     p = urllib.parse.urlparse(raw)
-    if p.scheme.lower() != "https" or not p.netloc or "@" in p.netloc or p.query or p.fragment:
-        die(f"STACK_LAND_FE_NODE_DIST={raw!r} must be an https://<host>/<path> URL without credentials, query or "
-            f"fragment: the node download must be encrypted and go where it says", 2)
+    if (p.scheme.lower() != "https" or not p.hostname or "@" in p.netloc or p.query or p.fragment or p.params
+            or any(c.isspace() for c in raw)):
+        die(f"STACK_LAND_FE_NODE_DIST={raw!r} must be an https://<host>/<path> URL without credentials, params, "
+            f"query, fragment or whitespace: the node download must be encrypted and go where it says", 2)
     return f"https://{p.netloc}{p.path.rstrip('/')}"
 
 
@@ -2231,7 +2233,7 @@ def targeted_fe_script():
             "@GRACE@": str(VENV_KILL_GRACE), "@WORKERS@": str(TARGETED_FE_WORKERS), "@TAIL@": str(TARGETED_GROUP_TAIL),
             "@FLINES@": str(FAILURE_LINES), "@TLINES@": str(FAILURE_TEST_LINES), "@WIDTH@": str(FAILURE_LINE_WIDTH),
             "@NODEBUDGET@": str(TARGETED_FE_NODE_TIMEOUT), "@EXTRACTBUDGET@": str(TARGETED_FE_EXTRACT_TIMEOUT),
-            "@NICE@": str(TARGETED_NICE), "@DISTQ@": shlex.quote(fe_node_dist()), "@FENODEV@": FE_NODE_VERSION,
+            "@NICE@": str(PRECHECK_NICE), "@DISTQ@": shlex.quote(fe_node_dist()), "@FENODEV@": FE_NODE_VERSION,
             "@SUMX64@": FE_NODE_SUMS["x64"], "@SUMARM64@": FE_NODE_SUMS["arm64"], "@APP@": FE_ROOT,
             "@HEAP@": str(TARGETED_FE_HEAP_MB), "@MAXIDS@": str(TARGETED_FE_MAX_IDS)}
     out = FE_SH
@@ -2287,7 +2289,7 @@ def targeted_script(n, cands, tag, merge_sha, head_sha, fe_changed=()):
     q = shlex.quote
     fe_cleanup = FE_CLEANUP if fe_changed else ""
     py_cond = TARGETED_PY_COND if fe_changed else "true"
-    return f"set -u\nrenice -n {TARGETED_NICE} $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
+    return f"set -u\nrenice -n {PRECHECK_NICE} $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/targeted-{tag}"; {bt_sh()}M="$R/mirror.git"; export PYTHONDONTWRITEBYTECODE=1
 {evidence_sweep_script()}cleanup() {{ rm -rf "$BT"{fe_cleanup};
   if [ -d "$W" ]; then git -C "$M" worktree remove "$W" >/dev/null 2>&1 || echo "@@DIRTY $W"; fi

@@ -617,11 +617,12 @@ class Shell(unittest.TestCase):
         self.assertEqual(SL.targeted_verdict(out)[0], "pass")
 
     def test_a_failed_writable_copy_is_fe_unavailable_and_leaves_no_partial_directory(self):
-        self.stub("cp", f'case "$*" in *.vite.w*) exit 1;; esac; exec {shutil.which("cp")} "$@"')
+        self.stub("cp", f'case "$*" in *.vite.w*) mkdir -p "${{@: -1}}"; exit 1;; esac; exec {shutil.which("cp")} "$@"')
         out = self.run_fe()
         self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-unavailable")
         self.assertIn("node_modules/.vite could not be made writable", out)
-        self.assertEqual(list((self.d / "W/autobot-frontend/node_modules").glob(".vite.w")), [])
+        partial = self.d / "W/autobot-frontend/node_modules/.vite.w"
+        self.assertFalse(partial.exists())                                     # the stub made it, rm -rf removed it
         self.assertNotIn("@@VITEST", out)
 
     def test_a_missing_ionice_falls_back_to_plain_nice(self):
@@ -784,9 +785,9 @@ class Misc(unittest.TestCase):
     def test_the_node_download_url_must_be_https_and_is_shell_quoted(self):
         with mock.patch.object(SL, "FE_NODE_DIST", "http://mirror.example/dist"), self.assertRaises(SystemExit):
             SL.targeted_fe_script()
-        with mock.patch.object(SL, "FE_NODE_DIST", "https://mirror.example/a b'c"):
+        with mock.patch.object(SL, "FE_NODE_DIST", "https://mirror.example/a'c"):
             s = SL.targeted_fe_script()
-        self.assertIn("FEDIST='https://mirror.example/a b'\"'\"'c'", s)
+        self.assertIn("FEDIST='https://mirror.example/a'\"'\"'c'", s)
         self.assertIn("--proto '=https' --proto-redir '=https'", s)
 
     def test_the_node_download_base_is_validated_and_normalised(self):
@@ -794,7 +795,7 @@ class Misc(unittest.TestCase):
         self.assertEqual(SL.fe_node_dist("https://mirror.example/a//"), "https://mirror.example/a")
         for bad in ("http://nodejs.org/dist", "ftp://x/dist", "https://user:pw@nodejs.org/dist",
                     "https://nodejs.org@evil.example/dist", "https:///dist", "https://h/d?x=1", "https://h/d#f",
-                    "nodejs.org/dist"):
+                    "nodejs.org/dist", "https://:80/d", "https://h/d;p=1", "https://h/a b", "https://h/d\n"):
             with self.assertRaises(SystemExit, msg=bad) as e:
                 SL.fe_node_dist(bad)
             self.assertEqual(e.exception.code, 2)
@@ -806,14 +807,29 @@ class Misc(unittest.TestCase):
             self.assertIn("FEDIST=https://h/d\n", SL.targeted_fe_script().replace("; ", "\n"))   # no `//v22...`
 
     def test_every_remote_script_takes_its_niceness_from_the_one_constant(self):
-        with mock.patch.object(SL, "TARGETED_NICE", 7):
-            for script in (SL.targeted_script(7, ["a_test.py"], "t", "m" * 40, "h" * 40),
-                           SL.precheck_run_script(), SL.targeted_fe_script()):
-                self.assertNotIn("nice -n 19", script)
-                self.assertIn("nice -n 7", script)
+        with mock.patch.object(SL, "PRECHECK_NICE", 7):
+            scripts = (SL.targeted_script(7, ["a_test.py"], "t", "m" * 40, "h" * 40), SL.targeted_fe_script(),
+                       SL.precheck_setup_script("ref", "tag"), SL.precheck_run_script(),
+                       SL.short_check_run_script(""), SL.guard_run_function(), SL.scan_passes_sh(),
+                       SL.guard_run_script(["a"], [], ""))
+        for script in scripts:
+            self.assertNotIn("nice -n 19", script)
+            self.assertIn("nice -n 7", script)
+
+    def test_the_older_niceness_variable_is_still_accepted_and_the_new_one_wins(self):
+        def nice(env):
+            r = subprocess.run([sys.executable, "-I", "-c", "import importlib.machinery as m, importlib.util as u;"
+                                f"l=m.SourceFileLoader('x','{SCRIPTS / 'stack-land'}');"
+                                "mod=u.module_from_spec(u.spec_from_loader('x',l));l.exec_module(mod);"
+                                "print(mod.PRECHECK_NICE)"], capture_output=True, text=True, env=env)
+            return r.stdout.strip()
+        base = {"PATH": os.environ["PATH"]}
+        self.assertEqual(nice(base), "19")
+        self.assertEqual(nice({**base, "STACK_LAND_TARGETED_NICE": "5"}), "5")
+        self.assertEqual(nice({**base, "STACK_LAND_TARGETED_NICE": "5", "STACK_LAND_PRECHECK_NICE": "3"}), "3")
 
     def test_niceness_is_a_constant_and_the_selection_covers_styles_and_config(self):
-        with mock.patch.object(SL, "TARGETED_NICE", 7):
+        with mock.patch.object(SL, "PRECHECK_NICE", 7):
             self.assertIn("nice -n 7", SL.targeted_fe_script())
         got = SL.fe_changed_files([f"{APP}/src/a.css", f"{APP}/src/i.svg", f"{APP}/.env.test",
                                    f"{APP}/vitest.workspace.ts", f"{APP}/tailwind.config.js",
