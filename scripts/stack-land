@@ -906,6 +906,10 @@ vgc
 # `nodejs_wheel/bin/{node,npm,npx,corepack}` under site-packages and NO entry_points.txt, so the venv's bin/ holds no
 # node. The shell asks the venv's python where the package is. `mkvenv`'s own bootstrap (`pip install --upgrade pip
 # setuptools wheel`, unhashed, shared with every venv) is out of scope here: dev-skills #207.
+# autobot-frontend/package.json `engines.node` is a floor (>=22.22.2) and ci.yml's setup-node takes the newest 22.x; the
+# newest nodejs-wheel-binaries 22.x on PyPI (checked 2026-12-15) is 22.20.0, BELOW that floor. The frontend half
+# therefore refuses to run on a node under the floor (`skipped fe-node-below-engines`, fe_run's `fenode`) until this pin
+# and its hashes move, unless STACK_LAND_TARGETED_FE_ALLOW_OLD_NODE=1 (named in a @@WARN) accepts the older node.
 NODE_MAJOR = "22"
 NODE_WHEEL_VERSION = "22.20.0"
 NODE_WHEEL_BIN = "nodejs_wheel"          # the package whose bin/ directory holds node and npm
@@ -1796,6 +1800,7 @@ TARGETED_FE_KEEP = int(os.environ.get("STACK_LAND_TARGETED_FE_KEEP", "3"))   # n
 TARGETED_FE_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_TIMEOUT", "600"))   # s, vitest's own clock
 TARGETED_FE_HEAP_MB = int(os.environ.get("STACK_LAND_TARGETED_FE_HEAP_MB", "4096"))   # ci.yml NODE_OPTIONS heap
 TARGETED_FE_MAX_IDS = int(os.environ.get("STACK_LAND_TARGETED_FE_MAX_IDS", "20"))   # failing ids named, then `+N more`
+TARGETED_FE_ALLOW_OLD_NODE = os.environ.get("STACK_LAND_TARGETED_FE_ALLOW_OLD_NODE", "") == "1"   # node < engines floor
 TARGETED_FE_STEPS = 1   # `timeout -k` steps of the npm ci
 TARGETED_OVERHEAD = (2 * TARGETED_FETCH_TIMEOUT
                      + (VENV_STEPS + NODE_VENV_STEPS + TARGETED_FE_STEPS) * VENV_KILL_GRACE + 30)
@@ -2103,6 +2108,15 @@ fe_report() { local r="$1" files none=0
   else echo "@@VITEST rc=$r n=${#FSEL[@]} files=$files"; fe_fails; fi
   if [ "$r" -ne 0 ]; then tail -n @TAIL@ "$VL.txt" | sed 's|^|@@PTAIL [vitest] |'
     mkdir -p "$E" && mv -f "$VL.txt" "$E/vitest.out"; fi; }
+fenode() { local fl nv; nv=$(node -v 2>/dev/null); nv=${nv#v}
+  fl=$(sed -n '/"engines"/,/}/p' @APP@/package.json 2>/dev/null \
+    | sed -nE 's/.*"node"[[:space:]]*:[[:space:]]*">=[[:space:]]*([0-9][0-9.]*)".*/\1/p' | head -n 1)
+  [ -z "$fl" ] && return 0
+  [ "$(printf '%s\n%s\n' "$fl" "$nv" | sort -V | head -n 1)" = "$fl" ] && return 0
+  if [ "@ALLOWOLD@" = 1 ]; then
+    echo "@@WARN fe-node-below-engines: node $nv < engines $fl; running anyway (allowed)"; return 0; fi
+  feskip fe-node-below-engines "node $nv is below @APP@ engines.node >=$fl (CI takes the newest 22.x); bump the pin"
+  return 1; }
 fe_vitest() { local r B FV=$SECONDS VL="$W.vitest.log" FENICE="nice -n 19"; B=$((@RUNBUDGET@-(SECONDS-FV)))
   [ "$B" -gt 0 ] || { feskip fe-budget "no time was left for vitest"; return 0; }
   command -v ionice >/dev/null 2>&1 && ionice -c3 true 2>/dev/null && FENICE="nice -n 19 ionice -c3"
@@ -2117,6 +2131,7 @@ fe_run() { local d f; echo "@@FSEL ${#FSEL[@]}"; FB=$SECONDS
   command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 \
     || { feskip fe-unavailable "node or npm is not on PATH"; return 0; }
   [ -f @APP@/package-lock.json ] || { feskip fe-unavailable "@APP@/package-lock.json is missing"; return 0; }
+  fenode || return 0
   d="$R/fenm/$( { node -v; npm -v; uname -m; cat @APP@/package.json @APP@/package-lock.json
     cat @APP@/.npmrc 2>/dev/null; } | sha256sum | cut -c1-16)"
   feinstall "$d" || { fehalt; return 0; }
@@ -2135,7 +2150,8 @@ def targeted_fe_script():
             "@TOMIN@": str(VENV_TIMEOUT_TTL_MIN),
             "@GRACE@": str(VENV_KILL_GRACE), "@WORKERS@": str(TARGETED_FE_WORKERS), "@TAIL@": str(TARGETED_GROUP_TAIL),
             "@FLINES@": str(FAILURE_LINES), "@TLINES@": str(FAILURE_TEST_LINES), "@WIDTH@": str(FAILURE_LINE_WIDTH),
-            "@APP@": FE_ROOT, "@HEAP@": str(TARGETED_FE_HEAP_MB), "@MAXIDS@": str(TARGETED_FE_MAX_IDS)}
+            "@ALLOWOLD@": "1" if TARGETED_FE_ALLOW_OLD_NODE else "0", "@APP@": FE_ROOT,
+            "@HEAP@": str(TARGETED_FE_HEAP_MB), "@MAXIDS@": str(TARGETED_FE_MAX_IDS)}
     out = FE_SH
     for k, v in subs.items():
         out = out.replace(k, v)

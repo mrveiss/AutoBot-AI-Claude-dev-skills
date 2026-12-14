@@ -262,7 +262,7 @@ class Shell(unittest.TestCase):
             (self.d / sub).mkdir(parents=True)
         (self.d / "W/autobot-frontend/package-lock.json").write_text("{}\n", encoding="utf-8")
         (self.d / "W/autobot-frontend/package.json").write_text("{}\n", encoding="utf-8")
-        self.stub("node", 'echo v22.20.0')
+        self.stub("node", 'echo "${NODE_VER:-v22.20.0}"')
         self.stub("npm", textwrap.dedent(f"""\
             [ "$1" = "-v" ] && {{ echo "${{NPM_VER:-10.9.0}}"; exit 0; }}
             echo "$*" >> {self.d}/calls.log
@@ -418,6 +418,38 @@ class Shell(unittest.TestCase):
         for rc in (126, 127):
             self.assertEqual(SL.targeted_verdict(self.run_fe(rc=rc))[0], "skipped fe-unavailable")
 
+    def engines(self, floor):
+        (self.d / "W/autobot-frontend/package.json").write_text(
+            '{"engines": {"node": ">=%s"}, "scripts": {"node": "x"}}\n' % floor, encoding="utf-8")
+
+    def test_a_node_below_the_engines_floor_is_refused_loudly_not_run(self):
+        self.engines("22.22.2")                                                 # the provisioned pin is 22.20.0
+        out = self.run_fe()
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-node-below-engines")
+        self.assertIn("node 22.20.0 is below autobot-frontend engines.node >=22.22.2", out)
+        self.assertFalse((self.d / "calls.log").exists())                       # no npm ci was started
+
+    def test_a_node_at_or_above_the_floor_runs_and_compares_versions_not_strings(self):
+        self.engines("22.22.2")
+        for ver in ("v22.22.2", "v22.100.0"):                                   # 22.100.0 > 22.22.2 numerically
+            self.assertEqual(SL.targeted_verdict(self.run_fe(NODE_VER=ver))[0], "pass", ver)
+
+    def test_an_old_node_may_be_accepted_by_name_and_still_runs(self):
+        self.engines("22.22.2")
+        with mock.patch.object(SL, "TARGETED_FE_ALLOW_OLD_NODE", True):
+            out = self.run_fe()
+        self.assertEqual(SL.targeted_verdict(out)[0], "pass")
+        self.assertIn("fe-node-below-engines: node 22.20.0 < engines 22.22.2", out)
+
+    def test_no_engines_floor_means_no_check(self):
+        self.assertEqual(SL.targeted_verdict(self.run_fe())[0], "pass")
+
+    def test_the_node_version_is_in_the_cache_key_so_a_bump_reprovisions(self):
+        self.run_fe(NODE_VER="v22.22.2")
+        self.run_fe(NODE_VER="v22.23.0")
+        self.assertEqual(len(list((self.d / "R/fenm").glob("*/.complete"))), 2)
+        self.assertEqual((self.d / "calls.log").read_text(encoding="utf-8").count("ci"), 2)
+
     def test_a_missing_ionice_falls_back_to_plain_nice(self):
         self.stub("ionice", "exit 1")
         self.assertEqual(SL.targeted_verdict(self.run_fe())[0], "pass")
@@ -516,6 +548,12 @@ class SelectShell(unittest.TestCase):
 
 
 class Misc(unittest.TestCase):
+    def test_the_pin_is_one_constant_the_node_cache_and_the_wheel_requirement_share(self):
+        self.assertIn(f"nodejs-wheel-binaries=={SL.NODE_WHEEL_VERSION}", SL.NODE_REQ)
+        self.assertTrue(SL.NODE_WHEEL_VERSION.startswith(SL.NODE_MAJOR + "."))
+        self.assertIn(f'ND="$R/node/{SL.NODE_WHEEL_VERSION}"', SL.venv_script(100))   # a bump is a new directory
+
+
     def test_the_rc_markers_are_anchored_to_a_line_start(self):
         self.assertIsNone(SL.parse_precheck("note @@PYTEST rc=1 seconds=2\n")["pytest_rc"])
         self.assertEqual(SL.parse_precheck("x\n@@PYTEST rc=1 seconds=2\n")["pytest_rc"], 1)
