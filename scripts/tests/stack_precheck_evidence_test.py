@@ -100,15 +100,22 @@ class BlockExtraction(unittest.TestCase):
         self.assertFalse([l for l in awk("=== FAILURES ===\n" + log) if "noise" in l])
 
 
+# pytest's getbasetemp for a given --basetemp: remove it if present, then mkdir WITHOUT parents (exit 4 = setup error).
+PYTEST_BASETEMP = ('for a; do case "$a" in --basetemp=*) bt="${a#--basetemp=}"; rm -rf "$bt"; '
+                   'mkdir -m 700 "$bt" || exit 4;; esac; done;')
+
+
 class RemoteScripts(unittest.TestCase):
-    """The real remote bash with a stub `python` that prints LOG and exits with $FAKE_RC."""
+    """The real remote bash with a stub `python` that prints LOG and exits with $FAKE_RC. Like pytest, the stub
+    creates its --basetemp without parents (`Path.mkdir`), so a script that never made the parent fails (#191)."""
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(subprocess.run, ["rm", "-rf", str(self.tmp)])
         b = self.tmp / "bin"
         b.mkdir()
         (self.tmp / "log").write_text(LOG, encoding="utf-8")
-        for name, body in (("python", f'case "$*" in "-m pytest"*) cat {self.tmp}/log; exit "$FAKE_RC";; '
+        for name, body in (("python", f'case "$*" in "-m pytest"*) {PYTEST_BASETEMP} cat {self.tmp}/log; '
+                                      f'exit "$FAKE_RC";; '
                                       f'"-c import xdist"*) exit 1;; esac; exit 0'),
                            ("ionice", 'shift; exec "$@"')):
             (b / name).write_text("#!/usr/bin/env bash\n" + body + "\n", encoding="utf-8")
@@ -116,7 +123,7 @@ class RemoteScripts(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}"}
 
     def bash(self, script, rc):
-        pre = f'R="{self.tmp}/root"; W="$R/work/t1"; mkdir -p "$R/work" "$W.bt"; cd "{self.tmp}"\n'
+        pre = f'R="{self.tmp}/root"; W="$R/work/t1"; mkdir -p "$R/work"; cd "{self.tmp}"\n'
         return subprocess.run(["bash", "-c", pre + script], env={**self.env, "FAKE_RC": str(rc)}, capture_output=True,
                               text=True, encoding="utf-8", timeout=120).stdout
 
@@ -147,6 +154,13 @@ class RemoteScripts(unittest.TestCase):
         self.assertIn(f"@@EVID {self.evidence()}/t1", out)
         self.assertIn("@@FBLK a/x_test.py:7: AssertionError", out)
         self.assertEqual(len(list((self.evidence() / "t1").glob("*.log"))), 2)    # one per group (a_test.py, b/)
+
+    def test_targeted_groups_get_their_basetemp_parent(self):
+        out = self.groups(0)
+        self.assertIn("@@GROUP . rc=0", out)    # without the parent the stub, like pytest, fails setup: rc=4
+        self.assertIn("@@GROUP b rc=0", out)
+        self.assertIn("@@PYTEST rc=0", out)
+        self.assertTrue((self.tmp / "root" / "work" / "t1.bt" / "1").is_dir())   # the caller's trap removes it
 
     def test_targeted_passing_groups_remove_their_logs(self):
         out = self.groups(0)

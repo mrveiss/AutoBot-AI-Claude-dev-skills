@@ -1203,11 +1203,11 @@ def targeted_groups_script():
     """Remote part: one pytest session per top-level root (ci.yml #13084: autobot-backend and autobot-slm-backend must
     not share a session), the SLM group on the SLM interpreter, rc = worst group, all FAILED ids, and the last
     TARGETED_GROUP_TAIL lines of any group that ended in a collection/usage error (rc not 0/1). pytest's basetemp is on
-    disk beside the worktree (never the host tmpfs, #175) and removed by the caller's trap. A failing group's log is
-    kept under $R/evidence/<tag> (@@EVID), with the @@FBLK failure block of every failing test (#188); a passing
-    group's log is removed."""
+    disk beside the worktree (never the host tmpfs, #175), its parent made here (#191), and removed by the caller's
+    trap. A failing group's log is kept under $R/evidence/<tag> (@@EVID), with the @@FBLK failure block of every
+    failing test (#188); a passing group's log is removed."""
     return fblk_function() + f'''echo "@@SEL ${{#SEL[@]}}"; export PATH="$V/bin:$PATH"; S=$SECONDS
-E="$R/evidence/${{W##*/}}"
+E="$R/evidence/${{W##*/}}"; mkdir -p "$W.bt"   # pytest creates each group's --basetemp without parents (#191)
 export AUTOBOT_RATCHET_BASE_REF={TARGETED_BASE_REF}
 SLM_PY="$V/bin/python"; [ -x "$R/venvs/slm/bin/python" ] && SLM_PY="$R/venvs/slm/bin/python"
 declare -A GRP; for f in "${{SEL[@]}}"; do g="${{f%%/*}}"; case "$f" in */*) ;; *) g=.;; esac; GRP[$g]+="$f"$'\n'; done
