@@ -10,8 +10,8 @@
                                                GUARD_TESTS) from a PR-head worktree on the EXISTING mirror + venv;
                                                `pass | fail <nodeids> | skipped <reason>` per PR. With --build it
                                                drops failing members (`DROPPED #N: precheck fail ...`) and continues
-                                               and, after the push, runs CI's short-check selection (read from
-                                               the workflow at runtime) on the stacked tree before dispatch (#194)
+  stack-land --build --precheck-targeted N..   after the push, also runs CI's short-check selection (read from the
+                                               workflow at runtime) on the stacked tree before dispatch (#194)
   stack-land --status ID                       stack run status + failing jobs (+ which PRs touch what, when red)
   stack-land --split ID                        red stack: bisect by prefix sub-stacks (one CI run per probe, one step
                                                per call), land the green prefix, label the culprit `ci-red`, name
@@ -852,9 +852,14 @@ def evidence_sweep_script():
 def ratchet_base_export(base):
     """Shell line exporting the ratchet base. repo_tests/_ratchet_base.py reads AUTOBOT_RATCHET_BASE_SHA only under
     GITHUB_ACTIONS=true; off CI it takes `git merge-base HEAD $AUTOBOT_RATCHET_BASE_REF`, which accepts a sha. So the
-    stack's diff base (a chained --on stack's parent tip, not main) goes in as the REF (#194)."""
+    stack's diff base (a chained --on stack's parent tip, not main) goes in as the REF (#194). A parent's stack/*
+    branch is auto-deleted once it lands, so the sha may be gone from the mirror: a named @@SETUP failure (exit 3),
+    never a ratchet judged against a missing base."""
     q = shlex.quote
-    return f"[ -z {q(base)} ] || export AUTOBOT_RATCHET_BASE_REF={q(base)}\n"
+    return (f'[ -z {q(base)} ] || {{ git cat-file -e {q(base + "^{commit}")} 2>/dev/null \\\n'
+            f'  || {{ echo "@@SETUP ratchet base {base[:12]} is not in the mirror (parent branch gone)"; '
+            f'exit 3; }}\n'
+            f'  export AUTOBOT_RATCHET_BASE_REF={q(base)}; }}\n')
 
 
 def precheck_run_script(members=1, base=""):
@@ -1143,7 +1148,7 @@ SHORT_CHECK_STEP = "Fast guards"
 # job keys sit at indent 2, steps at `    - `, a step's `run: |` at indent 6, its body at indent >= 8 (dedented by 8).
 SHORT_CHECK_AWK = r'''/^  [A-Za-z0-9_-]+:[[:space:]]*$/ { injob = ($1 == job ":"); instep = 0; inrun = 0; next }
 injob && /^    - / { q = "[\"\047]?"   # an optionally quoted step name
-        instep = ($0 ~ ("^    - name: " q step q "[[:space:]]*$")); inrun = 0; next }
+        instep = ($0 ~ ("^    - name: " q step q "[[:space:]]*(#.*)?$")); inrun = 0; next }
 injob && instep && /^      run: [|>][-+]?[[:space:]]*$/ { inrun = 1; next }
 inrun { if ($0 ~ /^[[:space:]]*$/) { print ""; next }
         if ($0 ~ /^        /) { sub(/^        /, ""); print; next }
@@ -1492,7 +1497,8 @@ def gate_precheck(st):
     full, short = st.get("precheck", False), st.get("short_check", False)
     if full or short:
         # Both run to completion (every failure in one go): the full pre-check is NOT a superset of short-check,
-        # whose selection (tools/git-hooks/fast_guard_tests.txt) names tests outside repo_tests/.
+        # whose selection (tools/git-hooks/fast_guard_tests.txt) names tests outside repo_tests/. This costs two
+        # clones and two venv setups, on purpose: every failure surfaces in one pass.
         results = []
         if full:
             results.append(run_precheck(st["branch"], st))

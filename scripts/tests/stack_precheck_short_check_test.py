@@ -36,10 +36,11 @@ class Harness:
     def drive(self, wf, st=None, short=True):
         with tempfile.TemporaryDirectory() as d:
             setup = (f'set -u\nR={d}/r; W={d}/w; mkdir -p "$R" "$W/.github/workflows"; cd "$W"\n'
+                     'git init -q && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x\n'
                      f'cat >.github/workflows/ci.yml <<\'WF\'\n{wf}WF\necho "@@REF {"a" * 40}"\n')
             real = lambda script, timeout=None: (lambda r: (r.returncode, r.stdout + r.stderr))(
                 subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True))
-            st = st or {"id": "s", "branch": "stack/s", "tip": "t" * 40, "base": "m" * 40, "prs": [
+            st = st or {"id": "s", "branch": "stack/s", "tip": "t" * 40, "base": "HEAD", "prs": [
                 {"pr": 11, "head": "h11"}, {"pr": 12, "head": "h12"}]}
             files = {"h11": "repo_tests/symbol_fork_ratchet_17312_test.py\n", "h12": "svc/new.py\n"}
             with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "precheck_setup_script", return_value=setup), \
@@ -83,6 +84,11 @@ class Selection(Harness, unittest.TestCase):
         for name in ('"Fast guards"', "'Fast guards'"):
             self.assertEqual(self.extract(wf("|", name)), "echo BODY\necho TWO\n", name)
         self.assertEqual(self.extract(wf("|", note="  # c\n\n  # d\n")), "echo BODY\necho TWO\n")
+
+    def test_trailing_comment_on_the_step_name_line(self):
+        wf = workflow("echo BODY").replace("- name: Fast guards\n      run: |\n        echo BODY",
+                                           "- name: Fast guards  # the guards\n      run: |\n        echo BODY")
+        self.assertEqual(self.extract(wf), "echo BODY\n")
 
     def test_blank_only_body_is_a_setup_failure_not_a_pass(self):
         with self.assertRaises(SystemExit) as cm:
@@ -163,13 +169,31 @@ class ForkClusterFailure(Harness, unittest.TestCase):
         for script in (SL.short_check_run_script(base), SL.precheck_run_script(1, base)):
             self.assertIn(f"AUTOBOT_RATCHET_BASE_REF={base}", script)
             self.assertNotIn("AUTOBOT_RATCHET_BASE_SHA", script)
-        r = subprocess.run(["bash", "-c", SL.ratchet_base_export(base) + 'echo "$AUTOBOT_RATCHET_BASE_REF"'],
-                           capture_output=True, text=True)
-        self.assertEqual(r.stdout.strip(), base)
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(f"git -C {d} init -q && git -C {d} -c user.name=t -c user.email=t@t commit -q "
+                           "--allow-empty -m x", shell=True, check=True)
+            r = subprocess.run(["bash", "-c", f"cd {d}\n" + SL.ratchet_base_export("HEAD")
+                                + 'echo "$AUTOBOT_RATCHET_BASE_REF"'], capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), "HEAD")
+
+    def test_a_base_sha_missing_from_the_mirror_is_a_named_setup_failure(self):
+        """Run the export for real in a git repo: a present commit passes, a vanished one exits 3 with @@SETUP."""
+        with tempfile.TemporaryDirectory() as d:
+            git = lambda *a: subprocess.run(["git", "-C", d, *a], capture_output=True, text=True, check=True)
+            git("init", "-q")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+            have = git("rev-parse", "HEAD").stdout.strip()
+            run = lambda b: subprocess.run(["bash", "-c", f'cd {d}\n' + SL.ratchet_base_export(b) + "echo CONTINUED"],
+                                           capture_output=True, text=True)
+            ok, gone = run(have), run("d" * 40)
+        self.assertEqual((ok.returncode, "CONTINUED" in ok.stdout), (0, True))
+        self.assertEqual(gone.returncode, 3)
+        self.assertIn("@@SETUP ratchet base dddddddddddd is not in the mirror", gone.stdout)
+        self.assertNotIn("CONTINUED", gone.stdout)
 
     def test_chained_base_reaches_the_pytest_environment(self):
-        ok, _, out = self.drive(workflow('[ "$AUTOBOT_RATCHET_BASE_REF" = ' + "c" * 40 + ' ] || exit 1'),
-                                st={"id": "s", "branch": "b", "tip": "t", "base": "m" * 40, "diff_base": "c" * 40,
+        ok, _, out = self.drive(workflow('[ "$AUTOBOT_RATCHET_BASE_REF" = HEAD ] || exit 1'),
+                                st={"id": "s", "branch": "b", "tip": "t", "base": "m" * 40, "diff_base": "HEAD",
                                     "prs": []})
         self.assertTrue(ok, out)
 
