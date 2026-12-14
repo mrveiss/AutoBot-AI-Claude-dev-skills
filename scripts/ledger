@@ -247,8 +247,9 @@ def _renew_once(p, key, mine, t) -> bool:
     return True
 
 
-def _renew_claim(r, key, mine, t) -> bool:
-    """Renew one owned claim, retrying WATCH conflicts up to BEAT_RETRIES times with a short backoff (#198)."""
+def _renew_claim(r, key, mine, t):
+    """Renew one owned claim, retrying WATCH conflicts up to BEAT_RETRIES times with a short backoff (#198).
+    True = renewed, False = no longer mine, None = skipped after repeated conflicts."""
     from redis.exceptions import WatchError  # the ledger client is redis-py (via ix)
 
     for attempt in range(BEAT_RETRIES):
@@ -258,12 +259,12 @@ def _renew_claim(r, key, mine, t) -> bool:
             except WatchError:
                 time.sleep(0.05 * (attempt + 1))
     print(f"WARN ledger beat: {key} skipped after {BEAT_RETRIES} conflicting writes", file=sys.stderr)
-    return False
+    return None
 
 
 def cmd_beat(r, a):
     """Refresh the heartbeat and key TTL of every claim this session owns, and stamp it alive (#19452, #198)."""
-    mine, t, n = me(r), now(), 0
+    mine, t, n, skipped = me(r), now(), 0, 0
     if mine == "poller":
         return 0
     r.set(f"lg:alive:{mine}", t, ex=7 * 86400)
@@ -275,10 +276,10 @@ def cmd_beat(r, a):
             p.hget(key, "owner")
         owners = p.execute() if keys else []
     for key, owner in zip(keys, owners):
-        if owner == mine and _renew_claim(r, key, mine, t):
-            n += 1
-    if not a.quiet:
-        print(f"{mine}: alive, {n} claim(s) refreshed")
+        done = _renew_claim(r, key, mine, t) if owner == mine else False
+        n, skipped = n + (done is True), skipped + (done is None)
+    if not a.quiet:  # the WARN for a skipped claim is printed regardless, in _renew_claim
+        print(f"{mine}: alive, {n} claim(s) refreshed" + (f", {skipped} skipped" if skipped else ""))
     return 0
 
 

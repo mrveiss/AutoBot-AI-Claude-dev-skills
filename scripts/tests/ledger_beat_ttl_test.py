@@ -87,9 +87,9 @@ class BeatTtl(unittest.TestCase):
         self.who = who
         LG.cmd_claim(self.r, argparse.Namespace(kind="pr", id=id_, note="", ttl=ttl, steal=None))
 
-    def beat(self, who):
+    def beat(self, who, quiet=True):
         self.who = who
-        LG.cmd_beat(self.r, argparse.Namespace(quiet=True))
+        LG.cmd_beat(self.r, argparse.Namespace(quiet=quiet))
 
     def test_beat_keeps_claim_alive_past_original_ttl(self):
         self.claim("owner-a", "1", "4h")
@@ -182,6 +182,28 @@ class BeatTtl(unittest.TestCase):
         self.assertEqual(self.r.watches, LG.BEAT_RETRIES)
         self.assertIn("lg:claim:pr:1", err.getvalue())
         self.assertEqual(self.r.ttl("lg:claim:pr:1"), 3 * 3600)    # skipped, untouched
+
+    def test_summary_counts_renewed_and_skipped_apart(self):
+        self.claim("owner-a", "1", "4h"); self.claim("owner-b", "2", "4h")
+        self.r.conflicts = 99
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.beat("owner-a", quiet=False)
+        self.assertIn("0 claim(s) refreshed, 1 skipped", out.getvalue())   # b's claim is neither renewed nor skipped
+        self.r.conflicts = 0
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.beat("owner-a", quiet=False)
+        self.assertIn("1 claim(s) refreshed", out.getvalue())
+        self.assertNotIn("skipped", out.getvalue())
+
+    def test_warn_still_shows_under_quiet(self):
+        self.claim("owner-a", "1", "4h")
+        self.r.conflicts = 99
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.beat("owner-a", quiet=True)
+        self.assertIn("WARN", err.getvalue())
 
 
 if __name__ == "__main__":
