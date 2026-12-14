@@ -37,6 +37,24 @@ chmod +x "$d/bin/python" "$d/bin/pip"
 """
 
 
+FARM = None
+
+
+def setUpModule():
+    """Every tool on the host's PATH but node/npm/npx, linked once: the fake node is the only one a test can see."""
+    global FARM, _farm_dir
+    _farm_dir = tempfile.TemporaryDirectory()
+    FARM = Path(_farm_dir.name)
+    for d in os.environ["PATH"].split(os.pathsep):
+        for tool in (os.listdir(d) if os.path.isdir(d) else ()):
+            if tool not in ("node", "npm", "npx") and not os.path.lexists(FARM / tool):
+                (FARM / tool).symlink_to(Path(d) / tool)
+
+
+def tearDownModule():
+    _farm_dir.cleanup()
+
+
 class Parity(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -56,13 +74,7 @@ class Parity(unittest.TestCase):
     def run_sh(self, nvmrc="22\n", **extra):
         if nvmrc is not None:
             (self.co / ".nvmrc").write_text(nvmrc)
-        farm = Path(self.tmp.name) / "farm"           # every tool on the host's PATH but node/npm/npx
-        farm.mkdir(exist_ok=True)
-        for d in os.environ["PATH"].split(os.pathsep):
-            for tool in (os.listdir(d) if os.path.isdir(d) else ()):
-                if tool not in ("node", "npm", "npx") and not os.path.lexists(farm / tool):
-                    (farm / tool).symlink_to(Path(d) / tool)
-        path = f"{self.bin}:{farm}"
+        path = f"{self.bin}:{FARM}"
         env = dict(os.environ, R=str(self.root), W=str(self.co), PATH=path, **extra)
         shell = (SL.venv_script(100, "false")
                  + 'echo "WS=$GITHUB_WORKSPACE"; command -v node; command -v npm; command -v pip\n')
@@ -112,7 +124,8 @@ class Parity(unittest.TestCase):
         gh = shutil.which("gh")
         if not gh:
             self.skipTest("no gh")
-        p = subprocess.run([gh, "api", "repos/mrveiss/AutoBot-AI/contents/.nvmrc", "-H",
+        # A drift guard only; the real one is the runtime @@WARN when the checkout's .nvmrc is not NODE_MAJOR.
+        p = subprocess.run([gh, "api", f"repos/{SL.REPO}/contents/.nvmrc", "-H",
                             "Accept: application/vnd.github.raw"], text=True, capture_output=True, timeout=60)
         if p.returncode:
             self.skipTest("AutoBot-AI .nvmrc not readable here")
@@ -127,7 +140,7 @@ class Parity(unittest.TestCase):
         self.assertIn(".bin/node", p.stdout)
 
     def test_the_basetemp_is_short_guarded_and_swept_without_touching_the_current_run(self):
-        bt = SL.BT_SH
+        bt = SL.bt_sh()
         self.assertIn("${R:?}", bt)
         self.assertIn("${BTK:?}", bt)
         (self.root / "bt" / "old").mkdir(parents=True)
@@ -145,7 +158,11 @@ class Parity(unittest.TestCase):
         self.assertNotIn("hi", bad.stdout)
 
     def test_the_basetemp_ttl_is_a_validated_int_with_a_floor(self):
-        self.assertGreaterEqual(SL.BT_TTL_MIN, SL.PRECHECK_WALL_MIN)
+        self.assertIn(f"-mmin +{2 * SL.PRECHECK_WALL_MIN} ", SL.bt_sh())
+        with mock.patch.dict(os.environ, {"STACK_BASETEMP_TTL_MIN": "x"}):
+            self.assertEqual(SL.PRECHECK_WALL_MIN > 0, True)   # a bad value does not break import or other builders
+            with self.assertRaises(SystemExit):
+                SL.bt_sh()
         with self.assertRaises(SystemExit) as e:
             with mock.patch.dict(os.environ, {"X_TTL": "abc"}):
                 SL.env_minutes("X_TTL", 5, 1)
@@ -156,8 +173,8 @@ class Parity(unittest.TestCase):
         self.assertIn("below 10 min", str(e.exception))
 
     def test_the_basetemp_sweep_is_bounded_and_its_failure_is_a_named_warn(self):
-        self.assertIn(f"timeout {SL.EVIDENCE_RM_TIMEOUT} find", SL.BT_SH)
-        self.assertIn("@@WARN basetemp sweep failed or timed out", SL.BT_SH)
+        self.assertIn(f"timeout {SL.EVIDENCE_RM_TIMEOUT} find", SL.bt_sh())
+        self.assertIn("@@WARN basetemp sweep failed or timed out", SL.bt_sh())
 
     def test_the_slm_collect_scope_runs_on_the_slm_interpreter_like_ci(self):
         sh = SL.GPY_SH + 'SLM_PY=/slm/python; for p in autobot-slm-backend autobot-slm-backend/tests/x_test.py ' \
