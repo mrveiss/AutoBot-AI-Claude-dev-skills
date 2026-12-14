@@ -366,6 +366,30 @@ class PerPrSplit(unittest.TestCase):
         self.assertEqual(ej["7"]["tags"], ["t1"])
 
 
+class UnnamedPrStillGetsItsOwnRecord(unittest.TestCase):
+    def test_an_ejected_pr_whose_files_no_section_names_gets_the_pointer_and_the_shared_block(self):
+        st = {"branch": "stack/x", "prs": [{"pr": 7}, {"pr": 9}]}
+        lines = ["@@FBLK " + l for l in SECS[:4] + SECS[8:]]      # test_a (PR 7's file) and test_c (named by nobody)
+        res = {**SL.parse_precheck("\n".join(["@@PYTEST rc=1 seconds=1", "@@EVID /r/evidence/t1"] + lines)),
+               "fails": [], "ptail": [], "atail": []}
+        out = io.StringIO()
+        with mock.patch.object(SL, "save"), contextlib.redirect_stdout(out):
+            SL.eject_precheck(st, res, {7: ["a/x_test.py"], 9: ["c/z_test.py"]})
+        ej = st["ejections"]
+        self.assertEqual(sorted(ej), ["7", "9", "stack"])
+        self.assertEqual(ej["9"]["block"], [SL.NO_SECTION_POINTER] + ej["stack"]["block"])
+        self.assertIn("E   c failed", ej["9"]["block"])
+        self.assertNotIn("E   a failed", ej["9"]["block"])
+        self.assertEqual(ej["9"]["tags"], ["t1"])
+        self.assertIn(f"#9 {SL.NO_SECTION_POINTER}", out.getvalue())
+
+    def test_when_every_section_is_claimed_the_unnamed_pr_gets_the_whole_capped_block(self):
+        res = SL.parse_precheck("\n".join(["@@FBLK " + l for l in SECS[:4]]))
+        with mock.patch.object(SL, "FAILURE_LINES", 3):
+            got = SL.own_records(SL.split_block(res["fblk"], {7: ["a/x_test.py"]}), {7: ["a/x_test.py"], 9: []}, res)
+        self.assertEqual(got["9"], [SL.NO_SECTION_POINTER] + res["fblk"][:3] + ["[failure block cut at 3 lines]"])
+
+
 class FailedPrecheckSplitCleanup(unittest.TestCase):
     def test_split_cleanup_of_a_failed_precheck_stack_keeps_its_evidence_and_says_so(self):
         st = stack(retired={"reason": SL.PRECHECK_RETIRE_REASON, "tips": {}, "gone": [], "done": False, "at": "t"})

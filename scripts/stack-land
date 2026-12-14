@@ -984,14 +984,26 @@ def split_block(block, who):
     return {k: cap_block(v) for k, v in out.items()}
 
 
+NO_SECTION_POINTER = "failure detail filed under the stack record (no section named this PR's files)"
+
+
+def own_records(parts, who, res):
+    """Every attributed PR without a part of its own gets one: the pointer, then the shared `stack` block (or, when
+    every section was claimed by other PRs, the whole run's block), capped at FAILURE_LINES. The owner of an ejected
+    PR always finds the evidence under their own PR."""
+    shared = parts.get("stack") or cap_block(res["fblk"])
+    return {**{str(pr): [NO_SECTION_POINTER] + shared for pr in who if str(pr) not in parts}, **parts}
+
+
 def eject_precheck(st, res, who):
     """A red full pre-check: each attributed PR keeps (and gets printed) the failures attributed to it, the rest goes
-    to "stack". Without a stack state (--precheck-only) the block is printed once."""
+    to "stack"; an attributed PR none of the sections names still gets its own record (own_records). Without a stack
+    state (--precheck-only) the block is printed once."""
     rec = ejection_record(res, "precheck failed")
     if not st:
         return print_ejection("stack", {**rec, "block": cap_block(res["fblk"])})
     parts = split_block(res["fblk"], who) or {k: [] for k in (sorted(who) or ["stack"])}
-    for key, block in parts.items():
+    for key, block in own_records(parts, who, res).items():
         record_ejection(st, [key], {**rec, "block": block})
 
 
