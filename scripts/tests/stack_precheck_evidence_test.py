@@ -157,7 +157,8 @@ class RemoteScripts(unittest.TestCase):
 
 EVID = "@@EVID /home/u/side-test/precheck/evidence/targeted-7-abc12345"
 OUT = "\n".join(["@@SEL 1", "@@GROUP . rc=1 n=1", "@@FAIL FAILED a/x_test.py::test_adds_numbers - assert 3 == 4",
-                 "@@FBLK ___ test_adds_numbers ___", "@@FBLK E       assert 3 == 4", EVID, "@@PYTEST rc=1 seconds=2"])
+                 "@@FBLK ___ test_adds_numbers ___", "@@FBLK E       assert 3 == 4",
+                 "@@FBLK a/x_test.py:7: AssertionError", EVID, "@@PYTEST rc=1 seconds=2"])
 
 
 class EjectionState(unittest.TestCase):
@@ -181,7 +182,8 @@ class EjectionState(unittest.TestCase):
         self.assertIn("#7 E       assert 3 == 4", text)
         self.assertIn(f"#7 pytest log kept on the pre-check host: {EVID.split()[1]}", text)
         rec = SL.EJECTIONS[7]
-        self.assertEqual(rec["block"], ["___ test_adds_numbers ___", "E       assert 3 == 4"])
+        self.assertEqual(rec["block"], ["___ test_adds_numbers ___", "E       assert 3 == 4",
+                                        "a/x_test.py:7: AssertionError"])
         self.assertEqual((rec["evidence"], rec["tags"]), (EVID.split()[1], ["targeted-7-abc12345"]))
 
     def test_full_precheck_ejection_is_stored_under_the_attributed_pr(self):
@@ -319,11 +321,97 @@ class ReprecheckKeepsEveryTag(unittest.TestCase):
         self.assertEqual(st["ejections"]["7"]["block"], ["b"])
 
 
+SECS = ("_____ test_a _____\n>   assert 0\nE   a failed\na/x_test.py:7: AssertionError\n"
+        "_____ test_b _____\n>   assert 0\nE   b failed\nb/y_test.py:9: AssertionError\n"
+        "_____ test_c _____\n>   assert 0\nE   c failed\nz/other.py:3: AssertionError\n").splitlines()
+WHO = {7: ["a/x_test.py"], 8: ["b/y_test.py"]}
+
+
+class PerPrSplit(unittest.TestCase):
+    def test_each_attributed_pr_gets_only_its_own_sections_and_the_rest_goes_to_stack(self):
+        got = SL.split_block(SECS, WHO)
+        self.assertEqual(set(got), {"7", "8", "stack"})
+        self.assertEqual(got["7"][-1], "a/x_test.py:7: AssertionError")
+        self.assertEqual([l for l in got["8"] if "failed" in l], ["E   b failed"])
+        self.assertEqual([l for l in got["stack"] if "failed" in l], ["E   c failed"])
+
+    def test_the_cap_applies_to_each_pr_not_to_the_run(self):
+        big = []
+        for name, path in (("t1", "a/x_test.py"), ("t2", "b/y_test.py")):
+            big += [f"_____ {name} _____"] + [f"E   line {i}" for i in range(10)] + [f"{path}:1: Error"]
+        with mock.patch.object(SL, "FAILURE_LINES", 6):
+            got = SL.split_block(big, WHO)
+        for k in ("7", "8"):
+            self.assertEqual(len(got[k]), 7)
+            self.assertEqual(got[k][-1], "[failure block cut at 6 lines]")
+
+    def test_the_remote_extract_is_sized_by_the_number_of_members(self):
+        self.assertIn(f"cap={SL.FAILURE_LINES * 3}", SL.fblk_function(3))
+        self.assertIn(f"cap={SL.FAILURE_LINES}", SL.fblk_function())
+
+    def test_a_full_precheck_stores_the_split_blocks_under_each_attributed_pr(self):
+        st = {"branch": "stack/x", "prs": [{"pr": 7}, {"pr": 8}]}
+        out = "\n".join(["@@REF " + "a" * 40, "@@FAIL FAILED a/x_test.py::test_a - x",
+                         "@@FAIL FAILED b/y_test.py::test_b - y", *("@@FBLK " + l for l in SECS),
+                         "@@EVID /r/evidence/t1", "@@PYTEST rc=1 seconds=1", "@@AUDIT rc=0 seconds=1"])
+        with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "save"), \
+                mock.patch.object(SL, "ssh_run", return_value=(1, out)) as run, \
+                mock.patch.object(SL, "member_files", return_value={7: {"a/x_test.py"}, 8: {"b/y_test.py"}}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(SL.run_precheck("stack/x", st))
+        self.assertIn(f"cap={SL.FAILURE_LINES * 2}", run.call_args.args[0])
+        ej = st["ejections"]
+        self.assertEqual(sorted(ej), ["7", "8", "stack"])
+        self.assertEqual([l for l in ej["7"]["block"] if "failed" in l], ["E   a failed"])
+        self.assertEqual(ej["7"]["tags"], ["t1"])
+
+
+class FailedPrecheckSplitCleanup(unittest.TestCase):
+    def test_split_cleanup_of_a_failed_precheck_stack_keeps_its_evidence_and_says_so(self):
+        st = stack(retired={"reason": SL.PRECHECK_RETIRE_REASON, "tips": {}, "gone": [], "done": False, "at": "t"})
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "save"), \
+                mock.patch.object(SL, "load", return_value=st), \
+                mock.patch.object(SL, "retire_one", return_value=True), \
+                mock.patch.object(SL, "ssh_run") as run, contextlib.redirect_stdout(out):
+            self.assertEqual(SL.cmd_split_cleanup("s1"), 0)
+        run.assert_not_called()
+        self.assertIn(f"evidence kept: pre-check failed; removed by the age sweep after {SL.EVIDENCE_TTL_DAYS} days",
+                      out.getvalue())
+        self.assertEqual(st["ejections"]["7"]["tags"], [TAG])
+        self.assertNotIn("ended", st)
+
+    def test_split_cleanup_of_an_ordinary_stack_still_removes_it(self):
+        st = stack(retired={"reason": "run concluded failure", "tips": {}, "gone": [], "done": False, "at": "t"})
+        with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "save"), \
+                mock.patch.object(SL, "load", return_value=st), \
+                mock.patch.object(SL, "retire_one", return_value=True), \
+                mock.patch.object(SL, "ssh_run", return_value=(0, "")) as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(SL.cmd_split_cleanup("s1"), 0)
+        run.assert_called_once()
+
+
 class AgeSweep(unittest.TestCase):
     """The remote backstop, real bash: old evidence directories go, young ones and a missing directory are fine."""
-    def run_sweep(self, root):
+    def run_sweep(self, root, env=None):
         return subprocess.run(["bash", "-c", f'R="{root}"\n' + SL.evidence_sweep_script()], capture_output=True,
-                              text=True, encoding="utf-8")
+                              text=True, encoding="utf-8", env=env, timeout=60)
+
+    def test_a_hung_rm_times_out_with_a_named_warning_and_the_setup_carries_on(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as b:
+            old = Path(d) / "evidence" / "old"
+            old.mkdir(parents=True)
+            t = time.time() - (SL.EVIDENCE_TTL_DAYS + 3) * 86400
+            os.utime(old, (t, t))
+            (Path(b) / "rm").write_text("#!/usr/bin/env bash\nexec >/dev/null 2>&1\nsleep 5\n", encoding="utf-8")
+            (Path(b) / "rm").chmod(0o755)
+            with mock.patch.object(SL, "EVIDENCE_RM_TIMEOUT", 1):
+                t0 = time.monotonic()
+                r = self.run_sweep(d, {**os.environ, "PATH": f"{b}:{os.environ['PATH']}"})
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("@@WARN evidence sweep failed or timed out after 1s", r.stdout)
+            self.assertLess(time.monotonic() - t0, 4)
 
     def test_removes_only_directories_older_than_the_ttl(self):
         with tempfile.TemporaryDirectory() as d:

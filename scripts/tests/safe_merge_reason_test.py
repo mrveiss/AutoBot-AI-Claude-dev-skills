@@ -107,6 +107,22 @@ class CoordinatorReadsTheDifference(unittest.TestCase):
         log, att = self.land(seen)
         self.assertEqual((self.merges, log, att), (2, [self.out], []))
 
+    def test_an_approval_arriving_during_the_merge_call_is_not_recorded_inside_the_block(self):
+        self.out = "#7 merge BLOCKED by policy: the base branch policy prohibits the merge."
+        seen = {}
+        real = self.fake_sh
+
+        def sh(*a, **k):
+            out = real(*a, **k)
+            if a[0] != "gh":
+                self.sig = "APPROVED\t1"       # the approval lands while safe-merge is running
+            return out
+        self.PC.sh = sh
+        self.land(seen)
+        self.assertEqual(seen[f"7:merge-policy-stop:{SHA}"]["sig"], "REVIEW_REQUIRED\t0")   # read before the merge
+        self.land(seen)
+        self.assertEqual(self.merges, 2)            # the new approval re-armed the merge at once
+
     def test_still_blocked_after_an_approval_pages_once_per_review_state(self):
         self.out = "#7 merge BLOCKED by policy: ruleset"
         seen = {}

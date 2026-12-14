@@ -2701,24 +2701,26 @@ def review_signature(n):
     return out.strip() or "unreadable"
 
 
-def merge_policy_stopped(n, p, seen):
+def merge_policy_stopped(n, p, seen, sig):
     """True while a policy block recorded at this head still holds: same head, same review signature, inside the TTL."""
     rec = seen.get(f"{n}:merge-policy-stop:{p['headRefOid']}")
     if not isinstance(rec, dict) or time.time() - rec.get("ts", 0) >= MERGE_POLICY_STOP_SECS:
         return False
-    return rec.get("sig") == review_signature(n)
+    return rec.get("sig") == sig
 
 
 def merge_via_safe_merge(n, p, seen, log, attention):
-    """Merge through safe-merge. A policy/ruleset refusal records a stop for this head AND review state, pages once per
+    """Merge through safe-merge. A policy/ruleset refusal records a stop for this head AND the review state read BEFORE
+    the merge call (an approval arriving meanwhile must re-arm, not be recorded inside the block); it pages once per
     (head, review state) and is not retried until a new approval, a review change, a new head or the TTL re-arms it.
     A head race or other refusal is only logged, so the next tick retries it."""
-    if merge_policy_stopped(n, p, seen):
+    sig = review_signature(n)
+    if merge_policy_stopped(n, p, seen, sig):
         return
     out = sh(str(S / "safe-merge"), str(n))
     log.append(out)
     if MERGE_POLICY_BLOCK in out:
-        sig, head = review_signature(n), p["headRefOid"]
+        head = p["headRefOid"]
         seen[f"{n}:merge-policy-stop:{head}"] = {"sig": sig, "ts": int(time.time())}
         reason = out.split(MERGE_POLICY_BLOCK + ":", 1)[-1].strip()[:200]
         _page_once(n, p, "merge-policy-block", f"{head}:{sig}", seen, attention, reason=reason)
