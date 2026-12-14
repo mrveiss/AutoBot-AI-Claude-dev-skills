@@ -31,10 +31,15 @@ case " $* " in *" --collect-only "*) for a in "$@"; do
     grep -qx "$a" CFAILS 2>/dev/null && { echo "ImportError while loading conftest in $a"; exit 2; }; done
   exit 0;; esac
 want=""; for a in "$@"; do [ "$a" = repo_tests ] && { want=ALL; [ -n "${SLEEP:-}" ] && sleep "$SLEEP"; }; done
+if [ "$want" = ALL ]; then [ -z "${CRASH:-}" ] || { echo "INTERNALERROR> boom"; exit 3; }
+  [ -z "${IMPORTERR:-}" ] || { echo "=== ERRORS ==="; echo "___ ERROR collecting repo_tests/a_test.py ___"
+    echo "E   ModuleNotFoundError: No module named 'foo'"
+    echo "ERROR repo_tests/a_test.py - ModuleNotFoundError"; exit 2; }
+else [ -z "${SCANSLEEP:-}" ] || sleep "$SCANSLEEP"; [ -z "${FLAKY:-}" ] || exit 0; fi
 rc=0; out=""; [ -f FAILS ] && while read -r id; do [ -n "$id" ] || continue
   if [ "$want" = ALL ] || [[ " $* " == *" $id "* ]]; then out="$out$id"$'\n'; rc=1; fi; done <FAILS
 if [ "$rc" -ne 0 ]; then echo "=== FAILURES ==="; while read -r id; do [ -n "$id" ] || continue
-  echo "___ ${id##*::} ___"; echo "${id%%::*}:3: AssertionError"; echo "E   boom"; done <<<"$out"
+  echo "___ ${id##*::} ___"; echo "${id%%::*}:3: AssertionError"; echo "E   boom in docker-compose.yml"; done <<<"$out"
   echo "=== short test summary info ==="
   while read -r id; do [ -n "$id" ] && echo "FAILED $id - boom"; done <<<"$out"; fi
 exit $rc
@@ -53,7 +58,9 @@ def make_repo(d, steps, repo_tests=True):
     git(d, "init", "-q")
     shas = []
     for i, (fails, cfails) in enumerate(steps):
-        files = {"FAILS": fails + "\n", "CFAILS": cfails + "\n", f"{CONF}/conftest.py": "", "keep": str(i)}
+        files = {"FAILS": fails + "\n", "CFAILS": cfails + "\n", f"{CONF}/conftest.py": "",
+                 f"{CONF}/y_test.py": "", f"{CONF}/z_test.py": "",
+                 "keep": str(i)}
         if repo_tests:
             files |= {"repo_tests/x_test.py": "", "repo_tests/a_test.py": "", "repo_tests/b_test.py": "",
                        GUARD_17500.split("::")[0]: ""}
@@ -67,8 +74,12 @@ def make_repo(d, steps, repo_tests=True):
 
 class Stack:
     """Run the real remote guard script (setup replaced by a prelude) over a temp repo and drive run_guards on it."""
+    streak_path = None
+    gh = None
+
     def drive(self, steps, env=None, files=None, repo_tests=True):
         env = env or {}
+        self.gh = mock.Mock(return_value=(0, "[]", ""))
         with tempfile.TemporaryDirectory() as d:
             repo = f"{d}/w"
             os.mkdir(repo)
@@ -92,7 +103,9 @@ class Stack:
             with mock.patch.dict(os.environ, ENV), \
                     mock.patch.object(SL, "precheck_setup_script", return_value=prelude), \
                     mock.patch.object(SL, "ssh_run", real), mock.patch.object(SL, "save"), \
-                    mock.patch.object(SL, "git", gitfake), mock.patch("builtins.print") as pr:
+                    mock.patch.object(SL, "git", gitfake), mock.patch.object(SL, "gh_issue", self.gh), \
+                    mock.patch.object(SL, "GUARD_STREAK", self.streak_path or Path(d) / "streak"), \
+                    mock.patch("builtins.print") as pr:
                 try:
                     ok = SL.run_guards(st)
                 except SystemExit as e:
@@ -105,11 +118,9 @@ class Stack:
 
 
 class Selection(unittest.TestCase):
-    def test_compose_and_conftest_changes_need_guards_docs_only_does_not(self):
-        self.assertTrue(SL.guards_needed(["docker-compose.yml"]))                 # the L4 class: no .py in the PR
-        self.assertTrue(SL.guards_needed([f"{CONF}/conftest.py", "README.md"]))   # the L3 class
-        self.assertFalse(SL.guards_needed(["docs/a.md", "README.md"]))
-        self.assertFalse(SL.guards_needed([]))
+    def test_compose_change_has_no_sibling_candidates_and_no_docs_skip_exists(self):
+        self.assertEqual(SL.targeted_candidates(["docker-compose.yml"]), [])
+        self.assertFalse(hasattr(SL, "guards_needed"))            # repo_tests guards docs too: no stack is exempt
 
     def test_conftest_chains(self):
         self.assertEqual(SL.conftest_chains([f"{CONF}/conftest.py"]), [CONF])
@@ -132,7 +143,8 @@ class OncePerStack(Stack, unittest.TestCase):
         self.assertNotIn("ejections", st)
 
     def test_compose_change_failing_the_17500_guard_ejects_only_the_member_whose_step_turned_it_red(self):
-        ok, st, _ = self.drive([("", ""), ("", ""), (GUARD_17500, ""), (GUARD_17500, "")])
+        files = {"h11": "svc/x.py\n", "h12": "docker-compose.yml\n", "h13": "svc/y.py\n"}
+        ok, st, _ = self.drive([("", ""), ("", ""), (GUARD_17500, ""), (GUARD_17500, "")], files=files)
         self.assertFalse(ok)
         self.assertEqual(self.guard_sessions, 1)
         self.assertEqual(sorted(st["ejections"]), ["12"])         # member 12's step is the first red one
@@ -141,7 +153,7 @@ class OncePerStack(Stack, unittest.TestCase):
 
     def test_failure_no_step_explains_goes_to_the_stack_not_to_a_member(self):
         out = "@@GROUP guards rc=1 n=3\n@@FAIL FAILED " + A + " - x\n@@STEP 0 b\n@@STEP 1 s1\n@@STEP 2 s2\n"
-        self.assertEqual(SL.guard_culprits(out, [11, 12]), ({}, [A], []))
+        self.assertEqual(SL.guard_culprits(out, [11, 12], {}, []), ({}, {}, [A], []))
 
     def test_conftest_that_breaks_plugin_loading_is_collected_and_attributed(self):
         ok, st, _ = self.drive([("", ""), ("", ""), ("", CONF)],
@@ -149,6 +161,7 @@ class OncePerStack(Stack, unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(sorted(st["ejections"]), ["12"])
         self.assertIn(f"collect:{CONF}", self.out)
+        self.assertIn(f"@@GROUP collect:{CONF} rc=2 n=2", self.remote)    # n = the scope's test files, not a constant
 
 
 class BaseRed(Stack, unittest.TestCase):
@@ -159,7 +172,8 @@ class BaseRed(Stack, unittest.TestCase):
         self.assertIn(f"already red on the stack base (not ejected): {A}", self.out)
 
     def test_only_the_new_failure_is_attributed_when_the_base_is_also_red(self):
-        ok, st, _ = self.drive([(A, ""), (A, ""), (A + "\n" + B, "")])
+        files = {"h11": "svc/x.py\n", "h12": "repo_tests/b_test.py\n"}
+        ok, st, _ = self.drive([(A, ""), (A, ""), (A + "\n" + B, "")], files=files)
         self.assertFalse(ok)
         self.assertEqual(sorted(st["ejections"]), ["12"])
         self.assertIn(f"already red on the stack base (not ejected): {A}", self.out)
@@ -167,7 +181,8 @@ class BaseRed(Stack, unittest.TestCase):
     def test_culprits_from_markers(self):
         out = ("@@GROUP guards rc=1 n=9\n@@FAIL FAILED " + A + " - x\n@@FAIL FAILED " + B + " - y\n"
                "@@STEP 0 b\n@@SF " + A + "\n@@STEP 1 s1\n@@SF " + A + "\n@@STEP 2 s2\n@@SF " + A + "\n@@SF " + B + "\n")
-        self.assertEqual(SL.guard_culprits(out, [11, 12]), ({12: [B]}, [], [A]))
+        files = {11: {"svc/x.py"}, 12: {"repo_tests/b_test.py"}}
+        self.assertEqual(SL.guard_culprits(out, [11, 12], files, []), ({12: [B]}, {}, [], [A]))
 
 
 class Infra(Stack, unittest.TestCase):
@@ -192,10 +207,6 @@ class Infra(Stack, unittest.TestCase):
         self.assertInfra(ok, st, "no-deps")
         self.assertEqual(self.guard_sessions, 0)
 
-    def test_missing_guard_dependency_is_infra(self):
-        ok, st, _ = self.drive([("", ""), (A, "")], env={"MISSING": "yaml"})
-        self.assertInfra(ok, st, "no-deps")
-
     def test_too_many_failing_ids_is_infra(self):
         with mock.patch.object(SL, "GUARD_MAX_IDS", 0):
             ok, st, _ = self.drive([("", ""), (A, "")])
@@ -208,12 +219,16 @@ class Skips(Stack, unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("skipped no-repo-tests", self.out)
 
-    def test_docs_only_stack_never_reaches_the_host(self):
-        files = {11: {"docs/a.md"}}
-        with mock.patch.object(SL, "ssh_run") as ssh, mock.patch.object(SL, "member_files", return_value=files), \
-                mock.patch("builtins.print"):
-            self.assertTrue(SL.run_guards({"prs": [{"pr": 11}]}))
-        ssh.assert_not_called()
+    def test_docs_only_stack_still_runs_the_guards(self):
+        """repo_tests guards docs and markdown (user_docs_stay_consistent, documented_playbook_invocations, ...)."""
+        ok, st, _ = self.drive([("", ""), ("", "")], files={"h11": "docs/a.md\nREADME.md\n"})
+        self.assertTrue(ok)
+        self.assertEqual(self.guard_sessions, 1)
+
+    def test_docs_only_stack_failing_a_docs_guard_is_attributed(self):
+        ok, st, _ = self.drive([("", ""), (A, "")], files={"h11": "docs/a.md\nrepo_tests/a_test.py\n"})
+        self.assertFalse(ok)
+        self.assertEqual(sorted(st["ejections"]), ["11"])
 
     def test_gate_runs_guards_once_after_short_check(self):
         st = {"id": "s", "branch": "stack/s", "short_check": True}
@@ -221,6 +236,98 @@ class Skips(Stack, unittest.TestCase):
                 mock.patch.object(SL, "run_guards", return_value=False) as rg:
             self.assertFalse(SL.gate_precheck(st))
         rg.assert_called_once_with(st)
+
+
+class FailClosed(Stack, unittest.TestCase):
+    def test_rc_3_with_no_parseable_ids_is_infra_never_green_apart_from_base(self):
+        ok, st, _ = self.drive([(A, ""), (A, "")], env={"CRASH": "1"})   # the base is red too: still not "base-red"
+        self.assertEqual(ok, 4)
+        self.assertIn("guard-crash", self.out)
+        self.assertNotIn("green apart", self.out)
+        self.assertNotIn("ejections", st)
+
+    def test_collection_import_error_is_infra_not_a_failing_member(self):
+        ok, st, _ = self.drive([("", ""), ("", "")], env={"IMPORTERR": "1"})
+        self.assertEqual(ok, 4)
+        self.assertIn("collection-import-error", self.out)
+        self.assertNotIn("ejections", st)
+
+    def test_scan_step_timeout_is_infra_so_an_unfinished_base_step_cannot_blame_a_member(self):
+        with mock.patch.object(SL, "GUARD_SCAN_TIMEOUT", 1):
+            ok, st, _ = self.drive([(A, ""), (A, ""), (A, "")], env={"SCANSLEEP": "5"})
+        self.assertEqual(ok, 4)
+        self.assertIn("scan-timeout", self.out)
+        self.assertNotIn("ejections", st)
+
+    def test_local_side_also_fails_closed_when_the_remote_names_no_unit(self):
+        out = "@@GROUP guards rc=3 n=4\n@@PYTEST rc=3 seconds=1\n"
+        with mock.patch.object(SL, "guard_remote", return_value=(0, out)), \
+                mock.patch.object(SL, "member_files", return_value={11: {"a.py"}}), \
+                mock.patch.object(SL, "guards_infra", side_effect=SystemExit(4)) as gi:
+            with self.assertRaises(SystemExit):
+                SL.run_guards({"prs": [{"pr": 11}], "tip": "t" * 40})
+        self.assertIn("rc=3", gi.call_args.args[0])
+
+
+class Attribution(Stack, unittest.TestCase):
+    def test_two_members_breaking_the_same_guard_are_both_attributed(self):
+        files = {"h11": "repo_tests/a_test.py\n", "h12": "svc/x.py\n", "h13": "repo_tests/a_test.py\n"}
+        ok, st, _ = self.drive([("", ""), (A, ""), ("", ""), (A, "")], files=files)   # red, green, red again
+        self.assertFalse(ok)
+        self.assertEqual(sorted(st["ejections"]), ["11", "13"])
+        self.assertNotIn("12", st["ejections"])
+
+    def test_combination_failure_is_loud_names_candidates_and_ejects_nobody(self):
+        files = {"h11": "svc/y.py\n", "h12": "svc/x.py\n"}
+        ok, st, _ = self.drive([("", ""), ("", ""), (A, "")], files=files)    # 12 turns it red, touches nothing named
+        self.assertFalse(ok)
+        self.assertIn(f"@@COMBO {A} COMBINATION FAILURE, nobody ejected", self.out)
+        self.assertIn("candidates: #11, #12", self.out)
+        self.assertEqual(sorted(st["ejections"]), ["stack"])
+
+    def test_flaky_failure_is_loud_and_ejects_nobody(self):
+        ok, st, _ = self.drive([("", ""), ("", ""), (A, "")], env={"FLAKY": "1"})
+        self.assertFalse(ok)
+        self.assertIn(f"@@WHOLE {A} FLAKY OR ORDER-DEPENDENT, nobody ejected", self.out)
+        self.assertEqual(sorted(st["ejections"]), ["stack"])
+
+
+class InfraStreak(Stack, unittest.TestCase):
+    def test_second_consecutive_infra_warns_and_files_one_issue_and_a_third_updates_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.streak_path = Path(d) / "streak"
+            args = dict(env={"MISSING": "xdist"})
+            self.drive([("", ""), ("", "")], **args)
+            self.assertEqual(json_count(self.streak_path), 1)
+            self.assertNotIn("STREAK", self.out)
+            self.gh.assert_not_called()                      # a single infra verdict files nothing
+            self.drive([("", ""), ("", "")], **args)
+            self.assertEqual(json_count(self.streak_path), 2)
+            self.assertIn("issue filed", self.out)
+            self.assertEqual(self.gh.call_args_list[-1].args[0], "create")
+            self.assertEqual(self.gh.call_args_list[-1].args[2], SL.GUARD_ISSUE_TITLE)
+
+    def test_existing_issue_is_commented_not_duplicated(self):
+        listing = '[{"number": 7, "title": "%s"}, {"number": 8, "title": "other"}]' % SL.GUARD_ISSUE_TITLE
+        with mock.patch.object(SL, "gh_issue", side_effect=[(0, listing, ""), (0, "url", "")]) as gh, \
+                mock.patch.object(SL, "GUARD_STREAK", Path(tempfile.mkdtemp()) / "streak"):
+            note = SL.file_infra_issue(3, "cause at /home/x/y")
+        self.assertEqual(gh.call_args_list[1].args[:2], ("comment", "7"))
+        self.assertNotIn("/home", gh.call_args_list[1].args[3])      # absolute paths are scrubbed
+        self.assertIn("updated #7", note)
+
+    def test_a_judged_stack_resets_the_streak(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.streak_path = Path(d) / "streak"
+            self.drive([("", ""), ("", "")], env={"MISSING": "xdist"})
+            self.assertTrue(self.streak_path.exists())
+            self.drive([("", ""), ("", "")])                    # green
+            self.assertFalse(self.streak_path.exists())
+
+
+def json_count(path):
+    import json
+    return json.loads(path.read_text(encoding="utf-8"))["count"]
 
 
 class Evidence(Stack, unittest.TestCase):
