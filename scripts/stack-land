@@ -10,6 +10,8 @@
                                                GUARD_TESTS) from a PR-head worktree on the EXISTING mirror + venv;
                                                `pass | fail <nodeids> | skipped <reason>` per PR. With --build it
                                                drops failing members (`DROPPED #N: precheck fail ...`) and continues
+                                               and, after the push, runs CI's short-check selection (read from
+                                               the workflow at runtime) on the stacked tree before dispatch (#194)
   stack-land --status ID                       stack run status + failing jobs (+ which PRs touch what, when red)
   stack-land --split ID                        red stack: bisect by prefix sub-stacks (one CI run per probe, one step
                                                per call), land the green prefix, label the culprit `ci-red`, name
@@ -888,10 +890,12 @@ def member_files(st):
             for s in st.get("prs", [])}
 
 
-def attribute(res, files_by_pr):
-    """Failing test files and every member-touched path named in the failure output -> {pr: sorted files}."""
+def attribute(res, files_by_pr, with_blocks=False):
+    """Failing test files and every member-touched path named in the failure output -> {pr: sorted files}.
+    with_blocks also reads the failure blocks (the assertion text names the offending file, #194)."""
     named = {f.split("::")[0].split(" ")[0] for f in res["fails"]}
-    named |= set(PATH_RE.findall("\n".join(res["fails"] + res["ptail"] + res["atail"])))
+    text = res["fails"] + res["ptail"] + res["atail"] + (res["fblk"] if with_blocks else [])
+    named |= set(PATH_RE.findall("\n".join(text)))
     hits = {pr: sorted(named & fs) for pr, fs in files_by_pr.items()}
     return {pr: fl for pr, fl in hits.items() if fl}
 
@@ -1065,16 +1069,19 @@ def evidence_pending(st):
     return any(r.get("tags") for r in (st.get("ejections") or {}).values())
 
 
-def run_precheck(ref, st=None):
-    """Pre-check `ref` on sidepiece. True when green, False when red; exits 4 when sidepiece cannot be used."""
+def run_precheck(ref, st=None, short=False):
+    """Pre-check `ref` on sidepiece. True when green, False when red; exits 4 when sidepiece cannot be used.
+    short=True runs CI's short-check selection (dev-skills #194) instead of repo_tests + the api-wiring audit."""
     _, miss = precheck_env()
     if miss:
         precheck_unreachable("missing environment " + ", ".join(miss))
     tag = f"{re.sub(r'[^A-Za-z0-9._-]', '_', ref)[:40]}-{uuid.uuid4().hex[:8]}"
     t0 = time.time()
+    members = len(st["prs"]) if st else 1
+    run = short_check_run_script((st or {}).get("diff_base") or (st or {}).get("base", ""), members) if short \
+        else precheck_run_script(members)
     try:
-        rc, out = ssh_run(precheck_setup_script(ref, tag) + precheck_run_script(len(st["prs"]) if st else 1),
-                         PRECHECK_TIMEOUT * 2 + 1800)
+        rc, out = ssh_run(precheck_setup_script(ref, tag) + run, PRECHECK_TIMEOUT * 2 + 1800)
     except subprocess.TimeoutExpired:
         precheck_unreachable("the pre-check timed out")
     res = parse_precheck(out)
@@ -1084,8 +1091,8 @@ def run_precheck(ref, st=None):
         precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
     if res["setup"]:
         die("PRECHECK FAILED (sidepiece setup): " + "; ".join(res["setup"]), 3)
-    who = attribute(res, member_files(st)) if st else {}
-    ok = precheck_report(res, who)
+    who = attribute(res, member_files(st), short) if st else {}
+    ok = (short_check_report if short else precheck_report)(res, who)
     warn_remote(res)
     if not ok:
         eject_precheck(st, res, who)
@@ -1115,6 +1122,60 @@ def precheck_reachable():
 
 def cmd_precheck_only(ref):
     return 0 if run_precheck(ref) else 3
+
+
+# ------------------------------------------------ short-check pre-check (dev-skills #194)
+# CI's `short-check` job runs the repo-wide guards (symbol-fork ratchet, test-name predicate, parse cache, reach floor,
+# nosec format) that fail on ANY new file, so they are never "near" a PR and the targeted selection misses them.
+# The selection is NOT copied here: the remote script extracts the `run:` body of the "Fast guards" step of job
+# `short-check` from .github/workflows/ci.yml of the tree under test and runs that body verbatim.
+SHORT_CHECK_WORKFLOW = ".github/workflows/ci.yml"
+SHORT_CHECK_JOB = "short-check"
+SHORT_CHECK_STEP = "Fast guards"
+# job keys sit at indent 2, steps at `    - `, a step's `run: |` at indent 6, its body at indent >= 8 (dedented by 8).
+SHORT_CHECK_AWK = r'''/^  [A-Za-z0-9_-]+:[[:space:]]*$/ { injob = ($1 == job ":"); instep = 0; inrun = 0; next }
+injob && /^    - / { instep = ($0 ~ ("^    - name: " step "[[:space:]]*$")); inrun = 0; next }
+injob && instep && /^      run: [|>][-+]?[[:space:]]*$/ { inrun = 1; next }
+inrun { if ($0 ~ /^[[:space:]]*$/) { print ""; next }
+        if ($0 ~ /^        /) { sub(/^        /, ""); print; next }
+        inrun = 0 }'''
+
+
+def short_check_run_script(base, members=1):
+    """Remote part 2 for the short-check selection: extract the step body from the checked-out workflow, run it with
+    the ratchet base CI gives it (AUTOBOT_RATCHET_BASE_SHA), keep the failing log as evidence. No step found = a setup
+    failure (exit 3), never a pass.
+    The rc/@@FAIL/@@PTAIL/@@FBLK markers match run_precheck's, so parse and eject are shared."""
+    q = shlex.quote
+    return fblk_function(members) + f'''E="$R/evidence/${{W##*/}}"; S=$SECONDS; SC="$W.sc.sh"
+awk -v job={q(SHORT_CHECK_JOB)} -v step={q(SHORT_CHECK_STEP)} '{SHORT_CHECK_AWK}' {q(SHORT_CHECK_WORKFLOW)} >"$SC"
+[ -s "$SC" ] || {{ echo "@@SETUP no run body for step '{SHORT_CHECK_STEP}' of job {SHORT_CHECK_JOB}"; exit 3; }}
+echo "@@SC lines=$(wc -l <"$SC")"; mkdir -p "$W.bt"
+[ -z {q(base)} ] || export AUTOBOT_RATCHET_BASE_SHA={q(base)}
+export PYTEST_ADDOPTS="-rfE --basetemp=$W.bt"
+timeout {PRECHECK_TIMEOUT} nice -n 19 bash -eo pipefail "$SC" >"$W.sc.log" 2>&1; P=$?
+echo "@@PYTEST rc=$P seconds=$((SECONDS-S))"; rm -f "$SC"
+grep -E '^(FAILED|ERROR) ' "$W.sc.log" | sed 's/^/@@FAIL /'
+tail -n {PRECHECK_TAIL} "$W.sc.log" | sed 's/^/@@PTAIL /'
+if [ $P -ne 0 ]; then mkdir -p "$E" && mv -f "$W.sc.log" "$E/" && echo "@@EVID $E" && fblk "$E/$(basename "$W").sc.log"
+else rm -f "$W.sc.log"; fi
+[ $P -eq 0 ]
+'''
+
+
+def short_check_report(res, who):
+    """Print the short-check verdict and, when red, EVERY failure plus the member each is attributed to (none = the
+    stack as a whole). True when green."""
+    print(f"precheck @ {res['ref'][:9]}: short-check selection rc={res['pytest_rc']} "
+          f"({res['seconds'].get('PYTEST', '?')}s)")
+    if res["pytest_rc"] == 0:
+        return True
+    print("PRECHECK FAILED (short-check)")
+    print_failures({**res, "audit_rc": 0})
+    print("\n".join(f"  attributed to #{pr}: {', '.join(fl)}" for pr, fl in sorted(who.items())))
+    if not who:
+        print("  (no failure attributed to a member's changed files: the stack as a whole)")
+    return False
 
 
 # ------------------------------------------------ targeted pre-check (dev-skills #157, Feature 1)
@@ -1374,7 +1435,7 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None):
     state = {"id": sid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "base": base, "prs": steps,
              "tip": tip, "tip_tree": tree, "branch": f"stack/{sid}", "run_id": None, "landed": [],
              "ours": stack_ours([x["pr"] for x in steps]), "base_tree": base_tree, "parent": on,
-             "diff_base": diff_base, "precheck": precheck, "ejections": ejections_state()}
+             "diff_base": diff_base, "precheck": precheck, "short_check": targeted, "ejections": ejections_state()}
     return finish_build(state, dry)
 
 
@@ -1419,7 +1480,9 @@ def dispatch_member_metadata(n, head, f):
 def gate_precheck(st):
     """The pre-check between push and dispatch; OPT-IN (--precheck) until it is measured fast and green (#152)."""
     if st.get("precheck", False):
-        return run_precheck(st["branch"], st)
+        return run_precheck(st["branch"], st)     # the full pre-check is a superset of short-check
+    if st.get("short_check", False):
+        return run_precheck(st["branch"], st, short=True)
     print("note: sidepiece pre-check not requested (opt-in via --precheck); dispatching", file=sys.stderr)
     return True
 
