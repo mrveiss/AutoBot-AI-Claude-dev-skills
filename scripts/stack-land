@@ -159,14 +159,24 @@ def fetch_heads(prs):
             die(f"#{n}: fetched head {got[:9]} != expected {head[:9]} (head moved)")
 
 
+DIRTY_SCRATCH_RE = re.compile(r"untracked working tree files|local changes to the following files")
+
+
+def reset_scratch():
+    """Bring the tool-owned scratch clone to a known state: abort any merge, reset --hard, and remove untracked files
+    (a killed build leaves the half-done checkout's files; `reset --hard` keeps them and the next merge trips, #201)."""
+    git("merge", "--abort")
+    git("reset", "--hard", "-q")
+    git("clean", "-fdxq")
+
+
 def merge_chain(base, prs, conflict_files=None):
     """No-ff merge of each PR head into the running tip, as GitHub's 'Create a merge commit' does.
     Returns (steps, conflict) where conflict is None or (pr, reason); steps cover the PRs that merged cleanly.
     `conflict_files`, if given (a list), receives the unmerged paths of the conflicting merge."""
     # The scratch repo is stack-land's own: an interrupted build (killed mid merge/checkout) leaves it dirty and
     # every later build refuses on checkout. Its content is always rebuildable from fetched refs, so start clean.
-    git("merge", "--abort")
-    git("reset", "--hard", "-q")
+    reset_scratch()
     # -f: untracked leftovers of a half-done checkout (files the target tree itself carries) block a plain one.
     git("checkout", "-q", "-f", "--detach", base, check=True)
     steps = []
@@ -176,6 +186,9 @@ def merge_chain(base, prs, conflict_files=None):
         before = git("rev-parse", "HEAD")[1]
         rc, out, err = git("merge", "--no-ff", "-m", msg, head)
         if rc:
+            if DIRTY_SCRATCH_RE.search(out + err):
+                die(f"SETUP INFRA: the scratch repo is dirty after reset+clean, this is not a PR conflict (#{n}): "
+                    f"{(out + err).strip()[:200]}", 4)
             if conflict_files is not None:
                 conflict_files.extend(git("diff", "--name-only", "--diff-filter=U")[1].split())
             git("merge", "--abort")
