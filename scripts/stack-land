@@ -846,7 +846,6 @@ VENV_KEEP = int(os.environ.get("STACK_LAND_VENV_KEEP", "8"))      # most recentl
 VENV_BUILD_TIMEOUT = int(os.environ.get("STACK_LAND_VENV_BUILD_TIMEOUT", "400"))   # seconds: lock wait + builds
 VENV_FAILED_TTL_MIN = int(os.environ.get("STACK_LAND_VENV_FAILED_TTL_MIN", "15"))  # no retry of a failed build sooner
 VENV_TIMEOUT_TTL_MIN = int(os.environ.get("STACK_LAND_VENV_TIMEOUT_TTL_MIN", "5"))   # a timed-out build waits this long
-VENV_ORPHAN_DAYS = int(os.environ.get("STACK_LAND_VENV_ORPHAN_DAYS", "30"))   # an unheld .lock with no venv is swept
 VENV_STEPS, VENV_KILL_GRACE = 8, 10     # backend + SLM: venv, pip upgrade, 2 installs each; `timeout -k` grace per step
 VENV_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"     # the index setup-python-suite installs from
 # The shell side of the venv cache. Placeholders (@BUDGET@ ...) are filled by venv_script(). One venv per key, built IN
@@ -882,9 +881,7 @@ mkvenv() { local x="$1" d="$2" f fd; shift 2; exec {fd}>>"$d.lock"
 vgc() { local d g f; for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null | tail -n +@KEEP1@); do d="${d%/}"
     case "$d" in "$V"|"$VS") continue;; esac
     exec {g}>>"$d.lock"; flock -n -x "$g" && rm -rf "$d" "$d.failed" "$d.timedout"; exec {g}>&-; done
-  find "$R/venvs" -maxdepth 1 \( -name '*.failed' -o -name '*.timedout' \) -mmin +@SWEEPMIN@ -delete 2>/dev/null
-  for f in $(find "$R/venvs" -maxdepth 1 -name '*.lock' -mtime +@ORPHAN@ 2>/dev/null); do
-    [ -d "${f%.lock}" ] || flock -n -x "$f" rm -f "$f"; done; }   # a held lock is skipped, never touched
+  find "$R/venvs" -maxdepth 1 \( -name '*.failed' -o -name '*.timedout' \) -mmin +@SWEEPMIN@ -delete 2>/dev/null; }
 PYV=$(python3 -V 2>&1) || { echo "@@SETUP python3-missing"; exit 3; }
 vkey K "" requirements-ci.txt requirements-ci-test.txt requirements-ci/*.txt constraints/*.txt
 V="$R/venvs/$K"; S=$SECONDS; VS=""; SLM_PY="$V/bin/python"
@@ -906,7 +903,7 @@ def venv_script(budget, slm_cond="true"):
     subs = {"@BUDGET@": str(budget), "@FAILMIN@": str(VENV_FAILED_TTL_MIN), "@KEEP1@": str(VENV_KEEP + 1),
             "@INDEX@": VENV_TORCH_INDEX, "@GRACE@": str(VENV_KILL_GRACE),
             "@TOMIN@": str(VENV_TIMEOUT_TTL_MIN), "@SWEEPMIN@": str(4 * VENV_FAILED_TTL_MIN),
-            "@ORPHAN@": str(VENV_ORPHAN_DAYS), "@SLMCOND@": slm_cond}
+            "@SLMCOND@": slm_cond}
     out = VENV_SH
     for k, v in subs.items():
         out = out.replace(k, v)
@@ -1764,9 +1761,9 @@ def targeted_merge_check(n, merge_sha, head_sha):
     (merge ref != API merge_commit_sha, parent2 != PR head, or parent1 != current main tip)."""
     q = shlex.quote
     return f'''timeout {TARGETED_FETCH_TIMEOUT} git -C "$M" fetch -q origin "+refs/heads/main:refs/heads/main" \\
-  || {{ echo "@@SKIP fetch-failed"; exit 0; }}
+  || {{ [ $? = 124 ] && echo "@@SKIP fetch-timeout" || echo "@@SKIP fetch-failed"; exit 0; }}
 timeout {TARGETED_FETCH_TIMEOUT} git -C "$M" fetch -q origin "+refs/pull/{n}/merge:refs/pull/{n}/merge" \\
-  || {{ echo "@@SKIP no-merge-ref"; exit 0; }}
+  || {{ [ $? = 124 ] && echo "@@SKIP fetch-timeout" || echo "@@SKIP no-merge-ref"; exit 0; }}
 MR=$(git -C "$M" rev-parse -q --verify "refs/pull/{n}/merge^{{commit}}") \\
   || {{ echo "@@SKIP no-merge-ref"; exit 0; }}
 [ "$MR" = {q(merge_sha)} ] && [ "$(git -C "$M" rev-parse -q --verify "$MR^2")" = {q(head_sha)} ] \\

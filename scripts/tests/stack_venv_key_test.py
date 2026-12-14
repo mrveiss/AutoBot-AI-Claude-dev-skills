@@ -200,7 +200,7 @@ class VenvKey(unittest.TestCase):
         self.assertIn("@@SETUP venv-build-timeout (the same build timed out", p.communicate(timeout=60)[0])
         self.assertEqual((self.root / "venvs" / "builds").read_text().count("built"), builds)
 
-    def test_gc_removes_the_failed_marker_of_a_removed_venv_and_sweeps_orphans_but_never_a_held_lock(self):
+    def test_gc_removes_the_failed_marker_of_a_removed_venv_and_never_removes_a_lock_file(self):
         self.old_venvs()
         v = self.root / "venvs"
         (v / "old1.failed").write_text("")
@@ -213,8 +213,13 @@ class VenvKey(unittest.TestCase):
         time.sleep(0.5)
         self.run_in(self.checkout("pr-a", "plain\n"), keep=1)
         self.assertFalse((v / "old1.failed").exists())
-        self.assertFalse(orphan.exists())
+        self.assertTrue(orphan.exists())                    # lock files are never removed
         self.assertTrue(held.exists())
+
+    def test_a_fetch_timeout_is_a_named_non_ejecting_skip(self):
+        s = SL.targeted_script(7, ["a_test.py"], "t", "m" * 40, "h" * 40)
+        self.assertEqual(s.count("@@SKIP fetch-timeout"), 2)
+        self.assertEqual(SL.targeted_verdict("@@SKIP fetch-timeout\n")[0], "skipped fetch-timeout")
 
     def test_setup_errors_map_to_named_non_ejecting_verdicts(self):
         for name in ("flock-missing", "requirements-unreadable", "python3-missing"):
