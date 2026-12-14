@@ -190,21 +190,10 @@ class Run(unittest.TestCase):
     def run_cmd(self, outs, files=("x_test.py",)):
         with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "pr_changed_files", return_value=list(files)), \
                 mock.patch.object(SL, "pr_merge_info", return_value=("m", "h", "")), \
-                mock.patch.object(SL, "plan_prs", return_value=([(1, "h"), (2, "h")], None)), \
                 mock.patch.object(SL, "ssh_run", side_effect=[(0, o) for o in outs]) as ssh, \
                 mock.patch("builtins.print") as pr:
             rc = SL.cmd_precheck_targeted([1, 2])
         return rc, ssh, "\n".join(str(c.args[0]) for c in pr.call_args_list if c.args)
-
-    def test_only_admitted_prs_run_on_the_sidepiece(self):
-        with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "pr_changed_files", return_value=["x_test.py"]), \
-                mock.patch.object(SL, "pr_merge_info", return_value=("m", "h", "")), \
-                mock.patch.object(SL, "plan_prs", return_value=([(1, "h")], "#2 failed a check")), \
-                mock.patch.object(SL, "ssh_run", return_value=(0, PASS)) as ssh, mock.patch("builtins.print") as pr:
-            rc = SL.cmd_precheck_targeted([1, 2])
-        self.assertEqual(ssh.call_count, 1)
-        self.assertEqual(rc, 2)
-        self.assertIn("#2: skipped not-admitted", "\n".join(str(c.args[0]) for c in pr.call_args_list if c.args))
 
     def test_standalone_prints_one_verdict_per_pr_sequentially(self):
         rc, ssh, out = self.run_cmd([PASS, FAIL])

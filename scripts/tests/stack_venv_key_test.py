@@ -177,9 +177,48 @@ class VenvKey(unittest.TestCase):
         self.assertIn("@@SETUP flock-missing", p.stdout)
         self.assertEqual(p.returncode, 3)
 
-    def test_the_build_budget_fits_inside_the_ssh_slack(self):
+    def test_the_build_budget_fits_inside_the_ssh_slack_checked_per_run_not_at_import(self):
         self.assertLessEqual(SL.VENV_BUILD_TIMEOUT + SL.TARGETED_OVERHEAD, SL.TARGETED_SSH_SLACK)
-        self.assertLessEqual(SL.VENV_BUILD_TIMEOUT, 400)
+        floor = 2 * SL.TARGETED_FETCH_TIMEOUT + SL.VENV_STEPS * SL.VENV_KILL_GRACE
+        self.assertGreaterEqual(SL.TARGETED_OVERHEAD, floor)
+        SL.check_targeted_budget()
+        with mock.patch.object(SL, "VENV_BUILD_TIMEOUT", 590), self.assertRaises(SystemExit) as e:
+            SL.targeted_one(7)
+        self.assertEqual(e.exception.code, 2)
+
+    def test_the_targeted_fetches_are_bounded(self):
+        s = SL.targeted_script(7, ["a_test.py"], "t", "m" * 40, "h" * 40)
+        self.assertEqual(s.count(f"timeout {SL.TARGETED_FETCH_TIMEOUT} git -C"), 2)
+
+    def test_a_timed_out_build_is_negative_cached_with_a_short_ttl(self):
+        a = self.checkout("pr-a", "plain\n")
+        first = self.start(a, budget=2, FAKE_PIP_SLEEP="30").communicate(timeout=60)[0]
+        self.assertIn("@@SETUP venv-build-timeout", first)
+        self.assertTrue(list((self.root / "venvs").glob("*.timedout")))
+        builds = (self.root / "venvs" / "builds").read_text().count("built")
+        p = self.start(a)                                        # a fast, healthy pip: still skipped inside the TTL
+        self.assertIn("@@SETUP venv-build-timeout (the same build timed out", p.communicate(timeout=60)[0])
+        self.assertEqual((self.root / "venvs" / "builds").read_text().count("built"), builds)
+
+    def test_gc_removes_the_failed_marker_of_a_removed_venv_and_sweeps_orphans_but_never_a_held_lock(self):
+        self.old_venvs()
+        v = self.root / "venvs"
+        (v / "old1.failed").write_text("")
+        orphan, held = v / "gone.lock", v / "held.lock"
+        for f in (orphan, held):
+            f.write_text("")
+            os.utime(f, (1000, 1000))
+        holder = subprocess.Popen(["flock", "-s", str(held), "sleep", "20"])
+        self.addCleanup(holder.kill)
+        time.sleep(0.5)
+        self.run_in(self.checkout("pr-a", "plain\n"), keep=1)
+        self.assertFalse((v / "old1.failed").exists())
+        self.assertFalse(orphan.exists())
+        self.assertTrue(held.exists())
+
+    def test_setup_errors_map_to_named_non_ejecting_verdicts(self):
+        for name in ("flock-missing", "requirements-unreadable", "python3-missing"):
+            self.assertEqual(SL.targeted_verdict(f"@@SETUP {name}\n")[0], f"skipped {name}")
 
     def test_verdicts_for_build_failures_are_named_and_never_eject(self):
         self.assertEqual(SL.targeted_verdict("@@SETUP venv build failed\n")[0], "skipped venv-build-failed")

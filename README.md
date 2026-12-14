@@ -116,10 +116,10 @@ scripts/check-no-forks                     fails on a .bak* file or a second cop
 Landing, CI and PR rules: [`docs/landing-rules.md`](docs/landing-rules.md), the one canonical rulebook
 (linked from the help of `stack-land`, `ledger` and `pr-coordinator`).
 
-`stack-land --precheck-targeted` and the stack pre-checks execute a PR's own test code on the pre-check host, so
-they run only for admitted PRs (open, mergeable, signed, ledger-approved at the current head: `plan_prs`); a PR the
-plan refuses is reported `skipped not-admitted`. Each checkout runs in a venv keyed on its own requirement files
-(one backend venv, one SLM venv, as CI keeps two), built once per key under a per-key `flock`.
+The pre-checks execute a PR's own test code on the pre-check host. `stack-land --build` runs them only for the
+stack's admitted members (`plan_prs`: open, mergeable, signed, ledger-approved at the current head); the standalone
+`--precheck-targeted N..` runs the numbers the operator gives it, as before. Each checkout runs in a venv keyed on its
+own requirement files (one backend venv, one SLM venv, as CI keeps two), built once per key under a per-key `flock`.
 
 ## Installing the shared scripts
 

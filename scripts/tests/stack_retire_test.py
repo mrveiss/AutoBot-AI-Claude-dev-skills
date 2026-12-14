@@ -498,6 +498,47 @@ class CallSites(unittest.TestCase):
         self.assertEqual(calls, ["precheck", "metadata"])
         self.assertEqual(rb.call_args[0][2], SL.METADATA_RETIRE_REASON)
 
+    def test_dry_run_still_dispatches_metadata_dry_and_pushes_nothing(self):
+        st = stack("20261213-1500", run_id=None, base=B, ours=False)
+        st["prs"] = [{"pr": 1, "head": "h", "merge_sha": A, "tree": B}]
+        with mock.patch.object(SL, "dispatch_metadata", return_value=[]) as dm, mock.patch.object(SL, "git") as g, \
+                mock.patch.object(SL, "gate_precheck") as gp, mock.patch("builtins.print"):
+            self.assertEqual(SL.finish_build(st, True), 0)
+        dm.assert_called_once_with([(1, "h")], True)
+        g.assert_not_called()
+        gp.assert_not_called()
+
+    def test_without_a_precheck_the_order_is_push_then_metadata_then_stack(self):
+        st = stack("20261213-1500", run_id=None, base=B, ours=False)
+        st["prs"] = [{"pr": 1, "head": "h", "merge_sha": A, "tree": B}]
+        calls = []
+        with mock.patch.object(SL, "git", side_effect=lambda *a, **k: calls.append(a[0])), \
+                mock.patch.object(SL, "dispatch_metadata",
+                                  side_effect=lambda *a, **k: calls.append("metadata") or []), \
+                mock.patch.object(SL, "dispatch_stack", side_effect=lambda *a, **k: calls.append("stack") or 9), \
+                mock.patch.object(SL, "save"), mock.patch.object(SL, "supersede_older", return_value=[]), \
+                mock.patch.object(SL, "STATE", Path(tempfile.gettempdir())), mock.patch("builtins.print"):
+            SL.finish_build(st, False)
+        self.assertEqual(calls, ["push", "metadata", "stack"])
+
+    def test_a_metadata_failure_names_what_was_already_dispatched_and_labelled(self):
+        st = stack("20261213-1500", run_id=None, base=B, ours=False)
+        st["prs"] = [{"pr": 1, "head": "h", "merge_sha": A, "tree": B}]
+
+        def partial(prs, dry, done=None):
+            done += ["#1 labelled `land-next`", "#1 no-commit-trailers.yml"]
+            return ["#1 pr-blocking-findings.yml dispatch failed"]
+        with mock.patch.object(SL, "gate_precheck", return_value=True), mock.patch.object(SL, "git"), \
+                mock.patch.object(SL, "dispatch_metadata", side_effect=partial), mock.patch.object(SL, "save"), \
+                mock.patch.object(SL, "retire_branches", return_value=[]), \
+                mock.patch.object(SL, "STATE", Path(tempfile.gettempdir())), mock.patch("builtins.print"), \
+                mock.patch.object(SL, "die", side_effect=SystemExit(3)) as die:
+            with self.assertRaises(SystemExit):
+                SL.finish_build(st, False)
+        msg = die.call_args[0][0]
+        self.assertIn("#1 labelled `land-next`", msg)
+        self.assertIn("#1 no-commit-trailers.yml", msg)
+
     def test_the_dispatched_line_prints_even_when_a_superseded_stack_is_corrupt(self):
         st = stack("20261213-1500", run_id=None, base=B, ours=False)
         st["prs"] = [{"pr": 1, "head": "h", "merge_sha": A, "tree": B}]

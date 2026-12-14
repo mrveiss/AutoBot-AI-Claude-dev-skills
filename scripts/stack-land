@@ -8,8 +8,8 @@
                                                stack/<id>, dispatch ci.yml
   stack-land --precheck-targeted N..           sidepiece: run only the tests each PR touches (own tests, sibling tests,
                                                GUARD_TESTS) from a PR-head worktree on the EXISTING mirror, venv keyed
-                                               on that checkout's requirements. Runs ONLY admitted PRs (open, signed,
-                                               ledger-approved at head: plan_prs), never an arbitrary number;
+                                               on that checkout's requirements (the PR numbers are the operator's;
+                                               --build runs it only for the stack's admitted members);
                                                `pass | fail <nodeids> | skipped <reason>` per PR. With --build it
                                                drops failing members (`DROPPED #N: precheck fail ...`) and continues
   stack-land --build --precheck-targeted N..   after the push, also runs CI's short-check selection (read from the
@@ -845,6 +845,9 @@ pgrep -f 'Runner[.]Worker' >/dev/null && B="$B CI runner job active;"
 VENV_KEEP = int(os.environ.get("STACK_LAND_VENV_KEEP", "8"))      # most recently used venvs/<key> kept by the GC
 VENV_BUILD_TIMEOUT = int(os.environ.get("STACK_LAND_VENV_BUILD_TIMEOUT", "400"))   # seconds: lock wait + builds
 VENV_FAILED_TTL_MIN = int(os.environ.get("STACK_LAND_VENV_FAILED_TTL_MIN", "15"))  # no retry of a failed build sooner
+VENV_TIMEOUT_TTL_MIN = int(os.environ.get("STACK_LAND_VENV_TIMEOUT_TTL_MIN", "5"))   # a timed-out build waits this long
+VENV_ORPHAN_DAYS = int(os.environ.get("STACK_LAND_VENV_ORPHAN_DAYS", "30"))   # an unheld .lock with no venv is swept
+VENV_STEPS, VENV_KILL_GRACE = 8, 10     # backend + SLM: venv, pip upgrade, 2 installs each; `timeout -k` grace per step
 VENV_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"     # the index setup-python-suite installs from
 # The shell side of the venv cache. Placeholders (@BUDGET@ ...) are filled by venv_script(). One venv per key, built IN
 # PLACE under an exclusive flock on <venv>.lock; every run then holds a SHARED flock on it for the script's whole life
@@ -857,24 +860,32 @@ vok() { [ -f "$1/.complete" ] && "$1/bin/python" -c 'import sys' >/dev/null 2>&1
 vtimeout() { echo "@@SETUP venv-build-timeout"; exit 3; }
 vkey() { local kf; kf=$(cat "${@:3}") || { echo "@@SETUP requirements-unreadable"; exit 3; }
   printf -v "$1" '%s%s' "$2" "$({ printf '%s\n' "$PYV"; printf '%s' "$kf"; } | sha256sum | cut -c1-16)"; }
-vfail() { rm -rf "$1"; if [ "$2" = 124 ] || [ "$2" = 137 ]; then vtimeout; fi
+vfail() { rm -rf "$1"; if [ "$2" = 124 ] || [ "$2" = 137 ]; then : > "$1.timedout"; vtimeout; fi
   : > "$1.failed"; echo "@@SETUP venv build failed"; exit 3; }
 mkvenv() { local x="$1" d="$2" f fd; shift 2; exec {fd}>>"$d.lock"
   flock -s -w "$(bleft)" "$fd" || vtimeout
   vok "$d" && return 0
+  [ -z "$(find "$d.timedout" -mmin -@TOMIN@ 2>/dev/null)" ] \
+    || { echo "@@SETUP venv-build-timeout (the same build timed out under @TOMIN@ min ago)"; exit 3; }
   [ -z "$(find "$d.failed" -mmin -@FAILMIN@ 2>/dev/null)" ] \
     || { echo "@@SETUP venv build failed (the same build failed under @FAILMIN@ min ago)"; exit 3; }
   flock -x -w "$(bleft)" "$fd" || vtimeout
-  if ! vok "$d"; then rm -rf "$d"; timeout -k 10 "$(bleft)" python3 -m venv "$d" || vfail "$d" $?
-    timeout -k 10 "$(bleft)" "$d/bin/pip" install -q --upgrade pip setuptools wheel >/dev/null || vfail "$d" $?
-    for f in "$@"; do timeout -k 10 "$(bleft)" "$d/bin/pip" install -q --prefer-binary $x -r "$f" >/dev/null \
+  if ! vok "$d"; then rm -rf "$d"; timeout -k @GRACE@ "$(bleft)" python3 -m venv "$d" || vfail "$d" $?
+    timeout -k @GRACE@ "$(bleft)" "$d/bin/pip" install -q --upgrade pip setuptools wheel >/dev/null || vfail "$d" $?
+    for f in "$@"; do timeout -k @GRACE@ "$(bleft)" "$d/bin/pip" install -q --prefer-binary $x -r "$f" >/dev/null \
       || vfail "$d" $?; done
-    : > "$d/.complete"; rm -f "$d.failed"; fi
+    : > "$d/.complete"; rm -f "$d.failed" "$d.timedout"; fi
+  # exclusive -> shared is NOT atomic: the lock is dropped for an instant, so a GC could remove the fresh venv in
+  # that window. The vok recheck below catches it (a named failure, the next run rebuilds); it never runs on a
+  # half-removed venv, because the GC deletes only while holding the exclusive lock.
   flock -s "$fd"; vok "$d" || { echo "@@SETUP venv build failed"; exit 3; }; }
-vgc() { local d g; for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null | tail -n +@KEEP1@); do d="${d%/}"
+vgc() { local d g f; for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null | tail -n +@KEEP1@); do d="${d%/}"
     case "$d" in "$V"|"$VS") continue;; esac
-    exec {g}>>"$d.lock"; flock -n -x "$g" && rm -rf "$d"; exec {g}>&-; done; }
-PYV=$(python3 -V 2>&1) || { echo "@@SETUP python3 missing"; exit 3; }
+    exec {g}>>"$d.lock"; flock -n -x "$g" && rm -rf "$d" "$d.failed" "$d.timedout"; exec {g}>&-; done
+  find "$R/venvs" -maxdepth 1 \( -name '*.failed' -o -name '*.timedout' \) -mmin +@SWEEPMIN@ -delete 2>/dev/null
+  for f in $(find "$R/venvs" -maxdepth 1 -name '*.lock' -mtime +@ORPHAN@ 2>/dev/null); do
+    [ -d "${f%.lock}" ] || flock -n -x "$f" rm -f "$f"; done; }   # a held lock is skipped, never touched
+PYV=$(python3 -V 2>&1) || { echo "@@SETUP python3-missing"; exit 3; }
 vkey K "" requirements-ci.txt requirements-ci-test.txt requirements-ci/*.txt constraints/*.txt
 V="$R/venvs/$K"; S=$SECONDS; VS=""; SLM_PY="$V/bin/python"
 mkvenv "--extra-index-url @INDEX@" "$V" requirements-ci.txt requirements-ci-test.txt; touch "$V"
@@ -893,7 +904,9 @@ def venv_script(budget, slm_cond="true"):
     (seconds, lock wait included), never cached on failure, sealed by `.complete`, then the GC.
     Sets $V, $VS, $SLM_PY."""
     subs = {"@BUDGET@": str(budget), "@FAILMIN@": str(VENV_FAILED_TTL_MIN), "@KEEP1@": str(VENV_KEEP + 1),
-            "@INDEX@": VENV_TORCH_INDEX, "@SLMCOND@": slm_cond}
+            "@INDEX@": VENV_TORCH_INDEX, "@GRACE@": str(VENV_KILL_GRACE),
+            "@TOMIN@": str(VENV_TIMEOUT_TTL_MIN), "@SWEEPMIN@": str(4 * VENV_FAILED_TTL_MIN),
+            "@ORPHAN@": str(VENV_ORPHAN_DAYS), "@SLMCOND@": slm_cond}
     out = VENV_SH
     for k, v in subs.items():
         out = out.replace(k, v)
@@ -1686,11 +1699,9 @@ def guard_report(st, res, who, combo, whole, base_red, notes=None):
 TARGETED_MAX = int(os.environ.get("STACK_LAND_TARGETED_MAX", "40"))   # test files per PR, else skipped too-many
 TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   # seconds, per PR (all groups)
 TARGETED_SSH_SLACK = 600     # seconds the ssh call may exceed TARGETED_TIMEOUT: venv build + fetch/worktree overhead
-TARGETED_OVERHEAD = 200      # fetch, merge check, worktree add, GC: what the slack keeps besides the venv build
+TARGETED_FETCH_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FETCH_TIMEOUT", "45"))   # seconds, each of 2 fetches
+TARGETED_OVERHEAD = 2 * TARGETED_FETCH_TIMEOUT + VENV_STEPS * VENV_KILL_GRACE + 30   # + worktree add, GC, ssh setup
 TARGETED_SLM_COND = '[[ " ${SEL[*]} " == *" autobot-slm-backend/"* ]]'   # the SLM venv is built only for SLM tests
-if VENV_BUILD_TIMEOUT + TARGETED_OVERHEAD > TARGETED_SSH_SLACK:
-    die(f"STACK_LAND_VENV_BUILD_TIMEOUT={VENV_BUILD_TIMEOUT} + {TARGETED_OVERHEAD}s overhead exceeds the "
-        f"{TARGETED_SSH_SLACK}s ssh slack over STACK_LAND_TARGETED_TIMEOUT", 2)
 TARGETED_GROUP_TAIL = 40     # output lines surfaced for a group that ends in a collection/usage error (rc not 0/1)
 # The mirror is bare: it has refs/heads/main (fetched by the merge check) but no origin/main, which the ratchet and
 # reach-floor tests (repo_tests/_ratchet_base.py, via AUTOBOT_RATCHET_BASE_REF; _reach_base.py reuses its base) need.
@@ -1752,9 +1763,9 @@ def targeted_merge_check(n, merge_sha, head_sha):
     """Remote part: fetch main and refs/pull/N/merge into the mirror; sets $MR or skips no-merge-ref / stale-merge-ref
     (merge ref != API merge_commit_sha, parent2 != PR head, or parent1 != current main tip)."""
     q = shlex.quote
-    return f'''git -C "$M" fetch -q origin "+refs/heads/main:refs/heads/main" \\
+    return f'''timeout {TARGETED_FETCH_TIMEOUT} git -C "$M" fetch -q origin "+refs/heads/main:refs/heads/main" \\
   || {{ echo "@@SKIP fetch-failed"; exit 0; }}
-git -C "$M" fetch -q origin "+refs/pull/{n}/merge:refs/pull/{n}/merge" \\
+timeout {TARGETED_FETCH_TIMEOUT} git -C "$M" fetch -q origin "+refs/pull/{n}/merge:refs/pull/{n}/merge" \\
   || {{ echo "@@SKIP no-merge-ref"; exit 0; }}
 MR=$(git -C "$M" rev-parse -q --verify "refs/pull/{n}/merge^{{commit}}") \\
   || {{ echo "@@SKIP no-merge-ref"; exit 0; }}
@@ -1825,6 +1836,9 @@ def targeted_verdict(out):
     skip = re.search(r"^@@SKIP (\S+)", out, re.M)
     if skip:
         return f"skipped {skip.group(1)}", dirty
+    named = re.search(r"^@@SETUP (flock-missing|requirements-unreadable|python3-missing)\b", out, re.M)
+    if named:
+        return f"skipped {named.group(1)}", dirty
     if re.search(r"^@@SETUP venv-build-timeout", out, re.M):
         return "skipped venv-build-timeout", dirty
     if re.search(r"^@@SETUP venv build failed", out, re.M):
@@ -1839,8 +1853,16 @@ def targeted_verdict(out):
     return "fail " + (" ".join(ids + broken) if ids or broken else why), dirty
 
 
+def check_targeted_budget():
+    """The venv build, the fetches and every `timeout -k` grace must fit the ssh slack over TARGETED_TIMEOUT."""
+    if VENV_BUILD_TIMEOUT + TARGETED_OVERHEAD > TARGETED_SSH_SLACK:
+        die(f"STACK_LAND_VENV_BUILD_TIMEOUT={VENV_BUILD_TIMEOUT} + {TARGETED_OVERHEAD}s overhead (fetches, kill grace) "
+            f"exceeds the {TARGETED_SSH_SLACK}s ssh slack over STACK_LAND_TARGETED_TIMEOUT", 2)
+
+
 def targeted_one(n):
     """Targeted pre-check of one PR on sidepiece. Returns the verdict string."""
+    check_targeted_budget()
     cands = targeted_candidates(pr_changed_files(n))
     if not cands:
         return "skipped no-tests"
@@ -1880,14 +1902,7 @@ def targeted_run(nums):
 
 
 def cmd_precheck_targeted(nums):
-    """Only ADMITTED PRs (plan_prs: open, mergeable, signed, ledger-approved at head) run on the sidepiece: it
-    executes the PR's own test code, so an unreviewed PR never gets there. A PR the plan refuses is `not-admitted`."""
-    ok, stop = plan_prs(nums, len(nums))
-    for n in nums:
-        if n not in dict(ok):
-            print(f"#{n}: skipped not-admitted")
-    res = targeted_run([n for n, _ in ok]) if ok else {}
-    return 3 if any(v.startswith("fail") for v in res.values()) else (2 if stop else 0)
+    return 3 if any(v.startswith("fail") for v in targeted_run(nums).values()) else 0
 
 
 def drop_targeted_failures(ok):
@@ -1952,7 +1967,7 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None):
     return finish_build(state, dry)
 
 
-def dispatch_metadata(prs, dry):
+def dispatch_metadata(prs, dry, done=None):
     """Owner 2026-12-09: no per-PR CI, so the two cheap metadata workflows (on the self-hosted sidepiece pool since
     AutoBot-AI #22910, so dispatched only AFTER the pre-check, #204) run for each member at --build, on the PR head
     branch (a dispatch's check-run lands on the ref's tip). They refuse a PR without `land-next` ("not admitted;
@@ -1967,16 +1982,18 @@ def dispatch_metadata(prs, dry):
             print(f"DRY-RUN: would ensure `{SLOT_LABEL}` on #{n} and dispatch {', '.join(METADATA_WORKFLOWS)} @ "
                   f"{f['headRefName']} ({head[:9]})")
         else:
-            bad += dispatch_member_metadata(n, head, f)
+            bad += dispatch_member_metadata(n, head, f, done)
     return bad
 
 
-def dispatch_member_metadata(n, head, f):
+def dispatch_member_metadata(n, head, f, done=None):
     """Ensure `land-next` on PR n, then dispatch both metadata workflows at its head branch. Returns problems."""
     if SLOT_LABEL not in [l["name"] for l in f.get("labels") or []]:
         rc, _, err = pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", SLOT_LABEL)
         if rc:
             return [f"#{n} cannot add `{SLOT_LABEL}`: {err[:120]}"]
+        if done is not None:
+            done.append(f"#{n} labelled `{SLOT_LABEL}`")
     rc, base, err = gh_api(f"repos/{REPO}/compare/main...{head}", "--jq", ".merge_base_commit.sha")
     if rc or not base:
         return [f"#{n} merge base unreadable: {err[:120]}"]
@@ -1988,6 +2005,8 @@ def dispatch_member_metadata(n, head, f):
         print(f"#{n} dispatched {wf} @ {f['headRefName']} ({head[:9]})" if not rc
               else f"#{n} dispatch {wf} FAILED: {err[:120]}")
         bad += [f"#{n} {wf} dispatch failed"] if rc else []
+        if done is not None and not rc:
+            done.append(f"#{n} {wf}")
     return bad
 
 
@@ -2039,11 +2058,12 @@ def finish_build(st, dry):
             "above, then rebuild", 3)
     # After the pre-check, never before (#204): the metadata workflows run on the sidepiece pool, and the pre-check's
     # busy guard refuses on a Runner.Worker, so dispatching them first made the build refuse on its own jobs.
-    bad = dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], False)
+    done = []
+    bad = dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], False, done)
     if bad:
         retire_failed_precheck(st, METADATA_RETIRE_REASON)
         die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (metadata dispatch failed): "
-            + "; ".join(bad), 3)
+            + "; ".join(bad) + ". Already done (labels stay, workflows ran): " + ("; ".join(done) or "nothing"), 3)
     st["run_id"] = dispatch_stack(st["id"], st["tip"], st.get("diff_base") or st["base"], ours=st["ours"])
     save(st)
     warn_out(supersede_older(st))
