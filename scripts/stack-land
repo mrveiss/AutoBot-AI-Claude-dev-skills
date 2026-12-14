@@ -896,21 +896,50 @@ echo "@@VENV key=$K seconds=$((SECONDS-S))"; export PATH="$V/bin:$PATH"; vgc
 
 # pytest's --basetemp: on disk (#175, not the host tmpfs) but SHORT, never under $W. A test that binds a Unix socket
 # under tmp_path (docker_proxy_allow_list_20629_test) fails with "AF_UNIX path too long" past ~107 bytes, and a path
-# under the work dir plus the stack tag is ~125; CI's is /tmp/pytest-of-<user>/... (#205).
-BT_SH = 'BT="$R/bt/$(printf %s "$W" | cksum | cut -d" " -f1)"; mkdir -p "$R/bt"; '
+# under the work dir plus the stack tag is ~125; CI's is /tmp/pytest-of-<user>/... (#205). Keyed on the tag's last
+# `-` field (unique per run; the whole tag would put the socket path at ~121 bytes). `${...:?}` so an empty value
+# can never make `rm -rf "$BT"` remove the shared $R/bt. Dirs of killed runs are swept by age, never the current one.
+BT_TTL_MIN = int(os.environ.get("STACK_BASETEMP_TTL_MIN", "1440"))   # a run is bounded far under this
+BT_SH = ('BTK=${W##*/}; BTK=${BTK##*-}; BT="${R:?}/bt/${BTK:?}"; mkdir -p "$R/bt"; '
+         f'find "$R/bt" -mindepth 1 -maxdepth 1 ! -name "$BTK" -mmin +{BT_TTL_MIN} '
+         '-exec rm -rf -- {} + 2>/dev/null; ')
+
+# node for the pre-check (#205). ci.yml pins node from .nvmrc with setup-node, which takes the LATEST of that major;
+# the pre-check pins one exact nodejs-wheel-binaries release and its Linux wheel hashes instead (`--require-hashes`
+# is implied by hashes in the requirements file), so a host-side install cannot drift or be swapped. The .nvmrc must
+# be that major; bump NODE_WHEEL_VERSION and the hashes together when it moves.
+NODE_MAJOR = "22"
+NODE_WHEEL_VERSION = "22.20.0"
+NODE_WHEEL_HASHES = (   # manylinux + musllinux, x86_64 + aarch64 (PyPI, nodejs-wheel-binaries 22.20.0)
+    "b5c500aa4dc046333ecb0a80f183e069e5c30ce637f1c1a37166b2c0b642dc21",
+    "7a2b0989194148f66e9295d8f11bc463bde02cbe276517f4d20a310fb84780ae",
+    "d29705797b33bade62d79d8f106c2453c8a26442a9b2a5576610c0f7e7c351ed",
+    "3279eb1b99521f0d20a850bbfc0159a658e0e85b843b3cf31b090d7da9f10dfc",
+)
+NODE_REQ = f"nodejs-wheel-binaries=={NODE_WHEEL_VERSION} \\\n" + " \\\n".join(
+    f"    --hash=sha256:{h}" for h in NODE_WHEEL_HASHES)
 
 # What a GitHub runner provides and the tests read, that the pre-check shell does not: GITHUB_WORKSPACE (the
 # size_ceiling_bot_workflow tests run workflow steps that `source "$GITHUB_WORKSPACE/scripts/lib/retry.sh"`), and
-# `node` at the version .nvmrc pins (ci.yml setup-node; preflight_frontend_gates_15933_test runs
-# scripts/check-frontend-deps-current.sh, which exits 2 with no node). Node comes from the nodejs-wheel-binaries
-# wheel into a dir keyed on the .nvmrc major, built once; a failed build is a named @@WARN, never silent (#205).
-PARITY_SH = r"""export GITHUB_WORKSPACE="$W"
-NVM=$(tr -d '[:space:]v' <.nvmrc 2>/dev/null)
-if [ -n "$NVM" ] && ! command -v node >/dev/null 2>&1; then ND="$R/node/$NVM"
-  [ -f "$ND/.complete" ] || { rm -rf "$ND"; mkdir -p "$R/node"
-    { python3 -m venv "$ND" && "$ND/bin/pip" install -q "nodejs-wheel-binaries==$NVM.*" && : >"$ND/.complete"; } \
-      >/dev/null 2>&1 || { rm -rf "$ND"; echo "@@WARN node $NVM not provisioned: node-dependent tests will fail"; }; }
-  [ -f "$ND/.complete" ] && export PATH="$PATH:$ND/bin"
+# `node` (preflight_frontend_gates_15933_test runs scripts/check-frontend-deps-current.sh, which exits 2 with none).
+# Built by VENV_SH's own `mkvenv` (flock, `timeout -k` on every step, `.complete`, failed-build marker) in a subshell,
+# so a failure is a named @@WARN carrying the last error line, never an abort. Only `node` and `npm` are put on PATH
+# (a separate bin dir of symlinks), never the venv's python or pip. Runs after VENV_SH, in the checkout (#205).
+PARITY_SH = r"""export GITHUB_WORKSPACE="${W:-}"
+NVM=$(sed -n '1{s/^v//;s/[[:space:]]*$//;p;}' .nvmrc 2>/dev/null)
+if [ -n "$NVM" ] && ! command -v node >/dev/null 2>&1; then
+  if [ "$NVM" != "@NODEMAJOR@" ]; then
+    echo "@@WARN node not provisioned: .nvmrc '$NVM' is not the pinned major @NODEMAJOR@ (a bare major only)"
+  else ND="$R/node/@NODEV@"; mkdir -p "$R/node"
+    cat >"$ND.req.$$" <<'NODEREQ'
+@NODEREQ@
+NODEREQ
+    mv -f "$ND.req.$$" "$ND.txt"
+    nerr=$( ( mkvenv "" "$ND" "$ND.txt" ) 2>&1 ) \
+      || echo "@@WARN node @NODEV@ not provisioned: $(printf %s "$nerr" | tail -n 1 | cut -c1-200)"
+    if [ -f "$ND/.complete" ]; then
+      mkdir -p "$ND.bin"; ln -sf "$ND/bin/node" "$ND/bin/npm" "$ND.bin/"; export PATH="$PATH:$ND.bin"; fi
+  fi
 fi
 """
 
@@ -928,7 +957,11 @@ def venv_script(budget, slm_cond="true"):
     out = VENV_SH
     for k, v in subs.items():
         out = out.replace(k, v)
-    return out + PARITY_SH
+    node = {"@NODEMAJOR@": NODE_MAJOR, "@NODEV@": NODE_WHEEL_VERSION, "@NODEREQ@": NODE_REQ}
+    par = PARITY_SH
+    for k, v in node.items():
+        par = par.replace(k, v)
+    return out + par
 
 
 def precheck_setup_script(ref, tag, slm_cond="true"):
