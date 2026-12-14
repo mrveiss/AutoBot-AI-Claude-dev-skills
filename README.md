@@ -116,6 +116,13 @@ scripts/check-no-forks                     fails on a .bak* file or a second cop
 Landing, CI and PR rules: [`docs/landing-rules.md`](docs/landing-rules.md), the one canonical rulebook
 (linked from the help of `stack-land`, `ledger` and `pr-coordinator`).
 
+The pre-checks execute a PR's own test code on the pre-check host. `stack-land --build` runs them only for the
+stack's admitted members (`plan_prs`: open, mergeable, signed, ledger-approved at the current head); the standalone
+`--precheck-targeted N..` runs the numbers the operator gives it, as before. Each checkout runs in a venv keyed on its
+own requirement files (one backend venv, one SLM venv, as CI keeps two), built once per key under a per-key `flock`.
+The standalone `--precheck-targeted` therefore pip-installs the PR's requirement files into a keyed venv on the host,
+which is the same trust level as pytest running the PR's code there.
+
 ## Installing the shared scripts
 
 `scripts/` is the only copy of the shared dev tools. The Claude Code config's scripts directory is

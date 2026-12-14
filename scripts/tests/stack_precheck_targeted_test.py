@@ -44,10 +44,10 @@ class Script(unittest.TestCase):
     def test_uses_existing_mirror_worktree_and_never_clones_or_installs(self):
         s = self.script()
         for needle in ("refs/pull/7/merge", "stale-merge-ref", "no-merge-ref",
-                       "worktree add -q --detach", "worktree remove", "mirror-missing", "no-venv",
+                       "worktree add -q --detach", "worktree remove", "mirror-missing",
                        "too-many", "ionice -c3", "renice -n 19", "@@BUSY"):
             self.assertIn(needle, s)
-        for banned in ("git clone", "pip", "venv ", "--force", "worktree remove -f"):
+        for banned in ("git clone", "--force", "worktree remove -f"):
             self.assertNotIn(banned, s)
         self.assertLess(s.index("@@BUSY"), s.index("worktree add"))
         self.assertNotIn("refs/pull/7/head", s)          # never the head alone
@@ -91,7 +91,7 @@ class Groups(unittest.TestCase):
         """Execute the grouping loop for real with a fake `python` whose rc depends on the group's first arg."""
         import tempfile
         s = self.script()
-        a, b = s.index("SLM_PY="), s.index('echo "@@PYTEST')
+        a, b = s.index('echo "@@SEL'), s.index('echo "@@PYTEST')
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "bin").mkdir()
             fake = Path(d) / "bin" / "python"
@@ -99,7 +99,8 @@ class Groups(unittest.TestCase):
                 f'  {k}/*) echo "FAILED {k}/x::t - boom"; echo tail-of-{k}; exit {v};;\n' for k, v in fake_rc.items())
                 + "  *) exit 0;;\nesac\n")
             fake.chmod(0o755)
-            prog = (f'W={d}/w; V={d}; R={d}; S=$SECONDS; SEL=(autobot-backend/a_test.py autobot-slm-backend/b_test.py '
+            prog = (f'W={d}/w; V={d}; R={d}; S=$SECONDS; SLM_PY={d}/bin/python; '
+                    f'SEL=(autobot-backend/a_test.py autobot-slm-backend/b_test.py '
                     f'repo_tests/c_test.py repo_tests/d_test.py); PATH={d}/bin:$PATH\n' + s[a:b]
                     + 'echo "RC=$RC"\n')
             r = subprocess.run(["bash", "-c", prog], capture_output=True, text=True)
