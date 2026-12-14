@@ -2217,11 +2217,16 @@ def fe_node_dist(raw=None):
     netloc hides the real host), no params, query, fragment or whitespace, no trailing `/` (the URL is
     `<base>/v<ver>/...`). A bad value is a named exit, never a download."""
     raw = FE_NODE_DIST if raw is None else raw
-    p = urllib.parse.urlparse(raw)
-    if (p.scheme.lower() != "https" or not p.hostname or "@" in p.netloc or p.query or p.fragment or p.params
-            or any(c.isspace() for c in raw)):
-        die(f"STACK_LAND_FE_NODE_DIST={raw!r} must be an https://<host>/<path> URL without credentials, params, "
-            f"query, fragment or whitespace: the node download must be encrypted and go where it says", 2)
+    try:
+        p = urllib.parse.urlparse(raw)
+        p.port   # raises ValueError for an out-of-range or non-numeric port
+        bad = (p.scheme.lower() != "https" or not p.hostname or "@" in p.netloc or p.query or p.fragment or p.params
+               or any(c.isspace() for c in raw))
+    except ValueError:
+        bad = True
+    if bad:
+        die(f"STACK_LAND_FE_NODE_DIST={raw!r} must be an https://<host>[:port]/<path> URL without credentials, "
+            f"params, query, fragment or whitespace: the node download must be encrypted and go where it says", 2)
     return f"https://{p.netloc}{p.path.rstrip('/')}"
 
 

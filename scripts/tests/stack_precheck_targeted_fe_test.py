@@ -795,7 +795,8 @@ class Misc(unittest.TestCase):
         self.assertEqual(SL.fe_node_dist("https://mirror.example/a//"), "https://mirror.example/a")
         for bad in ("http://nodejs.org/dist", "ftp://x/dist", "https://user:pw@nodejs.org/dist",
                     "https://nodejs.org@evil.example/dist", "https:///dist", "https://h/d?x=1", "https://h/d#f",
-                    "nodejs.org/dist", "https://:80/d", "https://h/d;p=1", "https://h/a b", "https://h/d\n"):
+                    "nodejs.org/dist", "https://:80/d", "https://h:99999/d", "https://h:abc/d", "https://[::1/d",
+                    "https://h/d;p=1", "https://h/a b", "https://h/d\n"):
             with self.assertRaises(SystemExit, msg=bad) as e:
                 SL.fe_node_dist(bad)
             self.assertEqual(e.exception.code, 2)
