@@ -39,7 +39,8 @@ else [ -z "${SCANSLEEP:-}" ] || sleep "$SCANSLEEP"; [ -z "${FLAKY:-}" ] || exit 
 rc=0; out=""; [ -f FAILS ] && while read -r id; do [ -n "$id" ] || continue
   if [ "$want" = ALL ] || [[ " $* " == *" $id "* ]]; then out="$out$id"$'\n'; rc=1; fi; done <FAILS
 if [ "$rc" -ne 0 ]; then echo "=== FAILURES ==="; while read -r id; do [ -n "$id" ] || continue
-  echo "___ ${id##*::} ___"; echo "${id%%::*}:3: AssertionError"; echo "E   boom in docker-compose.yml"; done <<<"$out"
+  echo "___ ${id##*::} ___"; echo "${id%%::*}:3: AssertionError"
+  echo "E   ${MSG:-boom in docker-compose.yml}"; done <<<"$out"
   echo "=== short test summary info ==="
   while read -r id; do [ -n "$id" ] && echo "FAILED $id - boom"; done <<<"$out"; fi
 exit $rc
@@ -153,7 +154,7 @@ class OncePerStack(Stack, unittest.TestCase):
 
     def test_failure_no_step_explains_goes_to_the_stack_not_to_a_member(self):
         out = "@@GROUP guards rc=1 n=3\n@@FAIL FAILED " + A + " - x\n@@STEP 0 b\n@@STEP 1 s1\n@@STEP 2 s2\n"
-        self.assertEqual(SL.guard_culprits(out, [11, 12], {}, []), ({}, {}, [A], []))
+        self.assertEqual(SL.guard_culprits(out, [11, 12], {}, []), ({}, {}, [A], [], {}))
 
     def test_conftest_that_breaks_plugin_loading_is_collected_and_attributed(self):
         ok, st, _ = self.drive([("", ""), ("", ""), ("", CONF)],
@@ -182,7 +183,7 @@ class BaseRed(Stack, unittest.TestCase):
         out = ("@@GROUP guards rc=1 n=9\n@@FAIL FAILED " + A + " - x\n@@FAIL FAILED " + B + " - y\n"
                "@@STEP 0 b\n@@SF " + A + "\n@@STEP 1 s1\n@@SF " + A + "\n@@STEP 2 s2\n@@SF " + A + "\n@@SF " + B + "\n")
         files = {11: {"svc/x.py"}, 12: {"repo_tests/b_test.py"}}
-        self.assertEqual(SL.guard_culprits(out, [11, 12], files, []), ({12: [B]}, {}, [], [A]))
+        self.assertEqual(SL.guard_culprits(out, [11, 12], files, []), ({12: [B]}, {}, [], [A], {(12, B): True}))
 
 
 class Infra(Stack, unittest.TestCase):
@@ -246,11 +247,18 @@ class FailClosed(Stack, unittest.TestCase):
         self.assertNotIn("green apart", self.out)
         self.assertNotIn("ejections", st)
 
-    def test_collection_import_error_is_infra_not_a_failing_member(self):
-        ok, st, _ = self.drive([("", ""), ("", "")], env={"IMPORTERR": "1"})
+    def test_import_error_in_a_file_no_member_touched_is_infra(self):
+        ok, st, _ = self.drive([("", ""), ("", "")], env={"IMPORTERR": "1"})     # default files: svc/x.py only
         self.assertEqual(ok, 4)
-        self.assertIn("collection-import-error", self.out)
+        self.assertIn("a file no member touched", self.out)
         self.assertNotIn("ejections", st)
+
+    def test_import_error_in_a_test_a_member_added_is_that_members_failure(self):
+        files = {"h11": "svc/x.py\n", "h12": "repo_tests/a_test.py\n"}
+        ok, st, _ = self.drive([("", ""), ("", ""), ("repo_tests/a_test.py", "")], env={"IMPORTERR": "1"}, files=files)
+        self.assertFalse(ok)                                      # not exit 4: a failure, attributed by step
+        self.assertEqual(sorted(st["ejections"]), ["12"])
+        self.assertIn("@@IMPORTERR repo_tests/a_test.py | E   ModuleNotFoundError", self.remote)
 
     def test_scan_step_timeout_is_infra_so_an_unfinished_base_step_cannot_blame_a_member(self):
         with mock.patch.object(SL, "GUARD_SCAN_TIMEOUT", 1):
@@ -277,13 +285,33 @@ class Attribution(Stack, unittest.TestCase):
         self.assertEqual(sorted(st["ejections"]), ["11", "13"])
         self.assertNotIn("12", st["ejections"])
 
-    def test_combination_failure_is_loud_names_candidates_and_ejects_nobody(self):
-        files = {"h11": "svc/y.py\n", "h12": "svc/x.py\n"}
-        ok, st, _ = self.drive([("", ""), ("", ""), (A, "")], files=files)    # 12 turns it red, touches nothing named
+    def test_real_l4_message_naming_no_path_is_attributed_by_step_transition(self):
+        msg = "empty when unset, with no stated reason: {'LLC_SECRET_MASTER_KEY'}"
+        files = {"h11": "svc/y.py\n", "h12": "docker-compose.yml\n", "h13": "svc/z.py\n"}
+        steps = [("", ""), ("", ""), (GUARD_17500, ""), (GUARD_17500, "")]
+        ok, st, _ = self.drive(steps, env={"MSG": msg}, files=files)
         self.assertFalse(ok)
-        self.assertIn(f"@@COMBO {A} COMBINATION FAILURE, nobody ejected", self.out)
-        self.assertIn("candidates: #11, #12", self.out)
-        self.assertEqual(sorted(st["ejections"]), ["stack"])
+        self.assertEqual(sorted(st["ejections"]), ["12"])
+        self.assertIn("attributed to #12 (its merge step turned it red)", self.out)
+        self.assertIn("by step only", self.out)                   # no path named: the transition alone attributes
+
+    def test_member_that_touches_nothing_the_failure_names_is_still_attributed(self):
+        files = {"h11": "svc/y.py\n", "h12": "svc/x.py\n"}
+        ok, st, _ = self.drive([("", ""), ("", ""), (A, "")], files=files)
+        self.assertFalse(ok)
+        self.assertEqual(sorted(st["ejections"]), ["12"])
+        self.assertNotIn("@@COMBO", self.out)
+
+    def test_inconsistent_scan_is_a_loud_combo_naming_candidates(self):
+        # red at step 2, green at the tip step, red in the full run
+        out = ("@@GROUP guards rc=1 n=3\n@@FAIL FAILED " + A + " - x\n@@STEP 0 b\n@@STEP 1 s1\n@@STEP 2 s2\n"
+               "@@SF " + A + "\n@@STEP 3 s3\n")
+        who, combo, whole, _, _ = SL.guard_culprits(out, [11, 12, 13], {}, [])
+        self.assertEqual((who, combo, whole), ({}, {A: [11, 12]}, []))
+        st = {"tip": "t" * 40}
+        with mock.patch.object(SL, "eject_precheck"), mock.patch("builtins.print") as pr:
+            self.assertFalse(SL.guard_report(st, {"fails": [], "fblk": []}, who, combo, whole, []))
+        self.assertIn("@@COMBO", "\n".join(str(c.args[0]) for c in pr.call_args_list if c.args))
 
     def test_flaky_failure_is_loud_and_ejects_nobody(self):
         ok, st, _ = self.drive([("", ""), ("", ""), (A, "")], env={"FLAKY": "1"})

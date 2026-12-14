@@ -1249,12 +1249,13 @@ python -c "import xdist" >/dev/null 2>&1 \\
 
 
 def guard_import_check():
-    """Remote, red only: an ImportError / ModuleNotFoundError inside an `ERROR collecting` section of the guard
-    session's log (the first log) is the host missing something a guard imports = `@@INFRA`, never a PR failure and
-    never dropped as base-red. A conftest scope's own import failure stays attributable (it is a member's conftest)."""
-    return '''IMP=$(awk '/^_+ ERROR collecting /{c=1; next} /^[_=]+ /{c=0} \\
-  c && /^E +(ImportError|ModuleNotFoundError)/{print; exit}' "${GLOGS[0]}" 2>/dev/null)
-[ -z "$IMP" ] || { echo "@@INFRA collection-import-error: $IMP"; exit 0; }
+    """Remote, red only: every ImportError / ModuleNotFoundError inside an `ERROR collecting <file>` section of the
+    guard session's log (the first log) as `@@IMPORTERR <file> | <line>`. The local side decides: the file was added or
+    changed by a member = that member's failure (attributed by step like any other); a file no member touched = INFRA
+    (the host lacks something), never dropped as base-red."""
+    return '''awk '/^_+ ERROR collecting /{p=$0; sub(/^_+ ERROR collecting /, "", p); sub(/ _+$/, "", p); c=1; next} \\
+  /^[_=]+ /{c=0} c && /^E +(ImportError|ModuleNotFoundError)/{print "@@IMPORTERR " p " | " $0; c=0}' \\
+  "${GLOGS[0]}" 2>/dev/null
 '''
 
 
@@ -1379,28 +1380,26 @@ def touches(files, unit, named):
 
 
 def guard_culprits(out, members, files, block):
-    """(who, combo, whole, base_red) for the units red on the tip and green on the base. A member is attributed to a
-    unit when its step turns the unit red (red there, green on the step before - EVERY such member, a unit can turn red
-    again later) and its own diff touches what the failure names. A turn by members that touch nothing the failure
-    names is a combination: {unit: candidate members}, never an ejection. `whole`: red in the full run, green alone at
-    every step (flaky / order-dependent). `base_red` ejects nobody. `files` = {pr: changed paths}."""
+    """(who, combo, whole, base_red, notes) for the units red on the tip and green on the base. The scan is cumulative
+    (step k = base + members 1..k): a unit green at step k-1 and red at step k is attributed to member k, whatever the
+    failure text says (EVERY such member: a unit that turns red again later is attributed too). Path touch is only a
+    confidence note: notes[(pr, unit)] is True when the member's diff touches what the failure names. `combo` = an
+    inconsistent scan: red at an intermediate step, green at the tip step, red in the full run -> {unit: candidates};
+    `whole`: red in the full run, green alone at every step (flaky / order-dependent). `base_red` ejects nobody."""
     steps, tip = guard_steps(out), guard_tip_units(out)
     base_red = tip & steps.get(0, set())
-    who, combo, whole = {}, {}, []
+    who, combo, whole, notes = {}, {}, [], {}
     for u in sorted(tip - base_red):
         red = lambda i: u in steps.get(i, set())
         turned = [i for i in range(1, len(members) + 1) if red(i) and not red(i - 1)]
         named = set(PATH_RE.findall("\n".join(new_block(block, {u}))))
-        hit = [members[i - 1] for i in turned if touches(files.get(members[i - 1], ()), u, named)]
-        if hit:
-            for pr in hit:
-                who.setdefault(pr, []).append(u)
-        elif turned:
-            upto = members[:max(turned)]
-            combo[u] = [m for m in upto if touches(files.get(m, ()), u, named)] or upto
-        else:
-            whole.append(u)
-    return who, combo, whole, sorted(base_red)
+        for i in turned if red(len(members)) else []:
+            who.setdefault(members[i - 1], []).append(u)
+            notes[(members[i - 1], u)] = touches(files.get(members[i - 1], ()), u, named)
+        if not (turned and red(len(members))):
+            seen = [i for i in range(1, len(members) + 1) if red(i)]
+            (combo.__setitem__(u, members[:max(seen)]) if seen else whole.append(u))
+    return who, combo, whole, sorted(base_red), notes
 
 
 def streak_read():
@@ -1465,8 +1464,9 @@ def guard_remote(st, files):
         precheck_unreachable("the guard pre-check timed out")
 
 
-def guard_verdict(out, rc):
-    """Remote output -> parsed result; exits on busy host, unreachable ssh, setup failure and every @@INFRA line."""
+def guard_verdict(out, rc, files=None):
+    """Remote output -> parsed result; exits on busy host, unreachable ssh, setup failure, every @@INFRA line and an
+    import failure in a test file no member touched (the host, not a member)."""
     res = parse_precheck(out)
     if res["busy"]:
         refuse_busy(res["busy"][0])
@@ -1475,6 +1475,9 @@ def guard_verdict(out, rc):
     if res["setup"]:
         die("PRECHECK FAILED (sidepiece setup): " + "; ".join(res["setup"]), 3)
     infra = re.findall(r"^@@INFRA (.*)$", out, re.M)
+    mine = set().union(*(files or {}).values())
+    infra += [f"collection-import-error in {f}, a file no member touched: {why}"
+              for f, why in re.findall(r"^@@IMPORTERR (\S+) \| (.*)$", out, re.M) if f not in mine]
     if infra:
         guards_infra("; ".join(infra))
     return res
@@ -1487,7 +1490,7 @@ def run_guards(st):
     if not files:
         return True
     rc, out = guard_remote(st, sorted(set().union(*files.values())))
-    res = guard_verdict(out, rc)
+    res = guard_verdict(out, rc, files)
     if res["pytest_rc"] and not guard_tip_units(out):     # fail closed here too, whatever the remote said
         guards_infra(f"pytest rc={res['pytest_rc']} with no parseable failing id")
     streak_write(0)                     # a verdict that was not INFRA ends the streak
@@ -1510,20 +1513,27 @@ def new_block(block, new):
     return [l for sec in secs if any(k in "\n".join(sec) for k in keys) for l in sec]
 
 
-def guard_report(st, res, who, combo, whole, base_red):
-    """Print the verdict; eject only the attributed members. Units red on the base are named and never ejected; a
-    combination and a whole-stack failure are LOUD and eject nobody."""
+def guard_report(st, res, who, combo, whole, base_red, notes=None):
+    """Print the verdict; eject the members whose merge step turned a guard red. Units red on the base are named and
+    never ejected; an inconsistent scan (@@COMBO) and a whole-stack failure (@@WHOLE) are LOUD and eject nobody."""
     for u in base_red:
         print(f"  already red on the stack base (not ejected): {u}")
     if not (who or combo or whole):
         print(f"guards @ {st['tip'][:9]}: green apart from failures already red on the base")
         return True
     print("PRECHECK FAILED (guards)")
-    print("\n".join(f"  attributed to #{pr}: {', '.join(u)}" for pr, u in sorted(who.items())))
-    print("\n".join(f"@@COMBO {u} COMBINATION FAILURE, nobody ejected: no single member's own change touches what it "
-                    f"names; candidates: {', '.join('#' + str(m) for m in c)}" for u, c in sorted(combo.items())))
+    for pr, us in sorted(who.items()):
+        print(f"  attributed to #{pr} (its merge step turned it red): "
+              + ", ".join(f"{u} [{'names a path it changed' if (notes or {}).get((pr, u)) else 'by step only'}]"
+                          for u in us))
+    print("\n".join(f"@@COMBO {u} INCONSISTENT SCAN, nobody ejected: red at an intermediate step, green at the tip "
+                    f"step, red in the full run; candidates: {', '.join('#' + str(m) for m in c)}"
+                    for u, c in sorted(combo.items())))
     print("\n".join(f"@@WHOLE {u} FLAKY OR ORDER-DEPENDENT, nobody ejected: red in the full guard run, green alone at "
                     f"every step" for u in whole))
+    if who:
+        print("  after the ejection the stack is rebuilt and the guards re-run: a later member breaking the same id "
+              "(hidden while an earlier culprit stays merged) is found then")
     new = {u for us in who.values() for u in us} | set(combo) | set(whole)
     fails = [f for f in res["fails"] if re.sub(r"^\w+ (\S+).*$", r"\1", f) in new]
     shown = {**res, "fails": fails, "fblk": new_block(res["fblk"], new)}
