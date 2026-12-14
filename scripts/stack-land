@@ -7,7 +7,9 @@
   stack-land --build [--max 8] [--dry-run] N.. build the stack (no-ff merge commits on origin/main), push
                                                stack/<id>, dispatch ci.yml
   stack-land --precheck-targeted N..           sidepiece: run only the tests each PR touches (own tests, sibling tests,
-                                               GUARD_TESTS) from a PR-head worktree on the EXISTING mirror + venv;
+                                               GUARD_TESTS) plus the whole repo_tests/ guard dir and
+                                               a changed conftest's collect scope (#196), from a PR-merge
+                                               worktree on the EXISTING mirror + venv;
                                                `pass | fail <nodeids> | skipped <reason>` per PR. With --build it
                                                drops failing members (`DROPPED #N: precheck fail ...`) and continues
   stack-land --build --precheck-targeted N..   after the push, also runs CI's short-check selection (read from the
@@ -1199,7 +1201,7 @@ def short_check_report(res, who):
 # `git worktree add --detach` a throwaway, run only the tests the PR touches in the newest EXISTING venv.
 # Never a clone, never a venv build, never pip: a missing mirror or venv is `skipped <reason>`.
 TARGETED_MAX = int(os.environ.get("STACK_LAND_TARGETED_MAX", "40"))   # test files per PR, else skipped too-many
-TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   # seconds, per PR (all groups)
+TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "1800"))   # seconds, per PR (all groups + guards)
 TARGETED_GROUP_TAIL = 40     # output lines surfaced for a group that ends in a collection/usage error (rc not 0/1)
 # The mirror is bare: it has refs/heads/main (fetched by the merge check) but no origin/main, which the ratchet and
 # reach-floor tests (repo_tests/_ratchet_base.py, via AUTOBOT_RATCHET_BASE_REF; _reach_base.py reuses its base) need.
@@ -1209,6 +1211,32 @@ GUARD_TESTS = (
     ("pipeline-scripts/preboard_guard_lane_skips.py", "repo_tests/preboard_guard_lane_21359_test.py"),
     ("*_test.py", "repo_tests/preboard_guard_lane_21359_test.py"),
 )
+# dev-skills #196: the guard tests that judge a PR's changed files (a compose passthrough, a conftest stub) are
+# repo-wide and read paths no sibling-name rule maps, so EVERY targeted run also runs the whole guard directory in its
+# own session (the exact marker filter CI's python-suite uses) and, for a changed conftest.py, collects its directory.
+GUARD_DIR = "repo_tests"
+GUARD_MARKERS = "not integration and not slow and not distributed and not performance"
+GUARD_WORKERS = int(os.environ.get("STACK_LAND_GUARD_WORKERS", "4"))    # xdist workers, only when xdist is installed
+
+
+def conftest_chains(files):
+    """Changed paths -> de-duplicated collect-scope chains, each `nearest:...:outermost` directory names; the remote
+    script takes the first directory that holds a conftest.py. A changed conftest.py scopes its own directory (`.` =
+    the root one: every top-level root with a conftest.py). A changed .py source scopes only the nearest conftest below
+    a top-level root (a root's own conftest loads in the guard session; a whole root per PR is dear)."""
+    out = []
+    for f in files:
+        d, _, name = f.rpartition("/")
+        if name == "conftest.py":
+            chain = [d or "."]
+        elif name.endswith(".py"):
+            parts = d.split("/") if d else []
+            chain = ["/".join(parts[:i]) for i in range(len(parts), 1, -1)]
+        else:
+            chain = []
+        if chain:
+            out.append(":".join(chain))
+    return list(dict.fromkeys(out))
 
 
 def is_test_file(path):
@@ -1275,7 +1303,39 @@ echo "@@MERGE $MR"
 '''
 
 
-def targeted_groups_script():
+def guard_phase_script(chains=()):
+    """Remote part after the per-root groups: the whole guard dir in ONE session with CI's marker filter (xdist when
+    installed; no file cap), then `--collect-only` of each conftest scope (an import / pytest_plugins failure is rc 2).
+    Both report as @@GROUP lines; skipped when the tree has no guard directory."""
+    q = shlex.quote
+    return f'''CHAINS=({" ".join(q(c) for c in chains)})
+GUARD_RUN() {{ local name="$1" PY="$2" r; shift 2; GI=$((GI+1)); GL="$W.$GI.log"
+  local B=$(({TARGETED_TIMEOUT}-(SECONDS-S)))
+  if [ "$B" -le 0 ]; then r=124; : >"$GL"; else
+    timeout "$B" nice -n 19 ionice -c3 "$PY" -m pytest "$@" -q -p no:cacheprovider --basetemp="$W.bt/$GI" \\
+      -rfE >"$GL" 2>&1; r=$?; fi
+  [ "$r" -eq 5 ] && r=0
+  echo "@@GROUP $name rc=$r n=1"; grep -E '^(FAILED|ERROR) ' "$GL" | sed 's/^/@@FAIL /'
+  if [ "$r" -ne 0 ] && [ "$r" -ne 1 ]; then tail -n {TARGETED_GROUP_TAIL} "$GL" | sed "s|^|@@PTAIL [$name] |"; fi
+  [ "$r" -gt "$RC" ] && RC=$r
+  if [ "$r" -ne 0 ]; then mkdir -p "$E" && mv -f "$GL" "$E/"; else rm -f "$GL"; fi; }}
+if [ -d {GUARD_DIR} ]; then XD=()
+  "$PYTHON_GUARD" -c 'import xdist' >/dev/null 2>&1 && XD=(-n {GUARD_WORKERS} --dist loadscope)
+  GUARD_RUN guards "$PYTHON_GUARD" {GUARD_DIR} -m {q(GUARD_MARKERS)} ${{XD[@]+"${{XD[@]}}"}}
+  CS=(); for ch in ${{CHAINS[@]+"${{CHAINS[@]}}"}}; do IFS=: read -ra A <<<"$ch"
+    for d in "${{A[@]}}"; do
+      if [ "$d" = . ]; then for c in */conftest.py; do [ -f "$c" ] && CS+=("${{c%/*}}"); done; break; fi
+      [ -f "$d/conftest.py" ] && {{ CS+=("$d"); break; }}; done; done
+  mapfile -t CS < <(printf '%s\n' ${{CS[@]+"${{CS[@]}}"}} | sort -u)
+  for d in ${{CS[@]+"${{CS[@]}}"}}; do [ -n "$d" ] && [ "$d" != {GUARD_DIR} ] || continue; skip=""
+    for o in ${{CS[@]+"${{CS[@]}}"}}; do case "$d" in "$o"/*) skip=1;; esac; done; [ -n "$skip" ] && continue
+    PY=python; case "$d" in autobot-slm-backend*) PY="$SLM_PY";; esac
+    GUARD_RUN "collect:$d" "$PY" --collect-only "$d"; done
+fi
+'''
+
+
+def targeted_groups_script(chains=()):
     """Remote part: one pytest session per top-level root (ci.yml #13084: autobot-backend and autobot-slm-backend must
     not share a session), the SLM group on the SLM interpreter, rc = worst group, all FAILED ids, and the last
     TARGETED_GROUP_TAIL lines of any group that ended in a collection/usage error (rc not 0/1). pytest's basetemp is on
@@ -1286,7 +1346,8 @@ def targeted_groups_script():
 E="$R/evidence/${{W##*/}}"; mkdir -p "$W.bt"   # pytest creates each group's --basetemp without parents (#191)
 export AUTOBOT_RATCHET_BASE_REF={TARGETED_BASE_REF}
 SLM_PY="$V/bin/python"; [ -x "$R/venvs/slm/bin/python" ] && SLM_PY="$R/venvs/slm/bin/python"
-declare -A GRP; for f in "${{SEL[@]}}"; do g="${{f%%/*}}"; case "$f" in */*) ;; *) g=.;; esac; GRP[$g]+="$f"$'\n'; done
+declare -A GRP
+for f in ${{SEL[@]+"${{SEL[@]}}"}}; do g="${{f%%/*}}"; case "$f" in */*) ;; *) g=.;; esac; GRP[$g]+="$f"$'\n'; done
 RC=0; GI=0
 for g in $(printf '%s\n' "${{!GRP[@]}}" | sort); do
   mapfile -t G < <(printf '%s' "${{GRP[$g]}}"); GI=$((GI+1)); PY=python; [ "$g" = autobot-slm-backend ] && PY="$SLM_PY"
@@ -1301,11 +1362,12 @@ for g in $(printf '%s\n' "${{!GRP[@]}}" | sort); do
   if [ "$r" -ne 0 ]; then mkdir -p "$E" && mv -f "$GL" "$E/"; else rm -f "$GL"; fi
 done
 [ -d "$E" ] && echo "@@EVID $E" && fblk "$E"/*.log
-echo "@@PYTEST rc=$RC seconds=$((SECONDS-S))"
+PYTHON_GUARD=python
+{guard_phase_script(chains)}echo "@@PYTEST rc=$RC seconds=$((SECONDS-S))"
 '''
 
 
-def targeted_script(n, cands, tag, merge_sha, head_sha):
+def targeted_script(n, cands, tag, merge_sha, head_sha, chains=()):
     """Remote script: busy guard, fetch refs/pull/N/merge (the PR merged onto main) and main into the EXISTING
     mirror, verify parent1 == main tip, parent2 == PR head, ref == API merge_commit_sha, throwaway detached worktree,
     newest EXISTING venv, pytest on the existing candidates. Always removes the worktree (never --force; dirty is
@@ -1324,9 +1386,9 @@ V=""; for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null); do case "$d" in *.tmp-*) con
 {targeted_merge_check(n, merge_sha, head_sha)}mkdir -p "$R/work"; git -C "$M" worktree add -q --detach "$W" "$MR" \\
   || {{ echo "@@SKIP worktree-failed"; exit 0; }}
 cd "$W"; SEL=(); for f in {" ".join(q(c) for c in cands)}; do [ -f "$f" ] && SEL+=("$f"); done
-[ "${{#SEL[@]}}" -gt 0 ] || {{ echo "@@SKIP no-tests"; exit 0; }}
+[ "${{#SEL[@]}}" -gt 0 ] || [ -d {GUARD_DIR} ] || {{ echo "@@SKIP no-tests"; exit 0; }}
 [ "${{#SEL[@]}}" -le {TARGETED_MAX} ] || {{ echo "@@SKIP too-many"; exit 0; }}
-{targeted_groups_script()}'''
+{targeted_groups_script(chains)}'''
 
 
 def targeted_verdict(out):
@@ -1350,15 +1412,14 @@ def targeted_verdict(out):
 
 def targeted_one(n):
     """Targeted pre-check of one PR on sidepiece. Returns the verdict string."""
-    cands = targeted_candidates(pr_changed_files(n))
-    if not cands:
-        return "skipped no-tests"
+    files = pr_changed_files(n)
+    cands = targeted_candidates(files)     # may be empty: the guards (#196) still run
     merge, head, skip = pr_merge_info(n)
     if skip:
         return f"skipped {skip}"
     tag = f"{n}-{uuid.uuid4().hex[:8]}"
     try:
-        rc, out = ssh_run(targeted_script(n, cands, tag, merge, head), TARGETED_TIMEOUT + 600)
+        rc, out = ssh_run(targeted_script(n, cands, tag, merge, head, conftest_chains(files)), TARGETED_TIMEOUT + 600)
     except subprocess.TimeoutExpired:
         precheck_unreachable(f"the targeted pre-check of #{n} timed out")
     if rc == 255:
