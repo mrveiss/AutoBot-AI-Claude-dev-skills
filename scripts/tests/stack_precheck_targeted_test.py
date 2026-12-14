@@ -59,7 +59,7 @@ class Script(unittest.TestCase):
         s = self.script()
         self.assertIn('--basetemp="$W.bt/$GI"', s)
         self.assertIn('cleanup() { rm -rf "$W.bt";', s)
-        self.assertEqual(set(re.findall(r'--basetemp="([^"]+)"', s)), {"$W.bt/$GI"})   # only this path
+        self.assertEqual(re.findall(r'--basetemp="([^"]+)"', s), ["$W.bt/$GI"])   # only that path, never a literal dir
         self.assertIn('W="$R/work/targeted-', s)                                  # $W is on disk under $R/work
 
     def test_bash_syntax_is_valid(self):
@@ -75,7 +75,7 @@ class Groups(unittest.TestCase):
 
     def test_one_pytest_session_per_root_not_one_mixed_session(self):
         s = self.script()
-        self.assertEqual(s.count("-m pytest"), 2)               # the per-group loop + the guard phase (#196)
+        self.assertEqual(s.count("-m pytest"), 1)               # one call site, inside the per-group loop
         self.assertIn('GRP[$g]+=', s)
         self.assertNotIn('pytest "${SEL[@]}"', s)
         self.assertIn('"$PY" -m pytest "${G[@]}"', s)
@@ -206,11 +206,11 @@ class Run(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("#1: skipped no-venv", out)
 
-    def test_no_candidates_still_reaches_the_host_for_the_guards(self):
-        """#196: a PR with no sibling tests (a compose file) still runs repo_tests/ on the host."""
-        rc, ssh, out = self.run_cmd([PASS, PASS], files=("docs/a.md",))
+    def test_no_candidates_never_reaches_the_host(self):
+        rc, ssh, out = self.run_cmd([], files=("docs/a.md",))
         self.assertEqual(rc, 0)
-        self.assertEqual(ssh.call_count, 2)
+        ssh.assert_not_called()
+        self.assertIn("#1: skipped no-tests", out)
 
     def test_missing_env_refuses(self):
         with mock.patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit) as cm:
