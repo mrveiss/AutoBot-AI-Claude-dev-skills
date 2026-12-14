@@ -30,8 +30,8 @@ No active trainmaster is assumed; when one is active (ledger hold `trainmaster`)
 Prints the queue + an ATTENTION block (JSON lines) the coordinator session relays to owners.
 State: ~/.claude/state/pr-coordinator/ (notified keys, queue.md). PR state is read through scripts/pr_state.py (L9.5).
 """
-import datetime, fcntl, functools, hashlib, importlib.machinery, importlib.util, json, os, re, subprocess, sys
-import tempfile, threading, time
+import contextlib, datetime, fcntl, functools, hashlib, importlib.machinery, importlib.util, json, os, re
+import signal, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -310,32 +310,99 @@ def check_read_budget():
         raise ReadBudgetSpent("read budget spent")
 
 
-def sh_rc(*cmd):
-    """(returncode, stdout, stderr): for the calls whose failure must be read, not swallowed."""
+def _child_env(cmd):
+    """Every git call runs with no credential prompt: a prompt on a closed stdin hangs instead of failing."""
+    return {**os.environ, "GIT_TERMINAL_PROMPT": "0"} if cmd and cmd[0] == "git" else None
+
+
+def kill_group(p):
+    """SIGKILL the child's whole process group (it is its own session leader): no orphaned grandchild survives."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(p.pid, signal.SIGKILL)
+
+
+KILL_DRAIN = float(os.environ.get("PR_COORDINATOR_KILL_DRAIN", "5"))   # seconds to collect output after a group kill
+STEP_TIMEOUT = [None]    # default deadline for sh/sh_rc/gql calls that pass none; set by step_deadline()
+
+
+@contextlib.contextmanager
+def step_deadline(secs):
+    """Every sh/sh_rc/gql call inside that passes no timeout of its own gets `secs`: one switch bounds a whole phase
+    (stack-land's pre-merge gates) without threading a timeout through every helper."""
+    saved, STEP_TIMEOUT[0] = STEP_TIMEOUT[0], secs
+    try:
+        yield
+    finally:
+        STEP_TIMEOUT[0] = saved
+
+
+def _text(x):
+    return x.decode("utf-8", "replace") if isinstance(x, bytes) else (x or "")
+
+
+def drain_after_kill(p):
+    """(stdout, stderr) collected for at most KILL_DRAIN seconds after the group kill; a grandchild that left the
+    group and still holds a pipe cannot hang the caller: the pipes are closed and the partial output is kept."""
+    try:
+        return p.communicate(timeout=KILL_DRAIN)
+    except subprocess.TimeoutExpired as e:
+        for f in (p.stdout, p.stderr):
+            f.close()
+        return _text(e.output), _text(e.stderr)
+
+
+def run_bounded(cmd, timeout):
+    """(returncode, stdout, stderr) of `cmd` run in its own process group; on expiry the group is killed and
+    subprocess.TimeoutExpired raised, carrying whatever output the child had produced."""
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                          env=_child_env(cmd), start_new_session=True) as p:
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_group(p)
+            out, err = drain_after_kill(p)
+            raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err) from None
+    return p.returncode, out, err
+
+
+def sh_rc(*cmd, timeout=None):
+    """(returncode, stdout, stderr): for the calls whose failure must be read, not swallowed. `timeout` (seconds)
+    bounds the call: its process group is killed and subprocess.TimeoutExpired raised (a timed-out call is never
+    cached)."""
     hit = read_cache_get("rc", cmd)
     if hit is not None:
         return hit
     check_read_budget()
     count_call(cmd)
-    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
-    out = (p.returncode, p.stdout.strip(), p.stderr.strip())
-    if p.returncode == 0:
+    timeout = STEP_TIMEOUT[0] if timeout is None else timeout
+    if timeout is None:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=_child_env(cmd))
+        rc, so, se = p.returncode, p.stdout, p.stderr
+    else:
+        rc, so, se = run_bounded(cmd, timeout)
+    out = (rc, so.strip(), se.strip())
+    if rc == 0:
         read_cache_put("rc", cmd, out)
     return out
 
 
-def sh(*cmd, check=False):
+def sh(*cmd, check=False, timeout=None):
     hit = read_cache_get("sh", cmd)
     if hit is not None:
         return hit
     check_read_budget()
     count_call(cmd)
-    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
-    if check and p.returncode:
-        raise SystemExit(f"{cmd[0]} failed: {p.stderr.strip()[:300]}")
-    if p.returncode == 0:
-        read_cache_put("sh", cmd, p.stdout.strip())
-    return p.stdout.strip()
+    timeout = STEP_TIMEOUT[0] if timeout is None else timeout
+    if timeout is None:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        rc, so, se = p.returncode, p.stdout, p.stderr
+    else:
+        rc, so, se = run_bounded(cmd, timeout)
+    if check and rc:
+        raise SystemExit(f"{cmd[0]} failed: {se.strip()[:300]}")
+    if rc == 0:
+        read_cache_put("sh", cmd, so.strip())
+    return so.strip()
 
 
 @functools.lru_cache(maxsize=None)
@@ -348,11 +415,11 @@ def ledger_mod():
     return mod
 
 
-def gql(query, **var):
+def gql(query, timeout=None, **var):
     args = ["gh", "api", "graphql", "-f", f"query={query}"] + [x for k, v in var.items() for x in ("-f", f"{k}={v}")]
     for attempt in range(3):                  # a heavy page can come back truncated; retry before failing
         try:
-            return json.loads(sh(*args, check=True))["data"]
+            return json.loads(sh(*args, check=True, timeout=timeout))["data"]
         except (ValueError, KeyError, TypeError, SystemExit):
             if attempt == 2:
                 raise
@@ -993,9 +1060,23 @@ def cutover_done():
     return cutover_state() is True
 
 
+LEDGER_SOCKET_TIMEOUT = float(os.environ.get("PR_COORDINATOR_LEDGER_SOCKET_TIMEOUT", "10"))   # seconds per redis op
+
+
+def ledger_client():
+    """THE ledger redis client (the tick's and every helper's), with socket timeouts: a hung ledger socket fails the
+    call instead of blocking. No call on it blocks by design (scan_iter, hget, hgetall, exists, hold writes: all short),
+    so one constant covers every use."""
+    r = ledger_mod().conn()
+    pool = r.connection_pool
+    pool.connection_kwargs.update(socket_timeout=LEDGER_SOCKET_TIMEOUT, socket_connect_timeout=LEDGER_SOCKET_TIMEOUT)
+    pool.disconnect()                   # connections opened before the kwargs existed are redialled with them
+    return r
+
+
 def _redis():
     if not _REDIS:
-        _REDIS.append(ledger_mod().conn())
+        _REDIS.append(ledger_client())
     return _REDIS[0]
 
 
@@ -1860,7 +1941,7 @@ def _force_push_times(n):
     count_call(("gh",))
     proc = subprocess.run(["gh", "api", f"repos/{REPO}/issues/{n}/timeline?per_page=100", "--paginate", "--jq",
                            '.[]|select(.event=="head_ref_force_pushed")|.created_at'],
-                          capture_output=True, text=True, encoding="utf-8")
+                          capture_output=True, text=True, encoding="utf-8", timeout=STEP_TIMEOUT[0])
     return proc.returncode == 0, proc.stdout.split()
 
 
@@ -1977,6 +2058,8 @@ def _clean_merge_carry(approved, head, pr=None):
             return ""
         main_side = _merge_diff([parents[1], head])
         return parents[1] if main_side and main_side == _merge_diff([f"{parents[1]}...{full}"]) else ""
+    except subprocess.TimeoutExpired:
+        raise                                 # a deadline is not a verdict: the caller names it (land_gates' die)
     except Exception as e:                    # a tick must never abort on the carry path: fail closed
         _plog(f"clean_merge_carry failing closed on {type(e).__name__}: {str(e)[:200]}")
         return ""
@@ -3562,7 +3645,7 @@ def guarded_pr_pass(p, r, lg, ctx, seen, log, attention, eligible):
 def main():
     tick_clock_start()
     lg = ledger_mod()
-    r = lg.conn()
+    r = ledger_client()
     _REDIS[:] = [r]
     STATE.mkdir(parents=True, exist_ok=True)
     seen_path = STATE / "notified.json"
@@ -3668,8 +3751,7 @@ def main():
 def degraded_tick(err):
     """GraphQL refused (secondary rate limit): keep rule 2 alive on REST alone. Slots stay as held;
     every other open PR's runs are cancelled. No pages, no slot moves, no merges until GraphQL returns."""
-    lg = ledger_mod()
-    r = lg.conn()
+    r = ledger_client()
     STATE.mkdir(parents=True, exist_ok=True)
     recent_path = STATE / "recent-cancels.json"
     if recent_path.exists():

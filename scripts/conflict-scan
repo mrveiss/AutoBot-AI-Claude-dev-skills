@@ -4,26 +4,95 @@
 # Owner rule 2026-09-19 (#16965 sat 392 behind and conflicted on update): conflicts must surface the
 # moment main moves, not on the train's turn. safe-merge runs this after every merge.
 # Git 2.34 here: uses the 3-arg `git merge-tree` and counts +<<<<<<< markers (no --write-tree).
+#
+# Exit codes: 0 = scan finished, or skipped because another scan holds the scratch lock (named on stdout);
+# 3 = a bounded step failed or timed out (clone, fetch of main, gh pr list), named on stderr. A later scan retries.
+# #186: runs in its OWN scratch repo (CONFLICT_SCAN_SCRATCH), never in the caller's checkout, so a landing from the
+# coordinator's read-only main tree leaves that tree alone. Every git and gh call has a deadline (#185) and git never
+# prompts for credentials. CONFLICT lines and a final summary go to stdout (stack-land redirects them to a log).
+#   (scratch change: it used to fetch into the caller's checkout; callers that want the cheap first clone pass
+#    CONFLICT_SCAN_REFERENCE, as stack-land and safe-merge do. One scan at a time per scratch: flock on <scratch>.lock.)
+#   CONFLICT_SCAN_SCRATCH    scratch repo dir (default: $XDG_STATE_HOME or ~/.local/state, conflict-scan/repo)
+#   CONFLICT_SCAN_REFERENCE  a checkout whose objects the first clone borrows (default: none)
+#   CONFLICT_SCAN_URL        remote to clone (default: the reference's origin, else github.com/$REPO)
+#   CONFLICT_SCAN_GIT_TIMEOUT / CONFLICT_SCAN_GH_TIMEOUT / CONFLICT_SCAN_LOCAL_TIMEOUT  seconds per call class
 set -u
+export GIT_TERMINAL_PROMPT=0
 REPO=mrveiss/AutoBot-AI
-cd "$(git rev-parse --show-toplevel 2>/dev/null || echo "$HOME/AutoBot-Ai/AutoBot-AI")" || exit 2
-git fetch -q origin main 2>/dev/null
-list=$(gh pr list --repo $REPO --state open --base main --limit 200 --json number,headRefName -q '.[]|"\(.number) \(.headRefName)"')
+GIT_T=${CONFLICT_SCAN_GIT_TIMEOUT:-120}      # fetch / clone
+GH_T=${CONFLICT_SCAN_GH_TIMEOUT:-120}        # gh pr list, ledger lookups
+LOCAL_T=${CONFLICT_SCAN_LOCAL_TIMEOUT:-60}   # merge-base / merge-tree / rev-parse on the local repo
+HERE=$(cd "$(dirname "$0")" && pwd)
+SCR=${CONFLICT_SCAN_SCRATCH:-${XDG_STATE_HOME:-$HOME/.local/state}/conflict-scan/repo}
+REF=${CONFLICT_SCAN_REFERENCE:-}
+MARKER=.conflict-scan-scratch    # written at clone time; the only thing that makes a scratch dir removable
+started=$SECONDS
+
+fail() { echo "conflict-scan: $*" >&2; exit 3; }
+
+alternates_ok() {
+  local f="$SCR/.git/objects/info/alternates" a
+  [ -f "$f" ] || return 0
+  while read -r a; do [ -z "$a" ] || [ -d "$a" ] || return 1; done <"$f"
+}
+
+ensure_scratch() {
+  if [ -d "$SCR/.git" ]; then
+    alternates_ok && return 0
+    # Only a repo this script cloned (it wrote the marker) may be removed: CONFLICT_SCAN_SCRATCH is the caller's input.
+    [ -f "$SCR/$MARKER" ] \
+      || fail "an alternate of $SCR is gone but it has no $MARKER (not a conflict-scan scratch); refusing to remove it"
+    echo "conflict-scan: an alternate of $SCR is gone (its reference checkout was removed); re-cloning the scratch" >&2
+    rm -rf "$SCR"
+  fi
+  local existed=0
+  [ -e "$SCR" ] && existed=1
+  local url=${CONFLICT_SCAN_URL:-}
+  if [ -z "$url" ] && [ -n "$REF" ]; then
+    url=$(timeout -k 5 "$LOCAL_T" git -C "$REF" remote get-url origin 2>/dev/null)
+  fi
+  url=${url:-https://github.com/$REPO.git}
+  mkdir -p "$(dirname "$SCR")" || fail "cannot create $(dirname "$SCR")"
+  local ref_args=()
+  [ -n "$REF" ] && [ -d "$REF" ] && ref_args=(--reference "$REF")
+  timeout -k 5 "$GIT_T" git clone -q --no-checkout ${ref_args[@]+"${ref_args[@]}"} "$url" "$SCR" \
+    || { [ "$existed" -eq 0 ] && rm -rf "$SCR"; fail "scratch clone failed or timed out after ${GIT_T}s"; }
+  : >"$SCR/$MARKER" || fail "cannot write $SCR/$MARKER"
+}
+
+g() { timeout -k 5 "$LOCAL_T" git -C "$SCR" "$@"; }
+gnet() { timeout -k 5 "$GIT_T" git -C "$SCR" "$@"; }
+
+mkdir -p "$(dirname "$SCR")" || fail "cannot create $(dirname "$SCR")"
+exec 9>"$SCR.lock"
+flock -n 9 || { echo "conflict-scan: another scan holds $SCR.lock; skipped (it lists the same conflicts)"; exit 0; }
+ensure_scratch
+gnet fetch -q origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null \
+  || fail "fetch of main failed or timed out after ${GIT_T}s"
+list=$(timeout -k 5 "$GH_T" gh pr list --repo $REPO --state open --base main --limit 200 --json number,headRefName \
+  -q '.[]|"\(.number) \(.headRefName)"') || fail "gh pr list failed or timed out after ${GH_T}s"
 # shellcheck disable=SC2046
-git fetch -q origin $(awk '{print $2}' <<<"$list" | tr '\n' ' ') 2>/dev/null
+gnet fetch -q origin $(awk '{print "+refs/heads/"$2":refs/remotes/origin/"$2}' <<<"$list" | tr '\n' ' ') 2>/dev/null \
+  || echo "conflict-scan: fetch of PR branches failed or timed out after ${GIT_T}s; scanning what is present" >&2
 found=0
+scanned=0
 while read -r n b; do
   [ -n "$n" ] || continue
   # From the retired vsmain.sh: CONFLICT_SCAN_SKIP_PREFIX=train- leaves merge-train branches out of the scan.
   [ -n "${CONFLICT_SCAN_SKIP_PREFIX:-}" ] && case "$b" in "$CONFLICT_SCAN_SKIP_PREFIX"*) continue;; esac
-  h=$(git rev-parse -q --verify "origin/$b") || continue
-  mb=$(git merge-base "$h" origin/main) || continue
-  mt=$(git merge-tree "$mb" "$h" origin/main)
+  h=$(g rev-parse -q --verify "origin/$b") || continue
+  mb=$(g merge-base "$h" origin/main) || continue
+  mt=$(g merge-tree "$mb" "$h" origin/main) || continue
+  scanned=$((scanned+1))
   c=$(grep -c '^+<<<<<<<' <<<"$mt")
   [ "$c" -gt 0 ] || continue
   found=$((found+1))
   files=$(awk '/^changed in both/{getline; getline; print $4}' <<<"$mt" | sort -u | head -5 | tr '\n' ' ')
-  owner=$(~/.claude/scripts/ledger who pr "$n" 2>/dev/null | awk '{print $3}' | head -1)
-  echo "CONFLICT #$n behind=$(git rev-list --count "$h..origin/main") hunks=$c owner=${owner:-unclaimed} $b :: $files"
+  owner=$(timeout -k 5 "$GH_T" "$HERE/ledger" who pr "$n" 2>/dev/null | awk '{print $3}' | head -1)
+  echo "CONFLICT #$n behind=$(g rev-list --count "$h..origin/main") hunks=$c owner=${owner:-unclaimed} $b :: $files"
 done <<<"$list"
-[ "$found" -eq 0 ] && echo "conflict-scan: no open PR conflicts with main"
+if [ "$found" -eq 0 ]; then
+  echo "conflict-scan: no open PR conflicts with main ($scanned scanned in $((SECONDS-started))s)"
+else
+  echo "conflict-scan: $found of $scanned open PRs conflict with main ($((SECONDS-started))s)"
+fi

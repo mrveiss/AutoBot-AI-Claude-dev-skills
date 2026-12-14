@@ -20,7 +20,7 @@ SL = load("sl_verify_git", "stack-land")
 STACK_SCRATCH = Path("stack-land-own-scratch")
 
 
-class Verifier(unittest.TestCase):
+class VerifierBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -41,6 +41,8 @@ class Verifier(unittest.TestCase):
             (Path(args[-1]) / ".git").mkdir(parents=True, exist_ok=True)
         return "https://example.invalid/repo.git" if "get-url" in args else ""
 
+
+class Verifier(VerifierBase):
     def test_verification_succeeds_while_a_fake_build_holds_the_stack_lock(self):
         build = open(Path(self.tmp.name) / ".lock", "w")
         self.addCleanup(build.close)
@@ -165,7 +167,8 @@ class Verifier(unittest.TestCase):
 
 
 class ScratchGit(unittest.TestCase):
-    """stack-land's git(): unbounded by default (existing callers unchanged), bounded by `timeout` or GIT_DEADLINE."""
+    """stack-land's git(): unbounded by default (existing callers unchanged), bounded by `timeout` or GIT_DEADLINE, and
+    always through the one runner pr-coordinator.sh_rc (#185): no second subprocess path."""
     def setUp(self):
         self.addCleanup(setattr, SL, "GIT_DEADLINE", None)
         pc = mock.Mock()
@@ -174,25 +177,68 @@ class ScratchGit(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.pc, self.run = pc, SL.subprocess.run
-        self.run.return_value = NS(returncode=0, stdout=" ok \n", stderr="")
 
-    def test_default_call_goes_through_sh_rc_as_before(self):
+    def test_default_call_carries_no_timeout(self):
         self.assertEqual(SL.git("status"), (0, "out", ""))
-        self.pc.sh_rc.assert_called_once()
+        self.assertNotIn("timeout", self.pc.sh_rc.call_args.kwargs)
         self.run.assert_not_called()
 
-    def test_an_explicit_timeout_bounds_the_call(self):
-        self.assertEqual(SL.git("status", timeout=5), (0, "ok", ""))
-        self.assertEqual(self.run.call_args.kwargs["timeout"], 5)
-        self.pc.sh_rc.assert_not_called()
+    def test_an_explicit_timeout_bounds_the_call_through_the_runner(self):
+        self.assertEqual(SL.git("status", timeout=5), (0, "out", ""))
+        self.assertEqual(self.pc.sh_rc.call_args.kwargs["timeout"], 5)
+        self.run.assert_not_called()
 
     def test_the_deadline_bounds_every_call_made_under_it(self):
         SL.GIT_DEADLINE = time.monotonic() + 50
         SL.git("merge-base", "x")
-        self.assertTrue(0 < self.run.call_args.kwargs["timeout"] <= 50)
+        self.assertTrue(0 < self.pc.sh_rc.call_args.kwargs["timeout"] <= 50)
 
     def test_a_spent_deadline_raises_timeout_without_running_git(self):
         SL.GIT_DEADLINE = time.monotonic() - 1
         with self.assertRaises(subprocess.TimeoutExpired):
             SL.git("checkout", "x")
-        self.run.assert_not_called()
+        self.pc.sh_rc.assert_not_called()
+
+
+class Budget(VerifierBase):
+    """#185: one run-level budget is shared by _sync and every ok(); PRs past it are reported, not verified."""
+    def test_a_spent_budget_leaves_the_pr_unverified_and_says_so(self):
+        v = PS.SyncVerifier({})
+        v.prepare({7})
+        self.addCleanup(v.release)
+        self.assertTrue(v.ready)
+        v.deadline = time.monotonic() - 1
+        self.assertFalse(v.ok("s" * 40, ["p1", "p2"]))
+        self.assertEqual(v.why, PS.BUDGET_SPENT)
+
+    def test_a_spent_budget_stops_the_sync_before_any_git_call(self):
+        with mock.patch.object(PS, "SYNC_VERIFY_BUDGET", -1):
+            v = PS.SyncVerifier({})
+            v.prepare({7})
+            v.release()
+        self.assertFalse(v.ready)
+        self.assertEqual(v.why, "budget spent")
+        self.assertEqual(self.git_calls, [])
+
+    def test_one_deadline_is_shared_and_caps_each_call(self):
+        seen = []
+        self.sl.pure_sync_merge = lambda s, p: seen.append(self.sl.GIT_DEADLINE) or True
+        with mock.patch.object(PS, "SYNC_VERIFY_BUDGET", 30):
+            v = PS.SyncVerifier({})
+            v.prepare({7})
+            self.addCleanup(v.release)
+            self.assertTrue(v.ok("a" * 40, ["p1", "p2"]))
+            self.assertTrue(v.ok("b" * 40, ["p1", "p2"]))
+        self.assertTrue(all(t <= 30 for _, t in self.git_calls))
+        self.assertTrue(all(d <= v.deadline + 0.001 for d in seen))
+
+    def test_the_budget_comes_from_the_environment(self):
+        with mock.patch.dict(os.environ, {"LEDGER_SYNC_VERIFY_BUDGET": "9"}):
+            self.assertEqual(load("pr_state_budget_env", "pr_state.py").SYNC_VERIFY_BUDGET, 9.0)
+
+    def test_the_report_names_a_spent_budget(self):
+        with mock.patch.object(PS, "SYNC_VERIFY_BUDGET", -1):
+            v = PS.SyncVerifier({})
+            v.prepare({7})
+            v.release()
+        self.assertEqual(f"sync not verified: {v.why}", "sync not verified: budget spent")

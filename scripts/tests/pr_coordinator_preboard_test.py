@@ -246,6 +246,7 @@ class InfraRerun(Base):
 
 
 class FakeRedis:
+    connection_pool = mock.Mock(connection_kwargs={})     # ledger_client() sets the socket timeouts on the pool
     def exists(self, k): return False
     def scan_iter(self, pat): return iter(())
     def hgetall(self, k): return {}
