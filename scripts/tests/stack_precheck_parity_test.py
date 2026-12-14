@@ -160,9 +160,12 @@ class Parity(unittest.TestCase):
     def test_the_basetemp_ttl_is_a_validated_int_with_a_floor(self):
         self.assertIn(f"-mmin +{2 * SL.PRECHECK_WALL_MIN} ", SL.bt_sh())
         with mock.patch.dict(os.environ, {"STACK_BASETEMP_TTL_MIN": "x"}):
-            self.assertEqual(SL.PRECHECK_WALL_MIN > 0, True)   # a bad value does not break import or other builders
-            with self.assertRaises(SystemExit):
-                SL.bt_sh()
+            SL.venv_script(100, "false")                       # builders that do not sweep basetemp are unaffected
+            SL.guard_run_script(["a"], [], "")
+            for build in (SL.bt_sh, lambda: SL.precheck_setup_script("main", "t")):
+                with self.assertRaises(SystemExit) as e:       # the one that sweeps names the variable
+                    build()
+                self.assertIn("STACK_BASETEMP_TTL_MIN='x' is not an integer", str(e.exception))
         with self.assertRaises(SystemExit) as e:
             with mock.patch.dict(os.environ, {"X_TTL": "abc"}):
                 SL.env_minutes("X_TTL", 5, 1)
@@ -234,7 +237,7 @@ class ScanPasses(unittest.TestCase):
         self.assertIn("@@STEP 0", out)
         self.assertNotIn("@@INFRA", out)
 
-    def test_the_same_rc_without_the_5_rule_would_be_a_crash(self):
+    def test_another_rc_with_no_failing_id_is_a_named_scan_crash(self):
         out, _ = self.scan(PYTHON_RC="2")          # the control: another rc with no failing id is named
         self.assertIn("@@INFRA scan-crash: step 0 pytest rc=2 with no failing id", out)
 
@@ -242,6 +245,20 @@ class ScanPasses(unittest.TestCase):
         out, ran = self.scan(budget=1, PYTHON_SLEEP="5")
         self.assertEqual(ran, ["python"])          # killed by `timeout`; the SLM pass never starts
         self.assertIn("@@INFRA scan-timeout: step 0 did not finish in the attribution budget", out)
+
+    def test_an_slm_pass_that_uses_the_budget_is_a_scan_timeout(self):
+        out, ran = self.scan(budget=1, SLMPY_SLEEP="5")
+        self.assertEqual(ran, ["python", "slmpy"])
+        self.assertIn("@@INFRA scan-timeout: step 0 did not finish in the attribution budget", out)
+
+    def test_a_failing_slm_id_is_attributed_with_an_sf_line(self):
+        d = Path(self.tmp.name)
+        (d / "slmpy").write_text('#!/bin/bash\necho slmpy >>"$LOG"\n'
+                                 'echo "FAILED autobot-slm-backend/tests/s_test.py::t - x"\nexit 1\n', encoding="utf-8")
+        out, ran = self.scan()
+        self.assertEqual(ran, ["python", "slmpy"])
+        self.assertIn("@@SF autobot-slm-backend/tests/s_test.py::t", out)
+        self.assertNotIn("@@INFRA", out)
 
     def test_both_passes_green_run_each_interpreter_once_and_report_nothing(self):
         out, ran = self.scan()

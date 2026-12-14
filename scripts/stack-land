@@ -907,6 +907,7 @@ NODE_WHEEL_VERSION = "22.20.0"
 NODE_WHEEL_BIN = "nodejs_wheel"          # the package whose bin/ directory holds node and npm
 NODE_WHEEL_TOOLS = ("node", "npm")       # linked into the PATH dir; npx and corepack are not needed by the tests
 NODE_BUILD_TIMEOUT = int(os.environ.get("STACK_LAND_NODE_BUILD_TIMEOUT", "300"))   # seconds: its OWN budget
+NODE_VENV_STEPS = 3   # `timeout -k` steps of the node build: venv, pip upgrade, the one install
 PRECHECK_SSH_SLACK = 1800 + NODE_BUILD_TIMEOUT   # seconds an ssh call may exceed its test budgets: setup + a cold node
 NODE_WHEEL_HASHES = (   # manylinux + musllinux, x86_64 + aarch64 (PyPI, nodejs-wheel-binaries 22.20.0)
     "b5c500aa4dc046333ecb0a80f183e069e5c30ce637f1c1a37166b2c0b642dc21",
@@ -1468,6 +1469,18 @@ def guard_ids_script():
 '''
 
 
+def scan_passes_sh():
+    """Remote, inside the scan's per-step loop: the failing ids re-run once per interpreter (python, then $SLM_PY),
+    each pass on the budget that is LEFT (r=124 and stop when spent), rc 5 (no tests for that pass) counted as 0."""
+    return f'''    : >"$W.sc.out"; r=0; for py in python "$SLM_PY"; do SEL=(); for u in "${{PRESENT[@]}}"; do
+      [ "$(gpy "${{u%%::*}}")" = "$py" ] && SEL+=("$u"); done; [ "${{#SEL[@]}}" -gt 0 ] || continue
+      B=$(({GUARD_SCAN_TIMEOUT}-(SECONDS-SS))); [ "$B" -gt 0 ] || {{ r=124; break; }}
+      timeout "$B" nice -n 19 "$py" -m pytest "${{SEL[@]}}" -q -p no:cacheprovider --basetemp="$BT/s$i" -rfE \\
+        >>"$W.sc.out" 2>&1; rr=$?; [ "$rr" -ne 5 ] || rr=0
+      [ "$rr" -le "$r" ] || r=$rr; [ "$rr" -ne 124 ] || break; done
+'''
+
+
 def guard_scan_script(shas):
     """Remote, only when red: re-run the failing ids (and collect scopes) at the base and at each member's merge step
     (`@@STEP i sha`, then `@@SF <unit>` per still-failing unit), on the scan budget. More than GUARD_MAX_IDS failing
@@ -1482,17 +1495,14 @@ for i in "${{!SHAS[@]}}"; do
   for u in ${{IDS[@]+"${{IDS[@]}}"}}; do [ -e "${{u%%::*}}" ] && PRESENT+=("$u"); done
   [ "$B" -gt 0 ] || {{ echo "@@INFRA scan-timeout: attribution budget {GUARD_SCAN_TIMEOUT}s exhausted"; exit 0; }}
   if [ "${{#PRESENT[@]}}" -gt 0 ]; then
-    : >"$W.sc.out"; r=0; for py in python "$SLM_PY"; do SEL=(); for u in "${{PRESENT[@]}}"; do
-      [ "$(gpy "${{u%%::*}}")" = "$py" ] && SEL+=("$u"); done; [ "${{#SEL[@]}}" -gt 0 ] || continue
-      B=$(({GUARD_SCAN_TIMEOUT}-(SECONDS-SS))); [ "$B" -gt 0 ] || {{ r=124; break; }}
-      timeout "$B" nice -n 19 "$py" -m pytest "${{SEL[@]}}" -q -p no:cacheprovider --basetemp="$BT/s$i" -rfE \\
-        >>"$W.sc.out" 2>&1; rr=$?; [ "$rr" -ne 5 ] || rr=0
-      [ "$rr" -le "$r" ] || r=$rr; [ "$rr" -ne 124 ] || break; done
+{scan_passes_sh()}
     [ "$r" -ne 124 ] || {{ echo "@@INFRA scan-timeout: step $i did not finish in the attribution budget"; exit 0; }}
     grep -E '^(FAILED|ERROR) ' "$W.sc.out" | sed -E 's/^(FAILED|ERROR) ([^ ]+).*/@@SF \\2/'
     [ "$r" -le 1 ] || grep -qE '^(FAILED|ERROR) ' "$W.sc.out" \\
       || {{ echo "@@INFRA scan-crash: step $i pytest rc=$r with no failing id"; exit 0; }}; fi
   for d in ${{CD[@]+"${{CD[@]}}"}}; do [ -d "$d" ] || continue
+    B=$(({GUARD_SCAN_TIMEOUT}-(SECONDS-SS)))
+    [ "$B" -gt 0 ] || {{ echo "@@INFRA scan-timeout: step $i collect of $d did not start"; exit 0; }}
     timeout "$B" nice -n 19 "$(gpy "$d")" -m pytest --collect-only -q -p no:cacheprovider "$d" >/dev/null 2>&1; r=$?
     [ "$r" -ne 124 ] || {{ echo "@@INFRA scan-timeout: step $i collect of $d did not finish"; exit 0; }}
     [ "$r" -eq 0 ] || [ "$r" -eq 5 ] || echo "@@SF collect:$d"; done
@@ -1769,9 +1779,12 @@ def guard_report(st, res, who, combo, whole, base_red, notes=None):
 # Never a clone: a missing mirror is `skipped <reason>`.
 TARGETED_MAX = int(os.environ.get("STACK_LAND_TARGETED_MAX", "40"))   # test files per PR, else skipped too-many
 TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   # seconds, per PR (all groups)
-TARGETED_SSH_SLACK = 600 + NODE_BUILD_TIMEOUT   # seconds the ssh call may exceed TARGETED_TIMEOUT: builds, fetches
+TARGETED_SSH_BASE = 700   # seconds over TARGETED_TIMEOUT: venv build, fetches, node kill grace (not the node build)
+TARGETED_SSH_SLACK = TARGETED_SSH_BASE + NODE_BUILD_TIMEOUT   # seconds the ssh call may exceed TARGETED_TIMEOUT
+TARGETED_SSH_MARGIN = int(os.environ.get("STACK_LAND_TARGETED_SSH_MARGIN", "60"))   # seconds that must remain unused
 TARGETED_FETCH_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FETCH_TIMEOUT", "45"))   # seconds, each of 2 fetches
-TARGETED_OVERHEAD = 2 * TARGETED_FETCH_TIMEOUT + VENV_STEPS * VENV_KILL_GRACE + 30   # + worktree add, GC, ssh setup
+# fetches + every venv step's kill grace (backend/SLM venvs and the node build) + worktree add, GC, ssh setup
+TARGETED_OVERHEAD = 2 * TARGETED_FETCH_TIMEOUT + (VENV_STEPS + NODE_VENV_STEPS) * VENV_KILL_GRACE + 30
 
 
 def env_minutes(name, default, floor):
@@ -1962,9 +1975,9 @@ def targeted_verdict(out):
 
 def check_targeted_budget():
     """The venv build, the fetches and every `timeout -k` grace must fit the ssh slack over TARGETED_TIMEOUT."""
-    if VENV_BUILD_TIMEOUT + NODE_BUILD_TIMEOUT + TARGETED_OVERHEAD > TARGETED_SSH_SLACK:
+    if VENV_BUILD_TIMEOUT + NODE_BUILD_TIMEOUT + TARGETED_OVERHEAD + TARGETED_SSH_MARGIN > TARGETED_SSH_SLACK:
         die(f"STACK_LAND_VENV_BUILD_TIMEOUT={VENV_BUILD_TIMEOUT} + node {NODE_BUILD_TIMEOUT}s "
-            f"+ {TARGETED_OVERHEAD}s overhead (fetches, kill grace) "
+            f"+ {TARGETED_OVERHEAD}s overhead (fetches, kill grace) + {TARGETED_SSH_MARGIN}s margin "
             f"exceeds the {TARGETED_SSH_SLACK}s ssh slack over STACK_LAND_TARGETED_TIMEOUT", 2)
 
 
