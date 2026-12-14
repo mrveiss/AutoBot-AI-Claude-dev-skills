@@ -7,7 +7,9 @@
   stack-land --build [--max 8] [--dry-run] N.. build the stack (no-ff merge commits on origin/main), push
                                                stack/<id>, dispatch ci.yml
   stack-land --precheck-targeted N..           sidepiece: run only the tests each PR touches (own tests, sibling tests,
-                                               GUARD_TESTS) from a PR-head worktree on the EXISTING mirror + venv;
+                                               GUARD_TESTS) from a PR-head worktree on the EXISTING mirror, venv keyed
+                                               on that checkout's requirements. Runs ONLY admitted PRs (open, signed,
+                                               ledger-approved at head: plan_prs), never an arbitrary number;
                                                `pass | fail <nodeids> | skipped <reason>` per PR. With --build it
                                                drops failing members (`DROPPED #N: precheck fail ...`) and continues
   stack-land --build --precheck-targeted N..   after the push, also runs CI's short-check selection (read from the
@@ -127,7 +129,15 @@ def git_timeout(timeout):
     return timeout
 
 
+def scrub_git_env():
+    """The scratch repo is addressed only by `git -C`: a GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE inherited from a
+    hook or a parent git would send every call, `clean -fdx` included, to ANOTHER repository."""
+    for v in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+        os.environ.pop(v, None)
+
+
 def git(*a, check=False, timeout=None):
+    scrub_git_env()
     ident = ["-c", "user.name=mrveiss", "-c", "user.email=mrveiss@users.noreply.github.com",
              "-c", "core.hooksPath=/dev/null"]
     cmd, limit = ["git", "-C", str(SCRATCH), *ident, *a], git_timeout(timeout)
@@ -792,7 +802,7 @@ export PYTHONPATH="$PWD:$PWD/autobot-backend:${PYTHONPATH:-}"
 if python scripts/audit_api_wiring.py --dump-openapi openapi.json; then
   SLM_ARGS=()
   export PYTHONPATH="$PWD:$PWD/autobot-slm-backend:${PYTHONPATH:-}"
-  if python scripts/audit_api_wiring.py --dump-slm-openapi slm_openapi.json; then
+  if "$SLM_PY" scripts/audit_api_wiring.py --dump-slm-openapi slm_openapi.json; then
     SLM_ARGS=(--slm-openapi slm_openapi.json)
   else echo "NOTE: SLM app build failed - auditing against autobot-backend routes only"; fi
   python scripts/audit_api_wiring.py --openapi openapi.json "${SLM_ARGS[@]}" \
@@ -832,44 +842,65 @@ pgrep -f 'Runner[.]Worker' >/dev/null && B="$B CI runner job active;"
 '''
 
 
-VENV_KEEP = int(os.environ.get("STACK_LAND_VENV_KEEP", "6"))      # most recently used venvs/<key> kept by the GC
-VENV_BUILD_TIMEOUT = int(os.environ.get("STACK_LAND_VENV_BUILD_TIMEOUT", "500"))   # seconds, targeted run: lock + build
+VENV_KEEP = int(os.environ.get("STACK_LAND_VENV_KEEP", "8"))      # most recently used venvs/<key> kept by the GC
+VENV_BUILD_TIMEOUT = int(os.environ.get("STACK_LAND_VENV_BUILD_TIMEOUT", "400"))   # seconds: lock wait + builds
+VENV_FAILED_TTL_MIN = int(os.environ.get("STACK_LAND_VENV_FAILED_TTL_MIN", "15"))  # no retry of a failed build sooner
 VENV_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"     # the index setup-python-suite installs from
+# The shell side of the venv cache. Placeholders (@BUDGET@ ...) are filled by venv_script(). One venv per key, built IN
+# PLACE under an exclusive flock on <venv>.lock; every run then holds a SHARED flock on it for the script's whole life
+# (fds stay open), so the GC's exclusive `flock -n` skips a venv in use. Lock files are never removed: unlinking one
+# lets two processes hold "the" lock on different inodes.
+VENV_SH = r"""command -v flock >/dev/null || { echo "@@SETUP flock-missing"; exit 3; }
+BS=$SECONDS; mkdir -p "$R/venvs"
+bleft() { local b=$((@BUDGET@-(SECONDS-BS))); [ "$b" -gt 0 ] || b=1; echo "$b"; }
+vok() { [ -f "$1/.complete" ] && "$1/bin/python" -c 'import sys' >/dev/null 2>&1; }
+vtimeout() { echo "@@SETUP venv-build-timeout"; exit 3; }
+vkey() { local kf; kf=$(cat "${@:3}") || { echo "@@SETUP requirements-unreadable"; exit 3; }
+  printf -v "$1" '%s%s' "$2" "$({ printf '%s\n' "$PYV"; printf '%s' "$kf"; } | sha256sum | cut -c1-16)"; }
+vfail() { rm -rf "$1"; if [ "$2" = 124 ] || [ "$2" = 137 ]; then vtimeout; fi
+  : > "$1.failed"; echo "@@SETUP venv build failed"; exit 3; }
+mkvenv() { local x="$1" d="$2" f fd; shift 2; exec {fd}>>"$d.lock"
+  flock -s -w "$(bleft)" "$fd" || vtimeout
+  vok "$d" && return 0
+  [ -z "$(find "$d.failed" -mmin -@FAILMIN@ 2>/dev/null)" ] \
+    || { echo "@@SETUP venv build failed (the same build failed under @FAILMIN@ min ago)"; exit 3; }
+  flock -x -w "$(bleft)" "$fd" || vtimeout
+  if ! vok "$d"; then rm -rf "$d"; timeout -k 10 "$(bleft)" python3 -m venv "$d" || vfail "$d" $?
+    timeout -k 10 "$(bleft)" "$d/bin/pip" install -q --upgrade pip setuptools wheel >/dev/null || vfail "$d" $?
+    for f in "$@"; do timeout -k 10 "$(bleft)" "$d/bin/pip" install -q --prefer-binary $x -r "$f" >/dev/null \
+      || vfail "$d" $?; done
+    : > "$d/.complete"; rm -f "$d.failed"; fi
+  flock -s "$fd"; vok "$d" || { echo "@@SETUP venv build failed"; exit 3; }; }
+vgc() { local d g; for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null | tail -n +@KEEP1@); do d="${d%/}"
+    case "$d" in "$V"|"$VS") continue;; esac
+    exec {g}>>"$d.lock"; flock -n -x "$g" && rm -rf "$d"; exec {g}>&-; done; }
+PYV=$(python3 -V 2>&1) || { echo "@@SETUP python3 missing"; exit 3; }
+vkey K "" requirements-ci.txt requirements-ci-test.txt requirements-ci/*.txt constraints/*.txt
+V="$R/venvs/$K"; S=$SECONDS; VS=""; SLM_PY="$V/bin/python"
+mkvenv "--extra-index-url @INDEX@" "$V" requirements-ci.txt requirements-ci-test.txt; touch "$V"
+if @SLMCOND@; then
+  vkey KS slm- autobot-slm-backend/requirements.txt requirements-ci-test.txt constraints/*.txt
+  VS="$R/venvs/$KS"; mkvenv "" "$VS" autobot-slm-backend/requirements.txt requirements-ci-test.txt
+  touch "$VS"; SLM_PY="$VS/bin/python"; fi
+echo "@@VENV key=$K seconds=$((SECONDS-S))"; export PATH="$V/bin:$PATH"; vgc
+"""
 
 
-def venv_script(budget):
-    """Remote shell: key a venv on the requirement files of the CURRENT checkout (cwd) and build it IN PLACE when
-    missing, so every checkout (a member's merge ref, the stack tip) runs in a venv built from its own requirements
-    (#200). The hashed set is setup-python-suite's (requirements-ci.txt, requirements-ci/*.txt,
-    requirements-ci-test.txt, constraints/*.txt) plus the SLM requirements installed below. A build holds a per-key
-    flock, runs each pip step under `timeout` inside one `budget` (seconds, lock wait included; exit 3
-    `@@SETUP venv-build-timeout`), is never cached when a step fails (directory removed) and is sealed by a
-    `.complete` sentinel written last. Venvs beyond the VENV_KEEP most recent are then removed. Sets $V; needs $R."""
-    return f'''BS=$SECONDS
-bleft() {{ local b=$(({budget}-(SECONDS-BS))); [ "$b" -gt 0 ] || b=1; echo "$b"; }}
-vfail() {{ rm -rf "$V"; if [ "$1" = 124 ] || [ "$1" = 137 ]; then echo "@@SETUP venv-build-timeout"
-  else echo "@@SETUP venv build failed"; fi; exit 3; }}
-K=$(cat requirements-ci.txt requirements-ci-test.txt requirements-ci/*.txt constraints/*.txt \\
-  autobot-slm-backend/requirements.txt | sha256sum | cut -c1-16); V="$R/venvs/$K"; S=$SECONDS
-if [ ! -f "$V/.complete" ]; then
-  exec 9>"$V.lock"; flock -w "$(bleft)" 9 || {{ echo "@@SETUP venv-build-timeout"; exit 3; }}
-  if [ ! -f "$V/.complete" ]; then
-    rm -rf "$V"; timeout -k 10 "$(bleft)" python3 -m venv "$V" || vfail $?
-    for f in requirements-ci.txt requirements-ci-test.txt autobot-slm-backend/requirements.txt; do
-      timeout -k 10 "$(bleft)" "$V/bin/pip" install -q --prefer-binary --extra-index-url {VENV_TORCH_INDEX} \\
-        -r "$f" >/dev/null || vfail $?; done
-    : > "$V/.complete"
-  fi
-  exec 9>&-
-fi
-touch "$V"; echo "@@VENV key=$K seconds=$((SECONDS-S))"; export PATH="$V/bin:$PATH"
-for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null | tail -n +{VENV_KEEP + 1}); do d="${{d%/}}"
-  case "$d" in "$V"|*/slm) continue;; esac
-  flock -n "$d.lock" rm -rf "$d" && rm -f "$d.lock"; done
-'''
+def venv_script(budget, slm_cond="true"):
+    """Remote shell (VENV_SH): the backend venv, and the SLM venv when `slm_cond` (a shell test) holds, each keyed on
+    the requirement files of the CURRENT checkout (cwd) plus `python3 -V`, as setup-python-suite hashes them (#200).
+    CI keeps two venvs (websockets<16), so there are two, never co-installed. Built in place inside one `budget`
+    (seconds, lock wait included), never cached on failure, sealed by `.complete`, then the GC.
+    Sets $V, $VS, $SLM_PY."""
+    subs = {"@BUDGET@": str(budget), "@FAILMIN@": str(VENV_FAILED_TTL_MIN), "@KEEP1@": str(VENV_KEEP + 1),
+            "@INDEX@": VENV_TORCH_INDEX, "@SLMCOND@": slm_cond}
+    out = VENV_SH
+    for k, v in subs.items():
+        out = out.replace(k, v)
+    return out
 
 
-def precheck_setup_script(ref, tag):
+def precheck_setup_script(ref, tag, slm_cond="true"):
     """Remote part 1: a FULL-HISTORY clone of <ref> from a cached mirror (never git archive: the ratchets need
     merge-base and git ls-files, #102), then the venv cached by a hash of the requirement files."""
     q = shlex.quote
@@ -883,7 +914,7 @@ git clone -q "$M" "$W" && cd "$W" || {{ echo "@@SETUP clone of the mirror failed
 git checkout -q --detach "$(git rev-parse --verify -q origin/{q(ref)} || git rev-parse --verify {q(ref)}^{{commit}})" \\
   || {{ echo "@@SETUP ref {q(ref)} not found"; exit 3; }}
 echo "@@REF $(git rev-parse HEAD)"
-{venv_script(PRECHECK_TIMEOUT)}'''
+{venv_script(PRECHECK_TIMEOUT, slm_cond)}'''
 
 
 def fblk_function(members=1):
@@ -1556,7 +1587,8 @@ def guard_remote(st, files):
     ratchet = st.get("diff_base") or st["base"]
     try:
         script = guard_run_script(shas, conftest_chains(files), ratchet)
-        return ssh_run(precheck_setup_script(st["branch"], tag) + script, GUARD_TIMEOUT + GUARD_SCAN_TIMEOUT + 1800)
+        setup = precheck_setup_script(st["branch"], tag, "false")
+        return ssh_run(setup + script, GUARD_TIMEOUT + GUARD_SCAN_TIMEOUT + 1800)
     except subprocess.TimeoutExpired:
         precheck_unreachable("the guard pre-check timed out")
 
@@ -1653,6 +1685,12 @@ def guard_report(st, res, who, combo, whole, base_red, notes=None):
 # Never a clone: a missing mirror is `skipped <reason>`.
 TARGETED_MAX = int(os.environ.get("STACK_LAND_TARGETED_MAX", "40"))   # test files per PR, else skipped too-many
 TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   # seconds, per PR (all groups)
+TARGETED_SSH_SLACK = 600     # seconds the ssh call may exceed TARGETED_TIMEOUT: venv build + fetch/worktree overhead
+TARGETED_OVERHEAD = 200      # fetch, merge check, worktree add, GC: what the slack keeps besides the venv build
+TARGETED_SLM_COND = '[[ " ${SEL[*]} " == *" autobot-slm-backend/"* ]]'   # the SLM venv is built only for SLM tests
+if VENV_BUILD_TIMEOUT + TARGETED_OVERHEAD > TARGETED_SSH_SLACK:
+    die(f"STACK_LAND_VENV_BUILD_TIMEOUT={VENV_BUILD_TIMEOUT} + {TARGETED_OVERHEAD}s overhead exceeds the "
+        f"{TARGETED_SSH_SLACK}s ssh slack over STACK_LAND_TARGETED_TIMEOUT", 2)
 TARGETED_GROUP_TAIL = 40     # output lines surfaced for a group that ends in a collection/usage error (rc not 0/1)
 # The mirror is bare: it has refs/heads/main (fetched by the merge check) but no origin/main, which the ratchet and
 # reach-floor tests (repo_tests/_ratchet_base.py, via AUTOBOT_RATCHET_BASE_REF; _reach_base.py reuses its base) need.
@@ -1738,7 +1776,6 @@ def targeted_groups_script():
     return fblk_function() + f'''echo "@@SEL ${{#SEL[@]}}"; export PATH="$V/bin:$PATH"; S=$SECONDS
 E="$R/evidence/${{W##*/}}"; mkdir -p "$W.bt"   # pytest creates each group's --basetemp without parents (#191)
 export AUTOBOT_RATCHET_BASE_REF={TARGETED_BASE_REF}
-SLM_PY="$V/bin/python"; [ -x "$R/venvs/slm/bin/python" ] && SLM_PY="$R/venvs/slm/bin/python"
 declare -A GRP; for f in "${{SEL[@]}}"; do g="${{f%%/*}}"; case "$f" in */*) ;; *) g=.;; esac; GRP[$g]+="$f"$'\n'; done
 RC=0; GI=0
 for g in $(printf '%s\n' "${{!GRP[@]}}" | sort); do
@@ -1776,7 +1813,7 @@ trap cleanup EXIT
 cd "$W"; SEL=(); for f in {" ".join(q(c) for c in cands)}; do [ -f "$f" ] && SEL+=("$f"); done
 [ "${{#SEL[@]}}" -gt 0 ] || {{ echo "@@SKIP no-tests"; exit 0; }}
 [ "${{#SEL[@]}}" -le {TARGETED_MAX} ] || {{ echo "@@SKIP too-many"; exit 0; }}
-{venv_script(VENV_BUILD_TIMEOUT)}{targeted_groups_script()}'''
+{venv_script(VENV_BUILD_TIMEOUT, TARGETED_SLM_COND)}{targeted_groups_script()}'''
 
 
 def targeted_verdict(out):
@@ -1812,7 +1849,7 @@ def targeted_one(n):
         return f"skipped {skip}"
     tag = f"{n}-{uuid.uuid4().hex[:8]}"
     try:
-        rc, out = ssh_run(targeted_script(n, cands, tag, merge, head), TARGETED_TIMEOUT + 600)
+        rc, out = ssh_run(targeted_script(n, cands, tag, merge, head), TARGETED_TIMEOUT + TARGETED_SSH_SLACK)
     except subprocess.TimeoutExpired:
         precheck_unreachable(f"the targeted pre-check of #{n} timed out")
     if rc == 255:
@@ -1843,7 +1880,14 @@ def targeted_run(nums):
 
 
 def cmd_precheck_targeted(nums):
-    return 3 if any(v.startswith("fail") for v in targeted_run(nums).values()) else 0
+    """Only ADMITTED PRs (plan_prs: open, mergeable, signed, ledger-approved at head) run on the sidepiece: it
+    executes the PR's own test code, so an unreviewed PR never gets there. A PR the plan refuses is `not-admitted`."""
+    ok, stop = plan_prs(nums, len(nums))
+    for n in nums:
+        if n not in dict(ok):
+            print(f"#{n}: skipped not-admitted")
+    res = targeted_run([n for n, _ in ok]) if ok else {}
+    return 3 if any(v.startswith("fail") for v in res.values()) else (2 if stop else 0)
 
 
 def drop_targeted_failures(ok):

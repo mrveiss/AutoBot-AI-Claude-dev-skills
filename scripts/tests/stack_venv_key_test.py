@@ -1,6 +1,7 @@
 """stack-land venv key (dev-skills #200): every checkout runs in a venv keyed on, and built from, its own requirements.
 The shell snippet is run for real, with a fake python3 that records which requirements file it was built from."""
-import importlib.machinery, importlib.util, os, re, stat, subprocess, tempfile, unittest
+import time
+import importlib.machinery, importlib.util, os, re, shutil, stat, subprocess, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -16,7 +17,8 @@ def load(name, fname):
 
 SL = load("sl_venv_key", "stack-land")
 FAKE_PY3 = """#!/bin/bash
-# fake `python3 -m venv DIR`: DIR/bin/python plus a pip that records the requirements it was asked to install
+# fake python3: `-V` prints a version; `-m venv DIR` makes DIR/bin/python plus a pip that records what it installs
+[ "$1" = -V ] && { echo "Python ${FAKE_PYV:-3.12.1}"; exit 0; }
 d="$3"; mkdir -p "$d/bin"; : > "$d/bin/python"; chmod +x "$d/bin/python"
 echo built >> "$(dirname "$d")/builds"; sleep "${FAKE_VENV_SLEEP:-0}"
 cat > "$d/bin/pip" <<PIP
@@ -55,12 +57,14 @@ class VenvKey(unittest.TestCase):
     def env(self, **extra):
         return dict(os.environ, R=str(self.root), PATH=f"{self.bin}:{os.environ['PATH']}", **extra)
 
-    def start(self, checkout, budget=100, **extra):
-        return subprocess.Popen(["bash", "-c", SL.venv_script(budget)], cwd=checkout, env=self.env(**extra),
+    def start(self, checkout, budget=100, slm="false", keep=None, **extra):
+        with mock.patch.object(SL, "VENV_KEEP", keep or SL.VENV_KEEP):
+            shell = SL.venv_script(budget, slm) + 'echo "SLM_PY=$SLM_PY"\n'
+        return subprocess.Popen([shutil.which("bash"), "-c", shell], cwd=checkout, env=self.env(**extra),
                                 text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    def run_in(self, checkout, tag=None, budget=100, **extra):
-        out = self.start(checkout, budget, **extra).communicate()[0]
+    def run_in(self, checkout, tag=None, **kw):
+        out = self.start(checkout, **kw).communicate()[0]
         return re.search(r"@@VENV key=(\w{16}) ", out).group(1)
 
     def dirs(self):
@@ -88,15 +92,19 @@ class VenvKey(unittest.TestCase):
         self.assertTrue(all("@@VENV key=" in o for o in outs))
         self.assertEqual((self.root / "venvs" / "builds").read_text().count("built"), 1)
 
-    def test_a_failing_slm_install_is_never_cached(self):
+    def test_a_failing_slm_install_is_never_cached_and_not_retried_within_the_ttl(self):
         a = self.checkout("pr-a", "plain\n")
-        p = self.start(a, FAKE_SLM_FAIL="1")
+        p = self.start(a, slm="true", FAKE_SLM_FAIL="1")
         out = p.communicate()[0]
         self.assertEqual(p.returncode, 3)
         self.assertIn("@@SETUP venv build failed", out)
-        self.assertEqual(self.dirs(), [])                                  # nothing for the next run to trust
-        k = self.run_in(a)                                                 # the next run rebuilds it whole
-        self.assertTrue((self.root / "venvs" / k / ".complete").exists())
+        slm = [d for d in self.dirs() if d.startswith("slm-")]
+        self.assertEqual(slm, [])                                          # nothing for the next run to trust
+        self.assertTrue(list((self.root / "venvs").glob("slm-*.failed")))
+        builds = (self.root / "venvs" / "builds").read_text().count("built")
+        p2 = self.start(a, slm="true", FAKE_SLM_FAIL="1")
+        self.assertIn("@@SETUP venv build failed", p2.communicate()[0])
+        self.assertEqual((self.root / "venvs" / "builds").read_text().count("built"), builds)   # skipped fast
 
     def test_build_timeout_is_named_and_removes_the_partial_venv(self):
         a = self.checkout("pr-a", "plain\n")
@@ -106,15 +114,72 @@ class VenvKey(unittest.TestCase):
         self.assertIn("@@SETUP venv-build-timeout", out)
         self.assertEqual(self.dirs(), [])
 
-    def test_gc_keeps_the_n_most_recent_venvs_and_the_one_in_use(self):
+    def old_venvs(self):
         for i, name in enumerate(["old1", "old2", "mid", "new"]):
             d = self.root / "venvs" / name
             d.mkdir()
             os.utime(d, (1000 + i, 1000 + i))
-        a = self.checkout("pr-a", "plain\n")
-        with mock.patch.object(SL, "VENV_KEEP", 2):
-            k = self.run_in(a)
+
+    def test_gc_keeps_the_n_most_recent_venvs_and_the_one_in_use(self):
+        self.old_venvs()
+        k = self.run_in(self.checkout("pr-a", "plain\n"), keep=2)
         self.assertEqual(self.dirs(), sorted([k, "new"]))
+
+    def test_gc_never_removes_a_venv_another_run_holds_a_shared_lock_on(self):
+        self.old_venvs()
+        holder = subprocess.Popen(["flock", "-s", str(self.root / "venvs" / "old1.lock"), "sleep", "20"])
+        self.addCleanup(holder.kill)
+        deadline = time.time() + 5
+        while not (self.root / "venvs" / "old1.lock").exists() and time.time() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        k = self.run_in(self.checkout("pr-a", "plain\n"), keep=1)
+        self.assertIn("old1", self.dirs())                                 # in use: skipped
+        self.assertNotIn("old2", self.dirs())                              # idle and old: removed
+        self.assertIn(k, self.dirs())
+
+    def test_gc_leaves_lock_files_in_place(self):
+        self.old_venvs()
+        self.run_in(self.checkout("pr-a", "plain\n"), keep=1)
+        self.assertTrue((self.root / "venvs" / "old2.lock").exists())
+
+    def test_the_keyed_slm_venv_replaces_the_legacy_unkeyed_one(self):
+        legacy = self.root / "venvs" / "slm" / "bin"
+        legacy.mkdir(parents=True)
+        (legacy / "python").write_text("#!/bin/bash\n")
+        out = self.start(self.checkout("pr-a", "plain\n"), slm="true").communicate()[0]
+        self.assertRegex(out, r"SLM_PY=\S+/venvs/slm-\w{16}/bin/python")
+        self.assertNotIn("/venvs/slm/bin/python", out)
+
+    def test_the_python_version_is_part_of_the_key(self):
+        a = self.checkout("pr-a", "plain\n")
+        self.assertNotEqual(self.run_in(a, FAKE_PYV="3.12.1"), self.run_in(a, FAKE_PYV="3.13.0"))
+
+    def test_unreadable_requirements_fail_loudly_never_hash_an_empty_set(self):
+        a = self.checkout("pr-a", "plain\n")
+        (a / "requirements-ci-test.txt").unlink()
+        p = self.start(a)
+        self.assertIn("@@SETUP requirements-unreadable", p.communicate()[0])
+        self.assertEqual(p.returncode, 3)
+
+    def test_a_sentinel_without_a_working_python_is_not_trusted(self):
+        a = self.checkout("pr-a", "plain\n")
+        k = self.run_in(a)
+        (self.root / "venvs" / k / "bin" / "python").unlink()
+        self.assertEqual(self.run_in(a), k)
+        self.assertEqual((self.root / "venvs" / "builds").read_text().count("built"), 2)
+
+    def test_missing_flock_is_a_named_setup_error(self):
+        a = self.checkout("pr-a", "plain\n")
+        env = dict(self.env(), PATH=str(self.bin))
+        p = subprocess.run([shutil.which("bash"), "-c", SL.venv_script(100)], cwd=a, env=env, text=True,
+                           capture_output=True)
+        self.assertIn("@@SETUP flock-missing", p.stdout)
+        self.assertEqual(p.returncode, 3)
+
+    def test_the_build_budget_fits_inside_the_ssh_slack(self):
+        self.assertLessEqual(SL.VENV_BUILD_TIMEOUT + SL.TARGETED_OVERHEAD, SL.TARGETED_SSH_SLACK)
+        self.assertLessEqual(SL.VENV_BUILD_TIMEOUT, 400)
 
     def test_verdicts_for_build_failures_are_named_and_never_eject(self):
         self.assertEqual(SL.targeted_verdict("@@SETUP venv build failed\n")[0], "skipped venv-build-failed")

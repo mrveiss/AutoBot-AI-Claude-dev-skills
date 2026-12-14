@@ -79,6 +79,27 @@ class DirtyScratch(unittest.TestCase):
         self.assertTrue(precious.exists())
         self.assertTrue((self.d / "new.txt").exists())
 
+    def test_an_invalid_dot_git_never_cleans_anything(self):
+        scratch = self.d / "_scratch" / "repo"
+        (scratch / ".git").mkdir(parents=True)          # a .git that is not a repository
+        keep = self.d / "keep.txt"
+        keep.write_text("keep\n", encoding="utf-8")
+        with mock.patch.object(SL, "SCRATCH", scratch), self.assertRaises(SystemExit) as e:
+            SL.reset_scratch()
+        self.assertEqual(e.exception.code, 4)
+        self.assertTrue(keep.exists())
+
+    def test_an_inherited_git_dir_cannot_redirect_the_scratch_calls(self):
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        subprocess.run(["git", "-C", other.name, "init", "-q"], env=ENV, check=True)
+        (Path(other.name) / "mine.txt").write_text("not scratch\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(Path(other.name) / ".git"), "GIT_WORK_TREE": other.name}):
+            SL.reset_scratch()
+            self.assertNotIn("GIT_DIR", os.environ)
+        self.assertTrue((Path(other.name) / "mine.txt").exists())
+        self.assertFalse((self.d / "new.txt").exists())           # the scratch repo was the one cleaned
+
 
 if __name__ == "__main__":
     unittest.main()

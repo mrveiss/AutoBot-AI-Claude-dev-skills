@@ -91,7 +91,7 @@ class Groups(unittest.TestCase):
         """Execute the grouping loop for real with a fake `python` whose rc depends on the group's first arg."""
         import tempfile
         s = self.script()
-        a, b = s.index("SLM_PY="), s.index('echo "@@PYTEST')
+        a, b = s.index('echo "@@SEL'), s.index('echo "@@PYTEST')
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "bin").mkdir()
             fake = Path(d) / "bin" / "python"
@@ -99,7 +99,8 @@ class Groups(unittest.TestCase):
                 f'  {k}/*) echo "FAILED {k}/x::t - boom"; echo tail-of-{k}; exit {v};;\n' for k, v in fake_rc.items())
                 + "  *) exit 0;;\nesac\n")
             fake.chmod(0o755)
-            prog = (f'W={d}/w; V={d}; R={d}; S=$SECONDS; SEL=(autobot-backend/a_test.py autobot-slm-backend/b_test.py '
+            prog = (f'W={d}/w; V={d}; R={d}; S=$SECONDS; SLM_PY={d}/bin/python; '
+                    f'SEL=(autobot-backend/a_test.py autobot-slm-backend/b_test.py '
                     f'repo_tests/c_test.py repo_tests/d_test.py); PATH={d}/bin:$PATH\n' + s[a:b]
                     + 'echo "RC=$RC"\n')
             r = subprocess.run(["bash", "-c", prog], capture_output=True, text=True)
@@ -189,10 +190,21 @@ class Run(unittest.TestCase):
     def run_cmd(self, outs, files=("x_test.py",)):
         with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "pr_changed_files", return_value=list(files)), \
                 mock.patch.object(SL, "pr_merge_info", return_value=("m", "h", "")), \
+                mock.patch.object(SL, "plan_prs", return_value=([(1, "h"), (2, "h")], None)), \
                 mock.patch.object(SL, "ssh_run", side_effect=[(0, o) for o in outs]) as ssh, \
                 mock.patch("builtins.print") as pr:
             rc = SL.cmd_precheck_targeted([1, 2])
         return rc, ssh, "\n".join(str(c.args[0]) for c in pr.call_args_list if c.args)
+
+    def test_only_admitted_prs_run_on_the_sidepiece(self):
+        with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "pr_changed_files", return_value=["x_test.py"]), \
+                mock.patch.object(SL, "pr_merge_info", return_value=("m", "h", "")), \
+                mock.patch.object(SL, "plan_prs", return_value=([(1, "h")], "#2 failed a check")), \
+                mock.patch.object(SL, "ssh_run", return_value=(0, PASS)) as ssh, mock.patch("builtins.print") as pr:
+            rc = SL.cmd_precheck_targeted([1, 2])
+        self.assertEqual(ssh.call_count, 1)
+        self.assertEqual(rc, 2)
+        self.assertIn("#2: skipped not-admitted", "\n".join(str(c.args[0]) for c in pr.call_args_list if c.args))
 
     def test_standalone_prints_one_verdict_per_pr_sequentially(self):
         rc, ssh, out = self.run_cmd([PASS, FAIL])
