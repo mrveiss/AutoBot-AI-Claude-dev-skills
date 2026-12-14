@@ -226,28 +226,39 @@ def alive(r, name: str) -> str:
     return "alive" if age < ALIVE_TTL else f"idle {int(age // 60)}m"
 
 
+#: A beat gives up on one contended claim after this many WATCH conflicts and warns, rather than spin (#198).
+BEAT_RETRIES = 5
+
+
+def _renew_once(p, key, mine, t) -> bool:
+    """One WATCH/MULTI attempt: stamp and renew `key` only while `mine` owns it. A claim another session just stole,
+    or one that expired, is left alone and never recreated as an ownerless hash (#198, #84)."""
+    p.watch(key)
+    owner, ttl = p.hmget(key, "owner", "ttl")
+    if owner != mine:
+        p.unwatch()
+        return False
+    left = None if ttl else p.ttl(key)  # a legacy claim keeps what it has: never shortened, never given an expiry
+    p.multi()
+    p.hset(key, "heartbeat", t)
+    if ttl or left != -1:
+        p.expire(key, int(ttl) if ttl else max(left, CLAIM_TTL_DEFAULT))
+    p.execute()
+    return True
+
+
 def _renew_claim(r, key, mine, t) -> bool:
-    """Stamp and renew one claim only while `mine` still owns it, atomically (WATCH/MULTI): a claim another session
-    just stole, or one that expired, is left alone and never recreated as an ownerless hash (#198, #84)."""
+    """Renew one owned claim, retrying WATCH conflicts up to BEAT_RETRIES times with a short backoff (#198)."""
     from redis.exceptions import WatchError  # the ledger client is redis-py (via ix)
 
-    with r.pipeline() as p:
-        while True:
+    for attempt in range(BEAT_RETRIES):
+        with r.pipeline() as p:
             try:
-                p.watch(key)
-                owner, ttl = p.hmget(key, "owner", "ttl")
-                if owner != mine:
-                    p.unwatch()
-                    return False
-                # stored ttl is the claim's own; a legacy claim without one is never shortened
-                ttl = int(ttl) if ttl else max(p.ttl(key), CLAIM_TTL_DEFAULT)
-                p.multi()
-                p.hset(key, "heartbeat", t)
-                p.expire(key, ttl)
-                p.execute()
-                return True
+                return _renew_once(p, key, mine, t)
             except WatchError:
-                continue
+                time.sleep(0.05 * (attempt + 1))
+    print(f"WARN ledger beat: {key} skipped after {BEAT_RETRIES} conflicting writes", file=sys.stderr)
+    return False
 
 
 def cmd_beat(r, a):

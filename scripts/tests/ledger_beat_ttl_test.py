@@ -1,6 +1,6 @@
 """ledger beat (#198, #84): a beat renews the key TTL of the caller's own claims, by each claim's own ttl, and
 touches no other session's claim. Fake redis with a controllable clock; no network."""
-import argparse, importlib.machinery, importlib.util, sys, types, unittest
+import argparse, contextlib, importlib.machinery, importlib.util, io, sys, types, unittest
 from pathlib import Path
 
 try:
@@ -28,7 +28,7 @@ class FakeR:
         self._live(k); d = self.h.setdefault(k, {})
         d.update(mapping or {f: v}); d = {a: str(b) for a, b in d.items()}; self.h[k] = d
     def expire(self, k, s): self.exp[k] = self.t + s
-    def ttl(self, k): return self.exp[k] - self.t if self._live(k) else -2
+    def ttl(self, k): return (self.exp[k] - self.t if k in self.exp else -1) if self._live(k) else -2
     def scan_iter(self, pat): return [k for k in list(self.h) if self._live(k) and k.startswith(pat.rstrip("*"))]
     def set(self, k, v, ex=None): self.kv[k] = v
     def delete(self, k): self.h.pop(k, None); self.exp.pop(k, None); return 1
@@ -40,10 +40,11 @@ class FakeR:
 class FakePipe:
     """redis-py pipeline: commands run at once after watch() until multi(), else buffer until execute().
     `r.on_watch` (if set) runs once at watch() time, to inject a concurrent change before the transaction reads."""
-    def __init__(self, r): self.r, self.buf, self.immediate = r, [], False
+    def __init__(self, r): self.r, self.buf, self.immediate, self.watched = r, [], False, False
     def __enter__(self): return self
     def __exit__(self, *a): return False
     def watch(self, *keys):
+        self.watched, self.r.watches = True, getattr(self.r, "watches", 0) + 1
         self.immediate, hook, self.r.on_watch = True, getattr(self.r, "on_watch", None), None
         if hook: hook()
     def unwatch(self): self.immediate = False
@@ -59,6 +60,8 @@ class FakePipe:
     def hset(self, *a, **kw): return self._do("hset", *a, **kw)
     def expire(self, *a): return self._do("expire", *a)
     def execute(self):
+        if self.watched and getattr(self.r, "conflicts", 0) > 0:
+            self.r.conflicts -= 1; self.buf = []; raise sys.modules["redis.exceptions"].WatchError()
         out = [self.hmget_now(*a) if n == "hmget" else getattr(self.r, n)(*a, **kw) for n, a, kw in self.buf]
         self.buf = []; return out
     def hmget_now(self, k, *fields): return [self.r.hget(k, f) for f in fields]
@@ -76,6 +79,9 @@ class BeatTtl(unittest.TestCase):
         self.addCleanup(setattr, LG, "ev", self._ev)
         self.who = "owner-a"
         self.r.on_watch = None
+        self._sleep = LG.time.sleep
+        LG.time.sleep = lambda s: None
+        self.addCleanup(setattr, LG.time, "sleep", self._sleep)
 
     def claim(self, who, id_, ttl):
         self.who = who
@@ -152,6 +158,30 @@ class BeatTtl(unittest.TestCase):
         self.assertEqual(self.r.ttl("lg:claim:pr:1"), 1800 - 600)
         self.beat("new-name")
         self.assertEqual(self.r.ttl("lg:claim:pr:1"), 1800)
+
+    def test_legacy_claim_without_expiry_stays_without_expiry(self):
+        self.r.hset("lg:claim:pr:9", mapping={"owner": "owner-a", "heartbeat": "0"})
+        self.beat("owner-a")
+        self.assertNotIn("lg:claim:pr:9", self.r.exp)
+        self.assertNotEqual(self.r.hget("lg:claim:pr:9", "heartbeat"), "0")
+
+    def test_one_watch_conflict_is_retried_then_succeeds(self):
+        self.claim("owner-a", "1", "4h")
+        self.r.t = 3600
+        self.r.conflicts, self.r.watches = 1, 0
+        self.beat("owner-a")
+        self.assertEqual((self.r.watches, self.r.ttl("lg:claim:pr:1")), (2, 4 * 3600))
+
+    def test_persistent_conflict_is_capped_and_warns_naming_the_key(self):
+        self.claim("owner-a", "1", "4h")
+        self.r.t = 3600
+        self.r.conflicts, self.r.watches = 99, 0
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.beat("owner-a")
+        self.assertEqual(self.r.watches, LG.BEAT_RETRIES)
+        self.assertIn("lg:claim:pr:1", err.getvalue())
+        self.assertEqual(self.r.ttl("lg:claim:pr:1"), 3 * 3600)    # skipped, untouched
 
 
 if __name__ == "__main__":
