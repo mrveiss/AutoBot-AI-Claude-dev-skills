@@ -75,6 +75,10 @@ def when(ts) -> str:
     return datetime.fromtimestamp(float(ts), TZ).strftime("%m-%d %H:%M") if ts else "-"
 
 
+#: Expiry for claims made before `ttl` was stored in the hash; matches `claim --ttl` default (#198).
+CLAIM_TTL_DEFAULT = 4 * 3600
+
+
 def seconds(spec: str) -> int:
     m = re.fullmatch(r"(\d+)([smhd])", spec)
     if not m:
@@ -165,8 +169,10 @@ def cmd_claim(r, a):
         print(f"{a.kind} {a.id}: claimed by {cur['owner']} since {when(cur.get('since'))} — {cur.get('note', '')}; --steal REASON only with their agreement")
         return 1
     since = cur.get("since", t) if cur.get("owner") == mine else t
-    r.hset(key, mapping={"owner": mine, "note": a.note or cur.get("note", ""), "since": since, "heartbeat": t})
-    r.expire(key, seconds(a.ttl))
+    ttl = seconds(a.ttl)
+    note = a.note or cur.get("note", "")
+    r.hset(key, mapping={"owner": mine, "note": note, "since": since, "heartbeat": t, "ttl": ttl})
+    r.expire(key, ttl)
     stolen = bool(cur) and cur.get("owner") != mine
     ev(r, "steal" if stolen else "claim", kind=a.kind, id=a.id, owner=mine, prev=cur.get("owner") if stolen else None, reason=a.steal)
     print(f"{a.kind} {a.id}: {'stolen from ' + cur['owner'] + ' by' if stolen else 'claimed by'} {mine} (ttl {a.ttl})")
@@ -220,20 +226,60 @@ def alive(r, name: str) -> str:
     return "alive" if age < ALIVE_TTL else f"idle {int(age // 60)}m"
 
 
+#: A beat gives up on one contended claim after this many WATCH conflicts and warns, rather than spin (#198).
+BEAT_RETRIES = 5
+
+
+def _renew_once(p, key, mine, t) -> bool:
+    """One WATCH/MULTI attempt: stamp and renew `key` only while `mine` owns it. A claim another session just stole,
+    or one that expired, is left alone and never recreated as an ownerless hash (#198, #84)."""
+    p.watch(key)
+    owner, ttl = p.hmget(key, "owner", "ttl")
+    if owner != mine:
+        p.unwatch()
+        return False
+    left = None if ttl else p.ttl(key)  # a legacy claim keeps what it has: never shortened, never given an expiry
+    p.multi()
+    p.hset(key, "heartbeat", t)
+    if ttl or left != -1:
+        p.expire(key, int(ttl) if ttl else max(left, CLAIM_TTL_DEFAULT))
+    p.execute()
+    return True
+
+
+def _renew_claim(r, key, mine, t):
+    """Renew one owned claim, retrying WATCH conflicts up to BEAT_RETRIES times with a short backoff (#198).
+    True = renewed, False = no longer mine, None = skipped after repeated conflicts."""
+    from redis.exceptions import WatchError  # the ledger client is redis-py (via ix)
+
+    for attempt in range(BEAT_RETRIES):
+        with r.pipeline() as p:
+            try:
+                return _renew_once(p, key, mine, t)
+            except WatchError:
+                time.sleep(0.05 * (attempt + 1))
+    print(f"WARN ledger beat: {key} skipped after {BEAT_RETRIES} conflicting writes", file=sys.stderr)
+    return None
+
+
 def cmd_beat(r, a):
-    """Refresh the heartbeat of every claim this session owns, and stamp it alive (#19452)."""
-    mine, t, n = me(r), now(), 0
+    """Refresh the heartbeat and key TTL of every claim this session owns, and stamp it alive (#19452, #198)."""
+    mine, t, n, skipped = me(r), now(), 0, 0
     if mine == "poller":
         return 0
     r.set(f"lg:alive:{mine}", t, ex=7 * 86400)
     if os.environ.get("CLAUDE_CODE_SESSION_ID"):
         _record_session(r, mine, os.environ["CLAUDE_CODE_SESSION_ID"])
-    for key in r.scan_iter("lg:claim:*"):
-        if r.hget(key, "owner") == mine:
-            r.hset(key, "heartbeat", t)
-            n += 1
-    if not a.quiet:
-        print(f"{mine}: alive, {n} claim(s) refreshed")
+    keys = list(r.scan_iter("lg:claim:*"))
+    with r.pipeline() as p:  # one round trip for every owner read; the write path re-checks under WATCH
+        for key in keys:
+            p.hget(key, "owner")
+        owners = p.execute() if keys else []
+    for key, owner in zip(keys, owners):
+        done = _renew_claim(r, key, mine, t) if owner == mine else False
+        n, skipped = n + (done is True), skipped + (done is None)
+    if not a.quiet:  # the WARN for a skipped claim is printed regardless, in _renew_claim
+        print(f"{mine}: alive, {n} claim(s) refreshed" + (f", {skipped} skipped" if skipped else ""))
     return 0
 
 
