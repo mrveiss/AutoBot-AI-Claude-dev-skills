@@ -1953,9 +1953,10 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None):
 
 
 def dispatch_metadata(prs, dry):
-    """Owner 2026-12-09: no per-PR CI, so the two cheap hosted metadata workflows run for each member at --build, on
-    the PR head branch (a dispatch's check-run lands on the ref's tip). They refuse a PR without `land-next` ("not
-    admitted; nothing ran"), so the label is ensured first (--land restores it on any PR that does not merge).
+    """Owner 2026-12-09: no per-PR CI, so the two cheap metadata workflows (on the self-hosted sidepiece pool since
+    AutoBot-AI #22910, so dispatched only AFTER the pre-check, #204) run for each member at --build, on the PR head
+    branch (a dispatch's check-run lands on the ref's tip). They refuse a PR without `land-next` ("not admitted;
+    nothing ran"), so the label is ensured first (--land restores it on any PR that does not merge).
     Returns the problems."""
     bad = []
     for n, head in prs:
@@ -2011,9 +2012,12 @@ def gate_precheck(st):
 PRECHECK_RETIRE_REASON = "pre-check failed, never dispatched"   # its evidence is kept: only the age sweep removes it
 
 
-def retire_failed_precheck(st):
+METADATA_RETIRE_REASON = "metadata dispatch failed, never dispatched"
+
+
+def retire_failed_precheck(st, reason=PRECHECK_RETIRE_REASON):
     """The branch was pushed but never dispatched: retire it; a failure names the retry command."""
-    warn = retire_branches(st, {st["branch"]: st["tip"]}, PRECHECK_RETIRE_REASON)
+    warn = retire_branches(st, {st["branch"]: st["tip"]}, reason)
     warn_out(warn + [f"{st['id']}: retry: stack-land --split {st['id']} --cleanup"] * bool(warn))
 
 
@@ -2027,15 +2031,19 @@ def finish_build(st, dry):
               f"state -> {STATE}/{st['id']}.json")
         return 0
     STATE.mkdir(parents=True, exist_ok=True)
-    bad = dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], False)
-    if bad:
-        die("build refused: metadata dispatch failed (nothing pushed): " + "; ".join(bad))
     git("push", "origin", f"{st['tip']}:refs/heads/{st['branch']}", check=True)
     save(st)
     if not gate_precheck(st):
         retire_failed_precheck(st)
         die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (PRECHECK FAILED): fix every failure listed "
             "above, then rebuild", 3)
+    # After the pre-check, never before (#204): the metadata workflows run on the sidepiece pool, and the pre-check's
+    # busy guard refuses on a Runner.Worker, so dispatching them first made the build refuse on its own jobs.
+    bad = dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], False)
+    if bad:
+        retire_failed_precheck(st, METADATA_RETIRE_REASON)
+        die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (metadata dispatch failed): "
+            + "; ".join(bad), 3)
     st["run_id"] = dispatch_stack(st["id"], st["tip"], st.get("diff_base") or st["base"], ours=st["ours"])
     save(st)
     warn_out(supersede_older(st))

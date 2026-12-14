@@ -466,6 +466,38 @@ class CallSites(unittest.TestCase):
             SL.finish_build(st, False)
         rb.assert_called_once_with(st, {st["branch"]: A}, "pre-check failed, never dispatched")
 
+    def finish(self, precheck, bad=()):
+        st = stack("20261213-1500", run_id=None, base=B, ours=False)
+        st["prs"] = [{"pr": 1, "head": "h", "merge_sha": A, "tree": B}]
+        calls = []
+        rec = lambda name, ret: mock.Mock(side_effect=lambda *a, **k: calls.append(name) or ret)
+        with mock.patch.object(SL, "gate_precheck", rec("precheck", precheck)), \
+                mock.patch.object(SL, "dispatch_metadata", rec("metadata", list(bad))), \
+                mock.patch.object(SL, "dispatch_stack", rec("stack", 9)), mock.patch.object(SL, "git"), \
+                mock.patch.object(SL, "save"), mock.patch.object(SL, "STATE", Path(tempfile.gettempdir())), \
+                mock.patch.object(SL, "retire_branches", return_value=[]) as rb, \
+                mock.patch.object(SL, "supersede_older", return_value=[]), \
+                mock.patch("builtins.print"):
+            try:
+                SL.finish_build(st, False)
+            except SystemExit:
+                pass
+        return calls, rb
+
+    def test_order_is_precheck_then_metadata_then_stack_dispatch(self):
+        calls, rb = self.finish(True)
+        self.assertEqual(calls, ["precheck", "metadata", "stack"])
+        rb.assert_not_called()
+
+    def test_a_refused_precheck_dispatches_nothing(self):
+        calls, rb = self.finish(False)
+        self.assertEqual(calls, ["precheck"])
+
+    def test_a_failed_metadata_dispatch_retires_the_branch_and_never_dispatches_the_stack(self):
+        calls, rb = self.finish(True, bad=["#1 boom"])
+        self.assertEqual(calls, ["precheck", "metadata"])
+        self.assertEqual(rb.call_args[0][2], SL.METADATA_RETIRE_REASON)
+
     def test_the_dispatched_line_prints_even_when_a_superseded_stack_is_corrupt(self):
         st = stack("20261213-1500", run_id=None, base=B, ours=False)
         st["prs"] = [{"pr": 1, "head": "h", "merge_sha": A, "tree": B}]
