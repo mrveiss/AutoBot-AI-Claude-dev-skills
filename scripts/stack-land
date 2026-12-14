@@ -1051,7 +1051,8 @@ def parse_precheck(out):
     return {"ref": (tag("REF") or [""])[0], "setup": tag("SETUP"), "pytest_rc": rc("PYTEST"), "audit_rc": rc("AUDIT"),
             "seconds": {n: int(m.group(1)) for n, m in secs.items() if m}, "fails": tag("FAIL"),
             "ptail": tag("PTAIL"), "atail": tag("ATAIL"), "busy": tag("BUSY"),
-            "fblk": tag("FBLK"), "evid": tag("EVID"), "warn": tag("WARN")}
+            "fblk": tag("FBLK"), "evid": tag("EVID"), "warn": tag("WARN"),
+            "vitest_rc": rc("VITEST"), "vfails": tag("VFAIL"), "feskip": tag("FESKIP")}
 
 
 def member_files(st):
@@ -1780,11 +1781,21 @@ TARGETED_MAX = int(os.environ.get("STACK_LAND_TARGETED_MAX", "40"))   # test fil
 TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   # seconds, per PR (all groups)
 TARGETED_FETCH_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FETCH_TIMEOUT", "45"))   # seconds, each of 2 fetches
 # fetches + every venv step's kill grace (backend/SLM venvs and the node build) + worktree add, GC, ssh setup
-TARGETED_OVERHEAD = 2 * TARGETED_FETCH_TIMEOUT + (VENV_STEPS + NODE_VENV_STEPS) * VENV_KILL_GRACE + 30
+# `npm ci` of the frontend pre-check (#208) is one more `timeout -k` step, with its OWN budget counted in the ssh slack
+TARGETED_FE_INSTALL_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_INSTALL_TIMEOUT", "600"))   # s, cold npm ci
+TARGETED_FE_MAX = int(os.environ.get("STACK_LAND_TARGETED_FE_MAX", "40"))   # vitest files per PR, else skipped too-many
+TARGETED_FE_WORKERS = int(os.environ.get("STACK_LAND_TARGETED_FE_WORKERS", "2"))   # vitest --maxWorkers (the lease's)
+TARGETED_FE_SCAN_FILES = int(os.environ.get("STACK_LAND_TARGETED_FE_SCAN_FILES", "20000"))   # spec files the scan reads
+TARGETED_FE_SCAN_BYTES = int(os.environ.get("STACK_LAND_TARGETED_FE_SCAN_BYTES", "524288"))   # bytes read per spec
+TARGETED_FE_KEEP = int(os.environ.get("STACK_LAND_TARGETED_FE_KEEP", "3"))   # node_modules caches kept by the GC
+TARGETED_FE_STEPS = 1   # `timeout -k` steps of the npm ci
+TARGETED_OVERHEAD = (2 * TARGETED_FETCH_TIMEOUT
+                     + (VENV_STEPS + NODE_VENV_STEPS + TARGETED_FE_STEPS) * VENV_KILL_GRACE + 30)
 TARGETED_SSH_MARGIN = int(os.environ.get("STACK_LAND_TARGETED_SSH_MARGIN", "60"))   # seconds that must remain unused
 # seconds over TARGETED_TIMEOUT before the node build: venv build + overhead + margin, rounded up to 100s
 TARGETED_SSH_BASE = -(-(VENV_BUILD_TIMEOUT + TARGETED_OVERHEAD + TARGETED_SSH_MARGIN) // 100) * 100
-TARGETED_SSH_SLACK = TARGETED_SSH_BASE + NODE_BUILD_TIMEOUT   # seconds the ssh call may exceed TARGETED_TIMEOUT
+# seconds the ssh call may exceed TARGETED_TIMEOUT: the setup, a cold node build, a cold npm ci
+TARGETED_SSH_SLACK = TARGETED_SSH_BASE + NODE_BUILD_TIMEOUT + TARGETED_FE_INSTALL_TIMEOUT
 
 
 def env_minutes(name, default, floor):
@@ -1897,14 +1908,30 @@ echo "@@MERGE $MR"
 '''
 
 
-def targeted_groups_script():
+def targeted_fe_prefix(fe):
+    """The frontend functions, ahead of the groups script, only when the PR changes autobot-frontend files."""
+    return targeted_fe_script() if fe else ""
+
+
+def targeted_fe_lines(fe):
+    """(frontend call, @@PYTEST echo) of the groups script. A frontend-only PR ran no pytest, so with the frontend half
+    the echo is conditional: no rc=0 stands in for a run that never happened."""
+    echo = 'echo "@@PYTEST rc=$RC seconds=$((SECONDS-S))"\n'
+    if not fe:
+        return "", echo
+    return 'if [ "${#FSEL[@]}" -gt 0 ]; then fe_run; fi\n', '[ "${#SEL[@]}" -gt 0 ] && ' + echo
+
+
+def targeted_groups_script(fe=False):
     """Remote part: one pytest session per top-level root (ci.yml #13084: autobot-backend and autobot-slm-backend must
     not share a session), the SLM group on the SLM interpreter, rc = worst group, all FAILED ids, and the last
     TARGETED_GROUP_TAIL lines of any group that ended in a collection/usage error (rc not 0/1). pytest's basetemp is on
     disk beside the worktree (never the host tmpfs, #175), its parent made here (#191), and removed by the caller's
     trap. A failing group's log is kept under $R/evidence/<tag> (@@EVID), with the @@FBLK failure block of every
     failing test (#188); a passing group's log is removed."""
-    return fblk_function() + f'''echo "@@SEL ${{#SEL[@]}}"; export PATH="$V/bin:$PATH"; S=$SECONDS
+    fe_call, pytest_line = targeted_fe_lines(fe)
+    head = fblk_function() + targeted_fe_prefix(fe)
+    return head + f'''echo "@@SEL ${{#SEL[@]}}"; export PATH="$V/bin:$PATH"; S=$SECONDS
 E="$R/evidence/${{W##*/}}"; mkdir -p "$BT"   # pytest creates each group's --basetemp without parents (#191)
 export AUTOBOT_RATCHET_BASE_REF={TARGETED_BASE_REF}
 declare -A GRP; for f in "${{SEL[@]}}"; do g="${{f%%/*}}"; case "$f" in */*) ;; *) g=.;; esac; GRP[$g]+="$f"$'\n'; done
@@ -1921,20 +1948,155 @@ for g in $(printf '%s\n' "${{!GRP[@]}}" | sort); do
   [ "$r" -gt "$RC" ] && RC=$r
   if [ "$r" -ne 0 ]; then mkdir -p "$E" && mv -f "$GL" "$E/"; else rm -f "$GL"; fi
 done
-[ -d "$E" ] && echo "@@EVID $E" && fblk "$E"/*.log
-echo "@@PYTEST rc=$RC seconds=$((SECONDS-S))"
+{fe_call}[ -d "$E" ] && echo "@@EVID $E" && fblk "$E"/*.log
+{pytest_line}'''
+
+
+# ------------------------------------------------ targeted pre-check, frontend half (dev-skills #208)
+# A frontend PR's own vitest files plus the specs that import a module it changed ran as `skipped no-tests`, so a
+# red spec first showed in a full stack run. The selection runs ON the host, in the merge-ref worktree (the local
+# side has no checkout), and is a bounded static scan: one level of direct imports, never a module graph.
+FE_ROOT = "autobot-frontend"      # the package vitest runs in (ci.yml frontend-tests: `cd autobot-frontend`)
+# removed by the script's exit trap: this run's node_modules copy (hardlinks; the cache keeps its own) and its logs
+FE_CLEANUP = ' "${W:?}/autobot-frontend/node_modules" "$W.npm.log" "$W.vitest.log" "$W.vitest.log.txt"'
+FE_SCAN_PY = r'''import os, re, sys
+root, cap, nfiles, nbytes, *changed = sys.argv[1:]
+cap, nfiles, nbytes = int(cap), int(nfiles), int(nbytes)
+# vitest.config.ts include: src/** and scripts/**; exclude: **/*.e2e.test.ts, src/test/e2e/**
+SPEC = re.compile(r"\.(test|spec)\.(m?[jt]s|c[jt]s|[jt]sx)$")
+IMP = re.compile(r"""(?:\bfrom|\bimport|\brequire|\bvi\.(?:mock|doMock|unmock|importActual|importMock))"""
+                 r"""\s*\(?\s*['"]([^'"\n]+)['"]""")
+EXT = ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".vue", ".json")
+def is_spec(p):
+    parts = p.split("/")
+    return (parts[0] == root and len(parts) > 2 and parts[1] in ("src", "scripts") and bool(SPEC.search(p))
+            and "/test/e2e/" not in p and ".e2e.test." not in p)
+def targets(spec, name):
+    if name.startswith("@/"):
+        base = root + "/src/" + name[2:]
+    elif name.startswith("."):
+        base = os.path.join(os.path.dirname(spec), name)
+    else:
+        return set()
+    base = os.path.normpath(base)
+    return {base + e for e in EXT} | {os.path.join(base, "index" + e) for e in EXT[1:]}
+def specs():
+    for top in ("src", "scripts"):
+        for d, dirs, files in os.walk(os.path.join(root, top)):
+            dirs[:] = sorted(x for x in dirs if x != "node_modules")
+            yield from (os.path.join(d, f) for f in sorted(files) if is_spec(os.path.join(d, f)))
+mods = {c for c in changed if c.startswith(root + "/src/") and not SPEC.search(c)}
+out = [c for c in changed if is_spec(c) and os.path.isfile(c)]
+n = 0
+for spec in specs() if mods else ():
+    if len(out) > cap:
+        break
+    n += 1
+    if n > nfiles:
+        print(f"@@WARN fe-scan stopped after {nfiles} specs: later specs were not scanned", file=sys.stderr)
+        break
+    if spec in out:
+        continue
+    with open(spec, encoding="utf-8", errors="replace") as fh:
+        text = fh.read(nbytes)
+    if any(targets(spec, m) & mods for m in IMP.findall(text)):
+        out.append(spec)
+print("\n".join(out[:cap + 1]))
+'''
+# The shell side, appended to the targeted script when the PR changes autobot-frontend files. Placeholders (@X@) are
+# filled by targeted_fe_script(). node_modules is built by `npm ci` from the lockfile under an exclusive flock on
+# <cache>.lock and sealed by `.complete`, as VENV_SH's mkvenv does; every run holds a SHARED flock for its whole life
+# so the GC's `flock -n -x` skips a cache in use; a failed build leaves `<cache>.failed`, retried after FAILMIN. The
+# cache holds only node_modules; a run gets its own hardlinked copy (`cp -al`), so vitest's writes never reach it.
+FE_SH = r'''feok() { [ -f "$1/.complete" ] && [ -x "$1/node_modules/.bin/vitest" ]; }
+fleft() { local b=$((@INSTALLBUDGET@-(SECONDS-FB))); [ "$b" -gt 0 ] || b=1; echo "$b"; }
+feskip() { echo "@@FESKIP fe-unavailable"; echo "@@WARN fe-unavailable: $1"; }
+fegc() { local d g; for d in $(ls -dt "$R"/fenm/*/ 2>/dev/null | tail -n +@KEEP1@); do d="${d%/}"
+    [ "$d" = "$1" ] && continue
+    exec {g}>>"$d.lock"; flock -n -x "$g" && rm -rf "$d" "$d.failed"; exec {g}>&-; done; }
+feinstall() { local d="$1" fd rc; mkdir -p "$R/fenm"; exec {fd}>>"$d.lock"
+  flock -s -w "$(fleft)" "$fd" || { FEWHY="waiting for the npm cache lock timed out"; return 1; }
+  feok "$d" && return 0
+  [ -z "$(find "$d.failed" -mmin -@FAILMIN@ 2>/dev/null)" ] \
+    || { FEWHY="the same npm ci failed under @FAILMIN@ min ago"; return 1; }
+  flock -x -w "$(fleft)" "$fd" || { FEWHY="waiting for the npm cache lock timed out"; return 1; }
+  if ! feok "$d"; then rm -rf "$d" autobot-frontend/node_modules; mkdir -p "$d"
+    ( cd autobot-frontend && CYPRESS_INSTALL_BINARY=0 timeout -k @GRACE@ "$(fleft)" npm ci --no-audit --no-fund \
+      </dev/null ) >"$W.npm.log" 2>&1; rc=$?
+    if [ "$rc" -ne 0 ]; then rm -rf "$d" autobot-frontend/node_modules; : >"$d.failed"
+      FEWHY="npm ci rc=$rc: $(tail -n 1 "$W.npm.log" | cut -c1-160)"; return 1; fi
+    mv autobot-frontend/node_modules "$d/node_modules" && : >"$d/.complete" && rm -f "$d.failed"; fi
+  flock -s "$fd"; feok "$d" || { FEWHY="the npm cache was removed while in use"; return 1; }; }
+fe_vitest() { local r B VL="$W.vitest.log"; B=$((@RUNBUDGET@-(SECONDS-S)))
+  if [ "$B" -le 0 ]; then r=124; : >"$VL"; else
+    ( cd autobot-frontend && NODE_OPTIONS=--max-old-space-size=4096 CI=true NO_COLOR=1 FORCE_COLOR=0 \
+      timeout -k @GRACE@ "$B" nice -n 19 ionice -c3 node_modules/.bin/vitest run --passWithNoTests \
+      --maxWorkers=@WORKERS@ "${FREL[@]}" </dev/null ) >"$VL" 2>&1; r=$?; fi
+  echo "@@VITEST rc=$r n=${#FSEL[@]}"; sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$VL" >"$VL.txt"
+  grep -E '^[[:space:]]*FAIL[[:space:]]' "$VL.txt" \
+    | sed -E 's/^[[:space:]]*FAIL[[:space:]]+//; s/[[:space:]]+\[ .* \]$//' | awk '!s[$0]++' | sed 's/^/@@VFAIL /'
+  awk -v cap=@FLINES@ -v per=@TLINES@ -v w=@WIDTH@ '/^[ \t]*FAIL[ \t]/ { k = per + 1 }
+    k > 0 && n < cap { print "@@FBLK " substr($0, 1, w); n++; k-- }' "$VL.txt"
+  if [ "$r" -ne 0 ]; then tail -n @TAIL@ "$VL.txt" | sed 's|^|@@PTAIL [vitest] |'
+    mkdir -p "$E" && mv -f "$VL.txt" "$E/vitest.out"; fi
+  rm -f "$VL" "$VL.txt"; }
+fe_run() { local d; echo "@@FSEL ${#FSEL[@]}"; FB=$SECONDS
+  command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 \
+    || { feskip "node or npm is not on PATH"; return 0; }
+  [ -f autobot-frontend/package-lock.json ] || { feskip "autobot-frontend/package-lock.json is missing"; return 0; }
+  d="$R/fenm/$( { node -v; cat autobot-frontend/package-lock.json; } | sha256sum | cut -c1-16)"
+  feinstall "$d" || { feskip "$FEWHY"; return 0; }
+  touch "$d"; fegc "$d"; rm -rf autobot-frontend/node_modules
+  cp -al "$d/node_modules" autobot-frontend/node_modules \
+    || { feskip "node_modules could not be copied from the cache"; return 0; }
+  FREL=(); for f in "${FSEL[@]}"; do FREL+=("${f#autobot-frontend/}"); done
+  fe_vitest; }
 '''
 
 
-def targeted_script(n, cands, tag, merge_sha, head_sha):
+def targeted_fe_script():
+    """Remote shell functions of the frontend half (FE_SH), budgets and limits filled in. Needs R, W, S, E, FSEL."""
+    subs = {"@INSTALLBUDGET@": str(TARGETED_FE_INSTALL_TIMEOUT), "@RUNBUDGET@": str(TARGETED_TIMEOUT),
+            "@KEEP1@": str(TARGETED_FE_KEEP + 1), "@FAILMIN@": str(VENV_FAILED_TTL_MIN),
+            "@GRACE@": str(VENV_KILL_GRACE), "@WORKERS@": str(TARGETED_FE_WORKERS), "@TAIL@": str(TARGETED_GROUP_TAIL),
+            "@FLINES@": str(FAILURE_LINES), "@TLINES@": str(FAILURE_TEST_LINES), "@WIDTH@": str(FAILURE_LINE_WIDTH)}
+    out = FE_SH
+    for k, v in subs.items():
+        out = out.replace(k, v)
+    return out
+
+
+def fe_changed_files(files):
+    """The changed paths under autobot-frontend: the host decides which of them are specs or modules specs import."""
+    return [f for f in files if f.startswith(FE_ROOT + "/")]
+
+
+def targeted_select_script(fe_changed):
+    """Remote part: the no-tests and too-many verdicts. With frontend changes it first runs the bounded import scan
+    (FE_SCAN_PY) into FSEL (at most TARGETED_FE_MAX + 1 files, so an excess is visible)."""
+    if not fe_changed:
+        return (f'[ "${{#SEL[@]}}" -gt 0 ] || {{ echo "@@SKIP no-tests"; exit 0; }}\n'
+                f'[ "${{#SEL[@]}}" -le {TARGETED_MAX} ] || {{ echo "@@SKIP too-many"; exit 0; }}\n')
+    args = " ".join(shlex.quote(str(a)) for a in (FE_ROOT, TARGETED_FE_MAX, TARGETED_FE_SCAN_FILES,
+                                                   TARGETED_FE_SCAN_BYTES, *fe_changed))
+    return (f'command -v python3 >/dev/null || {{ echo "@@SETUP python3-missing"; exit 3; }}\n'
+            f"FESCAN=$(cat <<'FESCANPY'\n{FE_SCAN_PY}FESCANPY\n)\n"
+            f'mapfile -t FSEL < <(python3 -I -c "$FESCAN" {args} </dev/null)\n'
+            f'[ $(( ${{#SEL[@]}} + ${{#FSEL[@]}} )) -gt 0 ] || {{ echo "@@SKIP no-tests"; exit 0; }}\n'
+            f'[ "${{#SEL[@]}}" -le {TARGETED_MAX} ] && [ "${{#FSEL[@]}}" -le {TARGETED_FE_MAX} ] \\\n'
+            f'  || {{ echo "@@SKIP too-many"; exit 0; }}\n')
+
+
+def targeted_script(n, cands, tag, merge_sha, head_sha, fe_changed=()):
     """Remote script: busy guard, fetch refs/pull/N/merge (the PR merged onto main) and main into the EXISTING
     mirror, verify parent1 == main tip, parent2 == PR head, ref == API merge_commit_sha, throwaway detached worktree,
     a venv keyed on, and built from, the merge ref's own requirements (#200), pytest on the existing candidates.
     Always removes the worktree (never --force; dirty is reported). Never tests the head alone."""
     q = shlex.quote
+    fe_cleanup = FE_CLEANUP if fe_changed else ""
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/targeted-{tag}"; {bt_sh()}M="$R/mirror.git"; export PYTHONDONTWRITEBYTECODE=1
-{evidence_sweep_script()}cleanup() {{ rm -rf "$BT";
+{evidence_sweep_script()}cleanup() {{ rm -rf "$BT"{fe_cleanup};
   if [ -d "$W" ]; then git -C "$M" worktree remove "$W" >/dev/null 2>&1 || echo "@@DIRTY $W"; fi
   git -C "$M" worktree prune >/dev/null 2>&1; }}
 trap cleanup EXIT
@@ -1942,9 +2104,8 @@ trap cleanup EXIT
 {targeted_merge_check(n, merge_sha, head_sha)}mkdir -p "$R/work"; git -C "$M" worktree add -q --detach "$W" "$MR" \\
   || {{ echo "@@SKIP worktree-failed"; exit 0; }}
 cd "$W"; SEL=(); for f in {" ".join(q(c) for c in cands)}; do [ -f "$f" ] && SEL+=("$f"); done
-[ "${{#SEL[@]}}" -gt 0 ] || {{ echo "@@SKIP no-tests"; exit 0; }}
-[ "${{#SEL[@]}}" -le {TARGETED_MAX} ] || {{ echo "@@SKIP too-many"; exit 0; }}
-{venv_script(VENV_BUILD_TIMEOUT, TARGETED_SLM_COND)}{targeted_groups_script()}'''
+{targeted_select_script(fe_changed)}{venv_script(VENV_BUILD_TIMEOUT, TARGETED_SLM_COND)}\
+{targeted_groups_script(bool(fe_changed))}'''
 
 
 def targeted_verdict(out):
@@ -1963,20 +2124,35 @@ def targeted_verdict(out):
         return "skipped venv-build-timeout", dirty
     if re.search(r"^@@SETUP venv build failed", out, re.M):
         return "skipped venv-build-failed", dirty
-    if res["pytest_rc"] is None:
-        return "skipped no-result", dirty
-    if res["pytest_rc"] == 0:
-        return "pass", dirty
+    py, vt = res["pytest_rc"], res["vitest_rc"]
+    if py is None and vt is None:
+        return ("skipped fe-unavailable" if res["feskip"] else "skipped no-result"), dirty
+    if not (py or vt):   # every runner that ran passed; a frontend half that could not run is never a pass
+        return ("skipped fe-unavailable" if res["feskip"] else "pass"), dirty
+    return "fail " + failure_ids(res, out), dirty
+
+
+def failure_ids(res, out):
+    """The failing ids of a red targeted run: pytest node ids (space separated), then vitest `<file> > <test>` ids
+    (`; ` separated). A runner that failed without naming a test (timeout, crash) is named by its rc."""
     ids = [re.sub(r"^(?:FAILED|ERROR) (\S+).*$", r"\1", f) for f in res["fails"]]
     broken = [f"{g}:rc={r}" for g, r in re.findall(r"^@@GROUP (\S+) rc=(\d+)", out, re.M) if r not in ("0", "1")]
-    why = "timeout" if res["pytest_rc"] == 124 else f"rc={res['pytest_rc']}"
-    return "fail " + (" ".join(ids + broken) if ids or broken else why), dirty
+    parts = []
+    if res["pytest_rc"]:
+        why = "timeout" if res["pytest_rc"] == 124 else f"rc={res['pytest_rc']}"
+        parts.append(" ".join(ids + broken) if ids or broken else why)
+    if res["vitest_rc"]:
+        vwhy = "vitest timeout" if res["vitest_rc"] == 124 else f"vitest rc={res['vitest_rc']}"
+        parts += res["vfails"] or [vwhy]
+    return "; ".join(parts)
 
 
 def check_targeted_budget():
     """The venv build, the fetches and every `timeout -k` grace must fit the ssh slack over TARGETED_TIMEOUT."""
-    if VENV_BUILD_TIMEOUT + NODE_BUILD_TIMEOUT + TARGETED_OVERHEAD + TARGETED_SSH_MARGIN > TARGETED_SSH_SLACK:
+    if (VENV_BUILD_TIMEOUT + NODE_BUILD_TIMEOUT + TARGETED_FE_INSTALL_TIMEOUT + TARGETED_OVERHEAD
+            + TARGETED_SSH_MARGIN > TARGETED_SSH_SLACK):
         die(f"STACK_LAND_VENV_BUILD_TIMEOUT={VENV_BUILD_TIMEOUT} + node {NODE_BUILD_TIMEOUT}s "
+            f"+ npm ci {TARGETED_FE_INSTALL_TIMEOUT}s "
             f"+ {TARGETED_OVERHEAD}s overhead (fetches, kill grace) + {TARGETED_SSH_MARGIN}s margin "
             f"exceeds the {TARGETED_SSH_SLACK}s ssh slack over STACK_LAND_TARGETED_TIMEOUT", 2)
 
@@ -1984,15 +2160,16 @@ def check_targeted_budget():
 def targeted_one(n):
     """Targeted pre-check of one PR on sidepiece. Returns the verdict string."""
     check_targeted_budget()
-    cands = targeted_candidates(pr_changed_files(n))
-    if not cands:
+    files = pr_changed_files(n)
+    cands, fe = targeted_candidates(files), fe_changed_files(files)
+    if not cands and not fe:
         return "skipped no-tests"
     merge, head, skip = pr_merge_info(n)
     if skip:
         return f"skipped {skip}"
     tag = f"{n}-{uuid.uuid4().hex[:8]}"
     try:
-        rc, out = ssh_run(targeted_script(n, cands, tag, merge, head), TARGETED_TIMEOUT + TARGETED_SSH_SLACK)
+        rc, out = ssh_run(targeted_script(n, cands, tag, merge, head, fe), TARGETED_TIMEOUT + TARGETED_SSH_SLACK)
     except subprocess.TimeoutExpired:
         precheck_unreachable(f"the targeted pre-check of #{n} timed out")
     if rc == 255:
