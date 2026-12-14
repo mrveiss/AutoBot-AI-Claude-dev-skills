@@ -278,18 +278,23 @@ class Shell(unittest.TestCase):
             [ -z "${{NPM_SLEEP:-}}" ] || exec sleep "$NPM_SLEEP"
             mkdir -p node_modules/.bin node_modules/.vite/deps
             echo cached > node_modules/.vite/deps/meta.json
-            printf '#!/bin/sh\\necho "$@" >> {self.d}/vitest_args.log\\ncat "$STUB_OUT"\\nexit "$STUB_RC"\\n' \\
-              > node_modules/.bin/vitest
-            chmod +x node_modules/.bin/vitest
+            V=node_modules/.bin/vitest
+            printf '#!/bin/sh\\necho "$@" >> {self.d}/vitest_args.log\\n' > $V
+            printf '[ -z "${{FD_PROBE:-}}" ] || ls -l /proc/$$/fd > {self.d}/fds_vitest.txt\\n' >> $V
+            printf 'cat "$STUB_OUT"\\nexit "$STUB_RC"\\n' >> $V
+            chmod +x $V
             """))
         self.stub("curl", textwrap.dedent(f"""\
             echo "$*" >> {self.d}/curl.log
+            [ -z "${{FD_PROBE:-}}" ] || ls -l /proc/$$/fd > {self.d}/fds_curl.txt
             while [ $# -gt 0 ]; do [ "$1" = -o ] && {{ out="$2"; shift; }}; shift; done
             [ -z "${{CURL_SLEEP:-}}" ] || exec sleep "$CURL_SLEEP"
             [ -z "${{CURL_DELAY:-}}" ] || sleep "$CURL_DELAY"
             cp {self.d}/node.tar.xz "$out"
             """))
-        self.stub("tar", f'echo "$*" >> {self.d}/tar.log; [ -z "${{TAR_DELAY:-}}" ] || sleep "$TAR_DELAY"; '
+        self.stub("tar", f'echo "$*" >> {self.d}/tar.log; '
+                         f'[ -z "${{FD_PROBE:-}}" ] || ls -l /proc/$$/fd > {self.d}/fds_tar.txt; '
+                         f'[ -z "${{TAR_DELAY:-}}" ] || sleep "$TAR_DELAY"; '
                          f'exec {shutil.which("tar")} "$@"')
         self.sha = self.tarball()
         patcher = mock.patch.object(SL, "FE_NODE_SUMS", {"x64": self.sha, "arm64": self.sha})
@@ -400,6 +405,7 @@ class Shell(unittest.TestCase):
         self.assertTrue((node / ".complete").is_file() and (node / "bin/node").is_file())
         self.assertIn(f"{SL.FE_NODE_DIST}/v{v}/node-v{v}-linux-", (self.d / "curl.log").read_text(encoding="utf-8"))
         self.assertIn("ci --no-audit", (self.d / "calls.log").read_text(encoding="utf-8"))   # the tarball's npm ran
+        self.assertIn("-xJf", (self.d / "tar.log").read_text(encoding="utf-8"))   # so the mismatch test is not vacuous
 
     def test_a_tarball_whose_hash_differs_from_the_pin_is_refused_and_never_used(self):
         with mock.patch.object(SL, "FE_NODE_SUMS", {"x64": "0" * 64, "arm64": "0" * 64}):
@@ -601,11 +607,22 @@ class Shell(unittest.TestCase):
 
     def test_the_build_children_do_not_inherit_the_cache_lock_descriptors(self):
         self.run_fe(FD_PROBE="1")
-        self.assertNotIn(".lock", (self.d / "fds.txt").read_text(encoding="utf-8"))
+        for who in ("fds", "fds_curl", "fds_tar", "fds_vitest"):                  # npm ci, curl, tar, vitest
+            probe = (self.d / f"{who}.txt").read_text(encoding="utf-8")
+            self.assertTrue(probe.strip(), who)                                     # the probe really ran
+            self.assertNotIn(".lock", probe, who)
 
     def test_no_test_files_found_text_does_not_hide_a_run_that_reported_test_files(self):
         out = self.run_fe(GREEN + "stdout | No test files found in the fixture dir\n")
         self.assertEqual(SL.targeted_verdict(out)[0], "pass")
+
+    def test_a_failed_writable_copy_is_fe_unavailable_and_leaves_no_partial_directory(self):
+        self.stub("cp", f'case "$*" in *.vite.w*) exit 1;; esac; exec {shutil.which("cp")} "$@"')
+        out = self.run_fe()
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-unavailable")
+        self.assertIn("node_modules/.vite could not be made writable", out)
+        self.assertEqual(list((self.d / "W/autobot-frontend/node_modules").glob(".vite.w")), [])
+        self.assertNotIn("@@VITEST", out)
 
     def test_a_missing_ionice_falls_back_to_plain_nice(self):
         self.stub("ionice", "exit 1")
@@ -748,6 +765,9 @@ class Misc(unittest.TestCase):
         self.assertIn('if [ "${#SEL[@]}" -gt 0 ]; then\nexport GITHUB_WORKSPACE', fe)
         py = SL.targeted_script(7, ["a_test.py"], "t", "m" * 40, "h" * 40)
         self.assertNotIn("then\nexport GITHUB_WORKSPACE", py)
+        for script in (fe, py):
+            r = subprocess.run(["bash", "-n"], input=script, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_a_selection_that_may_be_incomplete_says_the_specs_ran_and_passed(self):
         v = "skipped fe-selection-incomplete"
@@ -757,6 +777,9 @@ class Misc(unittest.TestCase):
         self.assertIn("does not block landing", ran)
         self.assertIn("did NOT run", SL.fe_skip_message(5, "", v))
         self.assertIn("did NOT run", SL.fe_skip_message(5, "@@VITEST rc=0 n=1 files=1\n", "skipped fe-budget"))
+        pytest_only = SL.fe_skip_message(5, "@@PYTEST rc=0 seconds=1\n", v)          # no vitest spec ran
+        self.assertIn("did NOT run", pytest_only)
+        self.assertNotIn("ran and passed", pytest_only)
 
     def test_the_node_download_url_must_be_https_and_is_shell_quoted(self):
         with mock.patch.object(SL, "FE_NODE_DIST", "http://mirror.example/dist"), self.assertRaises(SystemExit):
@@ -765,6 +788,29 @@ class Misc(unittest.TestCase):
             s = SL.targeted_fe_script()
         self.assertIn("FEDIST='https://mirror.example/a b'\"'\"'c'", s)
         self.assertIn("--proto '=https' --proto-redir '=https'", s)
+
+    def test_the_node_download_base_is_validated_and_normalised(self):
+        self.assertEqual(SL.fe_node_dist("HTTPS://nodejs.org/dist/"), "https://nodejs.org/dist")
+        self.assertEqual(SL.fe_node_dist("https://mirror.example/a//"), "https://mirror.example/a")
+        for bad in ("http://nodejs.org/dist", "ftp://x/dist", "https://user:pw@nodejs.org/dist",
+                    "https://nodejs.org@evil.example/dist", "https:///dist", "https://h/d?x=1", "https://h/d#f",
+                    "nodejs.org/dist"):
+            with self.assertRaises(SystemExit, msg=bad) as e:
+                SL.fe_node_dist(bad)
+            self.assertEqual(e.exception.code, 2)
+
+    def test_the_download_base_is_checked_with_the_budget_before_anything_runs(self):
+        with mock.patch.object(SL, "FE_NODE_DIST", "https://u@h/d"), self.assertRaises(SystemExit):
+            SL.check_targeted_budget()
+        with mock.patch.object(SL, "FE_NODE_DIST", "https://h/d/"):
+            self.assertIn("FEDIST=https://h/d\n", SL.targeted_fe_script().replace("; ", "\n"))   # no `//v22...`
+
+    def test_every_remote_script_takes_its_niceness_from_the_one_constant(self):
+        with mock.patch.object(SL, "TARGETED_NICE", 7):
+            for script in (SL.targeted_script(7, ["a_test.py"], "t", "m" * 40, "h" * 40),
+                           SL.precheck_run_script(), SL.targeted_fe_script()):
+                self.assertNotIn("nice -n 19", script)
+                self.assertIn("nice -n 7", script)
 
     def test_niceness_is_a_constant_and_the_selection_covers_styles_and_config(self):
         with mock.patch.object(SL, "TARGETED_NICE", 7):
