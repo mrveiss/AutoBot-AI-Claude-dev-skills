@@ -1477,8 +1477,7 @@ def scan_passes_sh():
       B=$(({GUARD_SCAN_TIMEOUT}-(SECONDS-SS))); [ "$B" -gt 0 ] || {{ r=124; break; }}
       timeout "$B" nice -n 19 "$py" -m pytest "${{SEL[@]}}" -q -p no:cacheprovider --basetemp="$BT/s$i" -rfE \\
         >>"$W.sc.out" 2>&1; rr=$?; [ "$rr" -ne 5 ] || rr=0
-      [ "$rr" -le "$r" ] || r=$rr; [ "$rr" -ne 124 ] || break; done
-'''
+      [ "$rr" -le "$r" ] || r=$rr; [ "$rr" -ne 124 ] || break; done'''
 
 
 def guard_scan_script(shas):
@@ -1779,12 +1778,13 @@ def guard_report(st, res, who, combo, whole, base_red, notes=None):
 # Never a clone: a missing mirror is `skipped <reason>`.
 TARGETED_MAX = int(os.environ.get("STACK_LAND_TARGETED_MAX", "40"))   # test files per PR, else skipped too-many
 TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   # seconds, per PR (all groups)
-TARGETED_SSH_BASE = 700   # seconds over TARGETED_TIMEOUT: venv build, fetches, node kill grace (not the node build)
-TARGETED_SSH_SLACK = TARGETED_SSH_BASE + NODE_BUILD_TIMEOUT   # seconds the ssh call may exceed TARGETED_TIMEOUT
-TARGETED_SSH_MARGIN = int(os.environ.get("STACK_LAND_TARGETED_SSH_MARGIN", "60"))   # seconds that must remain unused
 TARGETED_FETCH_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FETCH_TIMEOUT", "45"))   # seconds, each of 2 fetches
 # fetches + every venv step's kill grace (backend/SLM venvs and the node build) + worktree add, GC, ssh setup
 TARGETED_OVERHEAD = 2 * TARGETED_FETCH_TIMEOUT + (VENV_STEPS + NODE_VENV_STEPS) * VENV_KILL_GRACE + 30
+TARGETED_SSH_MARGIN = int(os.environ.get("STACK_LAND_TARGETED_SSH_MARGIN", "60"))   # seconds that must remain unused
+# seconds over TARGETED_TIMEOUT before the node build: venv build + overhead + margin, rounded up to 100s
+TARGETED_SSH_BASE = -(-(VENV_BUILD_TIMEOUT + TARGETED_OVERHEAD + TARGETED_SSH_MARGIN) // 100) * 100
+TARGETED_SSH_SLACK = TARGETED_SSH_BASE + NODE_BUILD_TIMEOUT   # seconds the ssh call may exceed TARGETED_TIMEOUT
 
 
 def env_minutes(name, default, floor):

@@ -221,12 +221,12 @@ class ScanPasses(unittest.TestCase):
         self.sha = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True,
                                   capture_output=True).stdout.strip()
 
-    def scan(self, budget=60, **env):
+    def scan(self, budget=60, ids=None, cd="", pre="", **env):
         d = Path(self.tmp.name)
         with mock.patch.object(SL, "GUARD_SCAN_TIMEOUT", budget):
             script = SL.guard_scan_script([self.sha])
         pre = (f'set -u\nR={d}/r; W={self.repo}; BT={d}/bt; SLM_PY={d}/slmpy; PATH="{d}:$PATH"; cd "$W"\n'
-               f'{SL.GPY_SH}IDS={self.IDS}; CD=()\n')
+               f'{SL.GPY_SH}{pre}IDS={ids or self.IDS}; CD=({cd})\n')
         p = subprocess.run([shutil.which("bash"), "-s"], input=pre + script, text=True, capture_output=True,
                            env=dict(os.environ, LOG=str(self.log), **env))
         return p.stdout + p.stderr, self.log.read_text(encoding="utf-8").split()
@@ -259,6 +259,12 @@ class ScanPasses(unittest.TestCase):
         self.assertEqual(ran, ["python", "slmpy"])
         self.assertIn("@@SF autobot-slm-backend/tests/s_test.py::t", out)
         self.assertNotIn("@@INFRA", out)
+
+    def test_a_pass_loop_that_spends_the_budget_leaves_a_pending_collect_scope_unstarted(self):
+        spend = 'timeout() { SECONDS=$((SECONDS+100)); shift; "$@"; }\n'   # the pass takes 100s of the 60s budget
+        out, ran = self.scan(budget=60, ids='("svc/b_test.py::t")', cd="svc", pre=spend)
+        self.assertEqual(ran, ["python"])
+        self.assertIn("@@INFRA scan-timeout: step 0 collect of svc did not start", out)
 
     def test_both_passes_green_run_each_interpreter_once_and_report_nothing(self):
         out, ran = self.scan()
