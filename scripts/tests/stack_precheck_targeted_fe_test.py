@@ -1,6 +1,7 @@
 """stack-land targeted pre-check, frontend half (dev-skills #208): selection, verdicts, the remote shell with a
 stubbed npm and vitest, the budget. ssh/gh are fakes; no real node, npm or network is used."""
-import importlib.machinery, importlib.util, os, re, shutil, subprocess, sys, tempfile, textwrap, unittest
+import contextlib, importlib.machinery, importlib.util, io, os, re, shutil, subprocess, sys, tempfile, textwrap
+import time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -35,6 +36,10 @@ class Selection(unittest.TestCase):
             "y/unrelated.test.ts": "import { z } from '../utils/zzz'\nimport 'vitest'\n",
             "test/e2e/skipped.test.ts": "import { a } from '@/utils/a'\n",
             "y/flow.e2e.test.ts": "import { a } from '@/utils/a'\n",
+            "utils/b.ts": "export const b = 1\n",
+            "z/by_js.test.ts": "import { b } from '../utils/b.js'\n",
+            "z/by_gone.test.ts": "import { g } from '../utils/gone'\n",
+            "z/ui.playwright.spec.ts": "import { b } from '@/utils/b'\n",
         }.items():
             (self.root / APP / "src" / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.root / APP / "src" / rel).write_text(text, encoding="utf-8")
@@ -77,6 +82,32 @@ class Selection(unittest.TestCase):
         got, _ = self.scan([f"{APP}/src/utils/a.ts"], nbytes=3)             # the import is past the first 3 bytes
         self.assertEqual(got, [])
 
+    def test_an_empty_selection_prints_nothing_not_an_empty_line(self):
+        argv = [sys.executable, "-I", "-c", SL.FE_SCAN_PY, APP, "40", "20000", "524288", f"{APP}/src/utils/none.ts"]
+        self.assertEqual(subprocess.run(argv, cwd=self.root, capture_output=True, text=True).stdout, "")
+
+    def test_a_js_suffixed_import_resolves_to_the_ts_module(self):
+        got, _ = self.scan([f"{APP}/src/utils/b.ts"])
+        self.assertEqual(got, [f"{APP}/src/z/by_js.test.ts"])                 # never the playwright spec
+
+    def test_a_removed_or_renamed_module_selects_the_specs_that_still_import_it(self):
+        got, _ = self.scan([f"{APP}/src/utils/gone.ts"])                      # not on disk: removed in the PR
+        self.assertEqual(got, [f"{APP}/src/z/by_gone.test.ts"])
+
+    def test_scripts_are_selected_like_src_and_playwright_specs_are_not_specs(self):
+        (self.root / APP / "scripts").mkdir()
+        (self.root / APP / "scripts/tool.ts").write_text("export const t = 1\n", encoding="utf-8")
+        (self.root / APP / "scripts/tool.test.ts").write_text("import { t } from './tool'\n", encoding="utf-8")
+        got, _ = self.scan([f"{APP}/scripts/tool.ts", f"{APP}/src/z/ui.playwright.spec.ts"])
+        self.assertEqual(got, [f"{APP}/scripts/tool.test.ts"])
+
+    def test_directories_vitest_excludes_are_not_scanned(self):
+        for top in ("node_modules/pkg", ".worktrees/wt"):
+            (self.root / APP / "src" / top).mkdir(parents=True)
+            (self.root / APP / "src" / top / "x.test.ts").write_text("import '@/utils/b'\n", encoding="utf-8")
+        got, _ = self.scan([f"{APP}/src/utils/b.ts"])
+        self.assertEqual(got, [f"{APP}/src/z/by_js.test.ts"])
+
     def test_only_paths_under_the_frontend_package_are_frontend_changes(self):
         self.assertEqual(SL.fe_changed_files([f"{APP}/src/a.ts", "autobot-backend/a.py", f"{APP}x/b.ts"]),
                          [f"{APP}/src/a.ts"])
@@ -108,16 +139,16 @@ class Verdict(unittest.TestCase):
         self.assertEqual(SL.targeted_verdict("@@VITEST rc=1 n=2\n")[0], "fail vitest rc=1")
 
     def test_an_unavailable_toolchain_is_fe_unavailable_never_no_tests(self):
-        out = "@@FSEL 2\n@@FESKIP fe-unavailable\n@@WARN fe-unavailable: npm ci rc=1: boom\n"
+        out = "@@FSEL 2\n@@HALFSKIP fe-unavailable\n@@WARN fe-unavailable: npm ci rc=1: boom\n"
         self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-unavailable")
         self.assertNotIn("no-tests", SL.targeted_verdict(out)[0])
 
     def test_a_passing_pytest_does_not_hide_an_unavailable_frontend(self):
-        out = "@@PYTEST rc=0 seconds=1\n@@FESKIP fe-unavailable\n"
+        out = "@@PYTEST rc=0 seconds=1\n@@HALFSKIP fe-unavailable\n"
         self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-unavailable")
 
     def test_a_failure_wins_over_an_unavailable_frontend(self):
-        out = "@@PYTEST rc=1 seconds=1\n@@FAIL FAILED a/x_test.py::t - boom\n@@FESKIP fe-unavailable\n"
+        out = "@@PYTEST rc=1 seconds=1\n@@FAIL FAILED a/x_test.py::t - boom\n@@HALFSKIP fe-unavailable\n"
         self.assertEqual(SL.targeted_verdict(out)[0], "fail a/x_test.py::t")
 
     def test_python_only_verdicts_are_unchanged(self):
@@ -184,14 +215,21 @@ class Wiring(unittest.TestCase):
 
 class Budget(unittest.TestCase):
     def test_the_npm_ci_budget_is_counted_in_the_ssh_slack(self):
-        self.assertEqual(SL.TARGETED_SSH_SLACK,
-                         SL.TARGETED_SSH_BASE + SL.NODE_BUILD_TIMEOUT + SL.TARGETED_FE_INSTALL_TIMEOUT)
+        self.assertEqual(SL.TARGETED_SSH_SLACK, SL.TARGETED_SSH_BASE + SL.NODE_BUILD_TIMEOUT
+                         + SL.TARGETED_FE_INSTALL_TIMEOUT + SL.TARGETED_FE_TIMEOUT)
         self.assertLessEqual(SL.VENV_BUILD_TIMEOUT + SL.NODE_BUILD_TIMEOUT + SL.TARGETED_FE_INSTALL_TIMEOUT
-                             + SL.TARGETED_OVERHEAD + SL.TARGETED_SSH_MARGIN, SL.TARGETED_SSH_SLACK)
+                             + SL.TARGETED_FE_TIMEOUT + SL.TARGETED_OVERHEAD + SL.TARGETED_SSH_MARGIN,
+                             SL.TARGETED_SSH_SLACK)
         SL.check_targeted_budget()
 
     def test_a_cold_npm_ci_longer_than_the_slack_allows_is_refused_per_run(self):
         with mock.patch.object(SL, "TARGETED_FE_INSTALL_TIMEOUT", SL.TARGETED_FE_INSTALL_TIMEOUT + 1000), \
+                self.assertRaises(SystemExit) as e:
+            SL.check_targeted_budget()
+        self.assertEqual(e.exception.code, 2)
+
+    def test_a_long_vitest_budget_longer_than_the_slack_allows_is_refused_per_run(self):
+        with mock.patch.object(SL, "TARGETED_FE_TIMEOUT", SL.TARGETED_FE_TIMEOUT + 1000), \
                 self.assertRaises(SystemExit) as e:
             SL.check_targeted_budget()
         self.assertEqual(e.exception.code, 2)
@@ -203,10 +241,13 @@ class Budget(unittest.TestCase):
 
     def test_the_budgets_are_in_the_shell(self):
         s = SL.targeted_fe_script()
-        self.assertIn(f"b=$(({SL.TARGETED_FE_INSTALL_TIMEOUT}-(SECONDS-FB)))", s)
-        self.assertIn(f"B=$(({SL.TARGETED_TIMEOUT}-(SECONDS-S)))", s)
+        self.assertIn(f"$(({SL.TARGETED_FE_INSTALL_TIMEOUT}-(SECONDS-FB)))", s)
+        self.assertIn(f"B=$(({SL.TARGETED_FE_TIMEOUT}-(SECONDS-FV)))", s)        # vitest's own clock, not pytest's
         self.assertIn(f"timeout -k {SL.VENV_KILL_GRACE}", s)
         self.assertIsNone(re.search(r"@[A-Z0-9]+@", s))              # every placeholder was filled
+
+
+GREEN = " Test Files  1 passed (1)\n      Tests  3 passed (3)\n"
 
 
 @unittest.skipUnless(shutil.which("flock") and shutil.which("ionice"), "needs flock and ionice")
@@ -220,10 +261,13 @@ class Shell(unittest.TestCase):
         for sub in ("bin", "R", "W/autobot-frontend"):
             (self.d / sub).mkdir(parents=True)
         (self.d / "W/autobot-frontend/package-lock.json").write_text("{}\n", encoding="utf-8")
+        (self.d / "W/autobot-frontend/package.json").write_text("{}\n", encoding="utf-8")
         self.stub("node", 'echo v22.20.0')
         self.stub("npm", textwrap.dedent(f"""\
+            [ "$1" = "-v" ] && {{ echo "${{NPM_VER:-10.9.0}}"; exit 0; }}
             echo "$*" >> {self.d}/calls.log
-            [ "${{NPM_RC:-0}}" = 0 ] || {{ echo "npm ERR! boom" >&2; exit "$NPM_RC"; }}
+            [ -z "${{NPM_DELAY:-}}" ] || sleep "$NPM_DELAY"
+            [ "${{NPM_RC:-0}}" = 0 ] || {{ echo "${{NPM_MSG:-npm ERR! boom}}" >&2; exit "$NPM_RC"; }}
             [ -z "${{NPM_SLEEP:-}}" ] || exec sleep "$NPM_SLEEP"
             mkdir -p node_modules/.bin
             printf '#!/bin/sh\\necho "$@" >> {self.d}/vitest_args.log\\ncat "$STUB_OUT"\\nexit "$STUB_RC"\\n' \\
@@ -236,7 +280,7 @@ class Shell(unittest.TestCase):
         p.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8")
         p.chmod(0o755)
 
-    def run_fe(self, vitest_out="", rc=0, files=("autobot-frontend/src/a.test.ts",), path=None, **env):
+    def run_fe(self, vitest_out=GREEN, rc=0, files=("autobot-frontend/src/a.test.ts",), path=None, **env):
         (self.d / "out.txt").write_text(vitest_out, encoding="utf-8")
         fsel = " ".join(files)
         prog = (f'set -u; R={self.d}/R; W={self.d}/W; E=$R/evidence/t; S=$SECONDS; cd "$W"; FSEL=({fsel})\n'
@@ -248,11 +292,11 @@ class Shell(unittest.TestCase):
         return r.stdout + r.stderr
 
     def test_a_green_run_is_pass_and_runs_vitest_in_the_app_with_ci_flags(self):
-        out = self.run_fe(" Test Files  1 passed (1)\n")
+        out = self.run_fe()
         self.assertEqual(SL.targeted_verdict(out)[0], "pass")
         args = (self.d / "vitest_args.log").read_text(encoding="utf-8")
-        self.assertIn("run --passWithNoTests", args)
-        self.assertIn(f"--maxWorkers={SL.TARGETED_FE_WORKERS} src/a.test.ts", args)     # relative to the app
+        self.assertNotIn("passWithNoTests", args)
+        self.assertIn(f"run --maxWorkers={SL.TARGETED_FE_WORKERS} src/a.test.ts", args)     # relative to the app
         self.assertIn("ci --no-audit --no-fund", (self.d / "calls.log").read_text(encoding="utf-8"))
 
     def test_a_red_run_names_file_and_test_once_and_keeps_the_log(self):
@@ -279,13 +323,27 @@ class Shell(unittest.TestCase):
         self.assertEqual((self.d / "calls.log").read_text(encoding="utf-8").count("ci"), 2)
         self.assertEqual(len(list((self.d / "R/fenm").glob("*/.complete"))), 2)
 
-    def test_the_run_gets_its_own_copy_so_vitest_never_writes_into_the_cache(self):
+    def test_the_run_gets_its_own_copy_and_cannot_write_into_the_cache_in_place(self):
         self.run_fe()
         cached = next((self.d / "R/fenm").glob("*/node_modules"))
         mine = self.d / "W/autobot-frontend/node_modules"
         self.assertTrue(mine.is_dir() and not mine.is_symlink())
-        (mine / "scratch").write_text("x", encoding="utf-8")
+        (mine / "scratch").write_text("x", encoding="utf-8")                   # a NEW file is the run's own
         self.assertFalse((cached / "scratch").exists())
+        existing = mine / ".bin" / "vitest"                                     # hardlinked to the cache's inode
+        self.assertEqual(existing.stat().st_ino, (cached / ".bin" / "vitest").stat().st_ino)
+        if os.geteuid() != 0:                                                   # root ignores file modes
+            with self.assertRaises(PermissionError):
+                with open(existing, "a", encoding="utf-8") as fh:
+                    fh.write("# corrupted")
+
+    def test_the_cache_key_covers_package_json_npm_and_the_lockfile(self):
+        self.run_fe()
+        (self.d / "W/autobot-frontend/package.json").write_text('{"name": "x"}\n', encoding="utf-8")
+        self.run_fe()
+        self.assertEqual(len(list((self.d / "R/fenm").glob("*/.complete"))), 2)
+        self.run_fe(NPM_VER="11.0.0")
+        self.assertEqual(len(list((self.d / "R/fenm").glob("*/.complete"))), 3)
 
     def test_no_node_is_fe_unavailable_never_no_tests(self):
         (self.d / "bin" / "node").unlink()
@@ -307,40 +365,191 @@ class Shell(unittest.TestCase):
         self.assertEqual(list((self.d / "R/fenm").glob("*/.complete")), [])
         self.assertEqual(len(list((self.d / "R/fenm").glob("*.failed"))), 1)
         again = self.run_fe(NPM_RC="1")
-        self.assertIn("failed under", again)
+        self.assertIn("recorded under", again)
         self.assertEqual((self.d / "calls.log").read_text(encoding="utf-8").count("ci"), 1)
 
-    def test_an_npm_ci_over_its_own_budget_is_killed_and_is_fe_unavailable(self):
-        with mock.patch.object(SL, "TARGETED_FE_INSTALL_TIMEOUT", 1), mock.patch.object(SL, "VENV_KILL_GRACE", 1):
+    def test_a_lockfile_the_pr_broke_is_a_pr_failure_not_unavailable_and_stays_one(self):
+        msg = "npm ERR! `npm ci` can only install with an existing package-lock.json (EUSAGE)"
+        out = self.run_fe(NPM_RC="1", NPM_MSG=msg)
+        self.assertEqual(SL.targeted_verdict(out)[0], f"fail npm ci: {msg}")
+        again = self.run_fe(NPM_RC="1", NPM_MSG=msg)                              # the recorded kind is kept
+        self.assertTrue(SL.targeted_verdict(again)[0].startswith("fail npm ci: "))
+        self.assertEqual((self.d / "calls.log").read_text(encoding="utf-8").count("ci"), 1)
+
+    def test_an_npm_ci_over_its_own_budget_is_killed_with_a_short_lived_marker(self):
+        with mock.patch.object(SL, "TARGETED_FE_INSTALL_TIMEOUT", 3), mock.patch.object(SL, "VENV_KILL_GRACE", 1):
             out = self.run_fe(NPM_SLEEP="30")
         self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-unavailable")
-        self.assertIn("npm ci rc=", out)
+        self.assertIn("npm ci timed out", out)
         self.assertEqual(list((self.d / "R/fenm").glob("*/.complete")), [])
+        self.assertEqual(len(list((self.d / "R/fenm").glob("*.timedout"))), 1)
+        self.assertEqual(list((self.d / "R/fenm").glob("*.failed")), [])
 
-    def test_a_vitest_run_with_no_budget_left_is_a_timeout_not_a_pass(self):
-        with mock.patch.object(SL, "TARGETED_TIMEOUT", 1):
-            fe = SL.targeted_fe_script()
-        (self.d / "out.txt").write_text("", encoding="utf-8")
-        script = (f'set -u; R={self.d}/R; W={self.d}/W; E=$R/evidence/t; S=$((SECONDS-100000)); '
-                  f'cd "$W"; FSEL=(autobot-frontend/src/a.test.ts)\n'
-                  + fe + 'fe_run\n')
-        e = {"PATH": f"{self.d}/bin:{os.environ['PATH']}", "STUB_OUT": str(self.d / "out.txt"), "STUB_RC": "0",
-             "HOME": str(self.d)}
-        out = subprocess.run([shutil.which("bash"), "-c", script], capture_output=True, text=True, env=e).stdout
-        self.assertIn("@@VITEST rc=124", out)
-        self.assertEqual(SL.targeted_verdict(out)[0], "fail vitest timeout")
+    def test_a_cold_install_does_not_eat_vitests_own_budget(self):
+        with mock.patch.object(SL, "TARGETED_FE_TIMEOUT", 5):
+            out = self.run_fe(NPM_DELAY="2")
+        self.assertEqual(SL.targeted_verdict(out)[0], "pass")
 
-    def test_the_gc_keeps_the_newest_caches_and_never_the_one_in_use(self):
+    def test_no_time_left_for_vitest_is_a_named_skip_never_a_timeout_failure(self):
+        with mock.patch.object(SL, "TARGETED_FE_TIMEOUT", 0):
+            out = self.run_fe()
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-budget")
+        self.assertNotIn("rc=124", out)
+
+    def test_a_budget_spent_waiting_for_the_cache_lock_skips_and_writes_no_failed_marker(self):
+        self.run_fe()
+        cache = next((self.d / "R/fenm").glob("*/.complete")).parent
+        (cache / ".complete").unlink()                                          # a rebuild is needed
+        holder = subprocess.Popen(["flock", "-x", f"{cache}.lock", "sleep", "30"])
+        self.addCleanup(holder.kill)
+        time.sleep(0.5)
+        with mock.patch.object(SL, "TARGETED_FE_INSTALL_TIMEOUT", 1):
+            out = self.run_fe()
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-budget")
+        self.assertEqual(list((self.d / "R/fenm").glob("*.failed")), [])
+        self.assertEqual(list((self.d / "R/fenm").glob("*.timedout")), [])
+
+    def test_a_run_that_ran_no_test_files_is_never_a_pass(self):
+        for text, rc in (("", 0), (" No test files found, exiting with code 1\n", 1)):
+            out = self.run_fe(text, rc=rc)
+            self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-no-tests-ran", text)
+
+    def test_vitest_that_cannot_execute_is_unavailable(self):
+        for rc in (126, 127):
+            self.assertEqual(SL.targeted_verdict(self.run_fe(rc=rc))[0], "skipped fe-unavailable")
+
+    def test_a_missing_ionice_falls_back_to_plain_nice(self):
+        self.stub("ionice", "exit 1")
+        self.assertEqual(SL.targeted_verdict(self.run_fe())[0], "pass")
+
+    def test_failing_ids_are_capped_with_a_count_of_the_rest(self):
+        text = "".join(f" FAIL  src/f{i}.test.ts > t{i}\n" for i in range(SL.TARGETED_FE_MAX_IDS + 5))
+        out = self.run_fe(text + " Test Files  25 failed (25)\n", rc=1)
+        self.assertEqual(out.count("@@VFAIL "), SL.TARGETED_FE_MAX_IDS + 1)
+        self.assertTrue(SL.targeted_verdict(out)[0].endswith("; +5 more"))
+
+    def test_the_gc_keeps_the_newest_caches_never_the_one_in_use_and_removes_lock_files(self):
         keep = SL.TARGETED_FE_KEEP
         for i in range(keep + 2):
-            c = self.d / "R/fenm" / f"old{i}"
+            c = self.d / "R/fenm" / f"old {i}"                                  # spaces in a path are safe
             (c / "node_modules/.bin").mkdir(parents=True)
             os.utime(c, (1000 + i, 1000 + i))
         self.run_fe()
         left = sorted(p.name for p in (self.d / "R/fenm").iterdir() if p.is_dir())
         self.assertEqual(len(left), keep)
-        self.assertNotIn("old0", left)
-        self.assertTrue(any(not n.startswith("old") for n in left))     # the one just built
+        self.assertNotIn("old 0", left)
+        self.assertTrue(any(not n.startswith("old") for n in left))             # the one just built
+        self.assertFalse((self.d / "R/fenm" / "old 0.lock").exists())
+
+    def test_the_gc_spares_a_cache_another_run_holds_a_shared_lock_on(self):
+        keep = SL.TARGETED_FE_KEEP
+        for i in range(keep + 2):
+            c = self.d / "R/fenm" / f"old{i}"
+            (c / "node_modules/.bin").mkdir(parents=True)
+            os.utime(c, (1000 + i, 1000 + i))
+        holder = subprocess.Popen(["flock", "-s", str(self.d / "R/fenm/old0.lock"), "sleep", "30"])
+        self.addCleanup(holder.kill)
+        time.sleep(0.5)
+        self.run_fe()
+        self.assertTrue((self.d / "R/fenm/old0").is_dir())                      # in use: kept
+        self.assertFalse((self.d / "R/fenm/old1").exists())
+
+
+@unittest.skipUnless(shutil.which("flock"), "needs flock")
+class SelectShell(unittest.TestCase):
+    """targeted_select_script run for real in a temp checkout: scan crash, half caps, config-change reporting."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        (self.d / APP / "src").mkdir(parents=True)
+        (self.d / APP / "src/a.ts").write_text("export const a = 1\n", encoding="utf-8")
+        (self.d / APP / "src/a.test.ts").write_text("import { a } from './a'\n", encoding="utf-8")
+
+    def run_select(self, fe, sel=(), **patch):
+        with contextlib.ExitStack() as st:
+            for name, value in patch.items():
+                st.enter_context(mock.patch.object(SL, name, value))
+            prog = (f'set -u; W={self.d}/w; cd {self.d}; SEL=({" ".join(sel)})\n'
+                    + SL.targeted_select_script(fe) + 'echo REACHED\n')
+        r = subprocess.run([shutil.which("bash"), "-c", prog], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout + r.stderr
+
+    def test_a_scan_crash_is_fe_unavailable_never_no_tests(self):
+        out = self.run_select([f"{APP}/src/a.ts"], FE_SCAN_PY="import sys\nsys.exit(3)\n")
+        self.assertIn("@@HALFSKIP fe-unavailable", out)
+        self.assertIn("scan crashed (rc=3)", out)
+        self.assertNotIn("no-tests", out)
+        self.assertNotIn("REACHED", out)
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-unavailable")
+
+    def test_a_clean_selection_continues_to_the_runners(self):
+        out = self.run_select([f"{APP}/src/a.ts"])
+        self.assertIn("REACHED", out)
+        self.assertNotIn("@@HALFSKIP", out)
+
+    def test_nothing_selected_is_no_tests_decided_by_the_host(self):
+        out = self.run_select([f"{APP}/src/other.ts"])
+        self.assertIn("@@SKIP no-tests", out)
+
+    def test_a_config_change_names_the_incomplete_selection_even_when_nothing_is_selected(self):
+        out = self.run_select([f"{APP}/package.json"])
+        self.assertIn("@@HALFSKIP fe-selection-incomplete", out)
+        self.assertNotIn("no-tests", out)
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-selection-incomplete")
+
+    def test_a_python_half_over_its_cap_does_not_stop_the_frontend_half(self):
+        out = self.run_select([f"{APP}/src/a.ts"], sel=("a_test.py", "b_test.py"), TARGETED_MAX=1)
+        self.assertIn("@@HALFSKIP too-many", out)
+        self.assertIn("REACHED", out)
+
+    def test_a_frontend_half_over_its_cap_does_not_stop_the_python_half(self):
+        out = self.run_select([f"{APP}/src/a.ts"], sel=("a_test.py",), TARGETED_FE_MAX=0)
+        self.assertIn("@@HALFSKIP too-many", out)
+        self.assertIn("REACHED", out)
+
+    def test_both_halves_over_their_cap_is_too_many(self):
+        out = self.run_select([f"{APP}/src/a.ts"], sel=("a_test.py", "b_test.py"), TARGETED_MAX=1, TARGETED_FE_MAX=0)
+        self.assertNotIn("REACHED", out)
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped too-many")
+
+
+class Misc(unittest.TestCase):
+    def test_the_rc_markers_are_anchored_to_a_line_start(self):
+        self.assertIsNone(SL.parse_precheck("note @@PYTEST rc=1 seconds=2\n")["pytest_rc"])
+        self.assertEqual(SL.parse_precheck("x\n@@PYTEST rc=1 seconds=2\n")["pytest_rc"], 1)
+
+    def test_removed_and_renamed_paths_are_kept_for_the_selection(self):
+        rows = "modified\t{a}/src/a.ts\t\nremoved\t{a}/src/gone.ts\t\nrenamed\t{a}/src/new.ts\t{a}/src/old.ts\n"
+        with mock.patch.object(SL, "gh_api", return_value=(0, rows.format(a=APP), "")):
+            files = SL.pr_changed_files(9)
+        self.assertEqual(files, [f"{APP}/src/a.ts", f"{APP}/src/new.ts"])        # a removed file is nothing to run
+        self.assertEqual(SL.PR_GONE[9], [f"{APP}/src/gone.ts", f"{APP}/src/old.ts"])
+        self.assertEqual(SL.fe_changed_files(files, SL.PR_GONE[9])[-2:], [f"{APP}/src/gone.ts", f"{APP}/src/old.ts"])
+
+    def test_only_frontend_modules_and_config_are_frontend_changes(self):
+        got = SL.fe_changed_files([f"{APP}/src/a.vue", f"{APP}/README.md", f"{APP}/src/a.css", f"{APP}/.npmrc",
+                                   f"{APP}/package.json", "autobot-backend/a.py"])
+        self.assertEqual(got, [f"{APP}/src/a.vue", f"{APP}/.npmrc", f"{APP}/package.json"])
+
+    def test_a_frontend_half_that_did_not_run_is_said_loudly(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            SL.report_targeted(5, "", "skipped fe-unavailable", [])
+        self.assertIn("#5: the frontend half did NOT run (skipped fe-unavailable)", err.getvalue())
+        self.assertIn("UNCHECKED", err.getvalue())
+
+    def test_the_backend_venv_is_built_only_when_a_pytest_file_is_selected(self):
+        s = SL.targeted_script(7, [], "t", "m" * 40, "h" * 40, (f"{APP}/src/a.ts",))
+        self.assertIn('if [ "${#SEL[@]}" -gt 0 ]; then\nvkey K', s)
+        self.assertIn('[ -z "$V" ] || export PATH=', s)
+        py = SL.targeted_script(7, ["a_test.py"], "t", "m" * 40, "h" * 40)
+        self.assertIn("if true; then\nvkey K", py)
+
+    def test_an_empty_pytest_selection_is_safe_under_set_u(self):
+        s = SL.targeted_script(7, [], "t", "m" * 40, "h" * 40, (f"{APP}/src/a.ts",))
+        self.assertIn('[ "${#GRP[@]}" -eq 0 ] || printf', s)
 
 
 if __name__ == "__main__":
