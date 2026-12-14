@@ -810,6 +810,22 @@ pgrep -f 'Runner[.]Worker' >/dev/null && B="$B CI runner job active;"
 '''
 
 
+def venv_script(tag):
+    """Remote shell: key a venv on the requirement files of the CURRENT checkout (cwd) and build it when missing, so
+    every checkout (a member's merge ref, the stack tip) runs in a venv built from its own requirements (#200). The
+    cache stays: a key already built is reused. Sets $V, $K; needs $R."""
+    return f'''K=$(cat requirements-ci.txt requirements-ci-test.txt requirements-ci/*.txt constraints/*.txt \\
+  autobot-slm-backend/requirements.txt | sha256sum | cut -c1-16); V="$R/venvs/$K"; T="$V.tmp-{tag}"; S=$SECONDS
+if [ ! -x "$V/bin/python" ]; then
+  python3 -m venv "$T" && "$T/bin/pip" install -q --prefer-binary -c constraints/shared.txt -r requirements-ci.txt \\
+    -r requirements-ci-test.txt || {{ echo "@@SETUP venv build failed"; exit 3; }}
+  "$T/bin/pip" install -q --prefer-binary -r autobot-slm-backend/requirements.txt >/dev/null 2>&1 || true
+  mv -T "$T" "$V" || [ -x "$V/bin/python" ]
+fi
+echo "@@VENV key=$K seconds=$((SECONDS-S))"; export PATH="$V/bin:$PATH"
+'''
+
+
 def precheck_setup_script(ref, tag):
     """Remote part 1: a FULL-HISTORY clone of <ref> from a cached mirror (never git archive: the ratchets need
     merge-base and git ls-files, #102), then the venv cached by a hash of the requirement files."""
@@ -824,16 +840,7 @@ git clone -q "$M" "$W" && cd "$W" || {{ echo "@@SETUP clone of the mirror failed
 git checkout -q --detach "$(git rev-parse --verify -q origin/{q(ref)} || git rev-parse --verify {q(ref)}^{{commit}})" \\
   || {{ echo "@@SETUP ref {q(ref)} not found"; exit 3; }}
 echo "@@REF $(git rev-parse HEAD)"
-K=$(cat requirements-ci.txt requirements-ci-test.txt requirements-ci/*.txt constraints/*.txt \\
-  autobot-slm-backend/requirements.txt | sha256sum | cut -c1-16); V="$R/venvs/$K"; T="$V.tmp-{tag}"; S=$SECONDS
-if [ ! -x "$V/bin/python" ]; then
-  python3 -m venv "$T" && "$T/bin/pip" install -q --prefer-binary -c constraints/shared.txt -r requirements-ci.txt \\
-    -r requirements-ci-test.txt || {{ echo "@@SETUP venv build failed"; exit 3; }}
-  "$T/bin/pip" install -q --prefer-binary -r autobot-slm-backend/requirements.txt >/dev/null 2>&1 || true
-  mv -T "$T" "$V" || [ -x "$V/bin/python" ]
-fi
-echo "@@VENV seconds=$((SECONDS-S))"; export PATH="$V/bin:$PATH"
-'''
+{venv_script(tag)}'''
 
 
 def fblk_function(members=1):
@@ -1598,8 +1605,9 @@ def guard_report(st, res, who, combo, whole, base_red, notes=None):
 # ------------------------------------------------ targeted pre-check (dev-skills #157, Feature 1)
 # Owner 2026-12-09: the transport is "fetch into the EXISTING mirror" - fetch the PR's merge ref (the PR merged onto
 # main) into precheck_setup_script's mirror,
-# `git worktree add --detach` a throwaway, run only the tests the PR touches in the newest EXISTING venv.
-# Never a clone, never a venv build, never pip: a missing mirror or venv is `skipped <reason>`.
+# `git worktree add --detach` a throwaway, run only the tests the PR touches in a venv keyed on that merge
+# ref's requirements (built once per key, #200).
+# Never a clone: a missing mirror is `skipped <reason>`.
 TARGETED_MAX = int(os.environ.get("STACK_LAND_TARGETED_MAX", "40"))   # test files per PR, else skipped too-many
 TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   # seconds, per PR (all groups)
 TARGETED_GROUP_TAIL = 40     # output lines surfaced for a group that ends in a collection/usage error (rc not 0/1)
@@ -1710,25 +1718,23 @@ echo "@@PYTEST rc=$RC seconds=$((SECONDS-S))"
 def targeted_script(n, cands, tag, merge_sha, head_sha):
     """Remote script: busy guard, fetch refs/pull/N/merge (the PR merged onto main) and main into the EXISTING
     mirror, verify parent1 == main tip, parent2 == PR head, ref == API merge_commit_sha, throwaway detached worktree,
-    newest EXISTING venv, pytest on the existing candidates. Always removes the worktree (never --force; dirty is
-    reported). Never tests the head alone."""
+    a venv keyed on, and built from, the merge ref's own requirements (#200), pytest on the existing candidates.
+    Always removes the worktree (never --force; dirty is reported). Never tests the head alone."""
     q = shlex.quote
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/targeted-{tag}"; M="$R/mirror.git"; export PYTHONDONTWRITEBYTECODE=1
 {evidence_sweep_script()}cleanup() {{ rm -rf "$W.bt";
+  rm -rf "$R"/venvs/*.tmp-{tag}
   if [ -d "$W" ]; then git -C "$M" worktree remove "$W" >/dev/null 2>&1 || echo "@@DIRTY $W"; fi
   git -C "$M" worktree prune >/dev/null 2>&1; }}
 trap cleanup EXIT
 [ -d "$M" ] || {{ echo "@@SKIP mirror-missing"; exit 0; }}
-V=""; for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null); do case "$d" in *.tmp-*) continue;; esac
-  [ -x "$d/bin/python" ] && V="${{d%/}}" && break; done
-[ -n "$V" ] || {{ echo "@@SKIP no-venv"; exit 0; }}
 {targeted_merge_check(n, merge_sha, head_sha)}mkdir -p "$R/work"; git -C "$M" worktree add -q --detach "$W" "$MR" \\
   || {{ echo "@@SKIP worktree-failed"; exit 0; }}
 cd "$W"; SEL=(); for f in {" ".join(q(c) for c in cands)}; do [ -f "$f" ] && SEL+=("$f"); done
 [ "${{#SEL[@]}}" -gt 0 ] || {{ echo "@@SKIP no-tests"; exit 0; }}
 [ "${{#SEL[@]}}" -le {TARGETED_MAX} ] || {{ echo "@@SKIP too-many"; exit 0; }}
-{targeted_groups_script()}'''
+{venv_script(tag)}{targeted_groups_script()}'''
 
 
 def targeted_verdict(out):

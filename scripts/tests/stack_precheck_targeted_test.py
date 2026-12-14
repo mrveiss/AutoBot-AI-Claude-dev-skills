@@ -44,10 +44,10 @@ class Script(unittest.TestCase):
     def test_uses_existing_mirror_worktree_and_never_clones_or_installs(self):
         s = self.script()
         for needle in ("refs/pull/7/merge", "stale-merge-ref", "no-merge-ref",
-                       "worktree add -q --detach", "worktree remove", "mirror-missing", "no-venv",
+                       "worktree add -q --detach", "worktree remove", "mirror-missing",
                        "too-many", "ionice -c3", "renice -n 19", "@@BUSY"):
             self.assertIn(needle, s)
-        for banned in ("git clone", "pip", "venv ", "--force", "worktree remove -f"):
+        for banned in ("git clone", "--force", "worktree remove -f"):
             self.assertNotIn(banned, s)
         self.assertLess(s.index("@@BUSY"), s.index("worktree add"))
         self.assertNotIn("refs/pull/7/head", s)          # never the head alone
