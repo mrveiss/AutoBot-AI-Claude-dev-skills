@@ -527,12 +527,72 @@ SYNC_POLL = float(os.environ.get("STACK_LAND_SYNC_POLL", "3"))
 
 
 def update_branch_refusal(rc, out, err):
-    """Refusal reason for a failed update-branch PUT: 409/422 is matched on the HTTP status gh prints (a merge conflict
-    is 422, a stale expected head 409/422), never on message wording."""
+    """Refusal reason for a failed update-branch PUT: a conflict only when the HTTP status gh prints is 409/422 AND the
+    answer names a conflict; any other 409/422 (a stale expected head sha is one) is reported as the rejection it is,
+    never as a conflict that needs a manual merge."""
     text = (out + err).strip()
     if re.search(r"HTTP (409|422)\b", text):
-        return f"conflicts with main (needs a manual merge + generated-file regen) [{text[:120]}]"
+        if re.search(r"conflict", text, re.I):
+            return f"conflicts with main (needs a manual merge + generated-file regen) [{text[:120]}]"
+        return f"update-branch rejected (not a conflict) [{text[:160]}]"
     return f"update-branch failed: {text[:200]}"
+
+
+def put_update_branch(n, head):
+    return pc().sh_rc("gh", "api", "-X", "PUT", f"repos/{REPO}/pulls/{n}/update-branch",
+                      "-f", f"expected_head_sha={head}")
+
+
+def moved_commits(n, old, new):
+    """Rows (sha, author, committer, parents) of the commits `new` has beyond `old`; None when unreadable."""
+    rc, out, _ = gh_api(f"repos/{REPO}/compare/{old}...{new}", "--jq",
+                        '.commits[]|[.sha,.author.login,.committer.login,(.parents|map(.sha)|join(","))]|@tsv')
+    return None if rc or not out.strip() else [(l.split("\t") + ["", "", "", ""])[:4] for l in out.splitlines()]
+
+
+def pr_file_set(head):
+    """The PR's file set at `head` (against main's merge base), or None when unreadable."""
+    rc, out, _ = gh_api(f"repos/{REPO}/compare/main...{head}", "--jq", "[.files[].filename]|sort|join(\",\")")
+    return None if rc or not out.strip() else out.strip()
+
+
+def bot_only_move(n, old, new):
+    """(True, "") when every commit between `old` and `new` is a github-actions[bot] merge that pure_sync_merge verifies
+    as main-only with no conflict hunks and the PR's file set is unchanged; else (False, who moved it)."""
+    rows = moved_commits(n, old, new)
+    if not rows:
+        return False, "an unreadable author"
+    who = ", ".join(sorted({a or "an unknown author" for _, a, _, _ in rows}))
+    if not all(a == BOT and c == BOT and pure_sync_merge(sha, ps.split(",")) for sha, a, c, ps in rows):
+        return False, who
+    files = pr_file_set(old)
+    return (files is not None and files == pr_file_set(new)), who
+
+
+def recover_head_move(n, head, failure):
+    """After a failed update-branch PUT, re-read the head. Returns (new head, "") when a bot-only main sync moved it
+    (the approve carries, the caller retries once), ("", reason) otherwise: `head moved during build: old -> new by
+    author` for any other move, the PUT's own refusal when the head did not move."""
+    new = pc().sh("gh", "api", f"repos/{REPO}/pulls/{n}", "--jq", ".head.sha").strip()
+    if not new or new == head:
+        return "", update_branch_refusal(*failure)
+    ok, who = bot_only_move(n, head, new)
+    return (new, "") if ok else ("", f"head moved during build: {head[:9]} -> {new[:9]} by {who}")
+
+
+def sync_put(n, head):
+    """The update-branch PUT with ONE retry when the head moved under a bot-only main sync. Returns
+    (head the PUT or the bot synced to, "") or ("", refusal)."""
+    failure = put_update_branch(n, head)
+    if not failure[0]:
+        return head, ""
+    moved, why = recover_head_move(n, head, failure)
+    if why:
+        return "", why
+    if behind_by(moved) == 0:
+        return head, ""                                  # the bot's sync already brought the head up to date
+    failure = put_update_branch(n, moved)
+    return (moved, "") if not failure[0] else ("", update_branch_refusal(*failure))
 
 
 def wait_for_synced_head(n, head):
@@ -563,11 +623,10 @@ def sync_member(n, head, f):
         return head, ""
     if f.get("isCrossRepository"):
         return "", "fork head is behind main and has no update-branch (needs a manual sync)"
-    rc, out, err = pc().sh_rc("gh", "api", "-X", "PUT", f"repos/{REPO}/pulls/{n}/update-branch",
-                              "-f", f"expected_head_sha={head}")
-    if rc:
-        return "", update_branch_refusal(rc, out, err)
-    new = wait_for_synced_head(n, head)
+    put_head, why = sync_put(n, head)
+    if why:
+        return "", why
+    new = wait_for_synced_head(n, put_head)
     if not new:
         return "", f"head did not move to a synced head within {SYNC_WAIT}s"
     pc()._carry_after_sync(n, head)
