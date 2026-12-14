@@ -1427,13 +1427,39 @@ def gh_issue(*args):
     return pc().sh_rc("gh", "issue", *args, "--repo", GUARD_ISSUE_REPO)
 
 
+SCRUB_MIN_LABEL = 3      # a host's short name shorter than this is never replaced on its own
+
+
+def scrub_ipv6(m):
+    """`<ip>` for a colon token that is an IPv6 address (a `::` compression, or 3+ groups with a hex letter, or all 8
+    groups); anything else (a clock `12:34:56`) stays."""
+    tok = m.group(0)
+    groups = tok.count(":") + 1
+    ok = "::" in tok or groups == 8 or (groups >= 3 and re.search("[A-Fa-f]", tok))
+    return "<ip>" if ok else tok
+
+
+def scrub_target(text):
+    """`text` without the configured sidepiece target: user@ form, the user, the host and (for a name, not an IP) its
+    short name of at least SCRUB_MIN_LABEL characters; each only as a whole word."""
+    host, user = os.environ.get("SIDE_TEST_HOST", ""), os.environ.get("SIDE_TEST_USER", "")
+    word = lambda n: rf"(?<![\w-]){re.escape(n)}(?![\w-])"
+    if user:
+        text = re.sub(rf"{re.escape(user)}@", "<user>@", text)
+        text = re.sub(word(user), "<user>", text) if len(user) >= SCRUB_MIN_LABEL else text
+    is_ip = bool(re.fullmatch(r"[\d.]+|[0-9A-Fa-f:]+", host))
+    short = host.split(".")[0]
+    names = {host} | ({short} if not is_ip and len(short) >= SCRUB_MIN_LABEL else set())
+    for name in sorted(names - {""}, key=len, reverse=True):
+        text = re.sub(word(name), "<host>", text, flags=re.I)
+    return text
+
+
 def scrub(text):
-    """`text` without absolute paths, IPv4 / IPv6 addresses, the configured sidepiece host (and its short name) or
+    """`text` without absolute paths, IPv4 / IPv6 addresses, the configured sidepiece target (scrub_target) or
     internal-looking host names: an issue is world-readable."""
-    host = os.environ.get("SIDE_TEST_HOST", "")
-    for name in sorted({host, host.split(".")[0]} - {""}, key=len, reverse=True):
-        text = re.sub(re.escape(name), "<host>", text, flags=re.I)
-    text = re.sub(r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])", "<ip>", text)
+    text = scrub_target(text)
+    text = re.sub(r"(?<![\w:])[0-9A-Fa-f]*(?::[0-9A-Fa-f]*){2,7}(?![\w:])", scrub_ipv6, text)
     text = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<ip>", text)
     text = re.sub(r"\b[\w-]+(?:\.[\w-]+)*\.(?:local|lan|internal|home|corp|intra)\b", "<host>", text)
     return re.sub(r"/[\w.@/-]+", "<path>", text)

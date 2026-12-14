@@ -373,6 +373,25 @@ class InfraStreak(Stack, unittest.TestCase):
         self.assertIn("<host>", body)
         self.assertIn("<ip>", body)
 
+    def test_host_scrub_uses_word_boundaries_min_label_and_skips_the_short_name_of_an_ip(self):
+        with mock.patch.dict(os.environ, {"SIDE_TEST_HOST": "sp-01.corp.example", "SIDE_TEST_USER": ""}):
+            self.assertEqual(SL.scrub("sp-01 and sp-011 and xsp-01"), "<host> and sp-011 and xsp-01")
+        with mock.patch.dict(os.environ, {"SIDE_TEST_HOST": "ab.example.net", "SIDE_TEST_USER": ""}):
+            self.assertEqual(SL.scrub("ab stays, ab.example.net goes"), "ab stays, <host> goes")   # short label < 3
+        with mock.patch.dict(os.environ, {"SIDE_TEST_HOST": "10.20.30.40", "SIDE_TEST_USER": ""}):
+            self.assertEqual(SL.scrub("10 and 10.20.30.40"), "10 and <host>")    # no "10" short name from an IP
+
+    def test_ipv6_scrub_keeps_clock_times_and_catches_real_addresses(self):
+        with mock.patch.dict(os.environ, {"SIDE_TEST_HOST": "", "SIDE_TEST_USER": ""}):
+            self.assertEqual(SL.scrub("at 12:34:56 and 1:2"), "at 12:34:56 and 1:2")
+            for addr in ("fe80::1ff:fe23:4567", "2001:db8::7", "::1", "2001:db8:85a3:0:0:8a2e:370:7334"):
+                self.assertEqual(SL.scrub(f"peer {addr} down"), "peer <ip> down")
+
+    def test_user_is_scrubbed_in_the_user_at_host_form_and_alone(self):
+        with mock.patch.dict(os.environ, {"SIDE_TEST_HOST": "sp-01.corp.example", "SIDE_TEST_USER": "deploy"}):
+            self.assertEqual(SL.scrub("ssh deploy@sp-01.corp.example as deploy"), "ssh <user>@<host> as <user>")
+            self.assertEqual(SL.scrub("deployment ok"), "deployment ok")           # whole word only
+
     def test_failed_listing_files_nothing_and_says_so_loudly(self):
         for listing in ((1, "", "HTTP 502 from the API"), (0, "not json", "")):
             with mock.patch.object(SL, "gh_issue", return_value=listing) as gh, \
