@@ -55,7 +55,7 @@ class VenvKey(unittest.TestCase):
         return d
 
     def env(self, **extra):
-        return dict(os.environ, R=str(self.root), PATH=f"{self.bin}:{os.environ['PATH']}", **extra)
+        return dict(os.environ, R=str(self.root), W=str(self.root), PATH=f"{self.bin}:{os.environ['PATH']}", **extra)
 
     def start(self, checkout, budget=100, slm="false", keep=None, **extra):
         with mock.patch.object(SL, "VENV_KEEP", keep or SL.VENV_KEEP):

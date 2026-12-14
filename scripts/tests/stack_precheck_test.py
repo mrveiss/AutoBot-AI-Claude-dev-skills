@@ -80,7 +80,7 @@ class Fail(unittest.TestCase):
     def test_the_precheck_shell_has_what_a_ci_runner_has(self):
         """#205: GITHUB_WORKSPACE, node at the .nvmrc major, and a basetemp short enough for an AF_UNIX path."""
         s = SL.precheck_setup_script("main", "t")
-        self.assertIn('export GITHUB_WORKSPACE="${W:-}"', s)
+        self.assertIn('export GITHUB_WORKSPACE="${W:?}"', s)
         self.assertIn(f"nodejs-wheel-binaries=={SL.NODE_WHEEL_VERSION}", s)
         self.assertIn('BT="${R:?}/bt/${BTK:?}"', s)
         self.assertNotIn('$W.bt', s + SL.precheck_run_script())    # under $W the socket path is ~125 bytes, limit 107

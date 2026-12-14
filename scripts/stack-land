@@ -894,22 +894,19 @@ echo "@@VENV key=$K seconds=$((SECONDS-S))"; export PATH="$V/bin:$PATH"; vgc
 """
 
 
-# pytest's --basetemp: on disk (#175, not the host tmpfs) but SHORT, never under $W. A test that binds a Unix socket
-# under tmp_path (docker_proxy_allow_list_20629_test) fails with "AF_UNIX path too long" past ~107 bytes, and a path
-# under the work dir plus the stack tag is ~125; CI's is /tmp/pytest-of-<user>/... (#205). Keyed on the tag's last
-# `-` field (unique per run; the whole tag would put the socket path at ~121 bytes). `${...:?}` so an empty value
-# can never make `rm -rf "$BT"` remove the shared $R/bt. Dirs of killed runs are swept by age, never the current one.
-BT_TTL_MIN = int(os.environ.get("STACK_BASETEMP_TTL_MIN", "1440"))   # a run is bounded far under this
-BT_SH = ('BTK=${W##*/}; BTK=${BTK##*-}; BT="${R:?}/bt/${BTK:?}"; mkdir -p "$R/bt"; '
-         f'find "$R/bt" -mindepth 1 -maxdepth 1 ! -name "$BTK" -mmin +{BT_TTL_MIN} '
-         '-exec rm -rf -- {} + 2>/dev/null; ')
-
 # node for the pre-check (#205). ci.yml pins node from .nvmrc with setup-node, which takes the LATEST of that major;
 # the pre-check pins one exact nodejs-wheel-binaries release and its Linux wheel hashes instead (`--require-hashes`
 # is implied by hashes in the requirements file), so a host-side install cannot drift or be swapped. The .nvmrc must
-# be that major; bump NODE_WHEEL_VERSION and the hashes together when it moves.
+# be that major (a runtime @@WARN otherwise); bump NODE_WHEEL_VERSION and the hashes together when it moves.
+# Layout, from the wheel's own RECORD (nodejs_wheel_binaries-22.20.0.dist-info/RECORD, read from the PyPI wheel):
+# `nodejs_wheel/bin/{node,npm,npx,corepack}` under site-packages and NO entry_points.txt, so the venv's bin/ holds no
+# node. The shell asks the venv's python where the package is. `mkvenv`'s own bootstrap (`pip install --upgrade pip
+# setuptools wheel`, unhashed, shared with every venv) is out of scope here: dev-skills #207.
 NODE_MAJOR = "22"
 NODE_WHEEL_VERSION = "22.20.0"
+NODE_WHEEL_BIN = "nodejs_wheel"          # the package whose bin/ directory holds node and npm
+NODE_WHEEL_TOOLS = ("node", "npm")       # linked into the PATH dir; npx and corepack are not needed by the tests
+NODE_BUILD_TIMEOUT = int(os.environ.get("STACK_LAND_NODE_BUILD_TIMEOUT", "300"))   # seconds: its OWN budget
 NODE_WHEEL_HASHES = (   # manylinux + musllinux, x86_64 + aarch64 (PyPI, nodejs-wheel-binaries 22.20.0)
     "b5c500aa4dc046333ecb0a80f183e069e5c30ce637f1c1a37166b2c0b642dc21",
     "7a2b0989194148f66e9295d8f11bc463bde02cbe276517f4d20a310fb84780ae",
@@ -922,10 +919,11 @@ NODE_REQ = f"nodejs-wheel-binaries=={NODE_WHEEL_VERSION} \\\n" + " \\\n".join(
 # What a GitHub runner provides and the tests read, that the pre-check shell does not: GITHUB_WORKSPACE (the
 # size_ceiling_bot_workflow tests run workflow steps that `source "$GITHUB_WORKSPACE/scripts/lib/retry.sh"`), and
 # `node` (preflight_frontend_gates_15933_test runs scripts/check-frontend-deps-current.sh, which exits 2 with none).
-# Built by VENV_SH's own `mkvenv` (flock, `timeout -k` on every step, `.complete`, failed-build marker) in a subshell,
-# so a failure is a named @@WARN carrying the last error line, never an abort. Only `node` and `npm` are put on PATH
-# (a separate bin dir of symlinks), never the venv's python or pip. Runs after VENV_SH, in the checkout (#205).
-PARITY_SH = r"""export GITHUB_WORKSPACE="${W:-}"
+# Built by VENV_SH's own `mkvenv` (flock, `timeout -k` on every step, `.complete`, failed-build marker) in a subshell
+# with its OWN time budget (a cold venv build cannot leave a false `.timedout` for node), so a failure is a named
+# @@WARN carrying the last error line, never an abort. Only `node` and `npm` are put on PATH (a separate bin dir of
+# symlinks), never the venv's python or pip. Runs after VENV_SH, in the checkout (#205).
+PARITY_SH = r"""export GITHUB_WORKSPACE="${W:?}"
 NVM=$(sed -n '1{s/^v//;s/[[:space:]]*$//;p;}' .nvmrc 2>/dev/null)
 if [ -n "$NVM" ] && ! command -v node >/dev/null 2>&1; then
   if [ "$NVM" != "@NODEMAJOR@" ]; then
@@ -935,10 +933,14 @@ if [ -n "$NVM" ] && ! command -v node >/dev/null 2>&1; then
 @NODEREQ@
 NODEREQ
     mv -f "$ND.req.$$" "$ND.txt"
-    nerr=$( ( mkvenv "" "$ND" "$ND.txt" ) 2>&1 ) \
+    nerr=$( ( BS=$SECONDS; bleft() { local b=$((@NODEBUDGET@-(SECONDS-BS))); [ "$b" -gt 0 ] || b=1; echo "$b"; }
+      mkvenv "" "$ND" "$ND.txt" ) 2>&1 ) \
       || echo "@@WARN node @NODEV@ not provisioned: $(printf %s "$nerr" | tail -n 1 | cut -c1-200)"
-    if [ -f "$ND/.complete" ]; then
-      mkdir -p "$ND.bin"; ln -sf "$ND/bin/node" "$ND/bin/npm" "$ND.bin/"; export PATH="$PATH:$ND.bin"; fi
+    NP=$([ -f "$ND/.complete" ] \
+      && "$ND/bin/python" -c 'import os, @NODEPKG@; print(os.path.dirname(@NODEPKG@.__file__))' 2>/dev/null)
+    if [ -n "$NP" ] && [ -x "$NP/bin/node" ]; then mkdir -p "$ND.bin"
+      for t in @NODETOOLS@; do ln -sf "$NP/bin/$t" "$ND.bin/$t"; done; export PATH="$PATH:$ND.bin"
+    elif [ -f "$ND/.complete" ]; then echo "@@WARN node @NODEV@ installed but $NP/bin/node is missing"; fi
   fi
 fi
 """
@@ -957,7 +959,9 @@ def venv_script(budget, slm_cond="true"):
     out = VENV_SH
     for k, v in subs.items():
         out = out.replace(k, v)
-    node = {"@NODEMAJOR@": NODE_MAJOR, "@NODEV@": NODE_WHEEL_VERSION, "@NODEREQ@": NODE_REQ}
+    node = {"@NODEMAJOR@": NODE_MAJOR, "@NODEV@": NODE_WHEEL_VERSION, "@NODEREQ@": NODE_REQ,
+            "@NODEBUDGET@": str(NODE_BUILD_TIMEOUT), "@NODEPKG@": NODE_WHEEL_BIN,
+            "@NODETOOLS@": " ".join(NODE_WHEEL_TOOLS)}
     par = PARITY_SH
     for k, v in node.items():
         par = par.replace(k, v)
@@ -1363,6 +1367,8 @@ GUARD_ISSUE_REPO = os.environ.get("STACK_LAND_ISSUE_REPO", "mrveiss/AutoBot-AI-C
 GUARD_ISSUE_TITLE = "stack-land guard pre-check: repeated INFRA verdicts on the pre-check host"
 
 
+
+
 def conftest_chains(files):
     """Changed paths -> de-duplicated collect-scope chains, each `nearest:...:outermost` directory names; the remote
     script takes the first directory that holds a conftest.py. A changed conftest.py scopes its own directory (`.` =
@@ -1414,13 +1420,19 @@ def guard_failclosed_script():
 '''
 
 
+# CI runs the SLM suite under the SLM venv's own interpreter (ci.yml "Run unit tests - slm-backend", SLM_PYTHON),
+# never the backend one. `gpy <path>` is that choice: SLM paths get $SLM_PY (VENV_SH sets it), the rest `python` (#205).
+GPY_SH = '''gpy() { case "$1" in autobot-slm-backend|autobot-slm-backend/*) echo "$SLM_PY";; *) echo python;; esac; }
+'''
+
+
 def guard_run_function():
     """Remote function `GRUN name n args..`: one pytest session on its own budget (GBUDGET - elapsed since GS). rc 5 (no
     tests) is clean; rc 124 or an exhausted budget is `@@INFRA`, never a failure. Logs go to GLOGS."""
-    return f'''GRUN() {{ local name="$1" n="$2" r B L; shift 2; GI=$((GI+1)); L="$W.g$GI.log"; GLOGS+=("$L")
+    return f'''{GPY_SH}GRUN() {{ local name="$1" n="$2" r B L; shift 2; GI=$((GI+1)); L="$W.g$GI.log"; GLOGS+=("$L")
   B=$((GBUDGET-(SECONDS-GS)))
   if [ "$B" -le 0 ]; then r=124; : >"$L"; echo "@@INFRA budget-exhausted before $name"; else
-    timeout "$B" nice -n 19 ionice -c3 python -m pytest "$@" -q -p no:cacheprovider --basetemp="$BT/g$GI" \\
+    timeout "$B" nice -n 19 ionice -c3 "${{GPY:-python}}" -m pytest "$@" -q -p no:cacheprovider --basetemp="$BT/g$GI" \\
       -rfE >"$L" 2>&1; r=$?; fi
   [ "$r" -eq 5 ] && r=0
   [ "$r" -eq 124 ] && [ "$B" -gt 0 ] && echo "@@INFRA timeout: $name ran past the ${{GBUDGET}}s guard budget"
@@ -1442,7 +1454,8 @@ for ch in ${{CHAINS[@]+"${{CHAINS[@]}}"}}; do IFS=: read -ra A <<<"$ch"
 mapfile -t CS < <(printf '%s\\n' ${{CS[@]+"${{CS[@]}}"}} | sort -u)
 for d in ${{CS[@]+"${{CS[@]}}"}}; do [ -n "$d" ] && [ "$d" != {GUARD_DIR} ] || continue; skip=""
   for o in ${{CS[@]+"${{CS[@]}}"}}; do case "$d" in "$o"/*) skip=1;; esac; done; [ -n "$skip" ] && continue
-  GRUN "collect:$d" "$(find "$d" \\( -name '*_test.py' -o -name 'test_*.py' \\) | wc -l)" --collect-only "$d"; done
+  n=$(find "$d" \\( -name '*_test.py' -o -name 'test_*.py' \\) | wc -l)
+  GPY=$(gpy "$d") GRUN "collect:$d" "$n" --collect-only "$d"; done
 '''
 
 
@@ -1467,14 +1480,16 @@ for i in "${{!SHAS[@]}}"; do
   for u in ${{IDS[@]+"${{IDS[@]}}"}}; do [ -e "${{u%%::*}}" ] && PRESENT+=("$u"); done
   [ "$B" -gt 0 ] || {{ echo "@@INFRA scan-timeout: attribution budget {GUARD_SCAN_TIMEOUT}s exhausted"; exit 0; }}
   if [ "${{#PRESENT[@]}}" -gt 0 ]; then
-    timeout "$B" nice -n 19 python -m pytest "${{PRESENT[@]}}" -q -p no:cacheprovider --basetemp="$BT/s$i" -rfE \\
-      >"$W.sc.out" 2>&1; r=$?
+    : >"$W.sc.out"; r=0; for py in python "$SLM_PY"; do SEL=(); for u in "${{PRESENT[@]}}"; do
+      [ "$(gpy "${{u%%::*}}")" = "$py" ] && SEL+=("$u"); done; [ "${{#SEL[@]}}" -gt 0 ] || continue
+      timeout "$B" nice -n 19 "$py" -m pytest "${{SEL[@]}}" -q -p no:cacheprovider --basetemp="$BT/s$i" -rfE \\
+        >>"$W.sc.out" 2>&1; rr=$?; [ "$rr" -le "$r" ] || r=$rr; done
     [ "$r" -ne 124 ] || {{ echo "@@INFRA scan-timeout: step $i did not finish in the attribution budget"; exit 0; }}
     grep -E '^(FAILED|ERROR) ' "$W.sc.out" | sed -E 's/^(FAILED|ERROR) ([^ ]+).*/@@SF \\2/'
     [ "$r" -le 1 ] || grep -qE '^(FAILED|ERROR) ' "$W.sc.out" \\
       || {{ echo "@@INFRA scan-crash: step $i pytest rc=$r with no failing id"; exit 0; }}; fi
   for d in ${{CD[@]+"${{CD[@]}}"}}; do [ -d "$d" ] || continue
-    timeout "$B" nice -n 19 python -m pytest --collect-only -q -p no:cacheprovider "$d" >/dev/null 2>&1; r=$?
+    timeout "$B" nice -n 19 "$(gpy "$d")" -m pytest --collect-only -q -p no:cacheprovider "$d" >/dev/null 2>&1; r=$?
     [ "$r" -ne 124 ] || {{ echo "@@INFRA scan-timeout: step $i collect of $d did not finish"; exit 0; }}
     [ "$r" -eq 0 ] || [ "$r" -eq 5 ] || echo "@@SF collect:$d"; done
 done
@@ -1651,7 +1666,8 @@ def guard_remote(st, files):
     ratchet = st.get("diff_base") or st["base"]
     try:
         script = guard_run_script(shas, conftest_chains(files), ratchet)
-        setup = precheck_setup_script(st["branch"], tag, "false")
+        slm = "true" if any(f.startswith("autobot-slm-backend/") for f in files) else "false"
+        setup = precheck_setup_script(st["branch"], tag, slm)
         return ssh_run(setup + script, GUARD_TIMEOUT + GUARD_SCAN_TIMEOUT + 1800)
     except subprocess.TimeoutExpired:
         precheck_unreachable("the guard pre-check timed out")
@@ -1752,6 +1768,33 @@ TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   #
 TARGETED_SSH_SLACK = 600     # seconds the ssh call may exceed TARGETED_TIMEOUT: venv build + fetch/worktree overhead
 TARGETED_FETCH_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FETCH_TIMEOUT", "45"))   # seconds, each of 2 fetches
 TARGETED_OVERHEAD = 2 * TARGETED_FETCH_TIMEOUT + VENV_STEPS * VENV_KILL_GRACE + 30   # + worktree add, GC, ssh setup
+
+
+def env_minutes(name, default, floor):
+    """An env-backed integer of minutes, parsed once: a non-integer or a value under `floor` is a named exit, never a
+    silent default (a TTL under the longest run would let the sweep remove a live run's directory)."""
+    raw = os.environ.get(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError:
+        raise SystemExit(f"stack-land: {name}={raw!r} is not an integer (minutes)")
+    if value < floor:
+        raise SystemExit(f"stack-land: {name}={value} is below {floor} min, the longest pre-check wall time")
+    return value
+
+
+# pytest's --basetemp: on disk (#175, not the host tmpfs) but SHORT, never under $W. A test that binds a Unix socket
+# under tmp_path (docker_proxy_allow_list_20629_test) fails with "AF_UNIX path too long" past ~107 bytes, and a path
+# under the work dir plus the stack tag is ~125; CI's is /tmp/pytest-of-<user>/... (#205). Keyed on the tag's last
+# `-` field (unique per run; the whole tag would put the socket path at ~121 bytes). `${...:?}` so an empty value
+# can never make `rm -rf "$BT"` remove the shared $R/bt. Dirs of killed runs are swept by age (floor: the longest ssh
+# call a run can make), never the current one, bounded by a timeout, a failure a named @@WARN as the evidence sweep.
+PRECHECK_WALL_MIN = -(-max(PRECHECK_TIMEOUT * 2 + 1800, GUARD_TIMEOUT + GUARD_SCAN_TIMEOUT + 1800,
+                           TARGETED_TIMEOUT + TARGETED_SSH_SLACK) // 60)
+BT_TTL_MIN = env_minutes("STACK_BASETEMP_TTL_MIN", 2 * PRECHECK_WALL_MIN, PRECHECK_WALL_MIN)
+BT_SH = ('BTK=${W##*/}; BTK=${BTK##*-}; BT="${R:?}/bt/${BTK:?}"; mkdir -p "$R/bt"; '
+         f'timeout {EVIDENCE_RM_TIMEOUT} find "$R/bt" -mindepth 1 -maxdepth 1 ! -name "$BTK" -mmin +{BT_TTL_MIN} '
+         f'-exec rm -rf -- {{}} + || echo "@@WARN basetemp sweep failed or timed out after {EVIDENCE_RM_TIMEOUT}s"\n')
 TARGETED_SLM_COND = '[[ " ${SEL[*]} " == *" autobot-slm-backend/"* ]]'   # the SLM venv is built only for SLM tests
 TARGETED_GROUP_TAIL = 40     # output lines surfaced for a group that ends in a collection/usage error (rc not 0/1)
 # The mirror is bare: it has refs/heads/main (fetched by the merge check) but no origin/main, which the ratchet and

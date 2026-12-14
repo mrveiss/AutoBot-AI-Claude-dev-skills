@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -18,17 +19,21 @@ ld.exec_module(SL)
 
 FAKE_PY3 = """#!/bin/bash
 [ "$1" = -V ] && { echo "Python 3.12.1"; exit 0; }
-d="$3"; mkdir -p "$d/bin"; : > "$d/bin/python"; chmod +x "$d/bin/python"
-echo built >> "$(dirname "$d")/builds"
+d="$3"; mkdir -p "$d/bin"; echo built >> "$(dirname "$d")/builds"
+cat > "$d/bin/python" <<PY
+#!/bin/bash
+case "\\$*" in *nodejs_wheel*) echo "$d/site/nodejs_wheel";; esac
+exit 0
+PY
 cat > "$d/bin/pip" <<PIP
 #!/bin/bash
 case "\\$*" in */node/*) [ -z "\\$FAKE_NODE_FAIL" ] || { echo "ERROR: no matching distribution" >&2; exit 1; }
-  printf '#!/bin/sh\\necho v22\\n' > "$d/bin/node"; cp "$d/bin/node" "$d/bin/npm"
-  chmod +x "$d/bin/node" "$d/bin/npm";;
-esac
+  # the real wheel's RECORD: nodejs_wheel/bin/{node,npm,npx,corepack} under site-packages, nothing in venv/bin
+  mkdir -p "$d/site/nodejs_wheel/bin"; for t in node npm npx corepack; do
+    f="$d/site/nodejs_wheel/bin/\\$t"; printf '#!/bin/sh\\necho v22\\n' > "\\$f"; chmod +x "\\$f"; done;; esac
 exit 0
 PIP
-chmod +x "$d/bin/pip"
+chmod +x "$d/bin/python" "$d/bin/pip"
 """
 
 
@@ -51,11 +56,12 @@ class Parity(unittest.TestCase):
     def run_sh(self, nvmrc="22\n", **extra):
         if nvmrc is not None:
             (self.co / ".nvmrc").write_text(nvmrc)
-        farm = Path(self.tmp.name) / "farm"           # every host tool but node/npm/npx: the stub's is the only node
+        farm = Path(self.tmp.name) / "farm"           # every tool on the host's PATH but node/npm/npx
         farm.mkdir(exist_ok=True)
-        for tool in os.listdir("/usr/bin"):
-            if tool not in ("node", "npm", "npx") and not os.path.lexists(farm / tool):
-                (farm / tool).symlink_to(f"/usr/bin/{tool}")
+        for d in os.environ["PATH"].split(os.pathsep):
+            for tool in (os.listdir(d) if os.path.isdir(d) else ()):
+                if tool not in ("node", "npm", "npx") and not os.path.lexists(farm / tool):
+                    (farm / tool).symlink_to(Path(d) / tool)
         path = f"{self.bin}:{farm}"
         env = dict(os.environ, R=str(self.root), W=str(self.co), PATH=path, **extra)
         shell = (SL.venv_script(100, "false")
@@ -73,6 +79,7 @@ class Parity(unittest.TestCase):
         self.assertIn(f"{self.root}/node/{SL.NODE_WHEEL_VERSION}.bin/node", p.stdout)
         self.assertIn(f"{self.root}/node/{SL.NODE_WHEEL_VERSION}.bin/npm", p.stdout)
         self.assertNotIn("/node/", p.stdout.split("npm")[-1])         # `command -v pip` is not the node venv's
+        self.assertNotIn("npx", p.stdout)                             # only node and npm are linked
         self.assertNotIn("@@WARN", p.stdout)
         req = (self.root / "node" / f"{SL.NODE_WHEEL_VERSION}.txt").read_text()
         self.assertIn(f"nodejs-wheel-binaries=={SL.NODE_WHEEL_VERSION}", req)
@@ -89,6 +96,27 @@ class Parity(unittest.TestCase):
         self.assertIn("@@SETUP venv build failed", p.stdout)        # the last line mkvenv printed
         self.assertIn(f"WS={self.co}", p.stdout)                    # the script carried on
         self.assertNotIn(".bin/node", p.stdout)
+
+    def test_the_node_build_has_its_own_budget_not_the_venv_one(self):
+        sh = SL.venv_script(1500, "false")
+        self.assertIn(f"b=$(({SL.NODE_BUILD_TIMEOUT}-(SECONDS-BS)))", sh)
+        self.assertIn("BS=$SECONDS; bleft()", sh.split("nerr=")[1])
+
+    def test_the_wheel_layout_the_shell_relies_on_is_the_one_its_record_lists(self):
+        """RECORD of nodejs_wheel_binaries 22.20.0: nodejs_wheel/bin/{node,npm,npx,corepack}, no entry_points.txt."""
+        self.assertEqual(SL.NODE_WHEEL_BIN, "nodejs_wheel")
+        self.assertEqual(SL.NODE_WHEEL_TOOLS, ("node", "npm"))
+        self.assertNotIn("$ND/bin/node", SL.PARITY_SH)       # the venv's own bin/ has no node
+
+    def test_the_pinned_major_is_the_autobot_ai_nvmrc(self):
+        gh = shutil.which("gh")
+        if not gh:
+            self.skipTest("no gh")
+        p = subprocess.run([gh, "api", "repos/mrveiss/AutoBot-AI/contents/.nvmrc", "-H",
+                            "Accept: application/vnd.github.raw"], text=True, capture_output=True, timeout=60)
+        if p.returncode:
+            self.skipTest("AutoBot-AI .nvmrc not readable here")
+        self.assertEqual(p.stdout.strip().lstrip("v"), SL.NODE_MAJOR)
 
     def test_an_unsupported_nvmrc_form_is_named(self):
         p = self.run_sh(nvmrc="lts/*\n")
@@ -115,6 +143,32 @@ class Parity(unittest.TestCase):
         bad = subprocess.run([shutil.which("bash"), "-c", f'unset R; W=/x/y-z; {bt}echo hi'], text=True,
                              capture_output=True)
         self.assertNotIn("hi", bad.stdout)
+
+    def test_the_basetemp_ttl_is_a_validated_int_with_a_floor(self):
+        self.assertGreaterEqual(SL.BT_TTL_MIN, SL.PRECHECK_WALL_MIN)
+        with self.assertRaises(SystemExit) as e:
+            with mock.patch.dict(os.environ, {"X_TTL": "abc"}):
+                SL.env_minutes("X_TTL", 5, 1)
+        self.assertIn("X_TTL='abc' is not an integer", str(e.exception))
+        with self.assertRaises(SystemExit) as e:
+            with mock.patch.dict(os.environ, {"X_TTL": "3"}):
+                SL.env_minutes("X_TTL", 5, 10)
+        self.assertIn("below 10 min", str(e.exception))
+
+    def test_the_basetemp_sweep_is_bounded_and_its_failure_is_a_named_warn(self):
+        self.assertIn(f"timeout {SL.EVIDENCE_RM_TIMEOUT} find", SL.BT_SH)
+        self.assertIn("@@WARN basetemp sweep failed or timed out", SL.BT_SH)
+
+    def test_the_slm_collect_scope_runs_on_the_slm_interpreter_like_ci(self):
+        sh = SL.GPY_SH + 'SLM_PY=/slm/python; for p in autobot-slm-backend autobot-slm-backend/tests/x_test.py ' \
+            'autobot-backend repo_tests; do gpy "$p"; done'
+        out = subprocess.run([shutil.which("bash"), "-c", sh], text=True, capture_output=True).stdout.split()
+        self.assertEqual(out, ["/slm/python", "/slm/python", "python", "python"])
+        g = SL.guard_run_script(["a"], [], "")
+        self.assertIn('GPY=$(gpy "$d") GRUN "collect:$d"', g)
+        self.assertIn('"${GPY:-python}" -m pytest', g)
+        self.assertIn('"$(gpy "$d")" -m pytest --collect-only', g)
+        self.assertIn('for py in python "$SLM_PY"', g)
 
     def test_no_script_builder_puts_basetemp_under_the_work_dir(self):
         scripts = [SL.precheck_setup_script("main", "t"), SL.precheck_run_script(), SL.targeted_groups_script(),
