@@ -75,6 +75,10 @@ def when(ts) -> str:
     return datetime.fromtimestamp(float(ts), TZ).strftime("%m-%d %H:%M") if ts else "-"
 
 
+#: Expiry for claims made before `ttl` was stored in the hash; matches `claim --ttl` default (#198).
+CLAIM_TTL_DEFAULT = 4 * 3600
+
+
 def seconds(spec: str) -> int:
     m = re.fullmatch(r"(\d+)([smhd])", spec)
     if not m:
@@ -165,8 +169,10 @@ def cmd_claim(r, a):
         print(f"{a.kind} {a.id}: claimed by {cur['owner']} since {when(cur.get('since'))} — {cur.get('note', '')}; --steal REASON only with their agreement")
         return 1
     since = cur.get("since", t) if cur.get("owner") == mine else t
-    r.hset(key, mapping={"owner": mine, "note": a.note or cur.get("note", ""), "since": since, "heartbeat": t})
-    r.expire(key, seconds(a.ttl))
+    ttl = seconds(a.ttl)
+    note = a.note or cur.get("note", "")
+    r.hset(key, mapping={"owner": mine, "note": note, "since": since, "heartbeat": t, "ttl": ttl})
+    r.expire(key, ttl)
     stolen = bool(cur) and cur.get("owner") != mine
     ev(r, "steal" if stolen else "claim", kind=a.kind, id=a.id, owner=mine, prev=cur.get("owner") if stolen else None, reason=a.steal)
     print(f"{a.kind} {a.id}: {'stolen from ' + cur['owner'] + ' by' if stolen else 'claimed by'} {mine} (ttl {a.ttl})")
@@ -231,6 +237,8 @@ def cmd_beat(r, a):
     for key in r.scan_iter("lg:claim:*"):
         if r.hget(key, "owner") == mine:
             r.hset(key, "heartbeat", t)
+            # a live beat renews expiry by the claim's own ttl (#198, #84)
+            r.expire(key, int(r.hget(key, "ttl") or CLAIM_TTL_DEFAULT))
             n += 1
     if not a.quiet:
         print(f"{mine}: alive, {n} claim(s) refreshed")
