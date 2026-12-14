@@ -1,7 +1,13 @@
 """ledger beat (#198, #84): a beat renews the key TTL of the caller's own claims, by each claim's own ttl, and
 touches no other session's claim. Fake redis with a controllable clock; no network."""
-import argparse, importlib.machinery, importlib.util, unittest
+import argparse, importlib.machinery, importlib.util, sys, types, unittest
 from pathlib import Path
+
+try:
+    import redis.exceptions  # noqa: F401
+except ImportError:  # the ledger imports WatchError lazily; stand in for it where redis-py is absent
+    _exc = types.ModuleType("redis.exceptions"); _exc.WatchError = type("WatchError", (Exception,), {})
+    sys.modules.update({"redis": types.ModuleType("redis"), "redis.exceptions": _exc})
 
 PATH = str(Path(__file__).resolve().parents[1] / "ledger")
 loader = importlib.machinery.SourceFileLoader("ledger_beat_under_test", PATH)
@@ -25,7 +31,37 @@ class FakeR:
     def ttl(self, k): return self.exp[k] - self.t if self._live(k) else -2
     def scan_iter(self, pat): return [k for k in list(self.h) if self._live(k) and k.startswith(pat.rstrip("*"))]
     def set(self, k, v, ex=None): self.kv[k] = v
+    def delete(self, k): self.h.pop(k, None); self.exp.pop(k, None); return 1
+    def get(self, k): return self.kv.get(k)
     def xadd(self, *a, **kw): pass
+    def pipeline(self): return FakePipe(self)
+
+
+class FakePipe:
+    """redis-py pipeline: commands run at once after watch() until multi(), else buffer until execute().
+    `r.on_watch` (if set) runs once at watch() time, to inject a concurrent change before the transaction reads."""
+    def __init__(self, r): self.r, self.buf, self.immediate = r, [], False
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def watch(self, *keys):
+        self.immediate, hook, self.r.on_watch = True, getattr(self.r, "on_watch", None), None
+        if hook: hook()
+    def unwatch(self): self.immediate = False
+    def multi(self): self.immediate = False
+    def _do(self, name, *a, **kw):
+        if self.immediate: return getattr(self.r, name)(*a, **kw)
+        self.buf.append((name, a, kw)); return self
+    def hget(self, *a): return self._do("hget", *a)
+    def hmget(self, k, *fields):
+        if self.immediate: return [self.r.hget(k, f) for f in fields]
+        self.buf.append(("hmget", (k, *fields), {})); return self
+    def ttl(self, *a): return self._do("ttl", *a)
+    def hset(self, *a, **kw): return self._do("hset", *a, **kw)
+    def expire(self, *a): return self._do("expire", *a)
+    def execute(self):
+        out = [self.hmget_now(*a) if n == "hmget" else getattr(self.r, n)(*a, **kw) for n, a, kw in self.buf]
+        self.buf = []; return out
+    def hmget_now(self, k, *fields): return [self.r.hget(k, f) for f in fields]
 
 
 class BeatTtl(unittest.TestCase):
@@ -35,8 +71,11 @@ class BeatTtl(unittest.TestCase):
         LG.me = lambda r: self.who
         self.addCleanup(setattr, LG, "me", self._me)
         self.addCleanup(setattr, LG, "AS", self._as)
+        self._ev = LG.ev
         LG.ev = lambda *a, **k: None
+        self.addCleanup(setattr, LG, "ev", self._ev)
         self.who = "owner-a"
+        self.r.on_watch = None
 
     def claim(self, who, id_, ttl):
         self.who = who
@@ -76,6 +115,43 @@ class BeatTtl(unittest.TestCase):
         self.r.hset("lg:claim:pr:9", mapping={"owner": "owner-a", "heartbeat": "0"}); self.r.expire("lg:claim:pr:9", 60)
         self.beat("owner-a")
         self.assertEqual(self.r.ttl("lg:claim:pr:9"), LG.CLAIM_TTL_DEFAULT)
+
+    def test_legacy_claim_with_longer_remaining_ttl_is_never_shortened(self):
+        self.r.hset("lg:claim:pr:9", mapping={"owner": "owner-a", "heartbeat": "0"})
+        self.r.expire("lg:claim:pr:9", 2 * 86400)
+        self.beat("owner-a")                                       # legacy `--ttl 2d` claim: no stored ttl
+        self.assertEqual(self.r.ttl("lg:claim:pr:9"), 2 * 86400)
+        self.r.t = 86400
+        self.beat("owner-a")
+        self.assertEqual(self.r.ttl("lg:claim:pr:9"), 86400)       # kept its remaining 1d, not cut to 4h
+
+    def test_beat_never_renews_a_claim_stolen_before_the_write(self):
+        self.claim("owner-a", "1", "4h")
+        self.r.t = 3600
+        def steal():
+            self.r.hset("lg:claim:pr:1", mapping={"owner": "owner-b", "heartbeat": "5", "ttl": 600})
+            self.r.expire("lg:claim:pr:1", 600)
+        self.r.on_watch = steal
+        self.beat("owner-a")
+        d = self.r.hgetall("lg:claim:pr:1")
+        self.assertEqual((d["owner"], d["heartbeat"], self.r.ttl("lg:claim:pr:1")), ("owner-b", "5", 600))
+
+    def test_beat_never_recreates_a_claim_that_expired_before_the_write(self):
+        self.claim("owner-a", "1", "4h")
+        def lapse(): self.r.t = 5 * 3600
+        self.r.on_watch = lapse
+        self.beat("owner-a")
+        self.assertNotIn("lg:claim:pr:1", self.r.h)
+
+    def test_takeover_moves_claims_and_beat_follows_the_new_name(self):
+        self.claim("old-name", "1", "30m")
+        self.r.t = 600
+        self.who = "new-name"
+        self.assertEqual(LG._takeover(self.r, "old-name", "new-name"), 1)
+        self.beat("old-name")                                      # retired name owns nothing
+        self.assertEqual(self.r.ttl("lg:claim:pr:1"), 1800 - 600)
+        self.beat("new-name")
+        self.assertEqual(self.r.ttl("lg:claim:pr:1"), 1800)
 
 
 if __name__ == "__main__":

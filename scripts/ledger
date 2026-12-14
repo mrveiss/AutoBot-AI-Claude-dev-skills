@@ -226,19 +226,45 @@ def alive(r, name: str) -> str:
     return "alive" if age < ALIVE_TTL else f"idle {int(age // 60)}m"
 
 
+def _renew_claim(r, key, mine, t) -> bool:
+    """Stamp and renew one claim only while `mine` still owns it, atomically (WATCH/MULTI): a claim another session
+    just stole, or one that expired, is left alone and never recreated as an ownerless hash (#198, #84)."""
+    from redis.exceptions import WatchError  # the ledger client is redis-py (via ix)
+
+    with r.pipeline() as p:
+        while True:
+            try:
+                p.watch(key)
+                owner, ttl = p.hmget(key, "owner", "ttl")
+                if owner != mine:
+                    p.unwatch()
+                    return False
+                # stored ttl is the claim's own; a legacy claim without one is never shortened
+                ttl = int(ttl) if ttl else max(p.ttl(key), CLAIM_TTL_DEFAULT)
+                p.multi()
+                p.hset(key, "heartbeat", t)
+                p.expire(key, ttl)
+                p.execute()
+                return True
+            except WatchError:
+                continue
+
+
 def cmd_beat(r, a):
-    """Refresh the heartbeat of every claim this session owns, and stamp it alive (#19452)."""
+    """Refresh the heartbeat and key TTL of every claim this session owns, and stamp it alive (#19452, #198)."""
     mine, t, n = me(r), now(), 0
     if mine == "poller":
         return 0
     r.set(f"lg:alive:{mine}", t, ex=7 * 86400)
     if os.environ.get("CLAUDE_CODE_SESSION_ID"):
         _record_session(r, mine, os.environ["CLAUDE_CODE_SESSION_ID"])
-    for key in r.scan_iter("lg:claim:*"):
-        if r.hget(key, "owner") == mine:
-            r.hset(key, "heartbeat", t)
-            # a live beat renews expiry by the claim's own ttl (#198, #84)
-            r.expire(key, int(r.hget(key, "ttl") or CLAIM_TTL_DEFAULT))
+    keys = list(r.scan_iter("lg:claim:*"))
+    with r.pipeline() as p:  # one round trip for every owner read; the write path re-checks under WATCH
+        for key in keys:
+            p.hget(key, "owner")
+        owners = p.execute() if keys else []
+    for key, owner in zip(keys, owners):
+        if owner == mine and _renew_claim(r, key, mine, t):
             n += 1
     if not a.quiet:
         print(f"{mine}: alive, {n} claim(s) refreshed")
