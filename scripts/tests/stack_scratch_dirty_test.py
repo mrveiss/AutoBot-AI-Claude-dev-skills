@@ -68,6 +68,17 @@ class DirtyScratch(unittest.TestCase):
             SL.merge_chain(self.base, [(7, self.feat)])
         self.assertEqual(e.exception.code, 4)
 
+    def test_a_scratch_dir_without_its_own_git_never_cleans_the_enclosing_repo(self):
+        scratch = self.d / "_scratch" / "repo"          # no .git: git would resolve to self.d, the "parent" repo
+        scratch.mkdir(parents=True)
+        precious = self.d / "precious-untracked.txt"
+        precious.write_text("keep\n", encoding="utf-8")
+        with mock.patch.object(SL, "SCRATCH", scratch), self.assertRaises(SystemExit) as e:
+            SL.reset_scratch()
+        self.assertEqual(e.exception.code, 4)
+        self.assertTrue(precious.exists())
+        self.assertTrue((self.d / "new.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

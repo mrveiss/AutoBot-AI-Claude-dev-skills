@@ -139,7 +139,7 @@ def git(*a, check=False, timeout=None):
     return rc, out, err
 
 
-def ensure_scratch():
+def ensure_scratch(fetch=True):
     if not (SCRATCH / ".git").exists():
         SCRATCH.parent.mkdir(parents=True, exist_ok=True)
         url = pc().sh("git", "-C", str(MAIN_CHECKOUT), "remote", "get-url", "origin", timeout=GIT_STEP_TIMEOUT)
@@ -147,7 +147,9 @@ def ensure_scratch():
                                 str(SCRATCH), timeout=CLONE_STEP_TIMEOUT)
         if rc:
             die(f"scratch clone failed: {err[:300]}")
-    git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True, timeout=GIT_STEP_TIMEOUT)
+    if fetch:
+        git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True,
+            timeout=GIT_STEP_TIMEOUT)
 
 
 def fetch_heads(prs):
@@ -164,7 +166,13 @@ DIRTY_SCRATCH_RE = re.compile(r"untracked working tree files|local changes to th
 
 def reset_scratch():
     """Bring the tool-owned scratch clone to a known state: abort any merge, reset --hard, and remove untracked files
-    (a killed build leaves the half-done checkout's files; `reset --hard` keeps them and the next merge trips, #201)."""
+    (a killed build leaves the half-done checkout's files; `reset --hard` keeps them and the next merge trips, #201).
+    `clean -fdx` is destructive, so it only runs when SCRATCH is itself a git toplevel: a scratch dir without its own
+    .git would resolve to an enclosing repo and clean THAT."""
+    top = git("rev-parse", "--show-toplevel")[1] if (SCRATCH / ".git").exists() else ""
+    if not top or os.path.realpath(top) != os.path.realpath(SCRATCH):
+        die(f"SETUP INFRA: {SCRATCH} is not its own git repository (toplevel {top or 'none'}); nothing was reset "
+            "or cleaned.", 4)
     git("merge", "--abort")
     git("reset", "--hard", "-q")
     git("clean", "-fdxq")
@@ -176,6 +184,7 @@ def merge_chain(base, prs, conflict_files=None):
     `conflict_files`, if given (a list), receives the unmerged paths of the conflicting merge."""
     # The scratch repo is stack-land's own: an interrupted build (killed mid merge/checkout) leaves it dirty and
     # every later build refuses on checkout. Its content is always rebuildable from fetched refs, so start clean.
+    ensure_scratch(fetch=False)
     reset_scratch()
     # -f: untracked leftovers of a half-done checkout (files the target tree itself carries) block a plain one.
     git("checkout", "-q", "-f", "--detach", base, check=True)
@@ -823,19 +832,40 @@ pgrep -f 'Runner[.]Worker' >/dev/null && B="$B CI runner job active;"
 '''
 
 
-def venv_script(tag):
-    """Remote shell: key a venv on the requirement files of the CURRENT checkout (cwd) and build it when missing, so
-    every checkout (a member's merge ref, the stack tip) runs in a venv built from its own requirements (#200). The
-    cache stays: a key already built is reused. Sets $V, $K; needs $R."""
-    return f'''K=$(cat requirements-ci.txt requirements-ci-test.txt requirements-ci/*.txt constraints/*.txt \\
-  autobot-slm-backend/requirements.txt | sha256sum | cut -c1-16); V="$R/venvs/$K"; T="$V.tmp-{tag}"; S=$SECONDS
-if [ ! -x "$V/bin/python" ]; then
-  python3 -m venv "$T" && "$T/bin/pip" install -q --prefer-binary -c constraints/shared.txt -r requirements-ci.txt \\
-    -r requirements-ci-test.txt || {{ echo "@@SETUP venv build failed"; exit 3; }}
-  "$T/bin/pip" install -q --prefer-binary -r autobot-slm-backend/requirements.txt >/dev/null 2>&1 || true
-  mv -T "$T" "$V" || [ -x "$V/bin/python" ]
+VENV_KEEP = int(os.environ.get("STACK_LAND_VENV_KEEP", "6"))      # most recently used venvs/<key> kept by the GC
+VENV_BUILD_TIMEOUT = int(os.environ.get("STACK_LAND_VENV_BUILD_TIMEOUT", "500"))   # seconds, targeted run: lock + build
+VENV_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"     # the index setup-python-suite installs from
+
+
+def venv_script(budget):
+    """Remote shell: key a venv on the requirement files of the CURRENT checkout (cwd) and build it IN PLACE when
+    missing, so every checkout (a member's merge ref, the stack tip) runs in a venv built from its own requirements
+    (#200). The hashed set is setup-python-suite's (requirements-ci.txt, requirements-ci/*.txt,
+    requirements-ci-test.txt, constraints/*.txt) plus the SLM requirements installed below. A build holds a per-key
+    flock, runs each pip step under `timeout` inside one `budget` (seconds, lock wait included; exit 3
+    `@@SETUP venv-build-timeout`), is never cached when a step fails (directory removed) and is sealed by a
+    `.complete` sentinel written last. Venvs beyond the VENV_KEEP most recent are then removed. Sets $V; needs $R."""
+    return f'''BS=$SECONDS
+bleft() {{ local b=$(({budget}-(SECONDS-BS))); [ "$b" -gt 0 ] || b=1; echo "$b"; }}
+vfail() {{ rm -rf "$V"; if [ "$1" = 124 ] || [ "$1" = 137 ]; then echo "@@SETUP venv-build-timeout"
+  else echo "@@SETUP venv build failed"; fi; exit 3; }}
+K=$(cat requirements-ci.txt requirements-ci-test.txt requirements-ci/*.txt constraints/*.txt \\
+  autobot-slm-backend/requirements.txt | sha256sum | cut -c1-16); V="$R/venvs/$K"; S=$SECONDS
+if [ ! -f "$V/.complete" ]; then
+  exec 9>"$V.lock"; flock -w "$(bleft)" 9 || {{ echo "@@SETUP venv-build-timeout"; exit 3; }}
+  if [ ! -f "$V/.complete" ]; then
+    rm -rf "$V"; timeout -k 10 "$(bleft)" python3 -m venv "$V" || vfail $?
+    for f in requirements-ci.txt requirements-ci-test.txt autobot-slm-backend/requirements.txt; do
+      timeout -k 10 "$(bleft)" "$V/bin/pip" install -q --prefer-binary --extra-index-url {VENV_TORCH_INDEX} \\
+        -r "$f" >/dev/null || vfail $?; done
+    : > "$V/.complete"
+  fi
+  exec 9>&-
 fi
-echo "@@VENV key=$K seconds=$((SECONDS-S))"; export PATH="$V/bin:$PATH"
+touch "$V"; echo "@@VENV key=$K seconds=$((SECONDS-S))"; export PATH="$V/bin:$PATH"
+for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null | tail -n +{VENV_KEEP + 1}); do d="${{d%/}}"
+  case "$d" in "$V"|*/slm) continue;; esac
+  flock -n "$d.lock" rm -rf "$d" && rm -f "$d.lock"; done
 '''
 
 
@@ -845,7 +875,7 @@ def precheck_setup_script(ref, tag):
     q = shlex.quote
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/{tag}"; M="$R/mirror.git"; mkdir -p "$R/work" "$R/venvs"
-{evidence_sweep_script()}trap 'rm -rf "$W" "$W.bt" "$W.sc.sh" "$W.sc.log" "$R"/venvs/*.tmp-{tag}' EXIT
+{evidence_sweep_script()}trap 'rm -rf "$W" "$W.bt" "$W.sc.sh" "$W.sc.log"' EXIT
 [ -d "$M" ] || git clone -q --mirror https://github.com/{REPO}.git "$M" \
   || {{ echo "@@SETUP mirror clone failed"; exit 3; }}
 git -C "$M" fetch -q --prune origin '+refs/heads/*:refs/heads/*' || {{ echo "@@SETUP fetch failed"; exit 3; }}
@@ -853,7 +883,7 @@ git clone -q "$M" "$W" && cd "$W" || {{ echo "@@SETUP clone of the mirror failed
 git checkout -q --detach "$(git rev-parse --verify -q origin/{q(ref)} || git rev-parse --verify {q(ref)}^{{commit}})" \\
   || {{ echo "@@SETUP ref {q(ref)} not found"; exit 3; }}
 echo "@@REF $(git rev-parse HEAD)"
-{venv_script(tag)}'''
+{venv_script(PRECHECK_TIMEOUT)}'''
 
 
 def fblk_function(members=1):
@@ -1737,7 +1767,6 @@ def targeted_script(n, cands, tag, merge_sha, head_sha):
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/targeted-{tag}"; M="$R/mirror.git"; export PYTHONDONTWRITEBYTECODE=1
 {evidence_sweep_script()}cleanup() {{ rm -rf "$W.bt";
-  rm -rf "$R"/venvs/*.tmp-{tag}
   if [ -d "$W" ]; then git -C "$M" worktree remove "$W" >/dev/null 2>&1 || echo "@@DIRTY $W"; fi
   git -C "$M" worktree prune >/dev/null 2>&1; }}
 trap cleanup EXIT
@@ -1747,7 +1776,7 @@ trap cleanup EXIT
 cd "$W"; SEL=(); for f in {" ".join(q(c) for c in cands)}; do [ -f "$f" ] && SEL+=("$f"); done
 [ "${{#SEL[@]}}" -gt 0 ] || {{ echo "@@SKIP no-tests"; exit 0; }}
 [ "${{#SEL[@]}}" -le {TARGETED_MAX} ] || {{ echo "@@SKIP too-many"; exit 0; }}
-{venv_script(tag)}{targeted_groups_script()}'''
+{venv_script(VENV_BUILD_TIMEOUT)}{targeted_groups_script()}'''
 
 
 def targeted_verdict(out):
@@ -1759,6 +1788,10 @@ def targeted_verdict(out):
     skip = re.search(r"^@@SKIP (\S+)", out, re.M)
     if skip:
         return f"skipped {skip.group(1)}", dirty
+    if re.search(r"^@@SETUP venv-build-timeout", out, re.M):
+        return "skipped venv-build-timeout", dirty
+    if re.search(r"^@@SETUP venv build failed", out, re.M):
+        return "skipped venv-build-failed", dirty
     if res["pytest_rc"] is None:
         return "skipped no-result", dirty
     if res["pytest_rc"] == 0:
