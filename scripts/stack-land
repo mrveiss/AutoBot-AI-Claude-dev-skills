@@ -12,6 +12,9 @@
                                                drops failing members (`DROPPED #N: precheck fail ...`) and continues
   stack-land --build --precheck-targeted N..   after the push, also runs CI's short-check selection (read from the
                                                workflow at runtime) on the stacked tree before dispatch (#194)
+                                               and the repo_tests/ guards ONCE on the stack tip (#196): a red guard
+                                               is attributed per member merge step, one red on the base ejects
+                                               nobody, a guard timeout / missing dependency is INFRA (exit 4)
   stack-land --status ID                       stack run status + failing jobs (+ which PRs touch what, when red)
   stack-land --split ID                        red stack: bisect by prefix sub-stacks (one CI run per probe, one step
                                                per call), land the green prefix, label the culprit `ci-red`, name
@@ -1193,6 +1196,405 @@ def short_check_report(res, who):
     return False
 
 
+# ------------------------------------------------ stack-tip guard pre-check (dev-skills #196)
+# repo_tests/ holds repo-wide guards (a compose passthrough rule, a conftest plugin-load) that judge the MERGED tree and
+# read paths no sibling-name rule maps. They run ONCE per stack, on the stack tip, after the push (never once per PR).
+# Red: the failing ids are re-run on the stack base and on each member's merge step, so a guard already red on the base
+# ejects nobody; a new failure is attributed to EVERY member whose merge step turns it red (green -> red) and whose own
+# diff touches what the failure names; a turn by a member that touches nothing the guard names is a loud @@COMBO
+# (candidates named, nobody ejected), a failure no step reproduces a loud @@WHOLE (flaky / order-dependent).
+# FAIL CLOSED: a guard timeout, an exhausted budget, a missing xdist, a collection ImportError, a crash with no
+# parseable failing ids, a scan step that timed out or crashed = INFRA (exit 4, nothing ejected); the 2nd one in a row
+# warns loudly and files / updates one dev-skills issue. Guards run on EVERY stack: repo_tests also guards docs.
+GUARD_DIR = "repo_tests"
+GUARD_MARKERS = "not integration and not slow and not distributed and not performance"   # CI python-suite's filter
+GUARD_WORKERS = int(os.environ.get("STACK_LAND_GUARD_WORKERS", "4"))        # xdist workers
+GUARD_TIMEOUT = int(os.environ.get("STACK_LAND_GUARD_TIMEOUT", "1500"))     # seconds: guard session + collect scopes
+GUARD_SCAN_TIMEOUT = int(os.environ.get("STACK_LAND_GUARD_SCAN_TIMEOUT", "600"))   # seconds: all attribution re-runs
+GUARD_MAX_IDS = int(os.environ.get("STACK_LAND_GUARD_MAX_IDS", "200"))      # more failing ids than this: infra
+GUARD_STREAK = STATE / "guard-infra.streak"      # consecutive INFRA verdicts (not *.json: those are stacks)
+GUARD_STREAK_WARN = 2                            # the infra streak at which the warning and the issue start
+GUARD_ISSUE_REPO = os.environ.get("STACK_LAND_ISSUE_REPO", "mrveiss/AutoBot-AI-Claude-dev-skills")
+GUARD_ISSUE_TITLE = "stack-land guard pre-check: repeated INFRA verdicts on the pre-check host"
+
+
+def conftest_chains(files):
+    """Changed paths -> de-duplicated collect-scope chains, each `nearest:...:outermost` directory names; the remote
+    script takes the first directory that holds a conftest.py. A changed conftest.py scopes its own directory (`.` =
+    the root one: every top-level root with a conftest.py). A changed .py source scopes only the nearest conftest below
+    a top-level root (a root's own conftest loads in the guard session; a whole root per PR is dear)."""
+    out = []
+    for f in files:
+        d, _, name = f.rpartition("/")
+        if name == "conftest.py":
+            chain = [d or "."]
+        elif name.endswith(".py"):
+            parts = d.split("/") if d else []
+            chain = ["/".join(parts[:i]) for i in range(len(parts), 1, -1)]
+        else:
+            chain = []
+        if chain:
+            out.append(":".join(chain))
+    return list(dict.fromkeys(out))
+
+
+def guard_probe_script():
+    """Remote: no guard directory = `@@SKIP no-repo-tests`; no xdist (the guard session's own plugin, `-n`) =
+    `@@INFRA no-deps`. Everything else a guard imports is found by the session itself: a collection ImportError is read
+    from the log (guard_import_check), not guessed from a hard-coded module list."""
+    return f'''[ -d {GUARD_DIR} ] || {{ echo "@@SKIP no-repo-tests"; exit 0; }}
+python -c "import xdist" >/dev/null 2>&1 \\
+  || {{ echo "@@INFRA no-deps: python module xdist is not importable in the pre-check venv"; exit 0; }}
+'''
+
+
+def guard_import_check():
+    """Remote, red only: every ImportError / ModuleNotFoundError inside an `ERROR collecting <file>` section of ANY
+    guard log (the guard session and each collect scope) as `@@IMPORTERR <file> | <line>`. It is a fact, not a verdict:
+    the scan decides. Red on the base too = INFRA (the host lacks something); green on the base = a member's step
+    broke it (a renamed module, a changed source an untouched test imports) = attributed by step like any failure."""
+    return '''awk 'FNR == 1 {c = 0}
+  /^_+ ERROR collecting /{p=$0; sub(/^_+ ERROR collecting /, "", p); sub(/ _+$/, "", p); c=1; next}
+  /^[_=]+ /{c=0}
+  c && /^E +(ImportError|ModuleNotFoundError)/{print "@@IMPORTERR " p " | " $0; c=0}' \\
+  ${GLOGS[@]+"${GLOGS[@]}"} 2>/dev/null
+'''
+
+
+def guard_failclosed_script():
+    """Remote, red only: a non-zero guard run with no parseable failing id and no failing collect scope (INTERNALERROR,
+    OOM, an xdist crash) names nothing to attribute: `@@INFRA`, never "green apart from the base"."""
+    return '''[ "${#IDS[@]}" -gt 0 ] || [ "${#CD[@]}" -gt 0 ] || { echo \\
+  "@@INFRA guard-crash: pytest rc=$GRC with no parseable FAILED/ERROR id (INTERNALERROR, OOM or xdist crash)"; exit 0; }
+'''
+
+
+def guard_run_function():
+    """Remote function `GRUN name n args..`: one pytest session on its own budget (GBUDGET - elapsed since GS). rc 5 (no
+    tests) is clean; rc 124 or an exhausted budget is `@@INFRA`, never a failure. Logs go to GLOGS."""
+    return f'''GRUN() {{ local name="$1" n="$2" r B L; shift 2; GI=$((GI+1)); L="$W.g$GI.log"; GLOGS+=("$L")
+  B=$((GBUDGET-(SECONDS-GS)))
+  if [ "$B" -le 0 ]; then r=124; : >"$L"; echo "@@INFRA budget-exhausted before $name"; else
+    timeout "$B" nice -n 19 ionice -c3 python -m pytest "$@" -q -p no:cacheprovider --basetemp="$W.bt/g$GI" \\
+      -rfE >"$L" 2>&1; r=$?; fi
+  [ "$r" -eq 5 ] && r=0
+  [ "$r" -eq 124 ] && [ "$B" -gt 0 ] && echo "@@INFRA timeout: $name ran past the ${{GBUDGET}}s guard budget"
+  echo "@@GROUP $name rc=$r n=$n"; grep -E '^(FAILED|ERROR) ' "$L" | sed 's/^/@@FAIL /'
+  if [ "$r" -ne 0 ] && [ "$r" -ne 1 ]; then tail -n {TARGETED_GROUP_TAIL} "$L" | sed "s|^|@@PTAIL [$name] |"; fi
+  [ "$r" -gt "$GRC" ] && GRC=$r
+  [ "$r" -ne 0 ] && [[ "$name" == collect:* ]] && CD+=("${{name#collect:}}"); return 0; }}
+'''
+
+
+def conftest_scopes_script(chains):
+    """Remote: CS = the de-duplicated conftest directories of `chains` (outer scopes absorb nested ones)."""
+    q = shlex.quote
+    return f'''CHAINS=({" ".join(q(c) for c in chains)}); CS=()
+for ch in ${{CHAINS[@]+"${{CHAINS[@]}}"}}; do IFS=: read -ra A <<<"$ch"
+  for d in "${{A[@]}}"; do
+    if [ "$d" = . ]; then for c in */conftest.py; do [ -f "$c" ] && CS+=("${{c%/*}}"); done; break; fi
+    [ -f "$d/conftest.py" ] && {{ CS+=("$d"); break; }}; done; done
+mapfile -t CS < <(printf '%s\\n' ${{CS[@]+"${{CS[@]}}"}} | sort -u)
+for d in ${{CS[@]+"${{CS[@]}}"}}; do [ -n "$d" ] && [ "$d" != {GUARD_DIR} ] || continue; skip=""
+  for o in ${{CS[@]+"${{CS[@]}}"}}; do case "$d" in "$o"/*) skip=1;; esac; done; [ -n "$skip" ] && continue
+  GRUN "collect:$d" "$(find "$d" \\( -name '*_test.py' -o -name 'test_*.py' \\) | wc -l)" --collect-only "$d"; done
+'''
+
+
+def guard_ids_script():
+    """Remote, red only: IDS = every failing id of the guard logs (before they move to the evidence directory)."""
+    return f'''mapfile -t IDS < <(grep -hE '^(FAILED|ERROR) ' ${{GLOGS[@]+"${{GLOGS[@]}}"}} \\
+  | sed -E 's/^(FAILED|ERROR) ([^ ]+).*/\\2/' | sort -u)
+'''
+
+
+def guard_scan_script(shas):
+    """Remote, only when red: re-run the failing ids (and collect scopes) at the base and at each member's merge step
+    (`@@STEP i sha`, then `@@SF <unit>` per still-failing unit), on the scan budget. More than GUARD_MAX_IDS failing
+    ids, a missing sha or a scan timeout is `@@INFRA`."""
+    return f'''SHAS=({" ".join(shas)}); SS=$SECONDS
+[ "${{#IDS[@]}}" -le {GUARD_MAX_IDS} ] \\
+  || {{ echo "@@INFRA too-many-failures: ${{#IDS[@]}} ids, not attributable"; exit 0; }}
+for i in "${{!SHAS[@]}}"; do
+  git checkout -q --detach "${{SHAS[$i]}}" 2>/dev/null \\
+    || {{ echo "@@INFRA scan-sha-missing ${{SHAS[$i]:0:12}}"; exit 0; }}
+  echo "@@STEP $i ${{SHAS[$i]}}"; B=$(({GUARD_SCAN_TIMEOUT}-(SECONDS-SS))); PRESENT=()
+  for u in ${{IDS[@]+"${{IDS[@]}}"}}; do [ -e "${{u%%::*}}" ] && PRESENT+=("$u"); done
+  [ "$B" -gt 0 ] || {{ echo "@@INFRA scan-timeout: attribution budget {GUARD_SCAN_TIMEOUT}s exhausted"; exit 0; }}
+  if [ "${{#PRESENT[@]}}" -gt 0 ]; then
+    timeout "$B" nice -n 19 python -m pytest "${{PRESENT[@]}}" -q -p no:cacheprovider --basetemp="$W.bt/s$i" -rfE \\
+      >"$W.sc.out" 2>&1; r=$?
+    [ "$r" -ne 124 ] || {{ echo "@@INFRA scan-timeout: step $i did not finish in the attribution budget"; exit 0; }}
+    grep -E '^(FAILED|ERROR) ' "$W.sc.out" | sed -E 's/^(FAILED|ERROR) ([^ ]+).*/@@SF \\2/'
+    [ "$r" -le 1 ] || grep -qE '^(FAILED|ERROR) ' "$W.sc.out" \\
+      || {{ echo "@@INFRA scan-crash: step $i pytest rc=$r with no failing id"; exit 0; }}; fi
+  for d in ${{CD[@]+"${{CD[@]}}"}}; do [ -d "$d" ] || continue
+    timeout "$B" nice -n 19 python -m pytest --collect-only -q -p no:cacheprovider "$d" >/dev/null 2>&1; r=$?
+    [ "$r" -ne 124 ] || {{ echo "@@INFRA scan-timeout: step $i collect of $d did not finish"; exit 0; }}
+    [ "$r" -eq 0 ] || [ "$r" -eq 5 ] || echo "@@SF collect:$d"; done
+done
+'''
+
+
+def guard_run_script(shas, chains, ratchet):
+    """Remote part 2 on the stack-tip clone: probe, then the guard dir + conftest collect scopes in the guard budget
+    (own budget: the members' own tests never draw on it). Green = exit 0. Red: the failing ids are read, the logs move
+    to the evidence directory and ONLY THEN `@@EVID` + `@@FBLK` are printed (#188), then the per-step scan runs.
+    `shas` = [stack base, merge step of each member in order]."""
+    return fblk_function() + guard_probe_script() + f'''export PATH="$V/bin:$PATH"; mkdir -p "$W.bt"
+E="$R/evidence/${{W##*/}}"; GBUDGET={GUARD_TIMEOUT}; GS=$SECONDS; GI=0; GRC=0; GLOGS=(); CD=()
+{guard_run_function()}{ratchet_base_export(ratchet)}XD=(-n {GUARD_WORKERS} --dist loadscope)
+GRUN guards "$(find {GUARD_DIR} -name '*_test.py' | wc -l)" {GUARD_DIR} -m {shlex.quote(GUARD_MARKERS)} "${{XD[@]}}"
+{conftest_scopes_script(chains)}echo "@@PYTEST rc=$GRC seconds=$((SECONDS-GS))"
+[ "$GRC" -ne 0 ] || {{ rm -f "${{GLOGS[@]}}"; exit 0; }}
+{guard_ids_script()}{guard_import_check()}mkdir -p "$E" && mv -f "${{GLOGS[@]}}" "$E/" && echo "@@EVID $E" \\
+  && fblk "$E"/*.log
+[ "$GRC" -ne 124 ] || exit 0
+{guard_failclosed_script()}{guard_scan_script(shas)}'''
+
+
+def guard_steps(out):
+    """Remote output -> {step index: set(units still failing at that step)}; step 0 is the stack base."""
+    steps, cur = {}, None
+    for line in out.splitlines():
+        m = re.match(r"@@STEP (\d+) ", line)
+        cur = int(m.group(1)) if m else cur
+        if m:
+            steps[cur] = set()
+        elif line.startswith("@@SF ") and cur is not None:
+            steps[cur].add(line[5:].strip())
+    return steps
+
+
+def guard_tip_units(out):
+    """The units red on the stack tip: every failing id plus each collect scope that failed."""
+    ids = {re.sub(r"^(?:FAILED|ERROR) (\S+).*$", r"\1", f) for f in parse_precheck(out)["fails"]}
+    return ids | {"collect:" + d for d, r in re.findall(r"^@@GROUP collect:(\S+) rc=(\d+)", out, re.M) if r != "0"}
+
+
+def touches(files, unit, named):
+    """True when a member's changed `files` hit what a failing `unit` names: its test file, a path its failure block
+    names, or (a `collect:<dir>` scope) anything under that directory."""
+    if unit.startswith("collect:"):
+        d = unit[len("collect:"):].rstrip("/") + "/"
+        return any(f.startswith(d) for f in files)
+    return bool(set(files) & (named | {unit.split("::")[0]}))
+
+
+def guard_culprits(out, members, files, block):
+    """(who, combo, whole, base_red, notes) for the units red on the tip and green on the base. The scan is cumulative
+    (step k = base + members 1..k): a unit green at step k-1 and red at step k is attributed to member k, whatever the
+    failure text says (EVERY such member: a unit that turns red again later is attributed too). Path touch is only a
+    confidence note: notes[(pr, unit)] is True when the member's diff touches what the failure names. `combo` = an
+    inconsistent scan: red at an intermediate step, green at the tip step, red in the full run -> {unit: candidates};
+    `whole`: red in the full run, green alone at every step (flaky / order-dependent). `base_red` ejects nobody."""
+    steps, tip = guard_steps(out), guard_tip_units(out)
+    base_red = tip & steps.get(0, set())
+    who, combo, whole, notes = {}, {}, [], {}
+    for u in sorted(tip - base_red):
+        red = lambda i: u in steps.get(i, set())
+        turned = [i for i in range(1, len(members) + 1) if red(i) and not red(i - 1)]
+        named = set(PATH_RE.findall("\n".join(new_block(block, {u}))))
+        for i in turned if red(len(members)) else []:
+            who.setdefault(members[i - 1], []).append(u)
+            notes[(members[i - 1], u)] = touches(files.get(members[i - 1], ()), u, named)
+        if not (turned and red(len(members))):
+            seen = [i for i in range(1, len(members) + 1) if red(i)]
+            (combo.__setitem__(u, members[:max(seen)]) if seen else whole.append(u))
+    return who, combo, whole, sorted(base_red), notes
+
+
+def streak_read():
+    """(count, last cause) of consecutive INFRA verdicts, from the state dir; (0, "") when none."""
+    try:
+        d = json.loads(GUARD_STREAK.read_text(encoding="utf-8"))
+        return int(d.get("count", 0)), str(d.get("cause", ""))
+    except (OSError, ValueError):
+        return 0, ""
+
+
+def streak_write(count, cause=""):
+    """Persist the streak; count 0 clears it."""
+    if count == 0:
+        GUARD_STREAK.unlink(missing_ok=True)
+        return
+    GUARD_STREAK.parent.mkdir(parents=True, exist_ok=True)
+    pc().write_atomic(GUARD_STREAK, json.dumps({"count": count, "cause": cause}))
+
+
+def gh_issue(*args):
+    """`gh issue ...` against the dev-skills repo: (rc, out, err)."""
+    return pc().sh_rc("gh", "issue", *args, "--repo", GUARD_ISSUE_REPO)
+
+
+SCRUB_MIN_LABEL = 3      # a host's short name shorter than this is never replaced on its own
+
+
+def scrub_ipv6(m):
+    """`<ip>` for a colon token that is an IPv6 address (a `::` compression, or 3+ groups with a hex letter, or all 8
+    groups); anything else (a clock `12:34:56`) stays."""
+    tok = m.group(0)
+    groups = tok.count(":") + 1
+    ok = "::" in tok or groups == 8 or (groups >= 3 and re.search("[A-Fa-f]", tok))
+    return "<ip>" if ok else tok
+
+
+def scrub_target(text):
+    """`text` without the configured sidepiece target: user@ form, the user, the host and (for a name, not an IP) its
+    short name of at least SCRUB_MIN_LABEL characters; each only as a whole word."""
+    host, user = os.environ.get("SIDE_TEST_HOST", ""), os.environ.get("SIDE_TEST_USER", "")
+    word = lambda n: rf"(?<![\w-]){re.escape(n)}(?![\w-])"
+    if user:
+        text = re.sub(rf"{re.escape(user)}@", "<user>@", text)
+        text = re.sub(word(user), "<user>", text) if len(user) >= SCRUB_MIN_LABEL else text
+    is_ip = bool(re.fullmatch(r"[\d.]+|[0-9A-Fa-f:]+", host))
+    short = host.split(".")[0]
+    names = {host} | ({short} if not is_ip and len(short) >= SCRUB_MIN_LABEL else set())
+    for name in sorted(names - {""}, key=len, reverse=True):
+        text = re.sub(word(name), "<host>", text, flags=re.I)
+    return text
+
+
+def scrub(text):
+    """`text` without absolute paths, IPv4 / IPv6 addresses, the configured sidepiece target (scrub_target) or
+    internal-looking host names: an issue is world-readable."""
+    text = scrub_target(text)
+    text = re.sub(r"(?<![\w:])[0-9A-Fa-f]*(?::[0-9A-Fa-f]*){2,7}(?![\w:])", scrub_ipv6, text)
+    text = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<ip>", text)
+    text = re.sub(r"\b[\w-]+(?:\.[\w-]+)*\.(?:local|lan|internal|home|corp|intra)\b", "<host>", text)
+    return re.sub(r"/[\w.@/-]+", "<path>", text)
+
+
+def file_infra_issue(count, why):
+    """One dev-skills issue for the infra streak, deduplicated by exact title: comment on the open one, else create it.
+    The cause is scrubbed first. If the listing cannot be read nothing is filed (a blind create could duplicate): a loud
+    line says so. Returns a one-line note."""
+    body = f"Guard pre-check INFRA verdict number {count} in a row (nothing was ejected).\n\nCause: {scrub(why)[:300]}"
+    rc, out, err = gh_issue("list", "--state", "open", "--search", f"{GUARD_ISSUE_TITLE} in:title",
+                            "--json", "number,title")
+    try:
+        hits = [i["number"] for i in json.loads(out) if i.get("title") == GUARD_ISSUE_TITLE] if not rc else None
+    except (ValueError, TypeError, KeyError):
+        hits = None
+    if hits is None:
+        print(f"WARN GUARD INFRA ISSUE NOT FILED: `gh issue list` failed ({scrub(err or out)[:120]}); not creating "
+              "an issue blind (it could duplicate). File or update it by hand.", file=sys.stderr)
+        return "issue NOT filed (gh issue list failed)"
+    rc, out, err = (gh_issue("comment", str(hits[0]), "--body", body) if hits
+                    else gh_issue("create", "--title", GUARD_ISSUE_TITLE, "--body", body))
+    return f"issue {'updated #' + str(hits[0]) if hits else 'filed'}: {(out or err).strip()[:120]}"
+
+
+def guards_infra(why):
+    """A guard run that could not judge the stack (timeout, budget, dependency, crash, unattributable): exit 4 like
+    precheck_unreachable, nothing ejected. The 2nd one in a row warns loudly and files / updates the issue."""
+    count = streak_read()[0] + 1
+    streak_write(count, why)
+    note = ""
+    if count >= GUARD_STREAK_WARN:
+        print(f"WARN GUARD INFRA STREAK: {count} consecutive INFRA verdicts, the guards have not judged a stack since "
+              f"{count - 1} stack(s) ago. Cause: {why}", file=sys.stderr)
+        note = "\n  " + file_infra_issue(count, why)
+    die("PRECHECK INFRA (guards): " + why + note + "\n  Nothing was ejected: this is the sidepiece, not a member. "
+        "Nothing was dispatched. Fix the pre-check host (or raise STACK_LAND_GUARD_TIMEOUT), then re-run.", 4)
+
+
+def guard_remote(st, files):
+    """Run the guard script on the stack tip; returns (rc, out)."""
+    tag = f"{re.sub(r'[^A-Za-z0-9._-]', '_', st['branch'])[:40]}-g{uuid.uuid4().hex[:8]}"
+    shas = [st["base"]] + [s["merge_sha"] for s in st["prs"]]
+    ratchet = st.get("diff_base") or st["base"]
+    try:
+        script = guard_run_script(shas, conftest_chains(files), ratchet)
+        return ssh_run(precheck_setup_script(st["branch"], tag) + script, GUARD_TIMEOUT + GUARD_SCAN_TIMEOUT + 1800)
+    except subprocess.TimeoutExpired:
+        precheck_unreachable("the guard pre-check timed out")
+
+
+def guard_verdict(out, rc):
+    """Remote output -> parsed result; exits on busy host, unreachable ssh, setup failure and every @@INFRA line."""
+    res = parse_precheck(out)
+    if res["busy"]:
+        refuse_busy(res["busy"][0])
+    if rc == 255 or (res["pytest_rc"] is None and not res["setup"] and "@@SKIP" not in out and "@@INFRA" not in out):
+        precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
+    if res["setup"]:
+        die("PRECHECK FAILED (sidepiece setup): " + "; ".join(res["setup"]), 3)
+    infra = re.findall(r"^@@INFRA (.*)$", out, re.M)
+    if infra:
+        guards_infra("; ".join(infra))
+    return res
+
+
+def base_import_errors(out, base_red):
+    """Collection import errors that are ALSO red on the stack base: the host lacks something, not a member's doing.
+    An import error green on the base is attributed by step transition like any failing unit."""
+    return [f"collection-import-error in {f} (red on the stack base too): {why}"
+            for f, why in re.findall(r"^@@IMPORTERR (\S+) \| (.*)$", out, re.M) if f in base_red]
+
+
+def run_guards(st):
+    """The guard pre-check of a built stack, once, on its tip, on EVERY stack (repo_tests also guards docs). True when
+    green, False when a member or the stack is red; INFRA problems exit 4 without ejecting anyone."""
+    files = member_files(st) if st.get("prs") else {}
+    if not files:
+        return True
+    rc, out = guard_remote(st, sorted(set().union(*files.values())))
+    res = guard_verdict(out, rc)
+    if res["pytest_rc"] and not guard_tip_units(out):     # fail closed here too, whatever the remote said
+        guards_infra(f"pytest rc={res['pytest_rc']} with no parseable failing id")
+    streak_write(0)                     # a verdict that was not INFRA ends the streak
+    skip = re.search(r"^@@SKIP (\S+)", out, re.M)
+    if skip or res["pytest_rc"] == 0:
+        print(f"guards @ {st['tip'][:9]}: " + (f"skipped {skip.group(1)}" if skip else "green"))
+        return True
+    members = [s["pr"] for s in st["prs"]]
+    culprits = guard_culprits(out, members, files, res["fblk"])
+    if base_import_errors(out, culprits[3]):
+        guards_infra("; ".join(base_import_errors(out, culprits[3])))
+    return guard_report(st, res, *culprits)
+
+
+def new_block(block, new):
+    """Failure-block sections of the `new` units only (a section red on the base is not shown as the member's)."""
+    secs = []
+    for line in block:
+        if re.fullmatch(r"_+ .+ _+", line) or not secs:
+            secs.append([])
+        secs[-1].append(line)
+    keys = {u.split("::")[-1] for u in new} | {u.split("::")[0] for u in new}
+    return [l for sec in secs if any(k in "\n".join(sec) for k in keys) for l in sec]
+
+
+def guard_report(st, res, who, combo, whole, base_red, notes=None):
+    """Print the verdict; eject the members whose merge step turned a guard red. Units red on the base are named and
+    never ejected; an inconsistent scan (@@COMBO) and a whole-stack failure (@@WHOLE) are LOUD and eject nobody."""
+    for u in base_red:
+        print(f"  already red on the stack base (not ejected): {u}")
+    if not (who or combo or whole):
+        print(f"guards @ {st['tip'][:9]}: green apart from failures already red on the base")
+        return True
+    print("PRECHECK FAILED (guards)")
+    for pr, us in sorted(who.items()):
+        print(f"  attributed to #{pr} (its merge step turned it red): "
+              + ", ".join(f"{u} [{'names a path it changed' if (notes or {}).get((pr, u)) else 'by step only'}]"
+                          for u in us))
+    print("\n".join(f"@@COMBO {u} INCONSISTENT SCAN, nobody ejected: red at an intermediate step, green at the tip "
+                    f"step, red in the full run; candidates: {', '.join('#' + str(m) for m in c)}"
+                    for u, c in sorted(combo.items())))
+    print("\n".join(f"@@WHOLE {u} FLAKY OR ORDER-DEPENDENT, nobody ejected: red in the full guard run, green alone at "
+                    f"every step" for u in whole))
+    if who:
+        print("  after the ejection the stack is rebuilt and the guards re-run: a later member breaking the same id "
+              "(hidden while an earlier culprit stays merged) is found then")
+    new = {u for us in who.values() for u in us} | set(combo) | set(whole)
+    fails = [f for f in res["fails"] if re.sub(r"^\w+ (\S+).*$", r"\1", f) in new]
+    shown = {**res, "fails": fails, "fblk": new_block(res["fblk"], new)}
+    eject_precheck(st, shown, {pr: sorted({u.split("::")[0] for u in us}) for pr, us in who.items()})
+    return False
+
+
+
 # ------------------------------------------------ targeted pre-check (dev-skills #157, Feature 1)
 # Owner 2026-12-09: the transport is "fetch into the EXISTING mirror" - fetch the PR's merge ref (the PR merged onto
 # main) into precheck_setup_script's mirror,
@@ -1504,6 +1906,7 @@ def gate_precheck(st):
             results.append(run_precheck(st["branch"], st))
         if short:
             results.append(run_precheck(st["branch"], st, short=True))
+            results.append(run_guards(st))      # dev-skills #196: once per stack, on the tip
         return all(results)
     print("note: sidepiece pre-check not requested (opt-in via --precheck); dispatching", file=sys.stderr)
     return True
