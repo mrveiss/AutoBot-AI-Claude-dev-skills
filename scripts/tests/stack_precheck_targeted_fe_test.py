@@ -216,10 +216,10 @@ class Wiring(unittest.TestCase):
 class Budget(unittest.TestCase):
     def test_the_npm_ci_budget_is_counted_in_the_ssh_slack(self):
         self.assertEqual(SL.TARGETED_SSH_SLACK, SL.TARGETED_SSH_BASE + SL.NODE_BUILD_TIMEOUT
-                         + SL.TARGETED_FE_INSTALL_TIMEOUT + SL.TARGETED_FE_TIMEOUT)
-        self.assertLessEqual(SL.VENV_BUILD_TIMEOUT + SL.NODE_BUILD_TIMEOUT + SL.TARGETED_FE_INSTALL_TIMEOUT
-                             + SL.TARGETED_FE_TIMEOUT + SL.TARGETED_OVERHEAD + SL.TARGETED_SSH_MARGIN,
-                             SL.TARGETED_SSH_SLACK)
+                         + SL.TARGETED_FE_NODE_TIMEOUT + SL.TARGETED_FE_INSTALL_TIMEOUT + SL.TARGETED_FE_TIMEOUT)
+        self.assertLessEqual(SL.VENV_BUILD_TIMEOUT + SL.NODE_BUILD_TIMEOUT + SL.TARGETED_FE_NODE_TIMEOUT
+                             + SL.TARGETED_FE_INSTALL_TIMEOUT + SL.TARGETED_FE_TIMEOUT + SL.TARGETED_OVERHEAD
+                             + SL.TARGETED_SSH_MARGIN, SL.TARGETED_SSH_SLACK)
         SL.check_targeted_budget()
 
     def test_a_cold_npm_ci_longer_than_the_slack_allows_is_refused_per_run(self):
@@ -241,7 +241,9 @@ class Budget(unittest.TestCase):
 
     def test_the_budgets_are_in_the_shell(self):
         s = SL.targeted_fe_script()
-        self.assertIn(f"$(({SL.TARGETED_FE_INSTALL_TIMEOUT}-(SECONDS-FB)))", s)
+        self.assertIn("$((FBUD-(SECONDS-FB)))", s)
+        self.assertIn(f"FBUD={SL.TARGETED_FE_INSTALL_TIMEOUT}", s)
+        self.assertIn(f"FBUD={SL.TARGETED_FE_NODE_TIMEOUT}", s)
         self.assertIn(f"B=$(({SL.TARGETED_FE_TIMEOUT}-(SECONDS-FV)))", s)        # vitest's own clock, not pytest's
         self.assertIn(f"timeout -k {SL.VENV_KILL_GRACE}", s)
         self.assertIsNone(re.search(r"@[A-Z0-9]+@", s))              # every placeholder was filled
@@ -262,8 +264,8 @@ class Shell(unittest.TestCase):
             (self.d / sub).mkdir(parents=True)
         (self.d / "W/autobot-frontend/package-lock.json").write_text("{}\n", encoding="utf-8")
         (self.d / "W/autobot-frontend/package.json").write_text("{}\n", encoding="utf-8")
-        self.stub("node", 'echo "${NODE_VER:-v22.20.0}"')
-        self.stub("npm", textwrap.dedent(f"""\
+        self.pkg("node", f'echo "${{NODE_REPORT:-v{SL.FE_NODE_VERSION}}}"')
+        self.pkg("npm", textwrap.dedent(f"""\
             [ "$1" = "-v" ] && {{ echo "${{NPM_VER:-10.9.0}}"; exit 0; }}
             echo "$*" >> {self.d}/calls.log
             [ -z "${{NPM_DELAY:-}}" ] || sleep "$NPM_DELAY"
@@ -274,6 +276,29 @@ class Shell(unittest.TestCase):
               > node_modules/.bin/vitest
             chmod +x node_modules/.bin/vitest
             """))
+        self.stub("curl", textwrap.dedent(f"""\
+            echo "$*" >> {self.d}/curl.log
+            while [ $# -gt 0 ]; do [ "$1" = -o ] && {{ out="$2"; shift; }}; shift; done
+            cp {self.d}/node.tar.xz "$out"
+            """))
+        self.sha = self.tarball()
+        patcher = mock.patch.object(SL, "FE_NODE_SUMS", {"x64": self.sha, "arm64": self.sha})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def pkg(self, name, body):
+        """A file of the fake node release tarball: node-v<ver>-linux-<arch>/bin/<name>."""
+        p = self.d / "pkg" / f"node-v{SL.FE_NODE_VERSION}-linux-x64" / "bin" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8")
+        p.chmod(0o755)
+
+    def tarball(self):
+        """Pack the fake release as node.tar.xz and return its sha256 (what the pin must be for it to be used)."""
+        subprocess.run(["tar", "-cJf", str(self.d / "node.tar.xz"), "-C", str(self.d / "pkg"),
+                        f"node-v{SL.FE_NODE_VERSION}-linux-x64"], check=True)
+        out = subprocess.run(["sha256sum", str(self.d / "node.tar.xz")], capture_output=True, text=True, check=True)
+        return out.stdout.split()[0]
 
     def stub(self, name, body):
         p = self.d / "bin" / name
@@ -345,18 +370,86 @@ class Shell(unittest.TestCase):
         self.run_fe(NPM_VER="11.0.0")
         self.assertEqual(len(list((self.d / "R/fenm").glob("*/.complete"))), 3)
 
-    def test_no_node_is_fe_unavailable_never_no_tests(self):
-        (self.d / "bin" / "node").unlink()
+    def test_a_missing_download_tool_is_fe_unavailable_never_no_tests(self):
         sysbin = self.d / "sys"
         sysbin.mkdir()
-        for tool in ("sed", "awk", "grep", "tail", "cut", "sha256sum", "mkdir", "find", "ls", "touch", "rm", "flock",
-                     "cat", "cp", "mv", "timeout", "nice", "ionice", "dirname", "tr", "head"):
+        for tool in ("sed", "awk", "grep", "tail", "cut", "mkdir", "find", "ls", "touch", "rm", "flock", "cat",
+                     "cp", "mv", "timeout", "tr", "head", "tar", "xz", "sha256sum"):                    # no curl
             if shutil.which(tool):
                 (sysbin / tool).symlink_to(shutil.which(tool))
-        out = self.run_fe(path=f"{self.d / 'bin'}:{sysbin}")
+        out = self.run_fe(path=str(sysbin))
         self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-unavailable")
-        self.assertIn("node or npm is not on PATH", out)
+        self.assertIn("curl is not on PATH", out)
         self.assertNotIn("no-tests", out)
+
+    def test_the_pinned_node_is_downloaded_verified_extracted_and_used(self):
+        out = self.run_fe()
+        self.assertEqual(SL.targeted_verdict(out)[0], "pass")
+        v = SL.FE_NODE_VERSION
+        node = next((self.d / "R/fenode").glob(f"v{v}-*"))
+        self.assertTrue((node / ".complete").is_file() and (node / "bin/node").is_file())
+        self.assertIn(f"{SL.FE_NODE_DIST}/v{v}/node-v{v}-linux-", (self.d / "curl.log").read_text(encoding="utf-8"))
+        self.assertIn("ci --no-audit", (self.d / "calls.log").read_text(encoding="utf-8"))   # the tarball's npm ran
+
+    def test_a_tarball_whose_hash_differs_from_the_pin_is_refused_and_never_used(self):
+        with mock.patch.object(SL, "FE_NODE_SUMS", {"x64": "0" * 64, "arm64": "0" * 64}):
+            out = self.run_fe()
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-unavailable")
+        self.assertIn("sha256 MISMATCH", out)
+        self.assertIn("NOT used", out)
+        self.assertIn(f"got {self.sha}", out)
+        self.assertEqual(list((self.d / "R/fenode").glob("*/bin")), [])              # nothing was extracted
+        self.assertEqual(list((self.d / "R/fenode").glob("*/.complete")), [])
+        self.assertEqual(len(list((self.d / "R/fenode").glob("*.failed"))), 1)
+        self.assertFalse((self.d / "calls.log").exists())                           # no npm of that download ran
+
+    def test_a_refused_download_is_not_retried_at_once(self):
+        with mock.patch.object(SL, "FE_NODE_SUMS", {"x64": "0" * 64, "arm64": "0" * 64}):
+            self.run_fe()
+            again = self.run_fe()
+        self.assertIn("recorded under", again)
+        self.assertEqual(len((self.d / "curl.log").read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_the_node_cache_is_reused_and_keyed_on_the_version(self):
+        self.run_fe()
+        self.run_fe()
+        self.assertEqual(len((self.d / "curl.log").read_text(encoding="utf-8").splitlines()), 1)   # downloaded once
+        with mock.patch.object(SL, "FE_NODE_VERSION", "22.99.9"):                              # a bump re-provisions
+            self.pkg_rename("22.99.9")
+            out = self.run_fe()
+        self.assertEqual(SL.targeted_verdict(out)[0], "pass")
+        self.assertEqual(len(list((self.d / "R/fenode").glob("*/.complete"))), 2)
+        self.assertEqual(len((self.d / "curl.log").read_text(encoding="utf-8").splitlines()), 2)
+
+    def pkg_rename(self, ver):
+        """The fake release for another version: renamed tree, node reporting it, a new tarball and pin."""
+        old = self.d / "pkg" / f"node-v{SL.FE_NODE_VERSION}-linux-x64"
+        shutil.move(str(next((self.d / "pkg").iterdir())), str(old.parent / f"node-v{ver}-linux-x64"))
+        self.pkg("node", f'echo "v{ver}"')
+        self.sha = self.tarball()
+        SL.FE_NODE_SUMS.update({"x64": self.sha, "arm64": self.sha})
+
+    def test_an_extracted_node_that_is_not_the_pinned_version_is_refused(self):
+        self.pkg("node", 'echo "v22.1.0"')
+        sha = self.tarball()
+        with mock.patch.object(SL, "FE_NODE_SUMS", {"x64": sha, "arm64": sha}):
+            out = self.run_fe()
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-unavailable")
+        self.assertIn(f"the extracted node is not v{SL.FE_NODE_VERSION}", out)
+
+    def test_the_version_constant_is_shared_by_the_url_the_cache_dir_and_the_check(self):
+        with mock.patch.object(SL, "FE_NODE_VERSION", "22.99.9"):
+            s = SL.targeted_fe_script()
+        self.assertIn('d="$R/fenode/v22.99.9-$a"', s)
+        self.assertIn('/v22.99.9/node-v22.99.9-linux-$a.tar.xz', s)
+        self.assertIn('= "v22.99.9" ]', s)                                          # the post-extract check
+        self.assertNotIn(SL.FE_NODE_VERSION, s)
+        self.assertEqual(SL.FE_NODE_DIST, "https://nodejs.org/dist")
+
+    def test_the_pinned_version_meets_the_frontends_engines_floor(self):
+        self.assertGreaterEqual(tuple(map(int, SL.FE_NODE_VERSION.split("."))), (22, 22, 2))
+        self.assertEqual(set(SL.FE_NODE_SUMS), {"x64", "arm64"})
+        self.assertTrue(all(len(h) == 64 and int(h, 16) >= 0 for h in SL.FE_NODE_SUMS.values()))
 
     def test_a_failing_npm_ci_is_fe_unavailable_and_not_retried_at_once(self):
         out = self.run_fe(NPM_RC="1")
@@ -422,33 +515,20 @@ class Shell(unittest.TestCase):
         (self.d / "W/autobot-frontend/package.json").write_text(
             '{"engines": {"node": ">=%s"}, "scripts": {"node": "x"}}\n' % floor, encoding="utf-8")
 
-    def test_a_node_below_the_engines_floor_is_refused_loudly_not_run(self):
-        self.engines("22.22.2")                                                 # the provisioned pin is 22.20.0
+    def test_a_node_below_the_engines_floor_is_still_refused_as_defence_in_depth(self):
+        self.engines("22.99.0")                                                 # the floor moved past the pin
         out = self.run_fe()
         self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-node-below-engines")
-        self.assertIn("node 22.20.0 is below autobot-frontend engines.node >=22.22.2", out)
+        self.assertIn(f"node {SL.FE_NODE_VERSION} is below autobot-frontend engines.node >=22.99.0", out)
         self.assertFalse((self.d / "calls.log").exists())                       # no npm ci was started
 
-    def test_a_node_at_or_above_the_floor_runs_and_compares_versions_not_strings(self):
-        self.engines("22.22.2")
-        for ver in ("v22.22.2", "v22.100.0"):                                   # 22.100.0 > 22.22.2 numerically
-            self.assertEqual(SL.targeted_verdict(self.run_fe(NODE_VER=ver))[0], "pass", ver)
-
-    def test_an_old_node_may_be_accepted_by_name_and_still_runs(self):
-        self.engines("22.22.2")
-        with mock.patch.object(SL, "TARGETED_FE_ALLOW_OLD_NODE", True):
-            out = self.run_fe()
-        self.assertEqual(SL.targeted_verdict(out)[0], "pass")
-        self.assertIn("fe-node-below-engines: node 22.20.0 < engines 22.22.2", out)
+    def test_versions_are_compared_numerically_not_as_strings(self):
+        for floor in ("22.9.0", SL.FE_NODE_VERSION):                            # 22.9.0 < 22.24.0 numerically
+            self.engines(floor)
+            self.assertEqual(SL.targeted_verdict(self.run_fe())[0], "pass", floor)
 
     def test_no_engines_floor_means_no_check(self):
         self.assertEqual(SL.targeted_verdict(self.run_fe())[0], "pass")
-
-    def test_the_node_version_is_in_the_cache_key_so_a_bump_reprovisions(self):
-        self.run_fe(NODE_VER="v22.22.2")
-        self.run_fe(NODE_VER="v22.23.0")
-        self.assertEqual(len(list((self.d / "R/fenm").glob("*/.complete"))), 2)
-        self.assertEqual((self.d / "calls.log").read_text(encoding="utf-8").count("ci"), 2)
 
     def test_a_missing_ionice_falls_back_to_plain_nice(self):
         self.stub("ionice", "exit 1")

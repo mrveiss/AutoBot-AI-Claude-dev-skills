@@ -906,10 +906,9 @@ vgc
 # `nodejs_wheel/bin/{node,npm,npx,corepack}` under site-packages and NO entry_points.txt, so the venv's bin/ holds no
 # node. The shell asks the venv's python where the package is. `mkvenv`'s own bootstrap (`pip install --upgrade pip
 # setuptools wheel`, unhashed, shared with every venv) is out of scope here: dev-skills #207.
-# autobot-frontend/package.json `engines.node` is a floor (>=22.22.2) and ci.yml's setup-node takes the newest 22.x; the
-# newest nodejs-wheel-binaries 22.x on PyPI (checked 2026-12-15) is 22.20.0, BELOW that floor. The frontend half
-# therefore refuses to run on a node under the floor (`skipped fe-node-below-engines`, fe_run's `fenode`) until this pin
-# and its hashes move, unless STACK_LAND_TARGETED_FE_ALLOW_OLD_NODE=1 (named in a @@WARN) accepts the older node.
+# This PyPI node serves the PYTHON side only (repo_tests shell out to `node`). The frontend half does not use it: PyPI's
+# newest 22.x (checked 2026-12-15) is 22.20.0, below autobot-frontend's `engines.node` floor, so the frontend provisions
+# its own node from the official release tarball (FE_NODE_VERSION, below).
 NODE_MAJOR = "22"
 NODE_WHEEL_VERSION = "22.20.0"
 NODE_WHEEL_BIN = "nodejs_wheel"          # the package whose bin/ directory holds node and npm
@@ -1800,15 +1799,16 @@ TARGETED_FE_KEEP = int(os.environ.get("STACK_LAND_TARGETED_FE_KEEP", "3"))   # n
 TARGETED_FE_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_TIMEOUT", "600"))   # s, vitest's own clock
 TARGETED_FE_HEAP_MB = int(os.environ.get("STACK_LAND_TARGETED_FE_HEAP_MB", "4096"))   # ci.yml NODE_OPTIONS heap
 TARGETED_FE_MAX_IDS = int(os.environ.get("STACK_LAND_TARGETED_FE_MAX_IDS", "20"))   # failing ids named, then `+N more`
-TARGETED_FE_ALLOW_OLD_NODE = os.environ.get("STACK_LAND_TARGETED_FE_ALLOW_OLD_NODE", "") == "1"   # node < engines floor
-TARGETED_FE_STEPS = 1   # `timeout -k` steps of the npm ci
+TARGETED_FE_NODE_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_NODE_TIMEOUT", "300"))   # s, node tarball
+TARGETED_FE_STEPS = 3   # `timeout -k` steps of the frontend provisioning: node download, extraction, npm ci
 TARGETED_OVERHEAD = (2 * TARGETED_FETCH_TIMEOUT
                      + (VENV_STEPS + NODE_VENV_STEPS + TARGETED_FE_STEPS) * VENV_KILL_GRACE + 30)
 TARGETED_SSH_MARGIN = int(os.environ.get("STACK_LAND_TARGETED_SSH_MARGIN", "60"))   # seconds that must remain unused
 # seconds over TARGETED_TIMEOUT before the node build: venv build + overhead + margin, rounded up to 100s
 TARGETED_SSH_BASE = -(-(VENV_BUILD_TIMEOUT + TARGETED_OVERHEAD + TARGETED_SSH_MARGIN) // 100) * 100
 # seconds the ssh call may exceed TARGETED_TIMEOUT: the setup, a cold node build, a cold npm ci, vitest's own clock
-TARGETED_SSH_SLACK = TARGETED_SSH_BASE + NODE_BUILD_TIMEOUT + TARGETED_FE_INSTALL_TIMEOUT + TARGETED_FE_TIMEOUT
+TARGETED_SSH_SLACK = (TARGETED_SSH_BASE + NODE_BUILD_TIMEOUT + TARGETED_FE_NODE_TIMEOUT
+                      + TARGETED_FE_INSTALL_TIMEOUT + TARGETED_FE_TIMEOUT)
 
 
 def env_minutes(name, default, floor):
@@ -1986,6 +1986,16 @@ done
 FE_ROOT = "autobot-frontend"      # the package vitest runs in (ci.yml frontend-tests: `cd autobot-frontend`)
 # removed by the exit trap: this run's node_modules copy (hardlinks; the cache keeps its own), logs, scan output
 FE_CLEANUP = ' "${W:?}/autobot-frontend/node_modules" "$W.npm.log" "$W.vitest.log" "$W.vitest.log.txt" "$W.fsel"'
+# The frontend's node: the official release tarball, the source actions/setup-node downloads in CI. FE_NODE_VERSION is
+# the newest 22.x on https://nodejs.org/dist/index.json on 2026-12-15 (v22.24.0, lts Jod, released 2026-12-07), at
+# or above autobot-frontend's `engines.node` floor (>=22.22.2); `fenode` re-checks the floor on every run. The
+# sha256 values are the lines of https://nodejs.org/dist/v22.24.0/SHASUMS256.txt for
+# node-v22.24.0-linux-{x64,arm64}.tar.xz, read 2026-12-15. Bump the version and BOTH hashes together, from that
+# release's SHASUMS256.txt; the hash is verified before extraction and a mismatch is never used.
+FE_NODE_VERSION = "22.24.0"
+FE_NODE_DIST = os.environ.get("STACK_LAND_FE_NODE_DIST", "https://nodejs.org/dist")
+FE_NODE_SUMS = {"x64": "d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2",
+                "arm64": "2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152"}
 FE_MODULE_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".json")
 # Files whose change can affect ANY spec: the selection cannot be complete, which is reported, never hidden.
 FE_CONFIG_RE = re.compile(
@@ -2051,16 +2061,17 @@ print("\n".join(out[:cap + 1]), end="\n" if out else "")   # no empty line: mapf
 # out of budget waiting for a lock leaves neither. The cache holds only node_modules, files read-only; a run gets its
 # own hardlinked copy (`cp -al`): read-only files stop an in-place write reaching the cache; new files are the run's.
 # Every outcome that is not a verdict on the PR is `@@HALFSKIP <reason>`; a lockfile the PR broke is `@@NPMFAIL`.
-FE_SH = r'''feok() { [ -f "$1/.complete" ] && [ -x "$1/node_modules/.bin/vitest" ]; }
-fenb() { echo $((@INSTALLBUDGET@-(SECONDS-FB))); }
+FE_SH = r'''feok() { [ -f "$1/.complete" ] && [ -x "$1/$FEPROBE" ]; }
+fenb() { echo $((FBUD-(SECONDS-FB))); }
 fleft() { local b; b=$(fenb); [ "$b" -gt 0 ] || b=1; echo "$b"; }
 feskip() { echo "@@HALFSKIP $1"; echo "@@WARN $1: $2 - the frontend half of the pre-check did NOT run"; }
 fehalt() { case "$FEKIND" in pr) echo "@@NPMFAIL $FEWHY";; budget) feskip fe-budget "$FEWHY";;
     *) feskip fe-unavailable "$FEWHY";; esac; }
-fegc() { local d g l=0
+fegc() { local d g l=0   # $1 the cache in use, $2 the directory of caches
   while IFS= read -r -d '' d; do l=$((l+1)); [ "$l" -le @KEEP@ ] && continue; [ "$d" = "$1" ] && continue
     exec {g}>>"$d.lock"; flock -n -x "$g" && rm -rf "$d" "$d.failed" "$d.timedout" "$d.lock"; exec {g}>&-
-  done < <(find "$R/fenm" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\0' | sort -z -rn | cut -z -d' ' -f2-); }
+  done < <(find "$2" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\0' 2>/dev/null \
+    | sort -z -rn | cut -z -d' ' -f2-); }
 felock() { local d="$1"
   while :; do exec {FD}>>"$d.lock"; flock "$2" -w "$(fleft)" "$FD" || return 1
     [ "$(stat -c %i "$d.lock" 2>/dev/null)" = "$(stat -L -c %i "/proc/self/fd/$FD" 2>/dev/null)" ] && return 0
@@ -2085,16 +2096,36 @@ febuild() { local d="$1" rc; rm -rf "$d" @APP@/node_modules; mkdir -p "$d"
   mv @APP@/node_modules "$d/node_modules" || { FEKIND=unavail; FEWHY="node_modules could not be moved"; return 1; }
   find "$d/node_modules" -type f -exec chmod a-w {} +
   : >"$d/.complete"; rm -f "$d.failed" "$d.timedout"; }
-feinstall() { local d="$1"; mkdir -p "$R/fenm"; FEKIND=budget; FEWHY="waiting for the npm cache lock used up the budget"
+feinstall() { local d="$1"; mkdir -p "${d%/*}"; FEKIND=budget; FEWHY="waiting for the cache lock used up the budget"
   felock "$d" -s || return 1
   feok "$d" && return 0
   fefailed "$d" && return 1
   flock -x -w "$(fleft)" "$FD" || return 1
   if ! feok "$d"; then
-    [ "$(fenb)" -gt 0 ] || { FEWHY="no npm ci budget was left after waiting for the cache lock"; return 1; }
-    febuild "$d" || return 1; fi
-  FEKIND=unavail; FEWHY="the npm cache was removed while in use"
+    [ "$(fenb)" -gt 0 ] || { FEWHY="no budget was left after waiting for the cache lock"; return 1; }
+    "$2" "$d" || return 1; fi
+  FEKIND=unavail; FEWHY="the cache was removed while in use"
   flock -s -w "$(fleft)" "$FD" && feok "$d"; }
+fenodefail() {
+  if [ "$3" = 124 ] || [ "$3" = 137 ]; then : >"$1.timedout"; FEKIND=unavail; FEWHY="$2 (timed out)"; return 0; fi
+  FEKIND=unavail; FEWHY="$2"; printf '%s\n%s\n' unavail "$FEWHY" >"$1.failed"; }
+fenodebuild() { local d="$1" t="$1.dl" rc got; rm -rf "$d" "$t"; mkdir -p "$d"
+  timeout -k @GRACE@ "$(fleft)" curl -fsSL --retry 2 -o "$t" "$FNURL" </dev/null; rc=$?
+  [ "$rc" -eq 0 ] || { rm -rf "$d" "$t"; fenodefail "$d" "download of $FNURL failed (rc=$rc)" "$rc"; return 1; }
+  got=$(sha256sum "$t" | cut -d' ' -f1)
+  [ "$got" = "$FNSUM" ] || { rm -rf "$d" "$t"
+    fenodefail "$d" "node tarball sha256 MISMATCH: got $got, pinned $FNSUM - the download was NOT used" 1; return 1; }
+  timeout -k @GRACE@ "$(fleft)" tar -xJf "$t" -C "$d" --strip-components=1 </dev/null; rc=$?; rm -f "$t"
+  [ "$rc" -eq 0 ] || { rm -rf "$d"; fenodefail "$d" "extracting the node tarball failed (rc=$rc)" "$rc"; return 1; }
+  [ "$("$d/bin/node" -v 2>/dev/null)" = "v@FENODEV@" ] \
+    || { rm -rf "$d"; fenodefail "$d" "the extracted node is not v@FENODEV@" 1; return 1; }
+  : >"$d/.complete"; rm -f "$d.failed" "$d.timedout"; }
+fenodeprov() { local d a
+  case "$(uname -m)" in x86_64) a=x64; FNSUM=@SUMX64@;; aarch64|arm64) a=arm64; FNSUM=@SUMARM64@;;
+    *) FEKIND=unavail; FEWHY="no node release is pinned for $(uname -m)"; return 1;; esac
+  d="$R/fenode/v@FENODEV@-$a"; FNURL="@DIST@/v@FENODEV@/node-v@FENODEV@-linux-$a.tar.xz"
+  FEPROBE=bin/node; feinstall "$d" fenodebuild || return 1
+  touch "$d"; fegc "$d" "$R/fenode"; export PATH="$d/bin:$PATH"; }
 fe_fails() { grep -E '^[[:space:]]*FAIL[[:space:]]' "$VL.txt" \
     | sed -E 's/^[[:space:]]*FAIL[[:space:]]+//; s/[[:space:]]+\[ .* \]$//' | awk '!s[$0]++' \
     | awk -v m=@MAXIDS@ 'NR <= m { print "@@VFAIL " $0; next } { c++ } END { if (c) print "@@VFAIL +" c " more" }'
@@ -2113,9 +2144,7 @@ fenode() { local fl nv; nv=$(node -v 2>/dev/null); nv=${nv#v}
     | sed -nE 's/.*"node"[[:space:]]*:[[:space:]]*">=[[:space:]]*([0-9][0-9.]*)".*/\1/p' | head -n 1)
   [ -z "$fl" ] && return 0
   [ "$(printf '%s\n%s\n' "$fl" "$nv" | sort -V | head -n 1)" = "$fl" ] && return 0
-  if [ "@ALLOWOLD@" = 1 ]; then
-    echo "@@WARN fe-node-below-engines: node $nv < engines $fl; running anyway (allowed)"; return 0; fi
-  feskip fe-node-below-engines "node $nv is below @APP@ engines.node >=$fl (CI takes the newest 22.x); bump the pin"
+  feskip fe-node-below-engines "node $nv is below @APP@ engines.node >=$fl; bump FE_NODE_VERSION in stack-land"
   return 1; }
 fe_vitest() { local r B FV=$SECONDS VL="$W.vitest.log" FENICE="nice -n 19"; B=$((@RUNBUDGET@-(SECONDS-FV)))
   [ "$B" -gt 0 ] || { feskip fe-budget "no time was left for vitest"; return 0; }
@@ -2127,15 +2156,17 @@ fe_vitest() { local r B FV=$SECONDS VL="$W.vitest.log" FENICE="nice -n 19"; B=$(
   if [ "$r" -eq 126 ] || [ "$r" -eq 127 ]; then feskip fe-unavailable "vitest could not be executed (rc=$r)"
   else fe_report "$r"; fi
   rm -f "$VL" "$VL.txt"; }
-fe_run() { local d f; echo "@@FSEL ${#FSEL[@]}"; FB=$SECONDS
-  command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 \
-    || { feskip fe-unavailable "node or npm is not on PATH"; return 0; }
-  [ -f @APP@/package-lock.json ] || { feskip fe-unavailable "@APP@/package-lock.json is missing"; return 0; }
+fe_run() { local d f; echo "@@FSEL ${#FSEL[@]}"
+  for f in curl tar xz sha256sum; do command -v "$f" >/dev/null 2>&1 \
+    || { feskip fe-unavailable "$f is not on PATH (needed to fetch the pinned node)"; return 0; }; done
+  FBUD=@NODEBUDGET@; FB=$SECONDS; fenodeprov || { fehalt; return 0; }
   fenode || return 0
+  [ -f @APP@/package-lock.json ] || { feskip fe-unavailable "@APP@/package-lock.json is missing"; return 0; }
+  FBUD=@INSTALLBUDGET@; FB=$SECONDS
   d="$R/fenm/$( { node -v; npm -v; uname -m; cat @APP@/package.json @APP@/package-lock.json
     cat @APP@/.npmrc 2>/dev/null; } | sha256sum | cut -c1-16)"
-  feinstall "$d" || { fehalt; return 0; }
-  touch "$d"; fegc "$d"; rm -rf @APP@/node_modules
+  FEPROBE=node_modules/.bin/vitest; feinstall "$d" febuild || { fehalt; return 0; }
+  touch "$d"; fegc "$d" "$R/fenm"; rm -rf @APP@/node_modules
   cp -al "$d/node_modules" @APP@/node_modules \
     || { feskip fe-unavailable "node_modules could not be copied from the cache"; return 0; }
   FREL=(); for f in "${FSEL[@]}"; do FREL+=("${f#@APP@/}"); done
@@ -2150,7 +2181,8 @@ def targeted_fe_script():
             "@TOMIN@": str(VENV_TIMEOUT_TTL_MIN),
             "@GRACE@": str(VENV_KILL_GRACE), "@WORKERS@": str(TARGETED_FE_WORKERS), "@TAIL@": str(TARGETED_GROUP_TAIL),
             "@FLINES@": str(FAILURE_LINES), "@TLINES@": str(FAILURE_TEST_LINES), "@WIDTH@": str(FAILURE_LINE_WIDTH),
-            "@ALLOWOLD@": "1" if TARGETED_FE_ALLOW_OLD_NODE else "0", "@APP@": FE_ROOT,
+            "@NODEBUDGET@": str(TARGETED_FE_NODE_TIMEOUT), "@FENODEV@": FE_NODE_VERSION, "@DIST@": FE_NODE_DIST,
+            "@SUMX64@": FE_NODE_SUMS["x64"], "@SUMARM64@": FE_NODE_SUMS["arm64"], "@APP@": FE_ROOT,
             "@HEAP@": str(TARGETED_FE_HEAP_MB), "@MAXIDS@": str(TARGETED_FE_MAX_IDS)}
     out = FE_SH
     for k, v in subs.items():
@@ -2262,10 +2294,11 @@ def failure_ids(res, out):
 
 def check_targeted_budget():
     """The venv build, the fetches and every `timeout -k` grace must fit the ssh slack over TARGETED_TIMEOUT."""
-    if (VENV_BUILD_TIMEOUT + NODE_BUILD_TIMEOUT + TARGETED_FE_INSTALL_TIMEOUT + TARGETED_FE_TIMEOUT
-            + TARGETED_OVERHEAD + TARGETED_SSH_MARGIN > TARGETED_SSH_SLACK):
+    if (VENV_BUILD_TIMEOUT + NODE_BUILD_TIMEOUT + TARGETED_FE_NODE_TIMEOUT + TARGETED_FE_INSTALL_TIMEOUT
+            + TARGETED_FE_TIMEOUT + TARGETED_OVERHEAD + TARGETED_SSH_MARGIN > TARGETED_SSH_SLACK):
         die(f"STACK_LAND_VENV_BUILD_TIMEOUT={VENV_BUILD_TIMEOUT} + node {NODE_BUILD_TIMEOUT}s "
-            f"+ npm ci {TARGETED_FE_INSTALL_TIMEOUT}s + vitest {TARGETED_FE_TIMEOUT}s "
+            f"+ fe node {TARGETED_FE_NODE_TIMEOUT}s + npm ci {TARGETED_FE_INSTALL_TIMEOUT}s "
+            f"+ vitest {TARGETED_FE_TIMEOUT}s "
             f"+ {TARGETED_OVERHEAD}s overhead (fetches, kill grace) + {TARGETED_SSH_MARGIN}s margin "
             f"exceeds the {TARGETED_SSH_SLACK}s ssh slack over STACK_LAND_TARGETED_TIMEOUT", 2)
 
