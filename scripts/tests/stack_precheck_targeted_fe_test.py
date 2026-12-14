@@ -216,10 +216,13 @@ class Wiring(unittest.TestCase):
 class Budget(unittest.TestCase):
     def test_the_npm_ci_budget_is_counted_in_the_ssh_slack(self):
         self.assertEqual(SL.TARGETED_SSH_SLACK, SL.TARGETED_SSH_BASE + SL.NODE_BUILD_TIMEOUT
-                         + SL.TARGETED_FE_NODE_TIMEOUT + SL.TARGETED_FE_INSTALL_TIMEOUT + SL.TARGETED_FE_TIMEOUT)
+                         + SL.TARGETED_FE_NODE_TIMEOUT + SL.TARGETED_FE_EXTRACT_TIMEOUT
+                         + SL.TARGETED_FE_INSTALL_TIMEOUT + SL.TARGETED_FE_TIMEOUT)
         self.assertLessEqual(SL.VENV_BUILD_TIMEOUT + SL.NODE_BUILD_TIMEOUT + SL.TARGETED_FE_NODE_TIMEOUT
-                             + SL.TARGETED_FE_INSTALL_TIMEOUT + SL.TARGETED_FE_TIMEOUT + SL.TARGETED_OVERHEAD
-                             + SL.TARGETED_SSH_MARGIN, SL.TARGETED_SSH_SLACK)
+                             + SL.TARGETED_FE_EXTRACT_TIMEOUT + SL.TARGETED_FE_INSTALL_TIMEOUT
+                             + SL.TARGETED_FE_TIMEOUT + SL.TARGETED_OVERHEAD + SL.TARGETED_SSH_MARGIN,
+                             SL.TARGETED_SSH_SLACK)
+        self.assertEqual(SL.TARGETED_FE_STEPS, 4)                                  # node, tar, npm ci, vitest graces
         SL.check_targeted_budget()
 
     def test_a_cold_npm_ci_longer_than_the_slack_allows_is_refused_per_run(self):
@@ -244,6 +247,7 @@ class Budget(unittest.TestCase):
         self.assertIn("$((FBUD-(SECONDS-FB)))", s)
         self.assertIn(f"FBUD={SL.TARGETED_FE_INSTALL_TIMEOUT}", s)
         self.assertIn(f"FBUD={SL.TARGETED_FE_NODE_TIMEOUT}", s)
+        self.assertIn(f"FBUD={SL.TARGETED_FE_EXTRACT_TIMEOUT}", s)
         self.assertIn(f"B=$(({SL.TARGETED_FE_TIMEOUT}-(SECONDS-FV)))", s)        # vitest's own clock, not pytest's
         self.assertIn(f"timeout -k {SL.VENV_KILL_GRACE}", s)
         self.assertIsNone(re.search(r"@[A-Z0-9]+@", s))              # every placeholder was filled
@@ -268,10 +272,12 @@ class Shell(unittest.TestCase):
         self.pkg("npm", textwrap.dedent(f"""\
             [ "$1" = "-v" ] && {{ echo "${{NPM_VER:-10.9.0}}"; exit 0; }}
             echo "$*" >> {self.d}/calls.log
+            [ -z "${{FD_PROBE:-}}" ] || ls -l /proc/$$/fd > {self.d}/fds.txt
             [ -z "${{NPM_DELAY:-}}" ] || sleep "$NPM_DELAY"
             [ "${{NPM_RC:-0}}" = 0 ] || {{ echo "${{NPM_MSG:-npm ERR! boom}}" >&2; exit "$NPM_RC"; }}
             [ -z "${{NPM_SLEEP:-}}" ] || exec sleep "$NPM_SLEEP"
-            mkdir -p node_modules/.bin
+            mkdir -p node_modules/.bin node_modules/.vite/deps
+            echo cached > node_modules/.vite/deps/meta.json
             printf '#!/bin/sh\\necho "$@" >> {self.d}/vitest_args.log\\ncat "$STUB_OUT"\\nexit "$STUB_RC"\\n' \\
               > node_modules/.bin/vitest
             chmod +x node_modules/.bin/vitest
@@ -279,8 +285,12 @@ class Shell(unittest.TestCase):
         self.stub("curl", textwrap.dedent(f"""\
             echo "$*" >> {self.d}/curl.log
             while [ $# -gt 0 ]; do [ "$1" = -o ] && {{ out="$2"; shift; }}; shift; done
+            [ -z "${{CURL_SLEEP:-}}" ] || exec sleep "$CURL_SLEEP"
+            [ -z "${{CURL_DELAY:-}}" ] || sleep "$CURL_DELAY"
             cp {self.d}/node.tar.xz "$out"
             """))
+        self.stub("tar", f'echo "$*" >> {self.d}/tar.log; [ -z "${{TAR_DELAY:-}}" ] || sleep "$TAR_DELAY"; '
+                         f'exec {shutil.which("tar")} "$@"')
         self.sha = self.tarball()
         patcher = mock.patch.object(SL, "FE_NODE_SUMS", {"x64": self.sha, "arm64": self.sha})
         patcher.start()
@@ -394,9 +404,11 @@ class Shell(unittest.TestCase):
     def test_a_tarball_whose_hash_differs_from_the_pin_is_refused_and_never_used(self):
         with mock.patch.object(SL, "FE_NODE_SUMS", {"x64": "0" * 64, "arm64": "0" * 64}):
             out = self.run_fe()
-        self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-unavailable")
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-node-hash-mismatch")   # its own loud reason
         self.assertIn("sha256 MISMATCH", out)
+        self.assertIn("possible tampering", out)
         self.assertIn("NOT used", out)
+        self.assertFalse((self.d / "tar.log").exists())                         # never extracted: verified first
         self.assertIn(f"got {self.sha}", out)
         self.assertEqual(list((self.d / "R/fenode").glob("*/bin")), [])              # nothing was extracted
         self.assertEqual(list((self.d / "R/fenode").glob("*/.complete")), [])
@@ -407,6 +419,7 @@ class Shell(unittest.TestCase):
         with mock.patch.object(SL, "FE_NODE_SUMS", {"x64": "0" * 64, "arm64": "0" * 64}):
             self.run_fe()
             again = self.run_fe()
+        self.assertEqual(SL.targeted_verdict(again)[0], "skipped fe-node-hash-mismatch")
         self.assertIn("recorded under", again)
         self.assertEqual(len((self.d / "curl.log").read_text(encoding="utf-8").splitlines()), 1)
 
@@ -479,8 +492,8 @@ class Shell(unittest.TestCase):
         self.assertEqual(list((self.d / "R/fenm").glob("*.failed")), [])
 
     def test_a_cold_install_does_not_eat_vitests_own_budget(self):
-        with mock.patch.object(SL, "TARGETED_FE_TIMEOUT", 5):
-            out = self.run_fe(NPM_DELAY="2")
+        with mock.patch.object(SL, "TARGETED_FE_TIMEOUT", 2):                  # shorter than the 3s install
+            out = self.run_fe(NPM_DELAY="3")
         self.assertEqual(SL.targeted_verdict(out)[0], "pass")
 
     def test_no_time_left_for_vitest_is_a_named_skip_never_a_timeout_failure(self):
@@ -529,6 +542,70 @@ class Shell(unittest.TestCase):
 
     def test_no_engines_floor_means_no_check(self):
         self.assertEqual(SL.targeted_verdict(self.run_fe())[0], "pass")
+
+    def test_eintegrity_is_a_registry_glitch_not_a_pr_fault(self):
+        out = self.run_fe(NPM_RC="1", NPM_MSG="npm ERR! code EINTEGRITY sha512 mismatch for left-pad")
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-unavailable")
+        self.assertNotIn("@@NPMFAIL", out)
+
+    def test_a_slow_download_does_not_starve_the_extraction(self):
+        with mock.patch.object(SL, "TARGETED_FE_NODE_TIMEOUT", 6), mock.patch.object(SL, "VENV_KILL_GRACE", 1):
+            out = self.run_fe(CURL_DELAY="3", TAR_DELAY="4")        # 4s tar > the 3s the node clock has left
+        self.assertEqual(SL.targeted_verdict(out)[0], "pass")
+        self.assertEqual(list((self.d / "R/fenode").glob("*.timedout")), [])
+
+    def test_a_download_over_its_budget_leaves_a_short_lived_timeout_marker(self):
+        with mock.patch.object(SL, "TARGETED_FE_NODE_TIMEOUT", 3), mock.patch.object(SL, "VENV_KILL_GRACE", 1):
+            out = self.run_fe(CURL_SLEEP="30")
+            again = self.run_fe(CURL_SLEEP="30")
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-unavailable")
+        self.assertEqual(len(list((self.d / "R/fenode").glob("*.timedout"))), 1)
+        self.assertEqual(list((self.d / "R/fenode").glob("*.failed")), [])
+        self.assertIn("timed out under", again)
+        self.assertEqual(len((self.d / "curl.log").read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_an_aarch64_host_gets_the_arm64_release_and_its_own_hash(self):
+        self.stub("uname", f'if [ "$1" = -m ]; then echo aarch64; else exec {shutil.which("uname")} "$@"; fi')
+        with mock.patch.object(SL, "FE_NODE_SUMS", {"x64": "0" * 64, "arm64": self.sha}):
+            out = self.run_fe()
+        self.assertEqual(SL.targeted_verdict(out)[0], "pass")
+        self.assertIn("-linux-arm64.tar.xz", (self.d / "curl.log").read_text(encoding="utf-8"))
+        self.assertTrue((self.d / "R/fenode" / f"v{SL.FE_NODE_VERSION}-arm64" / ".complete").is_file())
+
+    def test_an_unpinned_arch_is_unavailable_not_a_download(self):
+        self.stub("uname", f'if [ "$1" = -m ]; then echo riscv64; else exec {shutil.which("uname")} "$@"; fi')
+        out = self.run_fe()
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped fe-unavailable")
+        self.assertFalse((self.d / "curl.log").exists())
+
+    def test_leftovers_of_a_killed_download_are_replaced_not_trusted(self):
+        node = self.d / "R/fenode" / f"v{SL.FE_NODE_VERSION}-x64"
+        node.mkdir(parents=True)
+        (node / "junk").write_text("partial", encoding="utf-8")
+        Path(f"{node}.dl").write_text("half a tarball", encoding="utf-8")
+        out = self.run_fe()
+        self.assertEqual(SL.targeted_verdict(out)[0], "pass")
+        self.assertFalse((node / "junk").exists())
+        self.assertFalse(Path(f"{node}.dl").exists())
+
+    def test_vitests_writable_dirs_are_real_copies_the_rest_is_hardlinked(self):
+        self.run_fe()
+        cached = next((self.d / "R/fenm").glob("*/node_modules"))
+        mine = self.d / "W/autobot-frontend/node_modules"
+        mine_meta, cached_meta = mine / ".vite/deps/meta.json", cached / ".vite/deps/meta.json"
+        self.assertNotEqual(mine_meta.stat().st_ino, cached_meta.stat().st_ino)
+        with open(mine_meta, "a", encoding="utf-8") as fh:                                  # writable
+            fh.write("more")
+        self.assertEqual(cached_meta.read_text(encoding="utf-8"), "cached\n")
+        self.assertEqual((mine / ".bin/vitest").stat().st_ino, (cached / ".bin/vitest").stat().st_ino)
+
+    def test_the_build_children_do_not_inherit_the_cache_lock_descriptors(self):
+        self.run_fe(FD_PROBE="1")
+        self.assertNotIn(".lock", (self.d / "fds.txt").read_text(encoding="utf-8"))
+
+    def test_no_test_files_found_text_does_not_hide_a_run_that_reported_test_files(self):
+        out = self.run_fe(GREEN + "stdout | No test files found in the fixture dir\n")
+        self.assertEqual(SL.targeted_verdict(out)[0], "pass")
 
     def test_a_missing_ionice_falls_back_to_plain_nice(self):
         self.stub("ionice", "exit 1")
@@ -648,8 +725,9 @@ class Misc(unittest.TestCase):
 
     def test_only_frontend_modules_and_config_are_frontend_changes(self):
         got = SL.fe_changed_files([f"{APP}/src/a.vue", f"{APP}/README.md", f"{APP}/src/a.css", f"{APP}/.npmrc",
-                                   f"{APP}/package.json", "autobot-backend/a.py"])
-        self.assertEqual(got, [f"{APP}/src/a.vue", f"{APP}/.npmrc", f"{APP}/package.json"])
+                                   f"{APP}/package.json", f"{APP}/src/a.png", "autobot-backend/a.py"])
+        self.assertEqual(got, [f"{APP}/src/a.vue", f"{APP}/README.md", f"{APP}/src/a.css", f"{APP}/.npmrc",
+                               f"{APP}/package.json"])                               # styles and docs are imported too
 
     def test_a_frontend_half_that_did_not_run_is_said_loudly(self):
         err = io.StringIO()
@@ -664,6 +742,39 @@ class Misc(unittest.TestCase):
         self.assertIn('[ -z "$V" ] || export PATH=', s)
         py = SL.targeted_script(7, ["a_test.py"], "t", "m" * 40, "h" * 40)
         self.assertIn("if true; then\nvkey K", py)
+
+    def test_the_node_wheel_venv_is_not_built_for_a_frontend_only_run(self):
+        fe = SL.targeted_script(7, [], "t", "m" * 40, "h" * 40, (f"{APP}/src/a.ts",))
+        self.assertIn('if [ "${#SEL[@]}" -gt 0 ]; then\nexport GITHUB_WORKSPACE', fe)
+        py = SL.targeted_script(7, ["a_test.py"], "t", "m" * 40, "h" * 40)
+        self.assertNotIn("then\nexport GITHUB_WORKSPACE", py)
+
+    def test_a_selection_that_may_be_incomplete_says_the_specs_ran_and_passed(self):
+        v = "skipped fe-selection-incomplete"
+        ran = SL.fe_skip_message(5, "@@VITEST rc=0 n=1 files=1\n", v)
+        self.assertIn("ran and passed", ran)
+        self.assertIn("advisory", ran)
+        self.assertIn("does not block landing", ran)
+        self.assertIn("did NOT run", SL.fe_skip_message(5, "", v))
+        self.assertIn("did NOT run", SL.fe_skip_message(5, "@@VITEST rc=0 n=1 files=1\n", "skipped fe-budget"))
+
+    def test_the_node_download_url_must_be_https_and_is_shell_quoted(self):
+        with mock.patch.object(SL, "FE_NODE_DIST", "http://mirror.example/dist"), self.assertRaises(SystemExit):
+            SL.targeted_fe_script()
+        with mock.patch.object(SL, "FE_NODE_DIST", "https://mirror.example/a b'c"):
+            s = SL.targeted_fe_script()
+        self.assertIn("FEDIST='https://mirror.example/a b'\"'\"'c'", s)
+        self.assertIn("--proto '=https' --proto-redir '=https'", s)
+
+    def test_niceness_is_a_constant_and_the_selection_covers_styles_and_config(self):
+        with mock.patch.object(SL, "TARGETED_NICE", 7):
+            self.assertIn("nice -n 7", SL.targeted_fe_script())
+        got = SL.fe_changed_files([f"{APP}/src/a.css", f"{APP}/src/i.svg", f"{APP}/.env.test",
+                                   f"{APP}/vitest.workspace.ts", f"{APP}/tailwind.config.js",
+                                   f"{APP}/postcss.config.cjs", f"{APP}/src/a.png"])
+        self.assertEqual(len(got), 6)
+        for cfg in (".env.test", "vitest.workspace.ts", "tailwind.config.js", "postcss.config.cjs"):
+            self.assertIsNotNone(SL.FE_CONFIG_RE.match(f"{APP}/{cfg}"), cfg)
 
     def test_an_empty_pytest_selection_is_safe_under_set_u(self):
         s = SL.targeted_script(7, [], "t", "m" * 40, "h" * 40, (f"{APP}/src/a.ts",))
