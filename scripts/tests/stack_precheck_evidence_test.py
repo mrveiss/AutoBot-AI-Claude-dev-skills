@@ -123,7 +123,7 @@ class RemoteScripts(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}"}
 
     def bash(self, script, rc):
-        pre = f'R="{self.tmp}/root"; W="$R/work/t1"; mkdir -p "$R/work"; cd "{self.tmp}"\n'
+        pre = f'R="{self.tmp}/root"; W="$R/work/t1"; BT="$R/bt/t1"; mkdir -p "$R/work" "$R/bt"; cd "{self.tmp}"\n'
         return subprocess.run(["bash", "-c", pre + script], env={**self.env, "FAKE_RC": str(rc)}, capture_output=True,
                               text=True, encoding="utf-8", timeout=120).stdout
 
@@ -160,7 +160,7 @@ class RemoteScripts(unittest.TestCase):
         self.assertIn("@@GROUP . rc=0", out)    # without the parent the stub, like pytest, fails setup: rc=4
         self.assertIn("@@GROUP b rc=0", out)
         self.assertIn("@@PYTEST rc=0", out)
-        self.assertTrue((self.tmp / "root" / "work" / "t1.bt" / "1").is_dir())   # the caller's trap removes it
+        self.assertTrue((self.tmp / "root" / "bt" / "t1" / "1").is_dir())   # the caller's trap removes it
 
     def test_targeted_passing_groups_remove_their_logs(self):
         out = self.groups(0)

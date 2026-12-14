@@ -35,7 +35,7 @@ class Harness:
     """Run the real remote script (setup replaced by a temp tree holding the workflow) and parse its output."""
     def drive(self, wf, st=None, short=True):
         with tempfile.TemporaryDirectory() as d:
-            setup = (f'set -u\nR={d}/r; W={d}/w; mkdir -p "$R" "$W/.github/workflows"; cd "$W"\n'
+            setup = (f'set -u\nR={d}/r; W={d}/w; BT={d}/bt; mkdir -p "$R" "$W/.github/workflows"; cd "$W"\n'
                      'git init -q && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x\n'
                      f'cat >.github/workflows/ci.yml <<\'WF\'\n{wf}WF\necho "@@REF {"a" * 40}"\n')
             real = lambda script, timeout=None: (lambda r: (r.returncode, r.stdout + r.stderr))(

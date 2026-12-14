@@ -894,6 +894,27 @@ echo "@@VENV key=$K seconds=$((SECONDS-S))"; export PATH="$V/bin:$PATH"; vgc
 """
 
 
+# pytest's --basetemp: on disk (#175, not the host tmpfs) but SHORT, never under $W. A test that binds a Unix socket
+# under tmp_path (docker_proxy_allow_list_20629_test) fails with "AF_UNIX path too long" past ~107 bytes, and a path
+# under the work dir plus the stack tag is ~125; CI's is /tmp/pytest-of-<user>/... (#205).
+BT_SH = 'BT="$R/bt/$(printf %s "$W" | cksum | cut -d" " -f1)"; mkdir -p "$R/bt"; '
+
+# What a GitHub runner provides and the tests read, that the pre-check shell does not: GITHUB_WORKSPACE (the
+# size_ceiling_bot_workflow tests run workflow steps that `source "$GITHUB_WORKSPACE/scripts/lib/retry.sh"`), and
+# `node` at the version .nvmrc pins (ci.yml setup-node; preflight_frontend_gates_15933_test runs
+# scripts/check-frontend-deps-current.sh, which exits 2 with no node). Node comes from the nodejs-wheel-binaries
+# wheel into a dir keyed on the .nvmrc major, built once; a failed build is a named @@WARN, never silent (#205).
+PARITY_SH = r"""export GITHUB_WORKSPACE="$W"
+NVM=$(tr -d '[:space:]v' <.nvmrc 2>/dev/null)
+if [ -n "$NVM" ] && ! command -v node >/dev/null 2>&1; then ND="$R/node/$NVM"
+  [ -f "$ND/.complete" ] || { rm -rf "$ND"; mkdir -p "$R/node"
+    { python3 -m venv "$ND" && "$ND/bin/pip" install -q "nodejs-wheel-binaries==$NVM.*" && : >"$ND/.complete"; } \
+      >/dev/null 2>&1 || { rm -rf "$ND"; echo "@@WARN node $NVM not provisioned: node-dependent tests will fail"; }; }
+  [ -f "$ND/.complete" ] && export PATH="$PATH:$ND/bin"
+fi
+"""
+
+
 def venv_script(budget, slm_cond="true"):
     """Remote shell (VENV_SH): the backend venv, and the SLM venv when `slm_cond` (a shell test) holds, each keyed on
     the requirement files of the CURRENT checkout (cwd) plus `python3 -V`, as setup-python-suite hashes them (#200).
@@ -907,7 +928,7 @@ def venv_script(budget, slm_cond="true"):
     out = VENV_SH
     for k, v in subs.items():
         out = out.replace(k, v)
-    return out
+    return out + PARITY_SH
 
 
 def precheck_setup_script(ref, tag, slm_cond="true"):
@@ -915,8 +936,8 @@ def precheck_setup_script(ref, tag, slm_cond="true"):
     merge-base and git ls-files, #102), then the venv cached by a hash of the requirement files."""
     q = shlex.quote
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
-W="$R/work/{tag}"; M="$R/mirror.git"; mkdir -p "$R/work" "$R/venvs"
-{evidence_sweep_script()}trap 'rm -rf "$W" "$W.bt" "$W.sc.sh" "$W.sc.log"' EXIT
+W="$R/work/{tag}"; {BT_SH}M="$R/mirror.git"; mkdir -p "$R/work" "$R/venvs"
+{evidence_sweep_script()}trap 'rm -rf "$W" "$BT" "$W.sc.sh" "$W.sc.log"' EXIT
 [ -d "$M" ] || git clone -q --mirror https://github.com/{REPO}.git "$M" \
   || {{ echo "@@SETUP mirror clone failed"; exit 3; }}
 git -C "$M" fetch -q --prune origin '+refs/heads/*:refs/heads/*' || {{ echo "@@SETUP fetch failed"; exit 3; }}
@@ -962,7 +983,7 @@ def precheck_run_script(members=1, base=""):
     t = PRECHECK_TIMEOUT
     return fblk_function(members) + ratchet_base_export(base) + f'''E="$R/evidence/${{W##*/}}"
 N=""; python -c 'import xdist' 2>/dev/null && N="-n $((($(nproc)+1)/2))"; S=$SECONDS
-timeout {t} nice -n 19 python -m pytest repo_tests -q -p no:cacheprovider --basetemp="$W.bt" \\
+timeout {t} nice -n 19 python -m pytest repo_tests -q -p no:cacheprovider --basetemp="$BT" \\
   -rfE $N >"$W.pytest.log" 2>&1; P=$?
 echo "@@PYTEST rc=$P seconds=$((SECONDS-S)) xdist=${{N:-no}}"
 grep -E '^(FAILED|ERROR) ' "$W.pytest.log" | sed 's/^/@@FAIL /'
@@ -1260,8 +1281,8 @@ def short_check_run_script(base, members=1):
 awk -v job={q(SHORT_CHECK_JOB)} -v step={q(SHORT_CHECK_STEP)} '{SHORT_CHECK_AWK}' {q(SHORT_CHECK_WORKFLOW)} >"$SC"
 grep -q '[^[:space:]]' "$SC" \\
   || {{ echo "@@SETUP no run body for step '{SHORT_CHECK_STEP}' of job {SHORT_CHECK_JOB}"; exit 3; }}
-echo "@@SC lines=$(wc -l <"$SC")"; mkdir -p "$W.bt"
-{ratchet_base_export(base)}export PYTEST_ADDOPTS="-rfE --basetemp=$W.bt"
+echo "@@SC lines=$(wc -l <"$SC")"; mkdir -p "$BT"
+{ratchet_base_export(base)}export PYTEST_ADDOPTS="-rfE --basetemp=$BT"
 timeout {PRECHECK_TIMEOUT} nice -n 19 bash -eo pipefail "$SC" >"$W.sc.log" 2>&1; P=$?
 echo "@@PYTEST rc=$P seconds=$((SECONDS-S))"; rm -f "$SC"
 grep -E '^(FAILED|ERROR) ' "$W.sc.log" | sed 's/^/@@FAIL /'
@@ -1366,7 +1387,7 @@ def guard_run_function():
     return f'''GRUN() {{ local name="$1" n="$2" r B L; shift 2; GI=$((GI+1)); L="$W.g$GI.log"; GLOGS+=("$L")
   B=$((GBUDGET-(SECONDS-GS)))
   if [ "$B" -le 0 ]; then r=124; : >"$L"; echo "@@INFRA budget-exhausted before $name"; else
-    timeout "$B" nice -n 19 ionice -c3 python -m pytest "$@" -q -p no:cacheprovider --basetemp="$W.bt/g$GI" \\
+    timeout "$B" nice -n 19 ionice -c3 python -m pytest "$@" -q -p no:cacheprovider --basetemp="$BT/g$GI" \\
       -rfE >"$L" 2>&1; r=$?; fi
   [ "$r" -eq 5 ] && r=0
   [ "$r" -eq 124 ] && [ "$B" -gt 0 ] && echo "@@INFRA timeout: $name ran past the ${{GBUDGET}}s guard budget"
@@ -1413,7 +1434,7 @@ for i in "${{!SHAS[@]}}"; do
   for u in ${{IDS[@]+"${{IDS[@]}}"}}; do [ -e "${{u%%::*}}" ] && PRESENT+=("$u"); done
   [ "$B" -gt 0 ] || {{ echo "@@INFRA scan-timeout: attribution budget {GUARD_SCAN_TIMEOUT}s exhausted"; exit 0; }}
   if [ "${{#PRESENT[@]}}" -gt 0 ]; then
-    timeout "$B" nice -n 19 python -m pytest "${{PRESENT[@]}}" -q -p no:cacheprovider --basetemp="$W.bt/s$i" -rfE \\
+    timeout "$B" nice -n 19 python -m pytest "${{PRESENT[@]}}" -q -p no:cacheprovider --basetemp="$BT/s$i" -rfE \\
       >"$W.sc.out" 2>&1; r=$?
     [ "$r" -ne 124 ] || {{ echo "@@INFRA scan-timeout: step $i did not finish in the attribution budget"; exit 0; }}
     grep -E '^(FAILED|ERROR) ' "$W.sc.out" | sed -E 's/^(FAILED|ERROR) ([^ ]+).*/@@SF \\2/'
@@ -1432,7 +1453,7 @@ def guard_run_script(shas, chains, ratchet):
     (own budget: the members' own tests never draw on it). Green = exit 0. Red: the failing ids are read, the logs move
     to the evidence directory and ONLY THEN `@@EVID` + `@@FBLK` are printed (#188), then the per-step scan runs.
     `shas` = [stack base, merge step of each member in order]."""
-    return fblk_function() + guard_probe_script() + f'''export PATH="$V/bin:$PATH"; mkdir -p "$W.bt"
+    return fblk_function() + guard_probe_script() + f'''export PATH="$V/bin:$PATH"; mkdir -p "$BT"
 E="$R/evidence/${{W##*/}}"; GBUDGET={GUARD_TIMEOUT}; GS=$SECONDS; GI=0; GRC=0; GLOGS=(); CD=()
 {guard_run_function()}{ratchet_base_export(ratchet)}XD=(-n {GUARD_WORKERS} --dist loadscope)
 GRUN guards "$(find {GUARD_DIR} -name '*_test.py' | wc -l)" {GUARD_DIR} -m {shlex.quote(GUARD_MARKERS)} "${{XD[@]}}"
@@ -1782,7 +1803,7 @@ def targeted_groups_script():
     trap. A failing group's log is kept under $R/evidence/<tag> (@@EVID), with the @@FBLK failure block of every
     failing test (#188); a passing group's log is removed."""
     return fblk_function() + f'''echo "@@SEL ${{#SEL[@]}}"; export PATH="$V/bin:$PATH"; S=$SECONDS
-E="$R/evidence/${{W##*/}}"; mkdir -p "$W.bt"   # pytest creates each group's --basetemp without parents (#191)
+E="$R/evidence/${{W##*/}}"; mkdir -p "$BT"   # pytest creates each group's --basetemp without parents (#191)
 export AUTOBOT_RATCHET_BASE_REF={TARGETED_BASE_REF}
 declare -A GRP; for f in "${{SEL[@]}}"; do g="${{f%%/*}}"; case "$f" in */*) ;; *) g=.;; esac; GRP[$g]+="$f"$'\n'; done
 RC=0; GI=0
@@ -1790,7 +1811,7 @@ for g in $(printf '%s\n' "${{!GRP[@]}}" | sort); do
   mapfile -t G < <(printf '%s' "${{GRP[$g]}}"); GI=$((GI+1)); PY=python; [ "$g" = autobot-slm-backend ] && PY="$SLM_PY"
   B=$(({TARGETED_TIMEOUT}-(SECONDS-S))); GL="$W.$GI.log"
   if [ "$B" -le 0 ]; then r=124; : >"$GL"; else
-    timeout "$B" nice -n 19 ionice -c3 "$PY" -m pytest "${{G[@]}}" -q -p no:cacheprovider --basetemp="$W.bt/$GI" \\
+    timeout "$B" nice -n 19 ionice -c3 "$PY" -m pytest "${{G[@]}}" -q -p no:cacheprovider --basetemp="$BT/$GI" \\
       -rfE >"$GL" 2>&1; r=$?; fi
   echo "@@GROUP $g rc=$r n=${{#G[@]}}"
   grep -E '^(FAILED|ERROR) ' "$GL" | sed 's/^/@@FAIL /'
@@ -1810,8 +1831,8 @@ def targeted_script(n, cands, tag, merge_sha, head_sha):
     Always removes the worktree (never --force; dirty is reported). Never tests the head alone."""
     q = shlex.quote
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
-W="$R/work/targeted-{tag}"; M="$R/mirror.git"; export PYTHONDONTWRITEBYTECODE=1
-{evidence_sweep_script()}cleanup() {{ rm -rf "$W.bt";
+W="$R/work/targeted-{tag}"; {BT_SH}M="$R/mirror.git"; export PYTHONDONTWRITEBYTECODE=1
+{evidence_sweep_script()}cleanup() {{ rm -rf "$BT";
   if [ -d "$W" ]; then git -C "$M" worktree remove "$W" >/dev/null 2>&1 || echo "@@DIRTY $W"; fi
   git -C "$M" worktree prune >/dev/null 2>&1; }}
 trap cleanup EXIT
