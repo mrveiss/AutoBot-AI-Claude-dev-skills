@@ -813,7 +813,7 @@ def precheck_setup_script(ref, tag):
     q = shlex.quote
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/{tag}"; M="$R/mirror.git"; mkdir -p "$R/work" "$R/venvs"
-{evidence_sweep_script()}trap 'rm -rf "$W" "$W.bt" "$R"/venvs/*.tmp-{tag}' EXIT
+{evidence_sweep_script()}trap 'rm -rf "$W" "$W.bt" "$W.sc.sh" "$W.sc.log" "$R"/venvs/*.tmp-{tag}' EXIT
 [ -d "$M" ] || git clone -q --mirror https://github.com/{REPO}.git "$M" \
   || {{ echo "@@SETUP mirror clone failed"; exit 3; }}
 git -C "$M" fetch -q --prune origin '+refs/heads/*:refs/heads/*' || {{ echo "@@SETUP fetch failed"; exit 3; }}
@@ -849,11 +849,19 @@ def evidence_sweep_script():
             f'|| echo "@@WARN evidence sweep failed or timed out after {EVIDENCE_RM_TIMEOUT}s"\n')
 
 
-def precheck_run_script(members=1):
+def ratchet_base_export(base):
+    """Shell line exporting the ratchet base. repo_tests/_ratchet_base.py reads AUTOBOT_RATCHET_BASE_SHA only under
+    GITHUB_ACTIONS=true; off CI it takes `git merge-base HEAD $AUTOBOT_RATCHET_BASE_REF`, which accepts a sha. So the
+    stack's diff base (a chained --on stack's parent tip, not main) goes in as the REF (#194)."""
+    q = shlex.quote
+    return f"[ -z {q(base)} ] || export AUTOBOT_RATCHET_BASE_REF={q(base)}\n"
+
+
+def precheck_run_script(members=1, base=""):
     """Remote part 2: repo_tests AND the api-wiring audit, BOTH always run to completion (no -x, owner: every
     failure in one run). xdist when the venv has it."""
     t = PRECHECK_TIMEOUT
-    return fblk_function(members) + f'''E="$R/evidence/${{W##*/}}"
+    return fblk_function(members) + ratchet_base_export(base) + f'''E="$R/evidence/${{W##*/}}"
 N=""; python -c 'import xdist' 2>/dev/null && N="-n $((($(nproc)+1)/2))"; S=$SECONDS
 timeout {t} nice -n 19 python -m pytest repo_tests -q -p no:cacheprovider --basetemp="$W.bt" \\
   -rfE $N >"$W.pytest.log" 2>&1; P=$?
@@ -1078,8 +1086,8 @@ def run_precheck(ref, st=None, short=False):
     tag = f"{re.sub(r'[^A-Za-z0-9._-]', '_', ref)[:40]}-{uuid.uuid4().hex[:8]}"
     t0 = time.time()
     members = len(st["prs"]) if st else 1
-    run = short_check_run_script((st or {}).get("diff_base") or (st or {}).get("base", ""), members) if short \
-        else precheck_run_script(members)
+    base = (st or {}).get("diff_base") or (st or {}).get("base", "")
+    run = short_check_run_script(base, members) if short else precheck_run_script(members, base)
     try:
         rc, out = ssh_run(precheck_setup_script(ref, tag) + run, PRECHECK_TIMEOUT * 2 + 1800)
     except subprocess.TimeoutExpired:
@@ -1134,7 +1142,8 @@ SHORT_CHECK_JOB = "short-check"
 SHORT_CHECK_STEP = "Fast guards"
 # job keys sit at indent 2, steps at `    - `, a step's `run: |` at indent 6, its body at indent >= 8 (dedented by 8).
 SHORT_CHECK_AWK = r'''/^  [A-Za-z0-9_-]+:[[:space:]]*$/ { injob = ($1 == job ":"); instep = 0; inrun = 0; next }
-injob && /^    - / { instep = ($0 ~ ("^    - name: " step "[[:space:]]*$")); inrun = 0; next }
+injob && /^    - / { q = "[\"\047]?"   # an optionally quoted step name
+        instep = ($0 ~ ("^    - name: " q step q "[[:space:]]*$")); inrun = 0; next }
 injob && instep && /^      run: [|>][-+]?[[:space:]]*$/ { inrun = 1; next }
 inrun { if ($0 ~ /^[[:space:]]*$/) { print ""; next }
         if ($0 ~ /^        /) { sub(/^        /, ""); print; next }
@@ -1143,16 +1152,17 @@ inrun { if ($0 ~ /^[[:space:]]*$/) { print ""; next }
 
 def short_check_run_script(base, members=1):
     """Remote part 2 for the short-check selection: extract the step body from the checked-out workflow, run it with
-    the ratchet base CI gives it (AUTOBOT_RATCHET_BASE_SHA), keep the failing log as evidence. No step found = a setup
+    the stack's ratchet base (AUTOBOT_RATCHET_BASE_REF, see ratchet_base_export), keep the
+    failing log as evidence. No step found, or a blank body = a setup
     failure (exit 3), never a pass.
     The rc/@@FAIL/@@PTAIL/@@FBLK markers match run_precheck's, so parse and eject are shared."""
     q = shlex.quote
     return fblk_function(members) + f'''E="$R/evidence/${{W##*/}}"; S=$SECONDS; SC="$W.sc.sh"
 awk -v job={q(SHORT_CHECK_JOB)} -v step={q(SHORT_CHECK_STEP)} '{SHORT_CHECK_AWK}' {q(SHORT_CHECK_WORKFLOW)} >"$SC"
-[ -s "$SC" ] || {{ echo "@@SETUP no run body for step '{SHORT_CHECK_STEP}' of job {SHORT_CHECK_JOB}"; exit 3; }}
+grep -q '[^[:space:]]' "$SC" \\
+  || {{ echo "@@SETUP no run body for step '{SHORT_CHECK_STEP}' of job {SHORT_CHECK_JOB}"; exit 3; }}
 echo "@@SC lines=$(wc -l <"$SC")"; mkdir -p "$W.bt"
-[ -z {q(base)} ] || export AUTOBOT_RATCHET_BASE_SHA={q(base)}
-export PYTEST_ADDOPTS="-rfE --basetemp=$W.bt"
+{ratchet_base_export(base)}export PYTEST_ADDOPTS="-rfE --basetemp=$W.bt"
 timeout {PRECHECK_TIMEOUT} nice -n 19 bash -eo pipefail "$SC" >"$W.sc.log" 2>&1; P=$?
 echo "@@PYTEST rc=$P seconds=$((SECONDS-S))"; rm -f "$SC"
 grep -E '^(FAILED|ERROR) ' "$W.sc.log" | sed 's/^/@@FAIL /'
@@ -1479,10 +1489,16 @@ def dispatch_member_metadata(n, head, f):
 
 def gate_precheck(st):
     """The pre-check between push and dispatch; OPT-IN (--precheck) until it is measured fast and green (#152)."""
-    if st.get("precheck", False):
-        return run_precheck(st["branch"], st)     # the full pre-check is a superset of short-check
-    if st.get("short_check", False):
-        return run_precheck(st["branch"], st, short=True)
+    full, short = st.get("precheck", False), st.get("short_check", False)
+    if full or short:
+        # Both run to completion (every failure in one go): the full pre-check is NOT a superset of short-check,
+        # whose selection (tools/git-hooks/fast_guard_tests.txt) names tests outside repo_tests/.
+        results = []
+        if full:
+            results.append(run_precheck(st["branch"], st))
+        if short:
+            results.append(run_precheck(st["branch"], st, short=True))
+        return all(results)
     print("note: sidepiece pre-check not requested (opt-in via --precheck); dispatching", file=sys.stderr)
     return True
 

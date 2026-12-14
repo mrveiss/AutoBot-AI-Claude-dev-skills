@@ -74,6 +74,21 @@ class Selection(Harness, unittest.TestCase):
         ok, _, _ = self.drive(workflow('echo "FAILED repo_tests/a_test.py::t - x"\nexit 1'))
         self.assertFalse(ok)                                   # and what the workflow says to run is what decides
 
+    def test_block_scalar_styles_quoted_name_and_indent_2_comment(self):
+        def wf(head, name='Fast guards', note="  # a comment at indent 2\n"):
+            return ("jobs:\n" + note + "  short-check:\n    steps:\n    - name: " + name + "\n      run: " + head +
+                    "\n        echo BODY\n        echo TWO\n    - name: After\n      run: x\n")
+        for head in ("|", "|-", "|+", ">", ">-"):
+            self.assertEqual(self.extract(wf(head)), "echo BODY\necho TWO\n", head)
+        for name in ('"Fast guards"', "'Fast guards'"):
+            self.assertEqual(self.extract(wf("|", name)), "echo BODY\necho TWO\n", name)
+        self.assertEqual(self.extract(wf("|", note="  # c\n\n  # d\n")), "echo BODY\necho TWO\n")
+
+    def test_blank_only_body_is_a_setup_failure_not_a_pass(self):
+        with self.assertRaises(SystemExit) as cm:
+            self.drive(workflow("\n\n"))
+        self.assertEqual(cm.exception.code, 3)
+
     def test_missing_step_is_a_setup_failure_not_a_pass(self):
         with self.assertRaises(SystemExit) as cm:
             self.drive("name: CI\njobs:\n  short-check:\n    steps: []\n")
@@ -114,8 +129,59 @@ class ForkClusterFailure(Harness, unittest.TestCase):
             self.assertFalse(SL.gate_precheck(st))
         rp.assert_called_once_with("stack/s", st, short=True)
 
-    def test_build_records_short_check_for_targeted_builds(self):
-        self.assertIn("short_check", Path(SCRIPTS / "stack-land").read_text(encoding="utf-8"))
+    def test_build_records_short_check_and_reaches_the_gate(self):
+        """cmd_build for real (git and the network stubbed): the state has short_check and gate_precheck is reached."""
+        step = {"pr": 11, "head": "h11", "merge_sha": "m" * 40, "tree": "t" * 40}
+        seen = {}
+        with mock.patch.object(SL, "plan_prs", return_value=([(11, "h11")], "")), \
+                mock.patch.object(SL, "drop_targeted_failures", side_effect=lambda ok: ok), \
+                mock.patch.object(SL, "ensure_scratch"), mock.patch.object(SL, "git", return_value=(0, "b" * 40, "")), \
+                mock.patch.object(SL, "sync_members", side_effect=lambda p: p), mock.patch.object(SL, "fetch_heads"), \
+                mock.patch.object(SL, "merge_dropping_conflicts", return_value=([step], [(11, "h11")])), \
+                mock.patch.object(SL, "stack_ours", return_value=False), mock.patch.object(SL, "save"), \
+                mock.patch.object(SL, "dispatch_metadata", return_value=[]), \
+                mock.patch.object(SL, "supersede_older", return_value=[]), \
+                mock.patch.object(SL, "dispatch_stack", return_value=1), mock.patch.object(SL, "STATE", Path("/tmp")), \
+                mock.patch.object(SL, "gate_precheck", side_effect=lambda st: seen.update(st=dict(st)) or True) as g, \
+                mock.patch("builtins.print"):
+            SL.cmd_build([11], 8, False, False, True)
+            self.assertTrue(seen["st"]["short_check"])
+            g.assert_called_once()
+            SL.cmd_build([11], 8, False, False, False)
+        self.assertFalse(seen["st"]["short_check"])
+
+    def test_gate_runs_full_and_short_check_both_and_needs_both_green(self):
+        st = {"id": "s", "branch": "stack/s", "precheck": True, "short_check": True}
+        with mock.patch.object(SL, "run_precheck", side_effect=[False, True]) as rp:
+            self.assertFalse(SL.gate_precheck(st))              # a red full run does not skip short-check
+        self.assertEqual([c.kwargs.get("short", False) for c in rp.call_args_list], [False, True])
+
+    def test_both_scripts_get_the_chained_base_as_a_ref(self):
+        """Off CI _ratchet_base.py ignores AUTOBOT_RATCHET_BASE_SHA: the base must go in as the REF (a chained --on
+        stack's parent tip). Execute the export for real and read it back."""
+        base = "c" * 40
+        for script in (SL.short_check_run_script(base), SL.precheck_run_script(1, base)):
+            self.assertIn(f"AUTOBOT_RATCHET_BASE_REF={base}", script)
+            self.assertNotIn("AUTOBOT_RATCHET_BASE_SHA", script)
+        r = subprocess.run(["bash", "-c", SL.ratchet_base_export(base) + 'echo "$AUTOBOT_RATCHET_BASE_REF"'],
+                           capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), base)
+
+    def test_chained_base_reaches_the_pytest_environment(self):
+        ok, _, out = self.drive(workflow('[ "$AUTOBOT_RATCHET_BASE_REF" = ' + "c" * 40 + ' ] || exit 1'),
+                                st={"id": "s", "branch": "b", "tip": "t", "base": "m" * 40, "diff_base": "c" * 40,
+                                    "prs": []})
+        self.assertTrue(ok, out)
+
+    def test_missing_dependency_and_timeout_are_red_not_green(self):
+        ok, _, out = self.drive(workflow("echo \"ModuleNotFoundError: No module named 'xdist'\"\nexit 2"))
+        self.assertFalse(ok)
+        self.assertIn("ModuleNotFoundError", out)
+        with mock.patch.object(SL, "PRECHECK_TIMEOUT", 1):
+            ok, _, out = self.drive(workflow("sleep 30"))
+        self.assertFalse(ok)
+        self.assertIn("rc=124", out)
+        self.assertIn("TIMED OUT", out)
 
 
 if __name__ == "__main__":
