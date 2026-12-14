@@ -2685,6 +2685,22 @@ def slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=False):
     return True
 
 
+MERGE_POLICY_BLOCK = "merge BLOCKED by policy"   # safe-merge's line prefix for a ruleset/policy refusal (#60)
+
+
+def merge_via_safe_merge(n, p, seen, log, attention):
+    """Merge through safe-merge. A policy/ruleset refusal (no retry can fix it) raises one `merge-policy-block`
+    ATTENTION per head and the merge is not tried again at that head; a head race or other refusal is only logged,
+    so the next tick retries it."""
+    if f"{n}:merge-policy-block:{p['headRefOid']}" in seen:
+        return
+    out = sh(str(S / "safe-merge"), str(n))
+    log.append(out)
+    if MERGE_POLICY_BLOCK in out:
+        reason = out.split(MERGE_POLICY_BLOCK + ":", 1)[-1].strip()[:200]
+        _page_once(n, p, "merge-policy-block", p["headRefOid"], seen, attention, reason=reason)
+
+
 def slot_land_phase(n, p, r, seen, log, attention):
     """Review, threads, migration-gate and merge for a green slot PR (merged at once; slots land in arrival order via land_order). Never gated by the proof gate."""
     rv = r.hgetall(f"lg:pr:{n}")
@@ -2713,7 +2729,7 @@ def slot_land_phase(n, p, r, seen, log, attention):
     else:
         log.append(f"merge #{n}")
         if not DRY:
-            log.append(sh(str(S / "safe-merge"), str(n)))
+            merge_via_safe_merge(n, p, seen, log, attention)
 
 
 def dispatch_release_checks(n, p, seen, log, attention):
@@ -2905,7 +2921,7 @@ def release_promotion_phase(prs, r, seen, log, attention):
         else:
             log.append(f"merge release promotion #{n}")
             if not DRY:
-                log.append(sh(str(S / "safe-merge"), str(n)))
+                merge_via_safe_merge(n, p, seen, log, attention)
 
 
 def land_order(slots, order=()):
