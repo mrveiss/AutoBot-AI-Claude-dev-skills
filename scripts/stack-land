@@ -878,7 +878,7 @@ mkvenv() { local x="$1" d="$2" f fd; shift 2; exec {fd}>>"$d.lock"
   # that window. The vok recheck below catches it (a named failure, the next run rebuilds); it never runs on a
   # half-removed venv, because the GC deletes only while holding the exclusive lock.
   flock -s "$fd"; vok "$d" || { echo "@@SETUP venv build failed"; exit 3; }; }
-vgc() { local d g f; for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null | tail -n +@KEEP1@); do d="${d%/}"
+vgc() { local d g; for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null | tail -n +@KEEP1@); do d="${d%/}"
     case "$d" in "$V"|"$VS") continue;; esac
     exec {g}>>"$d.lock"; flock -n -x "$g" && rm -rf "$d" "$d.failed" "$d.timedout"; exec {g}>&-; done
   find "$R/venvs" -maxdepth 1 \( -name '*.failed' -o -name '*.timedout' \) -mmin +@SWEEPMIN@ -delete 2>/dev/null; }
