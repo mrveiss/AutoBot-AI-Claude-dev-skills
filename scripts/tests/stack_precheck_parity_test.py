@@ -195,5 +195,60 @@ class Parity(unittest.TestCase):
             self.assertNotIn("$W.bt", s)
 
 
+class ScanPasses(unittest.TestCase):
+    """The attribution re-run (guard_scan_script) runs the failing ids once per interpreter: python, then $SLM_PY."""
+    IDS = '("svc/b_test.py::t" "autobot-slm-backend/tests/s_test.py::t")'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = Path(self.tmp.name)
+        self.repo, self.log = d / "w", d / "log"
+        for f in ("svc/b_test.py", "autobot-slm-backend/tests/s_test.py"):
+            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / f).write_text("", encoding="utf-8")
+        self.log.write_text("", encoding="utf-8")
+        for name in ("python", "slmpy"):
+            stub = d / name
+            stub.write_text(f'#!/bin/bash\necho {name} >>"$LOG"\nsleep "${{{name.upper()}_SLEEP:-0}}"\n'
+                            f'exit "${{{name.upper()}_RC:-0}}"\n', encoding="utf-8")
+            stub.chmod(0o755)
+        for c in (("init", "-q"), ("add", "-A"), ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "s")):
+            subprocess.run(["git", "-C", str(self.repo), *c], check=True, capture_output=True)
+        self.sha = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], text=True,
+                                  capture_output=True).stdout.strip()
+
+    def scan(self, budget=60, **env):
+        d = Path(self.tmp.name)
+        with mock.patch.object(SL, "GUARD_SCAN_TIMEOUT", budget):
+            script = SL.guard_scan_script([self.sha])
+        pre = (f'set -u\nR={d}/r; W={self.repo}; BT={d}/bt; SLM_PY={d}/slmpy; PATH="{d}:$PATH"; cd "$W"\n'
+               f'{SL.GPY_SH}IDS={self.IDS}; CD=()\n')
+        p = subprocess.run([shutil.which("bash"), "-s"], input=pre + script, text=True, capture_output=True,
+                           env=dict(os.environ, LOG=str(self.log), **env))
+        return p.stdout + p.stderr, self.log.read_text(encoding="utf-8").split()
+
+    def test_a_pass_with_no_tests_rc5_beside_a_green_pass_is_not_a_scan_crash(self):
+        out, ran = self.scan(PYTHON_RC="5")
+        self.assertEqual(ran, ["python", "slmpy"])
+        self.assertIn("@@STEP 0", out)
+        self.assertNotIn("@@INFRA", out)
+
+    def test_the_same_rc_without_the_5_rule_would_be_a_crash(self):
+        out, _ = self.scan(PYTHON_RC="2")          # the control: another rc with no failing id is named
+        self.assertIn("@@INFRA scan-crash: step 0 pytest rc=2 with no failing id", out)
+
+    def test_a_first_pass_that_uses_the_budget_stops_the_second(self):
+        out, ran = self.scan(budget=1, PYTHON_SLEEP="5")
+        self.assertEqual(ran, ["python"])          # killed by `timeout`; the SLM pass never starts
+        self.assertIn("@@INFRA scan-timeout: step 0 did not finish in the attribution budget", out)
+
+    def test_both_passes_green_run_each_interpreter_once_and_report_nothing(self):
+        out, ran = self.scan()
+        self.assertEqual(ran, ["python", "slmpy"])
+        self.assertNotIn("@@INFRA", out)
+        self.assertNotIn("@@SF", out)
+
+
 if __name__ == "__main__":
     unittest.main()
