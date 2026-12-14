@@ -28,6 +28,8 @@ SHIM = r'''#!/bin/bash
 echo "$*" >>"$LOG"
 if [ "$1" = -c ]; then case " $MISSING " in *" ${2#import } "*) exit 1;; esac; exit 0; fi
 case " $* " in *" --collect-only "*) for a in "$@"; do
+    [ -n "${IMPORTSCOPE:-}" ] && [ "$a" = autobot-backend/agents ] && { echo "___ ERROR collecting $a/y_test.py ___"
+      echo "E   ModuleNotFoundError: No module named 'bar'"; echo "ERROR $a/y_test.py - ModuleNotFoundError"; exit 2; }
     grep -qx "$a" CFAILS 2>/dev/null && { echo "ImportError while loading conftest in $a"; exit 2; }; done
   exit 0;; esac
 want=""; for a in "$@"; do [ "$a" = repo_tests ] && { want=ALL; [ -n "${SLEEP:-}" ] && sleep "$SLEEP"; }; done
@@ -247,10 +249,26 @@ class FailClosed(Stack, unittest.TestCase):
         self.assertNotIn("green apart", self.out)
         self.assertNotIn("ejections", st)
 
-    def test_import_error_in_a_file_no_member_touched_is_infra(self):
-        ok, st, _ = self.drive([("", ""), ("", "")], env={"IMPORTERR": "1"})     # default files: svc/x.py only
+    def test_import_error_in_an_untouched_file_red_on_the_base_too_is_infra(self):
+        base_red = ("repo_tests/a_test.py", "")
+        ok, st, _ = self.drive([base_red, base_red, base_red], env={"IMPORTERR": "1"})
         self.assertEqual(ok, 4)
-        self.assertIn("a file no member touched", self.out)
+        self.assertIn("red on the stack base too", self.out)
+        self.assertNotIn("ejections", st)
+
+    def test_import_error_in_an_untouched_file_a_member_broke_is_attributed_to_that_member(self):
+        files = {"h11": "svc/x.py\n", "h12": "svc/mod.py\n"}     # no member touches repo_tests/a_test.py itself
+        ok, st, _ = self.drive([("", ""), ("", ""), ("repo_tests/a_test.py", "")], env={"IMPORTERR": "1"}, files=files)
+        self.assertFalse(ok)
+        self.assertEqual(sorted(st["ejections"]), ["12"])
+        self.assertIn("attributed to #12", self.out)
+
+    def test_import_error_in_a_collect_scope_log_is_read_too_and_base_red_is_infra(self):
+        red = ("autobot-backend/agents/y_test.py", "")
+        files = {"h11": "svc/x.py\n", "h12": f"{CONF}/conftest.py\n"}
+        ok, st, _ = self.drive([red, red, red], env={"IMPORTSCOPE": "1"}, files=files)
+        self.assertIn("@@IMPORTERR autobot-backend/agents/y_test.py | E   ModuleNotFoundError", self.remote)
+        self.assertEqual(ok, 4)
         self.assertNotIn("ejections", st)
 
     def test_import_error_in_a_test_a_member_added_is_that_members_failure(self):
@@ -343,6 +361,26 @@ class InfraStreak(Stack, unittest.TestCase):
         self.assertEqual(gh.call_args_list[1].args[:2], ("comment", "7"))
         self.assertNotIn("/home", gh.call_args_list[1].args[3])      # absolute paths are scrubbed
         self.assertIn("updated #7", note)
+
+    def test_issue_body_is_scrubbed_of_ips_hosts_and_paths(self):
+        cause = "ssh to sp-01.corp.example (10.1.2.3, fe80::1ff:fe23:4567, 2001:db8::7) failed in /home/x/y; sp-01 busy"
+        with mock.patch.dict(os.environ, {"SIDE_TEST_HOST": "sp-01.corp.example"}), \
+                mock.patch.object(SL, "gh_issue", side_effect=[(0, "[]", ""), (0, "url", "")]) as gh:
+            SL.file_infra_issue(2, cause)
+        body = gh.call_args_list[1].args[-1]
+        for leaked in ("sp-01", "corp.example", "10.1.2.3", "fe80", "2001:db8", "/home"):
+            self.assertNotIn(leaked, body)
+        self.assertIn("<host>", body)
+        self.assertIn("<ip>", body)
+
+    def test_failed_listing_files_nothing_and_says_so_loudly(self):
+        for listing in ((1, "", "HTTP 502 from the API"), (0, "not json", "")):
+            with mock.patch.object(SL, "gh_issue", return_value=listing) as gh, \
+                    mock.patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+                note = SL.file_infra_issue(2, "cause")
+            self.assertEqual([c.args[0] for c in gh.call_args_list], ["list"])   # never a blind create / comment
+            self.assertIn("NOT filed", note)
+            self.assertIn("WARN GUARD INFRA ISSUE NOT FILED", err.getvalue())
 
     def test_a_judged_stack_resets_the_streak(self):
         with tempfile.TemporaryDirectory() as d:

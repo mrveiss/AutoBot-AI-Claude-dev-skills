@@ -1249,13 +1249,15 @@ python -c "import xdist" >/dev/null 2>&1 \\
 
 
 def guard_import_check():
-    """Remote, red only: every ImportError / ModuleNotFoundError inside an `ERROR collecting <file>` section of the
-    guard session's log (the first log) as `@@IMPORTERR <file> | <line>`. The local side decides: the file was added or
-    changed by a member = that member's failure (attributed by step like any other); a file no member touched = INFRA
-    (the host lacks something), never dropped as base-red."""
-    return '''awk '/^_+ ERROR collecting /{p=$0; sub(/^_+ ERROR collecting /, "", p); sub(/ _+$/, "", p); c=1; next} \\
-  /^[_=]+ /{c=0} c && /^E +(ImportError|ModuleNotFoundError)/{print "@@IMPORTERR " p " | " $0; c=0}' \\
-  "${GLOGS[0]}" 2>/dev/null
+    """Remote, red only: every ImportError / ModuleNotFoundError inside an `ERROR collecting <file>` section of ANY
+    guard log (the guard session and each collect scope) as `@@IMPORTERR <file> | <line>`. It is a fact, not a verdict:
+    the scan decides. Red on the base too = INFRA (the host lacks something); green on the base = a member's step
+    broke it (a renamed module, a changed source an untouched test imports) = attributed by step like any failure."""
+    return '''awk 'FNR == 1 {c = 0}
+  /^_+ ERROR collecting /{p=$0; sub(/^_+ ERROR collecting /, "", p); sub(/ _+$/, "", p); c=1; next}
+  /^[_=]+ /{c=0}
+  c && /^E +(ImportError|ModuleNotFoundError)/{print "@@IMPORTERR " p " | " $0; c=0}' \\
+  ${GLOGS[@]+"${GLOGS[@]}"} 2>/dev/null
 '''
 
 
@@ -1425,14 +1427,33 @@ def gh_issue(*args):
     return pc().sh_rc("gh", "issue", *args, "--repo", GUARD_ISSUE_REPO)
 
 
+def scrub(text):
+    """`text` without absolute paths, IPv4 / IPv6 addresses, the configured sidepiece host (and its short name) or
+    internal-looking host names: an issue is world-readable."""
+    host = os.environ.get("SIDE_TEST_HOST", "")
+    for name in sorted({host, host.split(".")[0]} - {""}, key=len, reverse=True):
+        text = re.sub(re.escape(name), "<host>", text, flags=re.I)
+    text = re.sub(r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])", "<ip>", text)
+    text = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<ip>", text)
+    text = re.sub(r"\b[\w-]+(?:\.[\w-]+)*\.(?:local|lan|internal|home|corp|intra)\b", "<host>", text)
+    return re.sub(r"/[\w.@/-]+", "<path>", text)
+
+
 def file_infra_issue(count, why):
     """One dev-skills issue for the infra streak, deduplicated by exact title: comment on the open one, else create it.
-    The cause is scrubbed of absolute paths first. Returns a one-line note."""
-    why = re.sub(r"/[\w.@/-]+", "<path>", why)[:300]
-    body = f"Guard pre-check INFRA verdict number {count} in a row (nothing was ejected).\n\nCause: {why}"
-    rc, out, _ = gh_issue("list", "--state", "open", "--search", f"{GUARD_ISSUE_TITLE} in:title",
-                          "--json", "number,title")
-    hits = [i["number"] for i in json.loads(out or "[]") if i.get("title") == GUARD_ISSUE_TITLE] if not rc else []
+    The cause is scrubbed first. If the listing cannot be read nothing is filed (a blind create could duplicate): a loud
+    line says so. Returns a one-line note."""
+    body = f"Guard pre-check INFRA verdict number {count} in a row (nothing was ejected).\n\nCause: {scrub(why)[:300]}"
+    rc, out, err = gh_issue("list", "--state", "open", "--search", f"{GUARD_ISSUE_TITLE} in:title",
+                            "--json", "number,title")
+    try:
+        hits = [i["number"] for i in json.loads(out) if i.get("title") == GUARD_ISSUE_TITLE] if not rc else None
+    except (ValueError, TypeError, KeyError):
+        hits = None
+    if hits is None:
+        print(f"WARN GUARD INFRA ISSUE NOT FILED: `gh issue list` failed ({scrub(err or out)[:120]}); not creating "
+              "an issue blind (it could duplicate). File or update it by hand.", file=sys.stderr)
+        return "issue NOT filed (gh issue list failed)"
     rc, out, err = (gh_issue("comment", str(hits[0]), "--body", body) if hits
                     else gh_issue("create", "--title", GUARD_ISSUE_TITLE, "--body", body))
     return f"issue {'updated #' + str(hits[0]) if hits else 'filed'}: {(out or err).strip()[:120]}"
@@ -1464,9 +1485,8 @@ def guard_remote(st, files):
         precheck_unreachable("the guard pre-check timed out")
 
 
-def guard_verdict(out, rc, files=None):
-    """Remote output -> parsed result; exits on busy host, unreachable ssh, setup failure, every @@INFRA line and an
-    import failure in a test file no member touched (the host, not a member)."""
+def guard_verdict(out, rc):
+    """Remote output -> parsed result; exits on busy host, unreachable ssh, setup failure and every @@INFRA line."""
     res = parse_precheck(out)
     if res["busy"]:
         refuse_busy(res["busy"][0])
@@ -1475,12 +1495,16 @@ def guard_verdict(out, rc, files=None):
     if res["setup"]:
         die("PRECHECK FAILED (sidepiece setup): " + "; ".join(res["setup"]), 3)
     infra = re.findall(r"^@@INFRA (.*)$", out, re.M)
-    mine = set().union(*(files or {}).values())
-    infra += [f"collection-import-error in {f}, a file no member touched: {why}"
-              for f, why in re.findall(r"^@@IMPORTERR (\S+) \| (.*)$", out, re.M) if f not in mine]
     if infra:
         guards_infra("; ".join(infra))
     return res
+
+
+def base_import_errors(out, base_red):
+    """Collection import errors that are ALSO red on the stack base: the host lacks something, not a member's doing.
+    An import error green on the base is attributed by step transition like any failing unit."""
+    return [f"collection-import-error in {f} (red on the stack base too): {why}"
+            for f, why in re.findall(r"^@@IMPORTERR (\S+) \| (.*)$", out, re.M) if f in base_red]
 
 
 def run_guards(st):
@@ -1490,7 +1514,7 @@ def run_guards(st):
     if not files:
         return True
     rc, out = guard_remote(st, sorted(set().union(*files.values())))
-    res = guard_verdict(out, rc, files)
+    res = guard_verdict(out, rc)
     if res["pytest_rc"] and not guard_tip_units(out):     # fail closed here too, whatever the remote said
         guards_infra(f"pytest rc={res['pytest_rc']} with no parseable failing id")
     streak_write(0)                     # a verdict that was not INFRA ends the streak
@@ -1499,7 +1523,10 @@ def run_guards(st):
         print(f"guards @ {st['tip'][:9]}: " + (f"skipped {skip.group(1)}" if skip else "green"))
         return True
     members = [s["pr"] for s in st["prs"]]
-    return guard_report(st, res, *guard_culprits(out, members, files, res["fblk"]))
+    culprits = guard_culprits(out, members, files, res["fblk"])
+    if base_import_errors(out, culprits[3]):
+        guards_infra("; ".join(base_import_errors(out, culprits[3])))
+    return guard_report(st, res, *culprits)
 
 
 def new_block(block, new):
