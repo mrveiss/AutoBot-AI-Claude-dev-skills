@@ -734,6 +734,25 @@ def dispatch_stack(sid, tip, base, branch=None, ours=False):
 PRECHECK_ROOT = "side-test/precheck"
 PRECHECK_TIMEOUT = int(os.environ.get("STACK_LAND_PRECHECK_TIMEOUT", "1500"))   # seconds, per step
 PRECHECK_TAIL = 60
+# #188: the failure block of each failing test (pytest section header, `>` assertion, `E` lines, file:line) is kept on
+# an ejection, at most this many lines per PR (a full run is extracted at this cap x members, then split per
+# attributed PR); the pytest log of a failing run is kept under <root>/evidence/<tag>.
+FAILURE_LINES = int(os.environ.get("STACK_PRECHECK_FAILURE_LINES", "60"))
+EVIDENCE_RM_TIMEOUT = int(os.environ.get("STACK_EVIDENCE_RM_TIMEOUT", "120"))   # seconds, one remote removal
+EVIDENCE_TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+FAILURE_TEST_LINES = int(os.environ.get("STACK_PRECHECK_TEST_LINES", "15"))   # assertion/E lines per failing test
+FAILURE_LINE_WIDTH = int(os.environ.get("STACK_PRECHECK_LINE_WIDTH", "400"))   # chars per stored line
+EVIDENCE_TTL_DAYS = int(os.environ.get("STACK_EVIDENCE_TTL_DAYS", "14"))   # backstop: older evidence dirs are swept
+FBLK_AWK = r'''function emit(l) { if (n >= cap) { cut = 1; exit } print "@@FBLK " substr(l, 1, w); n++ }
+/^=+ (FAILURES|ERRORS) =+$/ { inf = 1; sec = 0; next }
+/^=+ / { inf = 0; sec = 0; next }
+!inf { next }
+/^_+ .+ _+$/ { sec = 1; m = 0; emit($0); next }
+/^-+ Captured/ { sec = 0; next }
+sec && /^[^ ]+:[0-9]+: / { emit($0); next }
+sec && m < per && (/^E( |$)/ || /^>/) { m++; emit($0) }
+END { if (cut) print "@@FBLK [failure block cut at " cap " lines]" }'''
+EJECTIONS = {}   # targeted ejections of this process, {pr: record}; copied into the stack state by cmd_build
 # CI gets the compute first (owner 2026-12-09): the pre-check refuses to start on a busy sidepiece.
 PRECHECK_MAX_LOAD = os.environ.get("PRECHECK_MAX_LOAD_PER_CPU", "0.5")   # 1-minute load average per cpu
 PRECHECK_MIN_MEM_MB = int(os.environ.get("PRECHECK_MIN_MEM_MB", "6144"))   # MemAvailable
@@ -792,7 +811,7 @@ def precheck_setup_script(ref, tag):
     q = shlex.quote
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/{tag}"; M="$R/mirror.git"; mkdir -p "$R/work" "$R/venvs"
-trap 'rm -rf "$W" "$W.bt" "$R"/venvs/*.tmp-{tag}' EXIT
+{evidence_sweep_script()}trap 'rm -rf "$W" "$W.bt" "$R"/venvs/*.tmp-{tag}' EXIT
 [ -d "$M" ] || git clone -q --mirror https://github.com/{REPO}.git "$M" \
   || {{ echo "@@SETUP mirror clone failed"; exit 3; }}
 git -C "$M" fetch -q --prune origin '+refs/heads/*:refs/heads/*' || {{ echo "@@SETUP fetch failed"; exit 3; }}
@@ -812,11 +831,28 @@ echo "@@VENV seconds=$((SECONDS-S))"; export PATH="$V/bin:$PATH"
 '''
 
 
-def precheck_run_script():
+def fblk_function(members=1):
+    """Remote shell function `fblk <log>...`: `@@FBLK` lines for the failing tests of pytest logs. The cap is per PR:
+    FAILURE_LINES for a targeted run (one PR), FAILURE_LINES x members for a full run, which the local side then
+    splits per attributed PR (split_block), each PR again capped at FAILURE_LINES."""
+    v = f"-v cap={FAILURE_LINES * max(1, members)} -v per={FAILURE_TEST_LINES} -v w={FAILURE_LINE_WIDTH}"
+    return f"fblk() {{ awk {v} '{FBLK_AWK}' \"$@\"; }}\n"
+
+
+def evidence_sweep_script():
+    """Remote helper used by both pre-check setups: the age backstop that bounds the evidence directory (#188). Bounded
+    by the same timeout as a removal; a failure or timeout is a named @@WARN and the setup carries on."""
+    return (f'[ ! -d "$R/evidence" ] || timeout {EVIDENCE_RM_TIMEOUT} find "$R/evidence" -mindepth 1 -maxdepth 1 '
+            f'-mtime +{EVIDENCE_TTL_DAYS} -exec rm -rf -- {{}} + '
+            f'|| echo "@@WARN evidence sweep failed or timed out after {EVIDENCE_RM_TIMEOUT}s"\n')
+
+
+def precheck_run_script(members=1):
     """Remote part 2: repo_tests AND the api-wiring audit, BOTH always run to completion (no -x, owner: every
     failure in one run). xdist when the venv has it."""
     t = PRECHECK_TIMEOUT
-    return f'''N=""; python -c 'import xdist' 2>/dev/null && N="-n $((($(nproc)+1)/2))"; S=$SECONDS
+    return fblk_function(members) + f'''E="$R/evidence/${{W##*/}}"
+N=""; python -c 'import xdist' 2>/dev/null && N="-n $((($(nproc)+1)/2))"; S=$SECONDS
 timeout {t} nice -n 19 python -m pytest repo_tests -q -p no:cacheprovider --basetemp="$W.bt" \\
   -rfE $N >"$W.pytest.log" 2>&1; P=$?
 echo "@@PYTEST rc=$P seconds=$((SECONDS-S)) xdist=${{N:-no}}"
@@ -824,7 +860,11 @@ grep -E '^(FAILED|ERROR) ' "$W.pytest.log" | sed 's/^/@@FAIL /'
 tail -n {PRECHECK_TAIL} "$W.pytest.log" | sed 's/^/@@PTAIL /'; S=$SECONDS
 ( {AUDIT_STEP} ) >"$W.audit.log" 2>&1 ; A=$?
 echo "@@AUDIT rc=$A seconds=$((SECONDS-S))"; tail -n {PRECHECK_TAIL} "$W.audit.log" | sed 's/^/@@ATAIL /'
-rm -f "$W.pytest.log" "$W.audit.log"; [ $P -eq 0 ] && [ $A -eq 0 ]
+if [ $P -ne 0 ] || [ $A -ne 0 ]; then
+  mkdir -p "$E" && mv -f "$W.pytest.log" "$W.audit.log" "$E/" && echo "@@EVID $E" \\
+    && fblk "$E/$(basename "$W").pytest.log"
+else rm -f "$W.pytest.log" "$W.audit.log"; fi
+[ $P -eq 0 ] && [ $A -eq 0 ]
 '''
 
 
@@ -838,7 +878,8 @@ def parse_precheck(out):
     secs = {n: re.search(rf"@@{n} rc=\d+ seconds=(\d+)", out) for n in ("PYTEST", "AUDIT")}
     return {"ref": (tag("REF") or [""])[0], "setup": tag("SETUP"), "pytest_rc": rc("PYTEST"), "audit_rc": rc("AUDIT"),
             "seconds": {n: int(m.group(1)) for n, m in secs.items() if m}, "fails": tag("FAIL"),
-            "ptail": tag("PTAIL"), "atail": tag("ATAIL"), "busy": tag("BUSY")}
+            "ptail": tag("PTAIL"), "atail": tag("ATAIL"), "busy": tag("BUSY"),
+            "fblk": tag("FBLK"), "evid": tag("EVID"), "warn": tag("WARN")}
 
 
 def member_files(st):
@@ -887,6 +928,143 @@ def precheck_unreachable(why):
         "(CI then finds these failures at ~40 minutes each).", 4)
 
 
+def ejection_record(res, verdict):
+    """What an ejection keeps (#188): verdict, the failure block, where the pytest log was kept on the host, and
+    `tags`, the evidence directories of every pre-check of this PR that are still on the host."""
+    ev = res["evid"][0].strip() if res["evid"] else ""
+    return {"verdict": verdict, "block": res["fblk"], "evidence": ev, "tags": [ev.rsplit("/", 1)[-1]] if ev else []}
+
+
+def merge_ejection(old, rec):
+    """`rec` with the tags of the earlier record kept: a re-precheck never orphans an older evidence directory."""
+    return {**rec, "tags": list(dict.fromkeys((old or {}).get("tags", []) + rec["tags"]))}
+
+
+def ejections_state():
+    """This process's targeted ejections as the state file keeps them: {"<pr>": record}."""
+    return {str(k): v for k, v in EJECTIONS.items()}
+
+
+def print_ejection(label, rec):
+    """The failure block and the kept-log path of one ejection; a missing block is said, not skipped."""
+    print("\n".join(f"{label} {l}" for l in rec["block"]) or f"{label} no failure block was captured (see the log)")
+    if rec["evidence"]:
+        print(f"{label} pytest log kept on the pre-check host: {rec['evidence']} "
+              "(removed when the stack lands or retires, else by the age sweep)")
+
+
+def record_ejection(st, keys, rec):
+    """Store `rec` in the stack state under each key of `ejections` (tags appended, never overwritten), save, print."""
+    ej = st.setdefault("ejections", {})
+    for k in keys:
+        ej[str(k)] = merge_ejection(ej.get(str(k)), rec)
+    save(st)
+    print_ejection("stack" if keys == ["stack"] else "#" + ",#".join(map(str, keys)), rec)
+
+
+def cap_block(lines):
+    """`lines` cut to FAILURE_LINES, with the cut said."""
+    cut = [f"[failure block cut at {FAILURE_LINES} lines]"] if len(lines) > FAILURE_LINES else []
+    return lines[:FAILURE_LINES] + cut
+
+
+def split_block(block, who):
+    """{key: lines} of a full run's failure block: each failing-test section goes to every attributed PR whose files
+    it names, else to "stack"; each key is capped at FAILURE_LINES (the cap is per PR, not per run)."""
+    secs = []
+    for line in block:
+        if re.fullmatch(r"_+ .+ _+", line) or not secs:
+            secs.append([])
+        secs[-1].append(line)
+    out = {}
+    for sec in secs:
+        paths = set(PATH_RE.findall("\n".join(sec)))
+        for k in [str(pr) for pr, fl in who.items() if paths & set(fl)] or ["stack"]:
+            out.setdefault(k, []).extend(sec)
+    return {k: cap_block(v) for k, v in out.items()}
+
+
+NO_SECTION_POINTER = "failure detail filed under the stack record (no section named this PR's files)"
+
+
+def own_records(parts, who, res):
+    """Every attributed PR without a part of its own gets one: the pointer, then the shared `stack` block (or, when
+    every section was claimed by other PRs, the whole run's block), capped at FAILURE_LINES. The owner of an ejected
+    PR always finds the evidence under their own PR."""
+    shared = parts.get("stack") or cap_block(res["fblk"])
+    return {**{str(pr): [NO_SECTION_POINTER] + shared for pr in who if str(pr) not in parts}, **parts}
+
+
+def eject_precheck(st, res, who):
+    """A red full pre-check: each attributed PR keeps (and gets printed) the failures attributed to it, the rest goes
+    to "stack"; an attributed PR none of the sections names still gets its own record (own_records). Without a stack
+    state (--precheck-only) the block is printed once."""
+    rec = ejection_record(res, "precheck failed")
+    if not st:
+        return print_ejection("stack", {**rec, "block": cap_block(res["fblk"])})
+    parts = split_block(res["fblk"], who) or {k: [] for k in (sorted(who) or ["stack"])}
+    for key, block in own_records(parts, who, res).items():
+        record_ejection(st, [key], {**rec, "block": block})
+
+
+def warn_remote(res, label=""):
+    """The remote script's own warnings (@@WARN), named on stderr."""
+    for w in res["warn"]:
+        print(f"WARNING {label}{w}", file=sys.stderr)
+
+
+def retire_evidence(st):
+    """Remove the kept pytest logs of a stack at its real end of life (landed, retired red or superseded, split
+    cleanup), one bounded remote call per directory (#188). A failed removal is a named warning and its tag stays in
+    `ejections`, so every later --status retries it. Never called for a failed pre-check: that is when it is needed."""
+    recs = list((st.get("ejections") or {}).values())
+    pending = sorted({t for r in recs for t in r.get("tags", [])})
+    warn = []
+    for tag in pending:
+        why = remove_evidence(tag)
+        warn += [why] * bool(why)
+        for r in recs:
+            r["tags"] = [t for t in r.get("tags", []) if why or t != tag]
+    if pending:
+        save(st)
+    return warn
+
+
+def remove_evidence(tag):
+    """'' once <root>/evidence/<tag> is gone from the host, else the reason it is not."""
+    _, miss = precheck_env()
+    if miss or not EVIDENCE_TAG_RE.fullmatch(tag):
+        return f"evidence {tag}: not removed ({'missing environment ' + ', '.join(miss) if miss else 'unsafe tag'})"
+    try:
+        rc, out = ssh_run(f'timeout {EVIDENCE_RM_TIMEOUT} rm -rf -- "$HOME/{PRECHECK_ROOT}/evidence/{tag}"\n',
+                          EVIDENCE_RM_TIMEOUT + 30)
+    except subprocess.TimeoutExpired:
+        return f"evidence {tag}: removal timed out after {EVIDENCE_RM_TIMEOUT}s, kept on the pre-check host"
+    return "" if rc == 0 else f"evidence {tag}: removal failed rc={rc}: {out.strip()[-200:]}"
+
+
+def retire_stack(st, tips, reason, recheck=False):
+    """retire_branches, and at that real end of life (every branch gone) the evidence too. Not for a failed
+    pre-check."""
+    warn = retire_branches(st, tips, reason, **({"recheck": True} if recheck else {}))
+    return warn + (end_stack(st) if (st.get("retired") or {}).get("done") else [])
+
+
+def end_stack(st):
+    """The stack's real end of life (landed, or its branches retired): mark it, then remove its evidence."""
+    if (st.get("retired") or {}).get("reason") == PRECHECK_RETIRE_REASON:
+        if evidence_pending(st):
+            print(f"evidence kept: pre-check failed; removed by the age sweep after {EVIDENCE_TTL_DAYS} days")
+        return []
+    st["ended"] = True       # persisted by retire_evidence when something is pending: that is all a retry needs
+    return retire_evidence(st)
+
+
+def evidence_pending(st):
+    """True while any ejection of the stack still has an evidence directory on the host."""
+    return any(r.get("tags") for r in (st.get("ejections") or {}).values())
+
+
 def run_precheck(ref, st=None):
     """Pre-check `ref` on sidepiece. True when green, False when red; exits 4 when sidepiece cannot be used."""
     _, miss = precheck_env()
@@ -895,7 +1073,8 @@ def run_precheck(ref, st=None):
     tag = f"{re.sub(r'[^A-Za-z0-9._-]', '_', ref)[:40]}-{uuid.uuid4().hex[:8]}"
     t0 = time.time()
     try:
-        rc, out = ssh_run(precheck_setup_script(ref, tag) + precheck_run_script(), PRECHECK_TIMEOUT * 2 + 1800)
+        rc, out = ssh_run(precheck_setup_script(ref, tag) + precheck_run_script(len(st["prs"]) if st else 1),
+                         PRECHECK_TIMEOUT * 2 + 1800)
     except subprocess.TimeoutExpired:
         precheck_unreachable("the pre-check timed out")
     res = parse_precheck(out)
@@ -905,7 +1084,11 @@ def run_precheck(ref, st=None):
         precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
     if res["setup"]:
         die("PRECHECK FAILED (sidepiece setup): " + "; ".join(res["setup"]), 3)
-    ok = precheck_report(res, attribute(res, member_files(st)) if st else {})
+    who = attribute(res, member_files(st)) if st else {}
+    ok = precheck_report(res, who)
+    warn_remote(res)
+    if not ok:
+        eject_precheck(st, res, who)
     print(f"precheck wall time {int(time.time() - t0)}s")
     return ok
 
@@ -1020,8 +1203,11 @@ def targeted_groups_script():
     """Remote part: one pytest session per top-level root (ci.yml #13084: autobot-backend and autobot-slm-backend must
     not share a session), the SLM group on the SLM interpreter, rc = worst group, all FAILED ids, and the last
     TARGETED_GROUP_TAIL lines of any group that ended in a collection/usage error (rc not 0/1). pytest's basetemp is on
-    disk beside the worktree (never the host tmpfs, #175) and removed by the caller's trap."""
-    return f'''echo "@@SEL ${{#SEL[@]}}"; export PATH="$V/bin:$PATH"; S=$SECONDS
+    disk beside the worktree (never the host tmpfs, #175) and removed by the caller's trap. A failing group's log is
+    kept under $R/evidence/<tag> (@@EVID), with the @@FBLK failure block of every failing test (#188); a passing
+    group's log is removed."""
+    return fblk_function() + f'''echo "@@SEL ${{#SEL[@]}}"; export PATH="$V/bin:$PATH"; S=$SECONDS
+E="$R/evidence/${{W##*/}}"
 export AUTOBOT_RATCHET_BASE_REF={TARGETED_BASE_REF}
 SLM_PY="$V/bin/python"; [ -x "$R/venvs/slm/bin/python" ] && SLM_PY="$R/venvs/slm/bin/python"
 declare -A GRP; for f in "${{SEL[@]}}"; do g="${{f%%/*}}"; case "$f" in */*) ;; *) g=.;; esac; GRP[$g]+="$f"$'\n'; done
@@ -1035,8 +1221,10 @@ for g in $(printf '%s\n' "${{!GRP[@]}}" | sort); do
   echo "@@GROUP $g rc=$r n=${{#G[@]}}"
   grep -E '^(FAILED|ERROR) ' "$GL" | sed 's/^/@@FAIL /'
   if [ "$r" -ne 0 ] && [ "$r" -ne 1 ]; then tail -n {TARGETED_GROUP_TAIL} "$GL" | sed "s|^|@@PTAIL [$g] |"; fi
-  [ "$r" -gt "$RC" ] && RC=$r; rm -f "$GL"
+  [ "$r" -gt "$RC" ] && RC=$r
+  if [ "$r" -ne 0 ]; then mkdir -p "$E" && mv -f "$GL" "$E/"; else rm -f "$GL"; fi
 done
+[ -d "$E" ] && echo "@@EVID $E" && fblk "$E"/*.log
 echo "@@PYTEST rc=$RC seconds=$((SECONDS-S))"
 '''
 
@@ -1049,7 +1237,7 @@ def targeted_script(n, cands, tag, merge_sha, head_sha):
     q = shlex.quote
     return "set -u\nrenice -n 19 $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/targeted-{tag}"; M="$R/mirror.git"; export PYTHONDONTWRITEBYTECODE=1
-cleanup() {{ rm -rf "$W.bt";
+{evidence_sweep_script()}cleanup() {{ rm -rf "$W.bt";
   if [ -d "$W" ]; then git -C "$M" worktree remove "$W" >/dev/null 2>&1 || echo "@@DIRTY $W"; fi
   git -C "$M" worktree prune >/dev/null 2>&1; }}
 trap cleanup EXIT
@@ -1101,8 +1289,12 @@ def targeted_one(n):
         precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
     verdict, dirty = targeted_verdict(out)
     if verdict.startswith("fail"):
-        for line in parse_precheck(out)["ptail"]:
+        res = parse_precheck(out)
+        for line in res["ptail"]:
             print(f"#{n} {line}")
+        EJECTIONS[n] = merge_ejection(EJECTIONS.get(n), ejection_record(res, verdict))
+        print_ejection(f"#{n}", EJECTIONS[n])
+    warn_remote(parse_precheck(out), f"#{n}: ")
     for w in dirty:
         print(f"WARNING #{n}: throwaway worktree {w} is DIRTY and was NOT removed (no --force)", file=sys.stderr)
     return verdict
@@ -1182,7 +1374,7 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None):
     state = {"id": sid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "base": base, "prs": steps,
              "tip": tip, "tip_tree": tree, "branch": f"stack/{sid}", "run_id": None, "landed": [],
              "ours": stack_ours([x["pr"] for x in steps]), "base_tree": base_tree, "parent": on,
-             "diff_base": diff_base, "precheck": precheck}
+             "diff_base": diff_base, "precheck": precheck, "ejections": ejections_state()}
     return finish_build(state, dry)
 
 
@@ -1232,9 +1424,12 @@ def gate_precheck(st):
     return True
 
 
+PRECHECK_RETIRE_REASON = "pre-check failed, never dispatched"   # its evidence is kept: only the age sweep removes it
+
+
 def retire_failed_precheck(st):
     """The branch was pushed but never dispatched: retire it; a failure names the retry command."""
-    warn = retire_branches(st, {st["branch"]: st["tip"]}, "pre-check failed, never dispatched")
+    warn = retire_branches(st, {st["branch"]: st["tip"]}, PRECHECK_RETIRE_REASON)
     warn_out(warn + [f"{st['id']}: retry: stack-land --split {st['id']} --cleanup"] * bool(warn))
 
 
@@ -1332,13 +1527,21 @@ def retire_on_status(sid, status, concl):
     state file. Both the state and the run are read again under the lock: the decision is made on the fresh status,
     conclusion and re-run flag, never on what was read before a --split could have run."""
     if status != "completed" or concl == "success":
-        return
+        return retry_evidence_on_status(sid)
 
     def go():
         st = load(sid)
         fresh, fresh_concl, _, _ = run_info(st)
         warn_out(retire_if_concluded(st, fresh, fresh_concl, lambda: run_ended_at(st)))
     retire_under_lock(go)
+
+
+def retry_evidence_on_status(sid):
+    """A landed or retired stack whose evidence removal failed is retried by --status, under the lock; a stack with
+    nothing pending never takes it."""
+    st = load(sid)
+    if st.get("ended") and evidence_pending(st):
+        retire_under_lock(lambda: warn_out(retire_evidence(load(sid))))
 
 
 def retry_unfinished_retire(sid, st):
@@ -1664,6 +1867,7 @@ def land_cleanup(st, warn, slow=None):
         return "refused by gate cleanup-tree-check: main's tree != stack tip tree after the last merge"
     unhold_merged(st, warn, slow)
     delete_stack_branch(st, warn, slow)
+    warn += end_stack(st)
     start_scan(st, slow)
     return None
 
@@ -1894,15 +2098,17 @@ def retire_if_concluded(st, status, concl, ended=None):
     (`split_gate`, gh run rerun --failed) is still to come, until RETIRE_GRACE_HOURS after it completed. A stack with
     branches left from an earlier attempt is retried."""
     rec = st.get("retired") or {}
-    if rec.get("done") or st.get("bisect"):
+    if rec.get("done"):
+        return retire_evidence(st) if st.get("ended") else []
+    if st.get("bisect"):
         return []
     if rec:
-        return retire_branches(st, rec["tips"], rec["reason"])
+        return retire_stack(st, rec["tips"], rec["reason"])
     if status != "completed" or concl == "success":
         return []
     if concl in RED_CONCLUSIONS and not st.get("rerun") and (wait := red_grace_over(st, ended)):
         return [w for w in wait if w != "wait"]
-    return retire_branches(st, {st["branch"]: st["tip"]}, f"run concluded {concl or 'without a conclusion'}")
+    return retire_stack(st, {st["branch"]: st["tip"]}, f"run concluded {concl or 'without a conclusion'}")
 
 
 def supersede_one(new, mine, f):
@@ -1915,7 +2121,7 @@ def supersede_one(new, mine, f):
     status, concl, _, _ = run_info(old)
     if status != "completed" or concl == "success":
         return []
-    return retire_branches(old, stack_tips(old), f"superseded by stack {new['id']}")
+    return retire_stack(old, stack_tips(old), f"superseded by stack {new['id']}")
 
 
 def supersede_older(new):
@@ -1977,7 +2183,7 @@ def scratch_after(st, done):
         print(f"KEPT scratch branches {scratch_branches(st)}: the split did not finish; fix it (or rebuild a stack of "
               f"the remaining PRs), then `stack-land --split {st['id']} --cleanup` deletes them")
         return 0
-    bad = retire_branches(st, stack_tips(st), "split finished", recheck=True)
+    bad = retire_stack(st, stack_tips(st), "split finished", recheck=True)
     warn_out(bad)
     if bad:
         print(f"re-run --split {st['id']} --cleanup to retry the branches above", file=sys.stderr)
@@ -2092,7 +2298,7 @@ def cmd_split(sid):
 def cmd_split_cleanup(sid):
     """Delete every scratch branch of a split (stack + probes); rc 1 when any delete failed."""
     st = load(sid)
-    bad = retire_branches(st, stack_tips(st), "split --cleanup", recheck=True)
+    bad = retire_stack(st, stack_tips(st), "split --cleanup", recheck=True)
     print("\n".join(f"NOT deleted: {e}" for e in bad) or "scratch branches deleted")
     return 1 if bad else 0
 

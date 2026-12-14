@@ -5,6 +5,9 @@
 # Uses --match-head-commit so a head that moves between check and merge is refused by GitHub.
 set -u
 REPO=mrveiss/AutoBot-AI; S=~/.claude/scripts
+# GitHub's wording for a refusal that waiting or retrying cannot fix: base-branch policy, rulesets, required approvals.
+# A "required status check ... expected/pending" refusal is transient, so it is NOT here: it counts as a retry.
+POLICY_RE='base branch policy|ruleset|repository rule|approving review'
 for p in "$@"; do
   sha=$(gh pr view "$p" --repo $REPO --json headRefOid -q .headRefOid) || { echo "#$p ? no PR"; continue; }
   g=$($S/ci-gate "$p"); case "$g" in *" ${sha:0:9} GREEN") ;; *) echo "#$p SKIP gate: $g"; continue;; esac
@@ -20,10 +23,16 @@ for p in "$@"; do
   # and wait (bounded) right before the merge. Exit 3 = dual mode before cutover: keep today's behaviour.
   f=$($S/pr-coordinator --findings-gate "$p" 2>&1); frc=$?
   case $frc in 0|3) ;; *) echo "#$p SKIP findings gate: $f"; continue;; esac
-  if gh pr merge "$p" --repo $REPO --admin --merge --match-head-commit "$sha" >/dev/null 2>&1; then
+  # #60: keep GitHub's own reason. A policy/ruleset refusal is `merge BLOCKED by policy` (pr-coordinator raises
+  # ATTENTION and stops retrying that head); anything else (head moved, bad sha, network) is `merge refused`.
+  if err=$(gh pr merge "$p" --repo $REPO --admin --merge --match-head-commit "$sha" 2>&1 >/dev/null); then
     gh pr edit "$p" --repo $REPO --remove-label land-next >/dev/null 2>&1
     echo "#$p MERGED at ${sha:0:9} ($b)"; merged=1
-  else echo "#$p merge refused (head moved or blocked)"; fi
+  else
+    reason=$(printf '%s\n' "$err" | grep -m1 . | cut -c1-200); reason=${reason:-no reason given by gh}
+    if printf '%s' "$err" | grep -qiE "$POLICY_RE"; then echo "#$p merge BLOCKED by policy: $reason"
+    else echo "#$p merge refused: $reason"; fi
+  fi
 done
 # Owner rule 2026-09-19: main moving must surface new conflicts in every open PR at once.
 # conflict-scan keeps its own scratch repo; borrow this checkout's objects so its first run is not a full clone.

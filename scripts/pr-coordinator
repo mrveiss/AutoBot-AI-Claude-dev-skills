@@ -1565,11 +1565,15 @@ def prune_seen(seen, now=None):
     per-day keys."""
     cut = int(now or time.time()) - SEEN_MAX_AGE_SECS
     for k, v in list(seen.items()):
-        if any(t in k for t in (":dispatch:", ":ref-dispatchable:", ":ahead:", ":mb:", ":behind:", ":tick-key")):
+        if any(t in k for t in (":dispatch:", ":ref-dispatchable:", ":ahead:", ":mb:", ":behind:", ":tick-key",
+                                ":merge-policy-stop:")):
             ts = v.get("ts") if isinstance(v, dict) else None
             if not isinstance(ts, (int, float)) or ts < cut:
                 del seen[k]
         elif re.match(r"^\d+:preflight:[0-9a-f]+$", k):        # the pre-flight dispatch marker (a plain timestamp)
+            if not isinstance(v, (int, float)) or v < cut:
+                del seen[k]
+        elif re.match(r"^\d+:merge-policy-block:", k):        # the page-once marker (a plain timestamp)
             if not isinstance(v, (int, float)) or v < cut:
                 del seen[k]
         elif re.match(r"^queue-runaway:\d{4}-\d{2}-\d{2}$", k):
@@ -2685,6 +2689,43 @@ def slot_ci_phase(n, p, blocked, seen, log, attention, skip_dispatch=False):
     return True
 
 
+MERGE_POLICY_BLOCK = "merge BLOCKED by policy"   # safe-merge's line prefix for a ruleset/policy refusal (#60)
+# A policy stop re-arms after this long, so a ruleset change is retried too.
+MERGE_POLICY_STOP_SECS = int(os.environ.get("PR_COORD_MERGE_POLICY_STOP_SECS", "21600"))
+REVIEW_SIG_JQ = '[.reviewDecision, ([.latestReviews[]? | select(.state == "APPROVED")] | length)] | @tsv'
+
+
+def review_signature(n):
+    """The PR's reviewDecision and approving-review count: a new approval or review change moves it."""
+    out = sh("gh", "pr", "view", str(n), "--repo", REPO, "--json", "reviewDecision,latestReviews", "-q", REVIEW_SIG_JQ)
+    return out.strip() or "unreadable"
+
+
+def merge_policy_stopped(n, p, seen, sig):
+    """True while a policy block recorded at this head still holds: same head, same review signature, inside the TTL."""
+    rec = seen.get(f"{n}:merge-policy-stop:{p['headRefOid']}")
+    if not isinstance(rec, dict) or time.time() - rec.get("ts", 0) >= MERGE_POLICY_STOP_SECS:
+        return False
+    return rec.get("sig") == sig
+
+
+def merge_via_safe_merge(n, p, seen, log, attention):
+    """Merge through safe-merge. A policy/ruleset refusal records a stop for this head AND the review state read BEFORE
+    the merge call (an approval arriving meanwhile must re-arm, not be recorded inside the block); it pages once per
+    (head, review state) and is not retried until a new approval, a review change, a new head or the TTL re-arms it.
+    A head race or other refusal is only logged, so the next tick retries it."""
+    sig = review_signature(n)
+    if merge_policy_stopped(n, p, seen, sig):
+        return
+    out = sh(str(S / "safe-merge"), str(n))
+    log.append(out)
+    if MERGE_POLICY_BLOCK in out:
+        head = p["headRefOid"]
+        seen[f"{n}:merge-policy-stop:{head}"] = {"sig": sig, "ts": int(time.time())}
+        reason = out.split(MERGE_POLICY_BLOCK + ":", 1)[-1].strip()[:200]
+        _page_once(n, p, "merge-policy-block", f"{head}:{sig}", seen, attention, reason=reason)
+
+
 def slot_land_phase(n, p, r, seen, log, attention):
     """Review, threads, migration-gate and merge for a green slot PR (merged at once; slots land in arrival order via land_order). Never gated by the proof gate."""
     rv = r.hgetall(f"lg:pr:{n}")
@@ -2713,7 +2754,7 @@ def slot_land_phase(n, p, r, seen, log, attention):
     else:
         log.append(f"merge #{n}")
         if not DRY:
-            log.append(sh(str(S / "safe-merge"), str(n)))
+            merge_via_safe_merge(n, p, seen, log, attention)
 
 
 def dispatch_release_checks(n, p, seen, log, attention):
@@ -2905,7 +2946,7 @@ def release_promotion_phase(prs, r, seen, log, attention):
         else:
             log.append(f"merge release promotion #{n}")
             if not DRY:
-                log.append(sh(str(S / "safe-merge"), str(n)))
+                merge_via_safe_merge(n, p, seen, log, attention)
 
 
 def land_order(slots, order=()):
