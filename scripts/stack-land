@@ -617,12 +617,12 @@ def overlap_reason(n, files, inflight, locale=None):
 
 def shared_file_reason(sid, m, shared, locale, red):
     """Why the first of the `shared` files defers a candidate beside member #m of stack `sid`, "" when none does. For a
-    red stack awaiting its partial land only a hand-written file counts: generated files and locale JSON are regenerated
-    or merged at build, as beside any other stack."""
+    red stack awaiting its partial land a GENERATED file is exempt (regenerated at build); locale JSON still gets the
+    key-set check, as beside any other stack."""
     kind = f"red stack {sid}: partial land pending" if red else f"in-flight stack {sid}"
     for f in shared:
         is_locale = bool(LOCALE_RE.search(f))
-        if red and (f in GENERATED_FILES or is_locale):
+        if red and f in GENERATED_FILES:
             continue
         why = locale(sid, m, f) if locale and is_locale else ""
         if not (locale and is_locale) or why:
@@ -4609,19 +4609,31 @@ def land_partial(st, culprits, landable, jobs):
     return land_report(st, problem, restored, failed) or (1 if bad else 0)
 
 
+TRANSIENT_PROBLEM_RE = re.compile(r"step-timeout|step timed out|mergeable=UNKNOWN|pending|in_progress|queued", re.I)
+
+
+def problem_is_transient(problem):
+    """True for a land problem that may pass on a retry (a step timeout, a pending CI context, mergeable UNKNOWN), by
+    the member_refusal rule: anything that is a gate VERDICT (reason_is_verdict) is not."""
+    return bool(TRANSIENT_PROBLEM_RE.search(problem or "")) and not reason_is_verdict(problem)
+
+
 PARTIAL_MAX_TRIES = int(os.environ.get("STACK_LAND_PARTIAL_MAX_TRIES", "3"))   # failed attempts before `refused`
 
 
 def finish_partial(st, culprits, problem, bad=()):
     """Record the partial land's final verdict (`partial_verdict`) and retire the stack if anything merged: `landed`
     when a member merged; `ejected` when nothing merged and every culprit ejected. A failed merge or eject with nothing
-    landed is a try (`partial_tries`): pending until PARTIAL_MAX_TRIES, then `refused` with the problem."""
+    landed is a try (`partial_tries`): pending until PARTIAL_MAX_TRIES, then `refused` with the problem; a transient
+    problem (problem_is_transient) is pending and not counted."""
     failed = problem or (f"eject failed: {'; '.join(bad)}" if bad else "")
     if st["landed"]:
         st["partial_landed"] = {"culprits": culprits, "landed": list(st["landed"])}
         st["partial_verdict"] = {"verdict": "landed"}
     elif not failed:
         st["partial_verdict"] = {"verdict": "ejected"}
+    elif problem_is_transient(problem) and not bad:
+        print(f"partial land pending: {problem} (transient, not counted as a try)")
     else:
         st["partial_tries"] = st.get("partial_tries", 0) + 1
         if st["partial_tries"] >= PARTIAL_MAX_TRIES:
@@ -5218,7 +5230,9 @@ def split_gate(st, refuse=None):
         print(f"stack run {st['run_id']} red: re-running once before counting it red")
         return 2
     if "main_ok" not in st and (why := main_ci_why(st["base"])):
-        (refuse or die)(f"refused: {why}: fix main before bisecting")
+        if refuse:               # a partial land: a red main is transient (it may be fixed), so no verdict is recorded
+            print(f"partial land pending: main CI is red: {why}")
+        die(f"refused: {why}: fix main before bisecting")
     st["main_ok"] = True
     return None
 

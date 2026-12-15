@@ -88,6 +88,12 @@ class Retire(FakeRemote):
         SL.retire_if_concluded(st, "completed", "failure")
         self.assertEqual(self.deleted(), ["stack/20261213-1400"])
 
+    def test_a_red_stack_with_no_verdict_past_the_age_cap_is_retired(self):
+        old = SL.datetime.datetime.now() - SL.datetime.timedelta(hours=SL.INFLIGHT_MAX_AGE_HOURS + 1)
+        st = stack(rerun=True, created=old.isoformat())
+        SL.retire_if_concluded(st, "completed", "failure")
+        self.assertEqual(self.deleted(), ["stack/20261213-1400"])
+
     def test_delete_is_leased_on_the_recorded_tip(self):
         SL.retire_if_concluded(stack(rerun=True, partial_verdict=REFUSED), "completed", "failure")
         self.assertEqual(self.events[-2][:3], ("delete", "stack/20261213-1400", True))

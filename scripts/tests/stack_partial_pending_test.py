@@ -53,7 +53,10 @@ class Pending(unittest.TestCase):
         red_entry = [("s1", SL.RedPending({8: {"a.py", "autobot-frontend/src/i18n/locales/en.json"}}))]
         self.assertEqual(SL.overlap_reason(5, {"a.py"}, red_entry),
                          "shares a.py with #8 of red stack s1: partial land pending")
-        self.assertEqual(SL.overlap_reason(5, {"autobot-frontend/src/i18n/locales/en.json"}, red_entry), "")
+        loc = "autobot-frontend/src/i18n/locales/en.json"
+        self.assertEqual(SL.overlap_reason(5, {loc}, red_entry, lambda sid, m, f: ""), "")       # disjoint keys: ok
+        self.assertEqual(SL.overlap_reason(5, {loc}, red_entry, lambda sid, m, f: "both change key a"),
+                         f"shares {loc} with #8 of red stack s1: partial land pending (both change key a)")
         gen = sorted(SL.GENERATED_FILES)[0]
         self.assertEqual(SL.overlap_reason(5, {gen}, [("s1", SL.RedPending({8: {gen}}))]), "")
         self.assertIn("shares " + gen, SL.overlap_reason(5, {gen}, [("s1", {8: {gen}})]))    # in-flight: still defers
@@ -118,6 +121,19 @@ class Verdict(unittest.TestCase):
         self.assertIn("merge failed", st["partial_verdict"]["why"])
         self.assertEqual(SL.PARTIAL_MAX_TRIES, 3)
 
+    def test_a_transient_problem_is_not_counted_as_a_try_a_gate_verdict_is(self):
+        for problem in ("#7 refused by gate step-timeout: merge took too long", "metadata checks at head: x:pending",
+                        "#7: mergeable=UNKNOWN"):
+            st = red()
+            SL.finish_partial(st, [8], problem)
+            self.assertNotIn("partial_tries", st, problem)
+            self.assertNotIn("partial_verdict", st)
+        for problem in ("#7 refused by gate main-moved: live main != expected",
+                        "no ledger approve at head abc pending"):
+            st = red()
+            SL.finish_partial(st, [8], problem)
+            self.assertEqual(st["partial_tries"], 1, problem)
+
     def test_failed_ejects_are_not_ejected_they_are_a_try(self):
         st = red()
         SL.finish_partial(st, [7, 8], None, ["#7: label failed"])
@@ -146,13 +162,17 @@ class Verdict(unittest.TestCase):
                     SL.cmd_land_partial("s1")
             self.assertEqual(self.saved[-1]["partial_verdict"]["verdict"], "refused")
 
-    def test_the_main_ci_and_branch_refusals_of_the_gate_record_refused(self):
-        st = red(created=SL.datetime.datetime.now().isoformat(), rerun=True, base="m")
+    def test_a_red_main_leaves_the_stack_pending_with_a_named_line(self):
+        st = red(rerun=True, base="m")
         with mock.patch.object(SL, "run_info", return_value=("completed", "failure", "", "")), \
-                mock.patch.object(SL, "main_ci_why", return_value="main ci red"), mock.patch("builtins.print"):
+                mock.patch.object(SL, "main_ci_why", return_value="main ci red"), mock.patch("builtins.print") as pr:
             with self.assertRaises(SystemExit):
                 SL.split_gate(st, lambda why: SL.refuse_partial(st, why))
-        self.assertIn("main ci red", self.saved[-1]["partial_verdict"]["why"])
+        self.assertEqual(self.saved, [])
+        self.assertNotIn("partial_verdict", st)
+        self.assertIn("partial land pending: main CI is red: main ci red", [c.args[0] for c in pr.call_args_list])
+
+    def test_a_retired_branch_gate_refusal_records_refused(self):
         st2 = red(retired={"reason": "x", "tips": {}}, branch="stack/s1", tip="t")
         with mock.patch.object(SL, "remote_tip", return_value=""), mock.patch("builtins.print"):
             with self.assertRaises(SystemExit):
