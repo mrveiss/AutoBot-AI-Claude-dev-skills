@@ -57,8 +57,9 @@ def setUpModule():
     FARM = Path(_farm_dir.name)
     for tool in FARM_TOOLS:
         src = next((Path(d) / tool for d in FARM_DIRS if (Path(d) / tool).exists()), None)
-        if src:
-            (FARM / tool).symlink_to(src)
+        if src is None:
+            raise RuntimeError(f"FARM_TOOLS: {tool} not found in {FARM_DIRS}: the hermetic tool farm is incomplete")
+        (FARM / tool).symlink_to(src)
 
 
 def tearDownModule():

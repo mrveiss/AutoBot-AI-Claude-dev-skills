@@ -4,6 +4,7 @@ resolved against the step's working directory and the tip's files, the parsed co
 The real job log (trimmed, redacted) is real_ci_fixtures/job_vitest.log."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -68,6 +69,42 @@ class Vitest(unittest.TestCase):
     def test_the_job_without_a_working_directory_resolves_by_a_unique_suffix_or_not_at_all(self):
         self.assertEqual(SL.resolve_lint_path("vitest", SPECS[0], None, TREE), f"{FE}/{SPECS[0]}")
         self.assertEqual(SL.resolve_lint_path("vitest", SPECS[0], None, TREE | {f"other/{SPECS[0]}"}), None)
+
+    def test_unhandled_errors_with_clean_cases_are_a_gap(self):
+        text = fixture()
+        for extra in ("Errors  1 error", "\u23af\u23af Unhandled Errors \u23af\u23af"):
+            broken = text.replace(" Test Files  3", f" {extra}\n Test Files  3")
+            self.assertIn("unhandled errors", read(broken)[0]["gap"])
+
+    def test_a_colourised_log_reads_the_same(self):
+        coloured = "\n".join(f"\x1b[31m{l}\x1b[39m" if " FAIL " in l else f"\x1b[1m{l}\x1b[22m"
+                             for l in fixture().splitlines()) + "\n"
+        res, cases, who = read(coloured)
+        self.assertEqual(res["gap"], "")
+        self.assertEqual(sorted(c["name"] for c in cases), sorted(SPECS))
+        self.assertEqual(sorted(who), [1, 2, 3])
+
+    def test_the_partial_plan_does_not_land_the_vitest_culprits(self):
+        res, cases, who = read(fixture())
+        job = {"name": "vitest", "conclusion": "failure", "who": who, "gap": "", "cases": cases}
+        why, culprits, landable = SL.partial_plan([1, 2, 3, 4, 5], FILES, [job])
+        self.assertEqual((why, culprits), ("", [1, 2, 3]))
+        self.assertEqual(landable, [4, 5])
+
+    def test_any_file_of_the_frontend_package_but_docs_markdown_is_a_co_culprit(self):
+        files = {1: {f"{FE}/src/__snapshots__/a.snap"}, 2: {f"{FE}/src/x.css"}, 3: {f"{FE}/vitest.config.mts"},
+                 4: {f"{FE}/docs/guide.md"}, 5: {"docs/x.md"}, 6: {"autobot-backend/a.py"}, 7: {f"{FE}/src/a.svg"}}
+        tree = set().union(*files.values()) | {f"{FE}/{SPECS[0]}"}
+        who = SL.lint_who(("vitest", SPECS[0], FE), files, tree)
+        self.assertEqual(sorted(who), [1, 2, 3, 7])
+        self.assertEqual(sorted(SL.lint_who(("tsc", SPECS[0], FE), files, tree)), [3])     # tsc: its own set only
+
+    def test_lint_beside_vitest_cases_is_a_gap_not_a_silent_lint_answer(self):
+        lines = ["src/a.ts(1,2): error TS2322: x", "FAIL  " + SPECS[0] + " > s > c"]
+        with mock.patch.object(SL, "lint_gap", return_value=([("tsc", "src/a.ts", None)], "")):
+            items, gap = SL.noncase_failures(lines, True)
+        self.assertEqual(len(items), 1)
+        self.assertIn("lint failures beside vitest failures", gap)
 
     def test_a_pytest_job_and_a_lint_job_are_read_as_before(self):
         text = fixture().replace(" FAIL  ", " FALL  ")                                # no vitest case line left
