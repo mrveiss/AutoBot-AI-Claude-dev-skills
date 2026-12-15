@@ -350,5 +350,12 @@
 "autobot-backend/tests/api/integration_credential_ref_test.py",
 "autobot-frontend/src/types/generated/api.ts"
 ]
-}
+},
+"churn": [
+22663,
+23184,
+22551,
+23219,
+22666
+]
 }

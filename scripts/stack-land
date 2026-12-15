@@ -1275,6 +1275,17 @@ def member_files(st):
             for s in st.get("prs", [])}
 
 
+def parse_churn(name_status):
+    """True when a `git diff --name-status` adds, deletes or renames a file (pure)."""
+    return any(l[:1] in ("A", "D", "R") for l in name_status.splitlines())
+
+
+def member_churn(st):
+    """[pr] of the members that add, delete or rename files vs the recorded base (they change a population count)."""
+    return [s["pr"] for s in st.get("prs", [])
+            if parse_churn(git("diff", "--name-status", f"{st['base']}...{s['head']}")[1])]
+
+
 def attribute(res, files_by_pr, with_blocks=False):
     """Failing test files and every member-touched path named in the failure output -> {pr: sorted files}.
     with_blocks also reads the failure blocks (the assertion text names the offending file, #194)."""
@@ -3293,7 +3304,7 @@ INFRA_CONCLUSIONS = ("cancelled", "timed_out", "startup_failure")
 LOG_STAMP_RE = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ")
 FAIL_LINE_RE = re.compile(r"^\s*(?:FAILED|ERROR|FAIL)\s+[\w./@-]+\.(?:py|ts|tsx|js|vue)\b")
 # pytest's summary line, `=== 1 failed, 9 passed in 5s ===`
-SUMMARY_RE = re.compile(r"^=+ (.+) in [\d.]+s(?: \([\d:]+\))? =+$")
+SUMMARY_RE = re.compile(r"^=*\s*(.+?) in [\d.]+s(?: \([\d:]+\))?\s*=*$")     # with or without the `=` footers (-q)
 COUNT_RE = re.compile(r"(\d+) (?:failed|errors?)\b")
 FAILURES_RE = re.compile(r"^=+ (?:FAILURES|ERRORS) =+$")
 SECTION_RE = re.compile(r"^=+ [^=].* =+$")
@@ -3308,20 +3319,20 @@ MUST_RUN_KEYS = ("python-shard", "smoke-test")
 
 
 def failure_blocks(lines):
-    """(case names, attribution lines) of the `=== FAILURES ===` / `=== ERRORS ===` section: each `___ name ___` header
-    is one case; its traceback `path:line:` locations and `E` lines name the files. App log noise
+    """[{name, lines}] of the `=== FAILURES ===` / `=== ERRORS ===` section: each `___ name ___` header opens one case;
+    its traceback `path:line:` locations and `E` lines are that case's own evidence. App log noise
     (`ERROR api.x: ...`, captured-log sections) matches neither and is ignored."""
-    cases, named, inside = [], [], False
+    blocks, inside = [], False
     for l in lines:
         if FAILURES_RE.match(l):
             inside = True
         elif inside and SECTION_RE.match(l):
             inside = False
         elif inside and (m := CASE_RE.match(l)):
-            cases.append(m.group(1))
-        elif inside and (LOCATION_RE.match(l) or l.startswith(("E ", "> "))):
-            named.append(l)
-    return cases, named
+            blocks.append({"name": m.group(1), "lines": []})
+        elif inside and blocks and (LOCATION_RE.match(l) or l.startswith(("E ", "> "))):
+            blocks[-1]["lines"].append(l)
+    return blocks
 
 
 def reported_failures(lines):
@@ -3329,20 +3340,24 @@ def reported_failures(lines):
     return sum(int(n) for l in lines if (m := SUMMARY_RE.match(l)) for n in COUNT_RE.findall(m.group(1)))
 
 
-def parse_job_log(text):
+def parse_job_log(text, failed=True):
     """A job log -> the dict attribute() reads (fails, ptail, atail, fblk) plus `gap`: why the failures it names cannot
     be taken as ALL of the job's failures ("" = covered). A log is incomplete when empty, carrying GitHub's own
     truncation notice, or without the job-end markers; so are parsed cases short of the failed count the pytest summary
     printed. Test NAMES that merely say "truncated" are not a notice."""
     lines = [LOG_STAMP_RE.sub("", l) for l in text.splitlines()]
-    cases, named = failure_blocks(lines)
+    blocks = failure_blocks(lines)
+    cases, named = [b["name"] for b in blocks], [x for b in blocks for x in b["lines"]]
     fails = [l.strip().split(" ", 1)[1] for l in lines if FAIL_LINE_RE.match(l)]
     reported, seen, gap = reported_failures(lines), max(len(fails), len(cases)), ""
     if not text.strip() or any(LOG_CUT_RE.match(l) for l in lines) or not any(m in text for m in LOG_END_MARKERS):
         gap = "its log is empty, truncated or incomplete"
     elif seen < reported:
         gap = f"the log reports {reported} failed but only {seen} failure case(s) were parsed"
-    return {"fails": fails, "ptail": [], "atail": [], "gap": gap, "fblk": named, "cases": cases, "reported": reported}
+    elif failed and reported == 0:
+        gap = "the job failed but its log has no pytest failed/error count to check the cases against"
+    return {"fails": fails, "ptail": [], "atail": [], "gap": gap, "fblk": named, "cases": cases, "blocks": blocks,
+            "reported": reported}
 
 
 SLUG_RE = re.compile(r"\[([a-z0-9]+(?:-[a-z0-9]+){2,})\]")      # a guard id such as `[exception-text-to-client-scan]`
@@ -3453,23 +3468,41 @@ def must_run_problem(rows, graph):
     return ""
 
 
-def partial_plan(order, files_by_pr, jobs, landed=(), coverage=""):
+def case_refusal(jobs):
+    """Why a failing job cannot be attributed ("" = every job and every one of its cases is owned). A case that names
+    no file a member changes, and no guard id a member owns, refuses the whole land: its owner is unknown."""
+    for j in jobs:
+        if j["conclusion"] in INFRA_CONCLUSIONS:
+            return f"infra failure, not a test failure: {j['name']} [{j['conclusion']}]"
+        if j.get("gap") or not j["who"]:
+            return f"unattributed failure: {j['name']} [{j['conclusion']}] " + (
+                j.get("gap") or "names no file a member changes")
+        if bare := [c["name"] for c in j.get("cases", []) if not c["who"] and not c["slug"]]:
+            return f"unattributed failure case(s) in {j['name']}: {', '.join(bare)} name no file a member changes"
+    return ""
+
+
+def slug_only_cases(jobs):
+    """[(job, case, [prs])] of the cases attributed ONLY by the guard id they name (no changed file named)."""
+    return [(j["name"], c["name"], sorted(c["slug"])) for j in jobs for c in j.get("cases", [])
+            if not c["who"] and c["slug"]]
+
+
+def partial_plan(order, files_by_pr, jobs, landed=(), coverage="", churn=()):
     """(refusal, culprits, landable) for a red stack (pure). `order`: member PRs in stack order; `jobs`: one dict per
-    failing job {name, conclusion, who: {pr: files}, gap}. Refused when `coverage` names a masked or missing job, or
-    unless EVERY failing job is attributed to a member with its log fully covered and no infra failure. Landable =
-    members, in stack order, that are no culprit, touch no file the failures name AND share no changed file with any
-    culprit (the merged tree lacks the culprits' changes, so a member that builds on them could break main)."""
+    failing job {name, conclusion, who: {pr: files}, gap, cases}. Refused when `coverage` names a masked or missing job,
+    or unless EVERY failing job and case is attributed (case_refusal). A case attributed only by its guard id makes
+    every member in `churn` (adds or deletes files: the guarded scope cannot be derived, and a population floor counts
+    files) a co-culprit. Landable = members, in stack order, that are no culprit, touch no file the failures name AND
+    share no changed file with any culprit (the merged tree lacks the culprits' changes)."""
     if coverage:
         return f"run coverage: {coverage}", [], []
     if not jobs:
         return "no failing job could be read: the red cannot be attributed", [], []
-    for j in jobs:
-        if j["conclusion"] in INFRA_CONCLUSIONS:
-            return f"infra failure, not a test failure: {j['name']} [{j['conclusion']}]", [], []
-        if j.get("gap") or not j["who"]:
-            what = j.get("gap") or "names no file a member changes"
-            return f"unattributed failure: {j['name']} [{j['conclusion']}] {what}", [], []
-    culprits = [n for n in order if any(n in j["who"] for j in jobs)]
+    if why := case_refusal(jobs):
+        return why, [], []
+    co = set(churn) if slug_only_cases(jobs) else set()
+    culprits = [n for n in order if n in co or any(n in j["who"] for j in jobs)]
     named = {f for j in jobs for fl in j["who"].values() for f in fl}
     theirs = set().union(*(files_by_pr.get(n, set()) for n in culprits))
     landable = [n for n in order if n not in culprits and n not in landed
@@ -3504,16 +3537,39 @@ def attributed_jobs(rows, files_by_pr, graph=None):
             continue
         lrc, text, _ = gh_api(f"repos/{REPO}/actions/jobs/{jid}/logs")
         res = parse_job_log(text if not lrc else "")
-        who = attribute_log(res, files_by_pr) if not res["gap"] else {}
-        jobs.append({"name": name, "conclusion": concl, "who": who, "gap": res["gap"]})
+        cases = attribute_cases(res, files_by_pr) if not res["gap"] else []
+        jobs.append({"name": name, "conclusion": concl, "gap": res["gap"], "cases": cases,
+                     "who": attribute_log(res, files_by_pr) if cases else {}})
     return jobs
 
 
+def log_cases(res):
+    """[(case name, the res dict attribute() reads for that case alone)]: one per failure block (its header and own
+    lines), else one per FAILED line."""
+    empty = {"ptail": [], "atail": []}
+    if res.get("blocks"):
+        return [(b["name"], {**empty, "fails": [], "fblk": [b["name"]] + b["lines"]}) for b in res["blocks"]]
+    return [(f, {**empty, "fails": [f], "fblk": []}) for f in res["fails"]]
+
+
+def attribute_cases(res, files_by_pr):
+    """[{name, who, slug}] one per failed case, each attributed ON ITS OWN evidence: `who` = members whose changed
+    files the case names (attribute()); `slug` = members owning the guard the case names (slug_hits), looked up only
+    when `who` is empty. A case with neither is a case nobody owns."""
+    out = []
+    for name, r in log_cases(res):
+        who = attribute(r, files_by_pr, with_blocks=True)
+        slug = {} if who else slug_hits({**r, "cases": [name]}, files_by_pr)
+        out.append({"name": name, "who": who, "slug": slug})
+    return out
+
+
 def attribute_log(res, files_by_pr):
-    """attribute() over the parsed log, plus the members owning the guard a failure names (slug_hits)."""
-    who = attribute(res, files_by_pr, with_blocks=True)
-    for pr, fl in slug_hits(res, files_by_pr).items():
-        who[pr] = sorted(set(who.get(pr, [])) | set(fl))
+    """{pr: files} over every case of the log (exact and guard-id hits together)."""
+    who = {}
+    for c in attribute_cases(res, files_by_pr):
+        for pr, fl in {**c["slug"], **c["who"]}.items():
+            who[pr] = sorted(set(who.get(pr, [])) | set(fl))
     return who
 
 
@@ -3567,7 +3623,11 @@ def cmd_land_partial(sid):
     graph = stack_graph(st)
     jobs = attributed_jobs(rows, files, graph)
     why, culprits, landable = partial_plan([s["pr"] for s in st["prs"]], files, jobs, st.get("landed", []),
-                                           coverage_problem(rows, graph))
+                                           coverage_problem(rows, graph), member_churn(st))
+    for job, case, prs in slug_only_cases(jobs):
+        print(f"  SLUG-ONLY: {job}: case `{case}` attributed to {['#%d' % n for n in prs]} by the guard id it names, "
+              "not by a file it names; members adding or deleting files are co-culprits; main stays untested "
+              "until the next stack run verifies it")
     for j in jobs:
         print(f"  {j['name']} [{j['conclusion']}]: " + ("; ".join(f"#{n}: {', '.join(fl)}" for n, fl in
                                                          sorted(j["who"].items())) or "UNATTRIBUTED"))

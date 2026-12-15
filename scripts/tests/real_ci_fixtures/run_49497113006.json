@@ -53,7 +53,7 @@
 ],
 [
 152378967099,
-"provision-packages (kali)",
+"provision-packages (pool B)",
 "success"
 ],
 [
@@ -563,5 +563,14 @@
 "autobot_shared/sqlite_connection_test.py",
 "docs/architecture/Performance_and_Security_Optimizations.md"
 ]
-}
+},
+"churn": [
+23213,
+23188,
+22793,
+23157,
+22663,
+23118,
+22588
+]
 }

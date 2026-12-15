@@ -139,7 +139,7 @@ class PartialSelection(unittest.TestCase):
 
     def test_job_log_parse_feeds_attribute(self):
         log = ("2026-12-15T10:00:00.1234567Z FAILED repo_tests/t_b.py::test_x - assert\n2026-12-15T10:00:01Z E  boom\n"
-               "2026-12-15T10:00:02Z Post job cleanup.\n")
+               "2026-12-15T10:00:02Z ==== 1 failed in 1.00s ====\n2026-12-15T10:00:03Z Post job cleanup.\n")
         res = SL.parse_job_log(log)
         self.assertEqual(res["gap"], "")
         self.assertEqual(res["fails"], ["repo_tests/t_b.py::test_x - assert"])
@@ -157,8 +157,21 @@ class LogCoverage(unittest.TestCase):
     def test_fewer_parsed_failures_than_reported_is_a_gap(self):
         log = "FAILED a.py::t1\n==== 3 failed, 9 passed in 5s ====\n" + self.END
         self.assertIn("reports 3 failed but only 1", SL.parse_job_log(log)["gap"])
-        ok = "FAILED a.py::t1\nFAILED a.py::t2\n==== 2 failed, 9 passed ====\n" + self.END
+        ok = "FAILED a.py::t1\nFAILED a.py::t2\n==== 2 failed, 9 passed in 5s ====\n" + self.END
         self.assertEqual(SL.parse_job_log(ok)["gap"], "")
+
+    def test_quiet_mode_summary_without_equals_footers_is_counted(self):
+        body = "=== FAILURES ===\n_ test_a _\nx.py:1: in f\n_ test_b _\ny.py:2: in g\n"
+        quiet = body + "2 failed, 9 passed in 5.00s\n" + self.END
+        res = SL.parse_job_log(quiet)
+        self.assertEqual((res["reported"], res["gap"]), (2, ""))
+        self.assertIn("reports 2 failed but only 1", SL.parse_job_log(
+            quiet.replace("_ test_b _", "").replace("y.py:2: in g", "") )["gap"])
+
+    def test_a_failing_job_with_no_failed_count_is_a_gap(self):
+        res = SL.parse_job_log("FAILED a.py::t - boom\n" + self.END)
+        self.assertIn("no pytest failed/error count", res["gap"])
+        self.assertEqual(SL.parse_job_log("FAILED a.py::t\n" + self.END, failed=False)["gap"], "")
 
     def test_a_gap_makes_the_job_unattributed_and_refuses(self):
         job = {"name": "python-suite", "conclusion": "failure", "who": {}, "gap": "its log is empty, truncated"}

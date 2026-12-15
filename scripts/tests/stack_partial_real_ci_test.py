@@ -23,6 +23,10 @@ def run(rid):
     return d["order"], {int(k): set(v) for k, v in d["files"].items()}, [tuple(j) for j in d["jobs"]]
 
 
+def churn(rid):
+    return json.loads((FIX / f"run_{rid}.json").read_text(encoding="utf-8"))["churn"]
+
+
 def log(name):
     return (FIX / f"{name}.log").read_text(encoding="utf-8")
 
@@ -55,16 +59,41 @@ class RealRuns(unittest.TestCase):
             if concl in SL.FAIL_CONCLUSIONS and name not in down:
                 res = SL.parse_job_log(logs[name])
                 jobs.append({"name": name, "conclusion": concl, "gap": res["gap"],
-                             "who": SL.attribute_log(res, files) if not res["gap"] else {}})
-        return SL.partial_plan(order, files, jobs, [], SL.coverage_problem(rows, GRAPH)), down
+                             "cases": SL.attribute_cases(res, files), "who": SL.attribute_log(res, files)})
+        self.jobs = jobs
+        return SL.partial_plan(order, files, jobs, [], SL.coverage_problem(rows, GRAPH), churn(rid)), down
 
-    def test_python_suite_red_run_plans_the_owners_of_shard_1_and_3_as_culprits(self):
+    def test_python_suite_red_run_is_refused_for_the_case_nobody_owns(self):
+        """Shard 3's first case names only a test file no member changes (per-case attribution, N1): refused."""
         (why, culprits, landable), down = self.plan("49497113006", {
             "python-suite shard 1/8": log("shard1"), "python-suite shard 3/8": log("shard3")})
-        self.assertEqual(why, "")
-        self.assertEqual(culprits, [23188, 22663])
-        self.assertEqual(landable, [23213, 22640, 22793, 23157])
+        self.assertIn("unattributed failure case(s) in python-suite shard 3/8", why)
+        self.assertIn("test_a_failing_health_is_streamed_as_the_unhealthy_frame_without_its_cause", why)
+        self.assertEqual((culprits, landable), ([], []))
         self.assertEqual(down, {"python-suite"})         # the aggregate is downstream of the shards, not a failure
+
+    def test_with_that_case_owned_the_plan_names_slug_only_co_culprits(self):
+        owned = log("shard3").split("\n")
+        a = next(i for i, l in enumerate(owned) if "test_a_failing_health" in l and "_ test_" in l)
+        b = next(i for i, l in enumerate(owned) if "_ test_exception_text_does_not" in l)
+        shard3 = "\n".join(owned[:a] + owned[b:]).replace("2 failed", "1 failed")
+        (why, culprits, landable), _ = self.plan("49497113006", {
+            "python-suite shard 1/8": log("shard1"), "python-suite shard 3/8": shard3})
+        self.assertEqual(why, "")
+        # shard 3 names files (23188, 22663); shard 1's guard-floor case is owned by its guard id only (23188), so
+        # every member adding or deleting files is a co-culprit: only the member that changes files in place lands
+        self.assertEqual(culprits, [23213, 23188, 22793, 23157, 22663, 23118, 22588])
+        self.assertEqual(landable, [22640])
+        self.assertEqual(SL.slug_only_cases(self.jobs), [("python-suite shard 1/8", SL.parse_job_log(
+            log("shard1"))["cases"][0], [23188])])
+
+    def test_slug_only_without_churn_leaves_the_slug_owner_the_only_culprit(self):
+        order, files, _ = run("49497113006")
+        res = SL.parse_job_log(log("shard1"))
+        job = {"name": "s1", "conclusion": "failure", "gap": "", "cases": SL.attribute_cases(res, files),
+               "who": SL.attribute_log(res, files)}
+        self.assertEqual(SL.partial_plan(order, files, [job])[1], [23188])
+        self.assertEqual(SL.partial_plan(order, files, [job], churn=[22640])[1], [23188, 22640])
 
     def test_deployment_check_skipped_by_design_is_not_a_mask(self):
         _, _, rows = run("49497113006")
@@ -128,6 +157,101 @@ class RealLogs(unittest.TestCase):
         who = SL.slug_hits(SL.parse_job_log(log("shard1")), files)
         self.assertEqual(sorted(who), [23188])
         self.assertTrue(all("exception_text_to_client" in f for f in who[23188]))
+
+
+class LeafGuard(unittest.TestCase):
+    ALLOWED = {"api-wiring", "code-quality", "deployment-check", "fan-out", "frontend-related-specs",
+               "migration-matrix", "run-ai-security-review", "run-auto-fix-types", "run-codeql",
+               "run-npm-package-tests", "run-security", "run-slm-frontend", "smoke-test",
+               "startup-import-smoke", "unit-tests", "verify-generated-types", "verify-precommit-config"}
+
+    def test_the_leaf_set_of_the_real_graph_is_an_explicit_allowlist(self):
+        """A skipped leaf is exempt from the masking rule: a NEW leaf test job must be reviewed, not silently exempt."""
+        leaves = {k for k in GRAPH if not any(k in g["needs"] for g in GRAPH.values())}
+        self.assertEqual(leaves, self.ALLOWED)
+
+
+class PerCaseAttribution(unittest.TestCase):
+    TWO_CASES = (
+        "Complete job name: python-suite shard 2/8\n=== FAILURES ===\n_ test_owned _\n"
+        "autobot-backend/api/terminal_workspace.py:10: in f\nE   boom\n"
+        "_ test_orphan _\ntests/conftest.py:5: in fixture\nE   setup broke\n"
+        "=== short test summary info ===\n=== 2 failed, 5 passed in 3.00s ===\nPost job cleanup.\n")
+
+    def jobs(self, text=None):
+        _, files, _ = run("49497113006")
+        res = SL.parse_job_log(text or self.TWO_CASES)
+        return files, [{"name": "python-suite shard 2/8", "conclusion": "failure", "gap": res["gap"],
+                        "cases": SL.attribute_cases(res, files), "who": SL.attribute_log(res, files)}]
+
+    def test_each_case_is_attributed_on_its_own_evidence(self):
+        _, jobs = self.jobs()
+        self.assertEqual([bool(c["who"]) for c in jobs[0]["cases"]], [True, False])
+        self.assertEqual(sorted(jobs[0]["who"]), [22663])
+
+    def test_one_case_naming_only_a_file_no_member_changes_refuses_the_land(self):
+        files, jobs = self.jobs()
+        why, culprits, landable = SL.partial_plan([22663, 22640], files, jobs)
+        self.assertIn("unattributed failure case(s)", why)
+        self.assertIn("test_orphan", why)
+        self.assertEqual((culprits, landable), ([], []))
+
+    def test_the_whole_log_would_have_attributed_it_but_per_case_does_not(self):
+        files, jobs = self.jobs()
+        self.assertTrue(jobs[0]["who"])                       # job level looks fine: one case names a member file
+        self.assertTrue(SL.partial_plan([22663], files, jobs)[0])
+
+
+class PartialCommand(unittest.TestCase):
+    """cmd_land_partial end to end with the network and git stubbed: refusals and the slug-only report."""
+    def run_cmd(self, logs, rid="49497113006", extra=None):
+        order, files, rows = run(rid)
+        st = {"id": "s1", "prs": [{"pr": n} for n in order], "landed": []}
+        fake = lambda path, *a: (0, logs[int(path.split("/jobs/")[1].split("/")[0])], "")
+        patches = dict(load=st, untested_since="", split_gate=None, ensure_scratch=None, member_files=files,
+                       run_jobs=rows, stack_graph=GRAPH, member_churn=churn(rid))
+        from unittest import mock
+        with mock.patch.multiple(SL, **{k: mock.Mock(return_value=v) for k, v in patches.items()}), \
+                mock.patch.object(SL, "gh_api", side_effect=fake), \
+                mock.patch.object(SL, "land_partial", return_value=0) as land, mock.patch("builtins.print") as pr:
+            try:
+                rc = SL.cmd_land_partial("s1")
+            except SystemExit as e:
+                rc = e
+        return rc, land, [str(c.args[0]) for c in pr.call_args_list]
+
+    def test_a_second_partial_land_is_refused_before_anything_is_read(self):
+        from unittest import mock
+        with mock.patch.object(SL, "load", return_value={"id": "s2", "prs": []}), \
+                mock.patch.object(SL, "untested_since", return_value="s1"), \
+                mock.patch.object(SL, "split_gate") as gate, mock.patch.object(SL, "run_jobs") as rj, \
+                mock.patch.object(SL, "die", side_effect=SystemExit(1)) as die:
+            with self.assertRaises(SystemExit):
+                SL.cmd_land_partial("s2")
+        self.assertIn("untested since partial land of s1", die.call_args.args[0])
+        gate.assert_not_called()
+        rj.assert_not_called()
+
+    def test_slug_only_case_is_reported_with_its_member_and_lands_with_co_culprits(self):
+        owned = log("shard3").split("\n")
+        a = next(i for i, l in enumerate(owned) if "test_a_failing_health" in l and "_ test_" in l)
+        b = next(i for i, l in enumerate(owned) if "_ test_exception_text_does_not" in l)
+        shard3 = "\n".join(owned[:a] + owned[b:]).replace("2 failed", "1 failed")
+        logs = {152381140619: log("shard1"), 152381140636: shard3}
+        rc, land, out = self.run_cmd(logs)
+        self.assertEqual(rc, 0)
+        land.assert_called_once()
+        self.assertEqual(land.call_args.args[2], [22640])                 # landable
+        self.assertEqual(sorted(land.call_args.args[1]), sorted(churn("49497113006")))   # culprits
+        line = next(l for l in out if "SLUG-ONLY" in l)
+        self.assertIn("#23188", line)
+        self.assertIn("main stays untested", line)
+
+    def test_an_orphan_case_refuses_the_command_and_lands_nothing(self):
+        logs = {152381140619: PerCaseAttribution.TWO_CASES, 152381140636: log("shard3")}
+        rc, land, out = self.run_cmd(logs)
+        self.assertIsInstance(rc, SystemExit)
+        land.assert_not_called()
 
 
 class SecondPartialLand(unittest.TestCase):
