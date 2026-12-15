@@ -176,6 +176,33 @@ class FailedLinesBesideBlocks(unittest.TestCase):
         self.assertIn("reports 3 failed but only 2", SL.parse_job_log(text)["gap"])
 
 
+class CoverageMatchIsExact(unittest.TestCase):
+    def blocks(self, name, loc):
+        return [{"name": name, "lines": [f"{loc}:5: in f", "E boom"]}]
+
+    def test_names_differing_only_by_a_suffix_do_not_cover_each_other(self):
+        fails = ["a_test.py::test_foo - x", "a_test.py::test_foo_bar - x"]
+        self.assertEqual(SL.uncovered_fails(fails, self.blocks("test_foo", "a_test.py")),
+                         ["a_test.py::test_foo_bar - x"])
+
+    def test_param_suffix_must_match_exactly(self):
+        fails = ["a_test.py::test_x[a] - x", "a_test.py::test_x[b] - x"]
+        self.assertEqual(SL.uncovered_fails(fails, self.blocks("test_x[a]", "a_test.py")), ["a_test.py::test_x[b] - x"])
+        self.assertEqual(SL.uncovered_fails(["a_test.py::test_x - x"], self.blocks("test_x[a]", "a_test.py")),
+                         ["a_test.py::test_x - x"])
+
+    def test_class_qualified_header_covers_the_class_qualified_id(self):
+        fails = ["a_test.py::TestK::test_x[a.b] - x"]
+        self.assertEqual(SL.uncovered_fails(fails, self.blocks("TestK.test_x[a.b]", "a_test.py")), [])
+
+    def test_same_file_name_in_two_directories_is_not_the_same_file(self):
+        fails = ["b/test_x.py::test_t - x"]
+        self.assertEqual(SL.uncovered_fails(fails, self.blocks("test_t", "a/test_x.py")), fails)
+        self.assertEqual(SL.uncovered_fails(["a/test_x.py::test_t - x"], self.blocks("test_t", "a/test_x.py")), [])
+        self.assertEqual(SL.uncovered_fails(["test_x.py::test_t - x"], self.blocks("test_t", "a/test_x.py")),
+                         ["test_x.py::test_t - x"])
+
+
 class LogCoverage(unittest.TestCase):
     END = "Post job cleanup.\n"
 

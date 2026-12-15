@@ -3340,13 +3340,24 @@ def reported_failures(lines):
     return sum(int(n) for l in lines if (m := SUMMARY_RE.match(l)) for n in COUNT_RE.findall(m.group(1)))
 
 
+def split_test_id(name):
+    """(function name, `[param]` suffix) of a test name or id: `path::Class::test_x[a]` and the block header
+    `Class.test_x[a]` both give ("test_x", "[a]"); only the part before the first `[` is split on `::` / `.`."""
+    base, br, param = name.strip().partition("[")
+    return re.split(r"::|\.", base)[-1], (br + param if br else "")
+
+
 def uncovered_fails(fails, blocks):
     """The FAILED/ERROR lines (`path::Class::test[param] - msg`) that no failure block accounts for. A block covers a
-    line when its header holds the test's name and one of its own lines names the test file."""
+    line when its header is the same test (exact function name AND `[param]`, never a prefix) and one of its own
+    traceback locations is the same file (a whole normalised path, never a substring of another directory's)."""
     def covered(line):
         path, _, rest = line.split(" - ", 1)[0].strip().partition("::")
-        test = rest.rsplit("::", 1)[-1].split("[")[0]
-        return bool(test) and any(test in b["name"] and any(path in x for x in b["lines"]) for b in blocks)
+        want = split_test_id(rest)
+        return bool(want[0]) and any(
+            split_test_id(b["name"]) == want and any(
+                LOCATION_RE.match(x) and x.split(":", 1)[0].removeprefix("./") == path.removeprefix("./")
+                for x in b["lines"]) for b in blocks)
     return [f for f in fails if not covered(f)]
 
 
