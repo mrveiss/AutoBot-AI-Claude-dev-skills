@@ -362,6 +362,7 @@ def per_pr_ci_problems(n, head):
 
 CULPRIT_FILE = ".culprit-{}"   # STATE/.culprit-<pr>: {head, stack, main}, ONE file per PR (no read-modify-write, no
 #                                lock) and no .json suffix (not a stack state file); written only for a SOLE attribution
+STACK_CULPRIT_TTL_H = float(os.environ.get("STACK_CULPRIT_TTL_H", "24"))   # a record older than this is ignored, pruned
 CULPRIT_CONCLUSIONS = ("failure",)    # a cancelled, timed-out or never-started run/job is infrastructure, not a verdict
 
 
@@ -427,25 +428,40 @@ def prune_culprits():
         except (Exception, SystemExit) as e:
             print(f"warning: culprit record {p.name} kept, PR state unreadable ({e})", file=sys.stderr)
             continue
-        if rec is None or f["state"] != "OPEN" or f["headRefOid"] != rec["head"]:
+        if rec is None or f["state"] != "OPEN" or f["headRefOid"] != rec["head"] or culprit_expired(n):
             p.unlink(missing_ok=True)
 
 
-def main_changed_files(old):
-    """Files changed on origin/main since `old`; None when git cannot say."""
-    rc, out, _ = git("diff", "--name-only", f"{old}..origin/main")
-    return None if rc else set(out.split())
+def culprit_expired(n):
+    """True when PR n's record file is older than STACK_CULPRIT_TTL_H hours (bounds empty-scope, wide causes)."""
+    try:
+        age = time.time() - (STATE / CULPRIT_FILE.format(n)).stat().st_mtime
+        return age > STACK_CULPRIT_TTL_H * 3600
+    except OSError:
+        return False
+
+
+def main_changed_files(n, old):
+    """Files changed on origin/main since `old` (NUL-separated: names with spaces or non-ASCII characters survive);
+    None, with a warning naming PR n and the recorded sha, when git cannot say."""
+    rc, out, err = git("diff", "-z", "--name-only", f"{old}..origin/main")
+    if rc:
+        print(f"warning: #{n}: cannot diff origin/main against recorded main {old[:9]} ({err.strip()[:120]}); "
+              "culprit stays refused", file=sys.stderr)
+        return None
+    return {x for x in out.split("\0") if x}
 
 
 def culprit_problems(n, f):
     """A PR whose head is its recorded attributed-culprit head is refused: the same head is the same failure. Eligible
     again when the head moves, or when origin/main changed a file of the record's scope since the recorded main (the
     PR's own files and the files the failure named): the partial land's own merges touch neither. Fail closed both
-    ways: a main whose diff cannot be read stays refused, and a record with no main sha never expires on main."""
+    ways: a main whose diff cannot be read stays refused, and a record with no main sha never expires on main. A record
+    older than STACK_CULPRIT_TTL_H is ignored (and pruned) either way."""
     rec = read_culprit(n)
-    if rec is None or rec["head"] != f["headRefOid"]:
+    if rec is None or rec["head"] != f["headRefOid"] or culprit_expired(n):
         return []
-    if rec.get("main") and (changed := main_changed_files(rec["main"])) is not None \
+    if rec.get("main") and (changed := main_changed_files(n, rec["main"])) is not None \
             and changed & set(rec.get("files") or ()):
         return []
     return [f"attributed culprit of {rec.get('stack')} at {rec['head'][:9]}; "

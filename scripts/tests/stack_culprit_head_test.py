@@ -3,7 +3,7 @@ A SOLE culprit of a concluded red stack (plain `failure`, every case attributed)
 it while its head is unchanged and origin/main has not moved (a verdict naming the stack); a head move, a main
 merge, a closed PR or a transient, unattributed or co-culprit attribution leaves it eligible."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
-import importlib.machinery, importlib.util, io, threading, unittest
+import importlib.machinery, importlib.util, io, os, threading, time, unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
@@ -33,7 +33,7 @@ class Base(unittest.TestCase):
         self.main, self.diff = [M1], [set()]                      # origin/main's sha; files main changed since a record
         self.facts = {7: dict(OPEN), 8: {"state": "OPEN", "headRefOid": H2}}
         for name, kw in (("fresh_main_sha", {"side_effect": lambda: self.main[0]}),
-                         ("main_changed_files", {"side_effect": lambda old: self.diff[0]}),
+                         ("main_changed_files", {"side_effect": lambda n, old: self.diff[0]}),
                          ("pr_facts", {"side_effect": lambda n: self.facts[n]})):
             p = mock.patch.object(SL, name, **kw)
             p.start()
@@ -98,6 +98,16 @@ class Refusal(Base):
         SL.record_culprits(ST, [7], {7: {"b.ts"}}, [{**job([case(who=[7])]), "who": {7: ["a.ts"]}}])
         self.assertEqual(SL.read_culprit(7), {"head": H1, "stack": "s1", "main": M1, "files": ["a.ts", "b.ts"]})
 
+    def test_a_record_older_than_the_ttl_is_ignored_and_pruned(self):
+        SL.record_culprits(ST, [7])
+        self.assertEqual(len(SL.culprit_problems(7, {"headRefOid": H1})), 1)
+        old = time.time() - (SL.STACK_CULPRIT_TTL_H + 1) * 3600
+        os.utime(SL.STATE / ".culprit-7", (old, old))
+        self.assertEqual(SL.culprit_problems(7, {"headRefOid": H1}), [])
+        SL.prune_culprits()
+        self.assertEqual(SL.culprit_files(), [])
+        self.assertEqual(SL.STACK_CULPRIT_TTL_H, 24.0)
+
     def test_a_stray_temp_file_is_not_a_record_and_does_not_crash_pruning(self):
         (SL.STATE / ".culprit-7.1.tmp").write_text("{}", encoding="utf-8")
         SL.record_culprits(ST, [7])
@@ -111,6 +121,23 @@ class Refusal(Base):
             with redirect_stderr(err):
                 self.assertEqual(SL.culprit_problems(7, {"headRefOid": H1}), [])
             self.assertIn("warning: culprit record .culprit-7", err.getvalue())
+
+
+class MainDiff(unittest.TestCase):
+    def run_diff(self, rc, out, err=""):
+        with mock.patch.object(SL, "git", return_value=(rc, out, err)) as g, redirect_stderr(io.StringIO()) as e:
+            return SL.main_changed_files(7, "ab" * 20), g.call_args.args, e.getvalue()
+
+    def test_names_with_spaces_and_non_ascii_characters_survive_a_nul_separated_diff(self):
+        got, args, _ = self.run_diff(0, "dir/a b.ts\0src/\u00e9t\u00e9.vue\0")
+        self.assertEqual(got, {"dir/a b.ts", "src/\u00e9t\u00e9.vue"})
+        self.assertEqual(args[:3], ("diff", "-z", "--name-only"))
+
+    def test_an_unreadable_diff_warns_naming_the_pr_and_the_recorded_sha(self):
+        got, _, warn = self.run_diff(128, "", "bad object")
+        self.assertIsNone(got)
+        self.assertIn("#7", warn)
+        self.assertIn("abababab", warn)
 
 
 class Pruning(Base):
