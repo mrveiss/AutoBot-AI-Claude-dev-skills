@@ -3,12 +3,11 @@ A SOLE culprit of a concluded red stack (plain `failure`, every case attributed)
 it while its head is unchanged and origin/main has not moved (a verdict naming the stack); a head move, a main
 merge, a closed PR or a transient, unattributed or co-culprit attribution leaves it eligible."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
-import importlib.machinery, importlib.util, io, os, threading, time, unittest
+import importlib.machinery, importlib.util, io, os, subprocess, tempfile, threading, time, unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
-REAL_OWN = None
 PATH = str(Path(__file__).resolve().parents[1] / "stack-land")
 loader = importlib.machinery.SourceFileLoader("stack_land_culprit", PATH)
 SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_culprit", loader))
@@ -144,6 +143,7 @@ class MainDiff(unittest.TestCase):
         self.assertIn("abababab", warn)
 
 
+TREE = "7e" * 20
 C1, C2, C3, MS1, MS2, OTHER = ("c1" * 20, "c2" * 20, "c3" * 20, "e1" * 20, "e2" * 20, "f0" * 20)
 
 
@@ -151,19 +151,29 @@ class HeadMoves(Base):
     """A head move clears the record only with a commit of the PR's own; merges of origin/main alone do not (#232)."""
     def setUp(self):
         super().setUp()
-        self.rows, self.rc = [], {}                               # rev-list rows; forced rc by git subcommand
+        self.rows, self.rc, self.calls = [], {}, []               # rev-list rows; forced rc by subcommand; git calls
+        self.anc, self.ids, self.mt = 0, {}, (0, TREE + "\n", "")   # old is an ancestor; patch shas per ref; merge-tree
         p = mock.patch.multiple(SL, git=mock.Mock(side_effect=self.git), fetch_overlap=mock.DEFAULT,
                                 own_commits_since=REAL_OWN)
         p.start()
         self.addCleanup(p.stop)
 
     def git(self, *a, **k):
+        self.calls.append(a)
         if a[0] in self.rc:
             return self.rc[a[0]], "", "forced"
         if a[:2] == ("merge-base", "--is-ancestor"):
-            return (0 if a[2] in (MS1, MS2) else 1) if a[3] == "origin/main" else 0, "", ""   # old is an ancestor
-        if a[0] == "rev-list":
+            return (0 if a[2] in (MS1, MS2) else 1) if a[3] == "origin/main" else self.anc, "", ""
+        if a[:2] == ("rev-list", "--parents"):
             return 0, "\n".join(" ".join(r) for r in self.rows) + "\n", ""
+        if a[:2] == ("rev-list", "--no-merges"):
+            return 0, " ".join(self.ids.get(a[2], [])) + "\n", ""
+        if a[0] == "show":
+            return 0, f"diff --git a/f b/f\nindex 1..2\n@@ -1,2 +1,2 @@ ctx\n+{a[-1]}\n", ""
+        if a[0] == "merge-tree":
+            return self.mt
+        if a[:2] == ("rev-parse", f"{C2}^{{tree}}") or a[0] == "rev-parse":
+            return 0, TREE + "\n", ""
         return 0, "", ""
 
     def refused(self, head):
@@ -188,15 +198,56 @@ class HeadMoves(Base):
         SL.prune_culprits()
         self.assertEqual(SL.culprit_files(), [])
 
-    def test_a_rewritten_history_clears_and_an_unreadable_one_keeps_the_record_with_a_warning(self):
+    def test_an_unreadable_history_keeps_the_record_with_a_warning(self):
         SL.record_culprits(ST, [7])
-        self.rc["merge-base"] = 1                                 # `old` is no longer an ancestor: force-pushed
-        self.assertEqual(self.refused(C3), 0)
         self.rc["merge-base"] = 128                               # git cannot read it
         err = io.StringIO()
         with redirect_stderr(err):
             self.assertEqual(self.refused(C3), 1)
         self.assertIn("unreadable", err.getvalue())
+
+    def test_a_recorded_head_that_is_gone_is_a_rewritten_history_and_clears(self):
+        SL.record_culprits(ST, [7])
+        self.rc["cat-file"] = 1                                   # `old` is not in the repository any more
+        self.assertEqual(self.refused(C3), 0)
+
+    def test_a_rebase_keeps_the_record_only_when_the_patches_are_the_same(self):
+        SL.record_culprits(ST, [7])
+        self.anc = 1                                              # `old` is no longer an ancestor: rebased / rewritten
+        self.ids = {H1: ["p1", "p2"], C3: ["p1", "p2"]}
+        self.assertEqual(self.refused(C3), 1)                     # same patch ids: a pure rebase onto newer main
+        self.ids = {H1: ["p1", "p2"], C3: ["p1", "p9"]}
+        self.assertEqual(self.refused(C3), 0)                     # a changed patch is the PR's own work
+
+    def test_an_evil_merge_counts_as_own_and_an_unverifiable_one_keeps_the_record(self):
+        SL.record_culprits(ST, [7])
+        self.rows = [[C1, H1, MS1]]
+        self.mt = (0, "ab" * 20 + "\n", "")                       # merge-tree's tree differs from the commit's
+        self.assertEqual(self.refused(C1), 0)
+        self.mt = (1, "", "")                                     # conflicts: the resolution is the PR's work
+        self.assertEqual(self.refused(C1), 0)
+        self.mt = (129, "", "unknown option --write-tree")        # old git: cannot verify, fail closed
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(self.refused(C1), 1)
+        self.assertIn("merge-tree failed", err.getvalue())
+
+    def test_an_octopus_merge_of_main_only_is_main_only(self):
+        SL.record_culprits(ST, [7])
+        self.rows = [[C2, H1, MS1, MS2]]
+        self.assertEqual(self.refused(C2), 1)
+        self.rows = [[C2, H1, MS1, OTHER]]                        # one parent is not an origin/main ancestor
+        self.assertEqual(self.refused(C2), 0)
+
+    def test_the_history_is_read_once_per_planning_pass(self):
+        SL.record_culprits(ST, [7])
+        self.rows = [[C1, H1, MS1]]
+        SL.begin_planning_pass()
+        self.addCleanup(SL.end_planning_pass)
+        for _ in range(3):
+            self.assertEqual(self.refused(C1), 1)
+        self.assertEqual(len([c for c in self.calls if c[:2] == ("rev-list", "--parents")]), 1)
+        self.assertEqual(len([c for c in self.calls if c[0] == "fetch"]), 1)       # origin/main fetched once
 
     def test_main_moved_in_a_named_file_still_re_admits_a_merges_only_head(self):
         SL.record_culprits(ST, [7], {7: {"own.ts"}}, [job([case(who=[7])])])
@@ -204,6 +255,74 @@ class HeadMoves(Base):
         self.assertEqual(self.refused(C1), 1)
         self.diff[0] = {"own.ts"}                                 # main changed a file the failure named
         self.assertEqual(self.refused(C1), 0)
+
+
+def clean_env():
+    """No inherited GIT_* (a pre-commit hook runs with GIT_INDEX_FILE set: a test repo must never use it)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return {**env, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@t"}
+
+
+def git_in(d, *a):
+    return subprocess.run(["git", "-C", str(d), *a], env=clean_env(), text=True, capture_output=True,
+                          check=True).stdout.strip()
+
+
+def merge_tree_supported():
+    with tempfile.TemporaryDirectory() as d:
+        git_in(d, "init", "-q")
+        git_in(d, "commit", "-q", "--allow-empty", "-m", "x")
+        return subprocess.run(["git", "-C", d, "merge-tree", "--write-tree", "HEAD", "HEAD"], env=clean_env(),
+                              capture_output=True).returncode == 0
+
+
+class RealRepo(Base):
+    """own_commits_since against real git: an origin with a PR ref, a scratch clone, a real main merge (#232)."""
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.o, self.sc = Path(tmp.name) / "origin", Path(tmp.name) / "scratch"
+        git_in(tmp.name, "init", "-q", "-b", "main", str(self.o))
+        self.commit("a.txt", "base\n")
+        git_in(self.o, "checkout", "-q", "-b", "pr")
+        self.commit("p.txt", "own\n")
+        self.old = git_in(self.o, "rev-parse", "HEAD")
+        git_in(self.o, "update-ref", "refs/pull/7/head", self.old)
+        git_in(tmp.name, "clone", "-q", str(self.o), str(self.sc))
+        for p in (mock.patch.object(SL, "SCRATCH", self.sc), mock.patch.object(SL, "own_commits_since", REAL_OWN)):
+            p.start()
+            self.addCleanup(p.stop)
+        SL._OVERLAP_FETCHED.clear()
+
+    def commit(self, name, text):
+        (self.o / name).write_text(text, encoding="utf-8")
+        git_in(self.o, "add", name)
+        git_in(self.o, "commit", "-q", "-m", name)
+
+    def head(self):
+        new = git_in(self.o, "rev-parse", "HEAD")
+        git_in(self.o, "update-ref", "refs/pull/7/head", new)
+        return new
+
+    @unittest.skipUnless(merge_tree_supported(), "git here has no merge-tree --write-tree (2.38+)")
+    def test_a_real_merge_of_main_keeps_the_record(self):
+        git_in(self.o, "checkout", "-q", "main")
+        self.commit("m.txt", "main moved\n")
+        git_in(self.o, "checkout", "-q", "pr")
+        git_in(self.o, "merge", "-q", "--no-ff", "main", "-m", "merge main")
+        self.assertIs(SL.own_commits_since(7, self.old, self.head()), False)
+
+    def test_a_real_non_merge_commit_is_the_prs_own(self):
+        self.commit("q.txt", "more own work\n")
+        self.assertIs(SL.own_commits_since(7, self.old, self.head()), True)
+
+    def test_a_real_force_push_of_a_changed_patch_is_the_prs_own(self):
+        git_in(self.o, "checkout", "-q", "main")
+        git_in(self.o, "checkout", "-q", "-B", "pr2")
+        self.commit("p.txt", "different own work\n")
+        self.assertIs(SL.own_commits_since(7, self.old, self.head()), True)
 
 
 class Pruning(Base):

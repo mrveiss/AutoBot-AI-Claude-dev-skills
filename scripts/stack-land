@@ -45,7 +45,7 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
 import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, subprocess, sys
-import tempfile, time, uuid
+import hashlib, tempfile, time, uuid
 import urllib.parse
 from pathlib import Path
 
@@ -438,38 +438,107 @@ def head_cleared(n, rec, head):
     return head != rec["head"] and own_commits_since(n, rec["head"], head) is True
 
 
+_OWN_MEMO = None            # {(pr, old, new): bool} while a planning pass is open (begin_planning_pass)
+_MAIN_FETCHED = [False]     # origin/main fetched once in this planning pass
+
+
 def own_commits_since(n, old, new):
-    """Whether PR n's commits `old`..`new` include one of the PR's own: a non-merge commit, or a merge that is not a
-    merge of origin/main into the PR line (its parents are not [the line (`old` or a commit of the range), an
-    origin/main ancestor]). Commits origin/main already holds are not the PR's. A rewritten history (`old` no longer
-    an ancestor) counts as own. None, with a warning, when the history cannot be read: the record is kept (fail
-    closed)."""
+    """Whether PR n's commits `old`..`new` include one of the PR's own (scan_own_commits), memoised per planning pass.
+    None, with a warning, when the history cannot be read: the record is kept (fail closed)."""
+    key = (n, old, new)
+    if _OWN_MEMO is not None and key in _OWN_MEMO:
+        return _OWN_MEMO[key]
     try:
-        fetch_overlap([(n, new)])
-        if git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")[0]:
-            raise OSError("fetch of origin/main failed")
-        anc = git("merge-base", "--is-ancestor", old, new)[0]
-        if anc not in (0, 1):
-            raise OSError(f"{old[:9]} is not readable")
-        if anc == 1:
-            return True
-        rc, out, err = git("rev-list", "--parents", f"{old}..{new}", "--not", "origin/main")
-        if rc:
-            raise OSError(err.strip()[:120])
+        got = scan_own_commits(n, old, new)
     except (SystemExit, OSError, subprocess.SubprocessError) as e:
         print(f"warning: #{n}: history {old[:9]}..{new[:9]} unreadable ({e}); culprit record kept", file=sys.stderr)
         return None
+    if _OWN_MEMO is not None:
+        _OWN_MEMO[key] = got
+    return got
+
+
+def fetch_main_once():
+    """Fetch origin/main (once per planning pass; every call outside one), then drop origin_main_sha's memo so the pass
+    resolves it fresh. OSError when the fetch fails."""
+    if _MAIN_FETCHED[0]:
+        return
+    if git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")[0]:
+        raise OSError("fetch of origin/main failed")
+    _MAIN_SHA.clear()
+    _MAIN_FETCHED[0] = _OWN_MEMO is not None
+
+
+def scan_own_commits(n, old, new):
+    """True when `old`..`new` holds a commit of the PR's own: a non-merge commit, or a merge that is not a merge of
+    origin/main into the PR line (is_own_commit). Commits origin/main already holds are not the PR's. A recorded head
+    that is gone, or no longer an ancestor, is a rewritten history: own, unless it is a pure rebase (same patches,
+    same_patches). OSError when git cannot read the history."""
+    fetch_overlap([(n, new)])
+    fetch_main_once()
+    if git("cat-file", "-e", f"{old}^{{commit}}")[0]:
+        return True                  # `old` is not in the repository any more: the branch was rewritten
+    anc = git("merge-base", "--is-ancestor", old, new)[0]
+    if anc not in (0, 1):
+        raise OSError(f"{old[:9]} is not readable")
+    if anc == 1:
+        return not same_patches(old, new)
+    rc, out, err = git("rev-list", "--parents", f"{old}..{new}", "--not", "origin/main")
+    if rc:
+        raise OSError(err.strip()[:120])
     rows = [line.split() for line in out.splitlines() if line.strip()]
-    return any(not main_only_merge(row, {old} | {r[0] for r in rows}) for row in rows)
+    line = {old} | {r[0] for r in rows}
+    return any(is_own_commit(row, line) for row in rows)
 
 
-def main_only_merge(row, line):
-    """True for a two-parent commit `row` ([sha, parent, parent]) that merges an origin/main ancestor into the PR line
-    (`line`: the recorded head and the range's commits)."""
+def is_own_commit(row, line):
+    """`row` = [sha, parents...]. A non-merge commit is the PR's own; a merge is not when it only merges origin/main
+    into the PR line (main_only_topology) and its tree is what that merge produces (merge_is_clean)."""
+    return len(row) < 3 or not (main_only_topology(row, line) and merge_is_clean(row))
+
+
+def main_only_topology(row, line):
+    """True when exactly one parent of the merge is on the PR line (`line`: the recorded head and the range's commits)
+    and every other parent is an origin/main ancestor (an octopus merge of main included)."""
+    parents = row[1:]
+    mine = [p for p in parents if p in line]
+    return len(mine) == 1 and all(git("merge-base", "--is-ancestor", p, "origin/main")[0] == 0
+                                  for p in parents if p not in line)
+
+
+def merge_is_clean(row):
+    """False for an evil merge: the commit's tree differs from `git merge-tree --write-tree <p1> <p2>` (its conflict
+    resolution or hand edits changed code, so it is the PR's own). An octopus merge is not verified (merge-tree takes
+    two parents). OSError when merge-tree cannot run (git older than 2.38 has no --write-tree): fail closed."""
     if len(row) != 3:
-        return False
-    return any(a in line and git("merge-base", "--is-ancestor", b, "origin/main")[0] == 0
-               for a, b in ((row[1], row[2]), (row[2], row[1])))
+        return True
+    rc, out, err = git("merge-tree", "--write-tree", row[1], row[2])
+    if rc == 1:
+        return False                 # conflicts: the resolution is the PR's own work
+    if rc or not out.split():
+        raise OSError(f"git merge-tree failed ({err.strip()[:80]})")
+    return out.split()[0] == git("rev-parse", f"{row[0]}^{{tree}}")[1].strip()
+
+
+def own_patch_ids(ref):
+    """Sorted patch fingerprints (diff without index lines and hunk numbers) of `ref`'s non-merge commits that
+    origin/main does not hold; OSError when git cannot list or show them."""
+    rc, out, err = git("rev-list", "--no-merges", ref, "--not", "origin/main")
+    if rc:
+        raise OSError(err.strip()[:120])
+    ids = []
+    for sha in out.split():
+        rc, patch, err = git("show", "--format=", "--patch", "--no-color", sha)
+        if rc:
+            raise OSError(err.strip()[:120])
+        body = [re.sub(r"^@@ .*? @@", "@@", x) for x in patch.splitlines() if not x.startswith("index ")]
+        ids.append(hashlib.sha1("\n".join(body).encode("utf-8")).hexdigest())
+    return sorted(ids)
+
+
+def same_patches(old, new):
+    """True when the PR's own commits are the same patches at `old` and `new` (a pure rebase or amend-less rewrite)."""
+    return own_patch_ids(old) == own_patch_ids(new)
 
 
 def culprit_expired(n):
@@ -934,8 +1003,9 @@ _RUN_READS = None       # {(stack id, run id): (status, conclusion)} of the conc
 
 def begin_planning_pass():
     """Start caching the concluded run reads (stack_in_flight and partial_pending read each run once per pass)."""
-    global _RUN_READS
-    _RUN_READS = {}
+    global _RUN_READS, _OWN_MEMO
+    _RUN_READS, _OWN_MEMO = {}, {}
+    _MAIN_FETCHED[0] = False
 
 
 def run_status(st):
@@ -5352,8 +5422,8 @@ def main():
 
 
 def end_planning_pass():
-    global _RUN_READS
-    _RUN_READS = None
+    global _RUN_READS, _OWN_MEMO
+    _RUN_READS = _OWN_MEMO = None
 
 
 def dispatch_plan_build(a):
