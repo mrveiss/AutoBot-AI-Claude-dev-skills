@@ -27,6 +27,7 @@ class Locale(unittest.TestCase):
         self.rc = {}                                       # git subcommand -> forced return code
         SL._LOCALE_CLASH.clear()
         SL._OVERLAP_FETCHED.clear()
+        SL._MAIN_SHA.clear()
         self.state = {"s1": {"prs": [{"pr": 7, "head": "hm"}]}}
         p = [mock.patch.object(SL, "git", side_effect=self.git), mock.patch.object(SL, "fetch_overlap"),
              mock.patch.object(SL, "stack_state", side_effect=self.state.get)]
@@ -111,6 +112,16 @@ class Locale(unittest.TestCase):
         self.rc.clear()
         self.assertEqual(SL.inflight_overlap(5, [F], [("s1", {7: {F}})], "hn"), "")      # re-read, not the old failure
         self.assertIn(("mainsha", 5, "hn", 7, "hm", F), SL._LOCALE_CLASH)
+
+    def test_origin_main_is_resolved_once_per_planning_pass(self):
+        self.blobs.update(hn=doc(a="X"), hm=doc(g="Y"))
+        for m in (7, 8):
+            self.state["s1"] = {"prs": [{"pr": 7, "head": "hm"}, {"pr": 8, "head": "hm"}]}
+            SL.locale_clash(5, "hn", "s1", m, F)
+        self.assertEqual(len([c for c in self.calls if c == ("rev-parse", "origin/main")]), 1)
+        SL._MAIN_SHA.clear()                                   # the next pass resolves it again
+        SL.locale_clash(5, "hn", "s1", 7, F)
+        self.assertEqual(len([c for c in self.calls if c == ("rev-parse", "origin/main")]), 2)
 
     def test_a_pair_is_judged_once_per_planning_pass(self):
         self.blobs.update(hn=doc(a="X"), hm=doc(g="Y"))

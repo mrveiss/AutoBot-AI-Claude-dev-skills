@@ -603,6 +603,16 @@ def locale_texts(n, head, m, mh, f):
     return (base_n, ours, base_m, theirs, anc), ""
 
 
+_MAIN_SHA = []                    # origin/main's sha, resolved once per planning pass (plan_prs clears it)
+
+
+def origin_main_sha():
+    """origin/main's sha, resolved once per planning pass; "" (not remembered) when git cannot say."""
+    if not _MAIN_SHA and (sha := git("rev-parse", "origin/main")[1].strip()):
+        _MAIN_SHA.append(sha)
+    return _MAIN_SHA[0] if _MAIN_SHA else ""
+
+
 def locale_clash(n, head, sid, m, f):
     """"" when candidate PR n (at `head`) and member #m of in-flight stack `sid` change DISJOINT keys of locale file `f`
     and git's textual 3-way merge of the file is clean, else why not. Fail closed: an unreadable head, an unfetchable
@@ -611,7 +621,7 @@ def locale_clash(n, head, sid, m, f):
     mh = next((x["head"] for x in (stack_state(sid) or {}).get("prs", []) if x["pr"] == m), None)
     if not head or not mh:
         return LOCALE_UNREADABLE
-    main = git("rev-parse", "origin/main")[1].strip()
+    main = origin_main_sha()
     key = (main, n, head, m, mh, f)
     if key in _LOCALE_CLASH:
         return _LOCALE_CLASH[key]
@@ -775,6 +785,7 @@ def plan_prs(nums, mx, refused=None, inflight=(), seen=None, report=True):
     `stop` is None unless nothing was eligible. `seen` (a list) collects the candidates examined, in order; `report`
     False leaves the "not considered" line to the caller (a build prints it after its backfill)."""
     ok = []
+    _MAIN_SHA.clear()
     for i, n in enumerate(nums):
         if len(ok) >= mx:
             if report:
@@ -4308,10 +4319,11 @@ def lint_who(item, files_by_pr, repo_files):
     return who
 
 
-# Files that cannot change a vitest run: Python sources and stubs, requirements files, and anything under the backend
-# package. Every other changed file is a vitest co-culprit (root workflows, .nvmrc, .npmrc, package*.json,
-# vitest.workspace.*, sibling frontend packages' assets): fail closed, the exemption list is the precise one.
-VITEST_BACKEND_ONLY_RE = re.compile(r"^autobot-backend/|\.pyi?$|(?:^|/)requirements[^/]*\.txt$")
+# Files that cannot change a vitest run: Python sources and stubs, requirements files and anything inside a
+# `requirements*/` directory. NOT backend JSON/YAML (schemas, OpenAPI: a frontend test may read them), and NOT anything
+# under the frontend package (a `.py` there is still a co-culprit, see lint_co_culprit). Every other changed file is a
+# vitest co-culprit (root workflows, .nvmrc, .npmrc, package*.json, vitest.workspace.*, sibling packages' assets).
+VITEST_BACKEND_ONLY_RE = re.compile(r"\.pyi?$|(?:^|/)requirements[^/]*\.txt$|(?:^|/)requirements[^/]*/")
 
 
 def lint_co_culprit(kind, f, wd, path):
@@ -4319,11 +4331,13 @@ def lint_co_culprit(kind, f, wd, path):
     vitest can depend on files in and outside its package (snapshots, styles, fixtures, vitest.config.*, root
     workflows and tool-version files), so every changed file is one except VITEST_BACKEND_ONLY_RE files and `.md`
     under a `docs/` directory OUTSIDE the spec's package (wd, else the resolved path's top directory). Fail closed."""
+    # Trade-off, intentional: a vitest failure blames every member that is not backend-only or out-of-package docs, so
+    # a partial land of a frontend-heavy stack recovers only those members.
     if kind == "vitest":
         pkg = (wd or path.split("/", 1)[0]) + "/"
         if f.endswith(".md") and "docs" in f.split("/")[:-1] and not f.startswith(pkg):
             return False
-        return not VITEST_BACKEND_ONLY_RE.search(f)
+        return f.startswith(pkg) or not VITEST_BACKEND_ONLY_RE.search(f)
     return kind == "tsc" and bool(TS_AFFECTING_RE.search(f.rsplit("/", 1)[-1]))
 
 

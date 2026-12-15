@@ -103,9 +103,10 @@ class Vitest(unittest.TestCase):
         files = {1: {".github/workflows/ci.yml"}, 2: {".nvmrc"}, 3: {".npmrc"}, 4: {"package.json"},
                  5: {"vitest.workspace.ts"}, 6: {"autobot-shared-ui/src/a.svg"}, 7: {f"{FE}/src/docs/a.md"},
                  8: {"autobot-backend/data.json"}, 9: {"scripts/x.py"}, 10: {"docs/a.md"},
-                 11: {"requirements-ci/a.txt"}}
+                 11: {"requirements-ci/a.txt"}, 12: {"autobot-backend/openapi.yaml"}, 13: {f"{FE}/tools/gen.py"},
+                 14: {"autobot-backend/api/x.py", "requirements/base.in"}}
         tree = set().union(*files.values()) | {f"{FE}/{SPECS[0]}"}
-        self.assertEqual(sorted(SL.lint_who(("vitest", SPECS[0], FE), files, tree)), [1, 2, 3, 4, 5, 6, 7, 11])
+        self.assertEqual(sorted(SL.lint_who(("vitest", SPECS[0], FE), files, tree)), [1, 2, 3, 4, 5, 6, 7, 8, 12, 13])
 
     def test_only_a_docs_header_line_is_an_unhandled_errors_gap(self):
         text = fixture().replace(" Test Files  3", " Vitest caught an Unhandled Errors note\n Test Files  3")
