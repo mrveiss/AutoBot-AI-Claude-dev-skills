@@ -1,0 +1,14 @@
+2026-12-15T08:49:49.4748919Z Complete job name: python-suite shard 1/8
+2026-12-15T09:08:40.3494572Z =================================== FAILURES ===================================
+2026-12-15T09:08:40.3495185Z _ test_every_declared_floor_is_pinned_to_its_population[exception-text-to-client-scan] _
+2026-12-15T09:08:40.3498733Z repo_tests/reach_declarations_test.py:347: in test_every_declared_floor_is_pinned_to_it ~
+2026-12-15T09:08:40.3499221Z     reach.verify_floor(_REPO_ROOT)
+2026-12-15T09:08:40.3499539Z repo_tests/_reach.py:331: in verify_floor
+2026-12-15T09:08:40.3499843Z     raise ReachFloorError(stale)
+2026-12-15T09:08:40.3501026Z E   repo_tests._reach.ReachFloorError: [exception-text-to-client-scan] floor 3083 sits  ~
+2026-12-15T09:08:40.3502684Z E   the window against a population of 3266 is [3066, 3266] -- its bottom is the gap bo ~
+2026-12-15T09:08:40.3503755Z E   Re-measure rather than carrying a number across (#15928): the value above is this r ~
+2026-12-15T09:08:40.3897186Z =========================== short test summary info ============================
+2026-12-15T09:08:40.3950449Z ==== 1 failed, 9776 passed, 51 skipped, 124 warnings in 1104.16s (0:18:24) =====
+2026-12-15T09:09:51.0858320Z ================== 9 passed, 80 warnings in 67.08s (0:01:07) ===================
+2026-12-15T09:09:52.4093708Z Cleaning up orphan processes

@@ -1,0 +1,47 @@
+Complete job name: short-check
+=================================== FAILURES ===================================
+________________ test_no_grandfathered_file_grows_past_the_base ________________
+repo_tests/frontend_file_size_ratchet_test.py:111: in test_no_grandfathered_file_grows_past_the_base
+    assert found == {}, f"grandfathered files grew, or are new, against the merge base: {found}"
+E   AssertionError: grandfathered files grew, or are new, against the merge base: {'autobot-frontend/src/components/ ~
+E   assert {'autobot-fro... base 1126))'} == {}
+E     
+E     Left contains 1 more item:
+E     {'autobot-frontend/src/components/analytics/CodebaseAnalytics.vue': '1129 '
+E                                                                         'lines at '
+E                                                                         'HEAD, '
+E                                                                         'over '
+E                                                                         'max(limit '
+E                                                                         '600, '
+E                                                                         'min(ceiling '
+E                                                                         '1151, '
+E                                                                         'base '
+E                                                                         '1126))'}
+E     
+E     Full diff: (-: missing in left side, +: extra in left side)
+E     - {}
+E     + {
+E     +     'autobot-frontend/src/components/analytics/CodebaseAnalytics.vue': '1129 lines at HEAD, over max(limit 6 ~
+E     + }
+________________ test_no_grandfathered_file_grows_past_the_base ________________
+repo_tests/python_file_size_ratchet_test.py:317: in test_no_grandfathered_file_grows_past_the_base
+    assert found == {}, f"grandfathered files grew, or are new, against the merge base: {found}"
+E   AssertionError: grandfathered files grew, or are new, against the merge base: {'autobot-backend/api/codebase_ana ~
+E   assert {'autobot-bac... base 1645))'} == {}
+E     
+E     Left contains 1 more item:
+E     {'autobot-backend/api/codebase_analytics/analyzers.py': '1652 lines at HEAD, '
+E                                                             'over max(limit 600, '
+E                                                             'min(ceiling 1684, '
+E                                                             'base 1645))'}
+E     
+E     Full diff: (-: missing in left side, +: extra in left side)
+E     - {}
+E     + {
+E     +     'autobot-backend/api/codebase_analytics/analyzers.py': '1652 lines at HEAD, over max(limit 600, min(ceil ~
+E     + }
+=========================== short test summary info ============================
+FAILED repo_tests/frontend_file_size_ratchet_test.py::test_no_grandfathered_file_grows_past_the_base - AssertionErro ~
+FAILED repo_tests/python_file_size_ratchet_test.py::test_no_grandfathered_file_grows_past_the_base - AssertionError: ~
+======================== 2 failed, 629 passed in 56.20s ========================
+Cleaning up orphan processes

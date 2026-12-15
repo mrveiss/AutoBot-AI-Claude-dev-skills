@@ -105,6 +105,94 @@ class Sync(unittest.TestCase):
         self.assertIn("did not move", why)
 
 
+MID = "d" * 40
+STALE = "gh: expected head sha didn't match current head ref. (HTTP 422)"
+
+
+class HeadRace(unittest.TestCase):
+    """#213: a head moved mid-build (the auto-sync bot merged main) is re-read, never reported as a conflict."""
+    def race(self, rows, files=("a.py", "a.py"), behind_mid=0, pure=True, second_put=(0, "", ""), fetched=True):
+        self.order = order = []
+        pcm = FakePC({OLD: 5, MID: behind_mid})
+        puts = []
+        def sh_rc(*a, **kw):
+            puts.append(a)
+            if len(puts) == 1:
+                pcm.heads.append(MID)
+                return 1, "", STALE
+            if not second_put[0]:
+                pcm.heads.append(NEW)
+            return second_put
+        pcm.sh_rc = sh_rc
+        seq = iter(files)
+        def gh_api(path, *extra):
+            if "compare/main" in path:
+                return 0, next(seq), ""
+            return 0, "\n".join("\t".join(r) for r in rows), ""
+        def fetch(n, new):
+            order.append("fetch")
+            return fetched
+        def pure_check(*a):
+            order.append("pure")
+            return pure
+        with mock.patch.object(SL, "gh_api", gh_api), mock.patch.object(SL, "pure_sync_merge", pure_check), \
+                mock.patch.object(SL, "fetch_moved_head", fetch):
+            new, why = run(pcm)
+        return new, why, puts, pcm
+
+    def test_bot_only_head_move_retries_once_and_carries(self):
+        new, why, puts, pcm = self.race([(MID, SL.BOT, SL.BOT, f"{OLD},{MAIN}")], behind_mid=3)
+        self.assertEqual((new, why), (NEW, ""))
+        self.assertEqual(len(puts), 2)
+        self.assertIn(f"expected_head_sha={MID}", puts[1])
+        self.assertIn(("review_ok", NEW), pcm.calls)
+
+    def test_bot_sync_that_already_caught_up_needs_no_retry(self):
+        new, why, puts, pcm = self.race([(MID, SL.BOT, SL.BOT, f"{OLD},{MAIN}")])
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(why, "")
+        self.assertIn(("carry", 7, OLD), pcm.calls)
+
+    def test_non_bot_head_move_is_refused_as_head_moved(self):
+        new, why, puts, _ = self.race([(MID, "someone", "someone", f"{OLD},{MAIN}")])
+        self.assertEqual(new, "")
+        self.assertEqual(why, f"head moved during build: {OLD[:9]} -> {MID[:9]} by someone")
+        self.assertNotIn("conflict", why)
+        self.assertEqual(len(puts), 1)
+
+    def test_bot_move_with_conflict_hunks_or_changed_files_is_refused(self):
+        row = [(MID, SL.BOT, SL.BOT, f"{OLD},{MAIN}")]
+        self.assertIn("head moved", self.race(row, pure=False)[1])
+        self.assertIn("head moved", self.race(row, files=("a.py", "a.py,b.py"))[1])
+
+    def test_second_put_failure_is_not_retried_again_nor_a_conflict(self):
+        new, why, puts, _ = self.race([(MID, SL.BOT, SL.BOT, f"{OLD},{MAIN}")], behind_mid=3,
+                                      second_put=(1, "", STALE))
+        self.assertEqual(len(puts), 2)
+        self.assertNotIn("conflicts with main", why)
+        self.assertIn("rejected", why)
+
+    def test_moved_head_is_fetched_before_pure_sync_merge_reads_it(self):
+        self.race([(MID, SL.BOT, SL.BOT, f"{OLD},{MAIN}")])
+        self.assertEqual(self.order, ["fetch", "pure"])
+
+    def test_unfetchable_moved_head_is_refused_without_the_merge_check(self):
+        new, why, _, _ = self.race([(MID, SL.BOT, SL.BOT, f"{OLD},{MAIN}")], fetched=False)
+        self.assertIn("head moved", why)
+        self.assertEqual(self.order, ["fetch"])
+
+    def test_fetch_moved_head_requires_the_ref_to_equal_the_verified_head(self):
+        with mock.patch.object(SL, "git", side_effect=[(0, "", ""), (0, MID, "")]):
+            self.assertTrue(SL.fetch_moved_head(7, MID))
+        with mock.patch.object(SL, "git", side_effect=[(0, "", ""), (0, NEW, "")]):
+            self.assertFalse(SL.fetch_moved_head(7, MID))
+        with mock.patch.object(SL, "git", side_effect=[(1, "", "boom")]):
+            self.assertFalse(SL.fetch_moved_head(7, MID))
+
+    def test_a_422_without_a_conflict_is_never_reported_as_one(self):
+        self.assertNotIn("conflicts with main", SL.update_branch_refusal(1, "", STALE))
+
+
 class Members(unittest.TestCase):
     def test_conflicting_member_dropped_rest_built(self):
         def sm(n, head, f): return ("", "conflicts with main (x)") if n == 2 else (head, "")
