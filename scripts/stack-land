@@ -25,6 +25,9 @@
                                                no culprit and touch no failing file at their own heads; culprits
                                                `ci-red`.
                                                RISK: the merged tree is not the tested tree (see --help)
+  stack-land --land ID --without N[,M]         GREEN stack, member(s) ineligible since the build (head-moved,
+                                               pr-checks, findings-gate): land the others at their own heads,
+                                               mark main untested; refused for a member that passes every gate
   --preflight                                  legacy per-PR gate (only meaningful with PR_COORDINATOR_PER_PR_CI=1)
   stack-land --land ID                         re-verify everything live, then merge the PRs in order (--admin, see
                                                land_one); a refusal names its gate, `land-next` stays on unmerged PRs
@@ -3023,21 +3026,40 @@ def member_gates(st, only=None, reconcile=True):
     resumed = bool(st.get("landed")) and live == st.get("expected_main")
     if live != st["base"] and not resumed and not chained_base_reached(st, live):
         die("refused by gate main-moved: main is not at the stack base, rebuild")
-    had = {}
+    had, bad = {}, []
     for s in st["prs"]:
         if s["pr"] in st.get("landed", []) or (only is not None and s["pr"] not in only):
             continue   # resume after a partial landing: this one is already on main (or not part of this landing)
-        f = pr_facts(s["pr"])
-        if f["headRefOid"] != s["head"]:
-            die(f"refused by gate head-moved: #{s['pr']} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}")
-        why = check_pr(s["pr"], f, metadata=True)
-        if why:
-            die(f"refused by gate pr-checks: #{s['pr']}: " + "; ".join(why))
-        rc, out, _ = pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(s["pr"]), timeout=GH_STEP_TIMEOUT)
-        if rc not in (0, 3):
-            die(f"refused by gate findings-gate: #{s['pr']}: {out[:200]}")
+        gate, why, f = member_refusal(s)
+        if gate:
+            bad.append((s["pr"], gate, why))
+            if only is not None:
+                break           # a partial / --without landing names its first refusal, as before
+            continue
         had[s["pr"]] = SLOT_LABEL in [l["name"] for l in f.get("labels") or []]
+    if bad:
+        die(f"refused by gate {bad[0][1]}: {bad[0][2]}" + (without_hint(st, bad) if only is None else ""))
     return [n for n, has in had.items() if has]
+
+
+def member_refusal(s):
+    """(gate, why, facts) of the first per-member land gate PR `s` fails right now (head-moved, pr-checks,
+    findings-gate), gate None when it passes them all. The ONE per-member gate, shared by --land and --without."""
+    n, f = s["pr"], pr_facts(s["pr"])
+    if f["headRefOid"] != s["head"]:
+        return "head-moved", f"#{n} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}", f
+    if why := check_pr(n, f, metadata=True):
+        return "pr-checks", f"#{n}: " + "; ".join(why), f
+    rc, out, _ = pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n), timeout=GH_STEP_TIMEOUT)
+    if rc not in (0, 3):
+        return "findings-gate", f"#{n}: {out[:200]}", f
+    return None, "", f
+
+
+def without_hint(st, bad):
+    """The exact command that lands the rest of a green stack whose members `bad` fail a per-member gate (#221)."""
+    return (f"\n  the other members are green: stack-land --land {st['id']} --without "
+            + ",".join(str(n) for n, _, _ in bad))
 
 
 def merge_refusal(s, expected):
@@ -3945,6 +3967,89 @@ def cmd_land_partial(sid):
     return land_partial(st, culprits, landable, jobs)
 
 
+# ------------------------------------------------------------ --land --without (green stack, member gone ineligible)
+def parse_without(text):
+    """The PR numbers of `--without N[,M]`, or a die."""
+    try:
+        ns = [int(x.lstrip("#")) for x in text.split(",") if x.strip()]
+    except ValueError:
+        die(f"--without takes PR numbers, N[,M]: got {text!r}")
+    return ns or die("--without needs at least one PR number")
+
+
+def without_plan(st, without):
+    """(ejected {pr: why}, landable [pr], had) of a green stack: every `without` member must be an unlanded member
+    that fails a per-member land gate RIGHT NOW (else the eject is refused: this is no way to skip a PR); the rest
+    must pass them all (member_gates dies on the first that does not, naming the gate)."""
+    mine = {s["pr"]: s for s in st["prs"] if s["pr"] not in st.get("landed", [])}
+    if odd := [n for n in without if n not in mine]:
+        die(f"--without refused: {['#%d' % n for n in odd]} not an unlanded member of stack {st['id']}")
+    landable = [n for n in mine if n not in without]
+    if not landable:
+        die("--without refused: every unlanded member would be ejected, nothing to land")
+    had = member_gates(st, set(landable), reconcile=False)
+    ejected = {}
+    for n in without:
+        gate, why, _ = member_refusal(mine[n])
+        if not gate:
+            die(f"--without refused: #{n} passes every land gate (head, pr-checks, findings-gate); "
+                "not a way to skip a PR")
+        ejected[n] = f"{gate}: {why}"
+    return ejected, landable, had
+
+
+def land_without(st, ejected, landable, had):
+    """Merge the landable members in stack order at THEIR OWN heads (land_one, as --partial does), mark main untested
+    (its tree differs from the tested tip), retire the stack, and say who landed and who was ejected and why."""
+    byn = {s["pr"]: s for s in st["prs"]}
+    freeze_heads(st, had)
+    if not st.get("landed"):
+        st["expected_main"] = st.get("chain_start") or st["base"]
+    problem = None
+    try:
+        for n in landable:
+            if n not in st["landed"] and (problem := land_one(st, byn[n], tree_check=False)):
+                break
+    finally:
+        restored, failed = restore_labels(st, had)
+    if st["landed"]:
+        mark_untested(st["id"])
+    for n, why in sorted(ejected.items()):
+        print(f"EJECTED #{n} (not landed): {why}")
+    if st["landed"]:
+        st["partial_landed"] = {"culprits": sorted(ejected), "landed": list(st["landed"]), "without": True}
+        save(st)
+        warn_out(retire_stack(st, stack_tips(st), "land without"))
+    return land_report(st, problem, restored, failed)
+
+
+def cmd_land_without(sid, without):
+    """`--land ID --without N[,M]` on a GREEN stack (#221): see land_without. Stack-level gates (red run, main moved,
+    main tip unreadable) are the plain --land's, unchanged."""
+    st = load(sid)
+    refuse_partial_landed(st)
+    if mark := untested_since():
+        die(f"--without refused: {untested_line(mark)}; a second land of an untested tree would stack untested trees")
+    try:
+        with pc().step_deadline(GH_STEP_TIMEOUT):
+            ensure_scratch()
+            status, concl, sha, _ = run_info(st)
+            if status == "completed" and concl in RED_CONCLUSIONS:
+                print(f"stack {sid} run is {concl}: bisecting (--split), nothing lands from a red combined tree")
+                return cmd_split(sid)
+            if (status, concl, sha) != ("completed", "success", st["tip"]):
+                die(f"refused by gate stack-run: run is {status}/{concl} at {sha[:9]}, "
+                    f"need completed/success at tip {st['tip'][:9]}")
+            ejected, landable, had = without_plan(st, without)
+    except subprocess.TimeoutExpired as e:
+        die(f"refused by gate step-timeout: {step_timeout_msg(e)}; nothing merged")
+    if clash := inflight_clash(st, landable):
+        die("--without refused, nothing merged: " + ", ".join(f"#{n} is a member of in-flight stack {x}"
+                                                              for n, x in sorted(clash.items())))
+    print(f"WITHOUT: landing {landable}, ejecting {sorted(ejected)}")
+    return land_without(st, ejected, landable, had)
+
+
 # ---------------------------------------------------------------- --split (bisect a red stack)
 RED_CONCLUSIONS = ("failure", "timed_out", "startup_failure")
 RED_LABEL_COLOR, RED_LABEL_DESC = "B60205", "Ejected from a landing stack as the failing PR"
@@ -4374,6 +4479,9 @@ def build_parser():
     g.add_argument("--status", metavar="ID")
     g.add_argument("--land", metavar="ID")
     ap.add_argument("--partial", action="store_true", help=PARTIAL_HELP)
+    ap.add_argument("--without", metavar="N[,M]", help="with --land ID on a GREEN stack: land every other member, "
+                    "ejecting the named ones. Each must fail a per-member land gate (head-moved, pr-checks, "
+                    "findings-gate) right now, else refused. Merges at each member's own head; marks main untested.")
     g.add_argument("--split", metavar="ID", help="bisect a red stack, one step per call")
     g.add_argument("--precheck-only", metavar="REF", help="run the sidepiece pre-check on a branch/sha, build nothing")
     ap.add_argument("--precheck-targeted", action="store_true", help="targeted pre-check of the PRs' own tests on "
@@ -4414,6 +4522,13 @@ def dispatch_plan_build(a):
     return cmd_build(a.prs, a.max, a.dry_run, a.precheck and not a.no_precheck, a.precheck_targeted, a.on, beside)
 
 
+def land_variant(a):
+    """`--land ID --without N[,M]` (--partial with it is a contradiction: red vs green stack)."""
+    if a.partial:
+        die("--without is for a GREEN stack, --partial for a red one: not both")
+    return cmd_land_without(a.land, parse_without(a.without))
+
+
 def dispatch(ap, a):
     if not (a.plan or a.build or a.status or a.land or a.split or a.precheck_only or a.precheck_targeted):
         ap.error("one of --plan --build --status --land --split --precheck-only --precheck-targeted is required")
@@ -4436,10 +4551,10 @@ def dispatch(ap, a):
         return dispatch_plan_build(a)
     if a.split:
         return cmd_split_cleanup(a.split) if a.cleanup else cmd_split(a.split)
-    if a.partial and not a.land:
-        die("--partial goes with --land ID")
-    if a.land and a.partial:
-        return cmd_land_partial(a.land)
+    if (a.partial or a.without) and not a.land:
+        die("--partial and --without go with --land ID")
+    if a.land and (a.partial or a.without):
+        return cmd_land_partial(a.land) if a.partial and not a.without else land_variant(a)
     return cmd_status(a.status) if a.status else cmd_land(a.land)
 
 
