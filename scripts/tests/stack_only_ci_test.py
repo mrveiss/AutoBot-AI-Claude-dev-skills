@@ -1,4 +1,5 @@
 """Owner 2026-12-09 "CI only for PRs landing on main and nowhere else": stack runs only, no per-PR CI."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, os, subprocess, unittest
 from pathlib import Path
 from unittest import mock

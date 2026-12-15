@@ -1,4 +1,5 @@
 """stack-land admission refuses unresolved review threads; --build names refused PRs and drops member conflicts."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, unittest
 from pathlib import Path
 from unittest import mock

@@ -1,5 +1,6 @@
 """stack-land targeted pre-check, frontend half (dev-skills #208): selection, verdicts, the remote shell with a
 stubbed npm and vitest, the budget. ssh/gh are fakes; no real node, npm or network is used."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import contextlib, importlib.machinery, importlib.util, io, os, re, shutil, subprocess, sys, tempfile, textwrap
 import time, unittest
 from pathlib import Path

@@ -1,5 +1,6 @@
 """stack-land --plan/--build: a conflict confined to regenerated shared files defers the later member and the plan
 goes on; a hand-written conflict still stops it; the default stack size is 8. No gh, no git: merge_chain/git faked."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, unittest
 from pathlib import Path
 from unittest import mock

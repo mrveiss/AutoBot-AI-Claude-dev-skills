@@ -1,5 +1,6 @@
 """stack-land pure_sync_merge on a REAL temp git repo (no git mocking), and the fail-closed paths of
 bot_commits_pure / stack_ours (gh failures, null author, non-merge bot commit, 250-commit cap)."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, os, subprocess, tempfile, unittest
 from pathlib import Path
 from unittest import mock

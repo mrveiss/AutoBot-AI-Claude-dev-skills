@@ -1,5 +1,6 @@
 """stack-land pre-check CI parity (dev-skills #205): GITHUB_WORKSPACE, a short locked basetemp, node via `mkvenv`.
 The shell is run for real, with a fake python3 whose pip either installs the node wheel or fails."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery
 import importlib.util
 import os

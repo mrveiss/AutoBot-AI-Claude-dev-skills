@@ -48,7 +48,8 @@ from pathlib import Path
 REPO = "mrveiss/AutoBot-AI"
 # its own checkout (the live scripts dir is a symlink to it), so a test or a branch copy uses its own pr-coordinator
 S = Path(os.environ.get("STACK_LAND_SCRIPTS") or Path(__file__).resolve().parent)
-STATE = Path.home() / ".claude/state/autobot-ai-d0/stacks"
+# STACK_LAND_STATE overrides the state dir (tests point it at a temp dir so they can never write the live one)
+STATE = Path(os.environ.get("STACK_LAND_STATE") or Path.home() / ".claude/state/autobot-ai-d0/stacks")
 SCRATCH = STATE / "_scratch" / "repo"
 MAIN_CHECKOUT = Path(os.environ.get("STACK_LAND_MAIN_CHECKOUT", str(Path.home() / "AutoBot-Ai/AutoBot-AI")))
 MUST_RUN = {"smoke-test", "python-suite"}   # all-skipped is RED for these (same rule as ci-gate)
@@ -500,13 +501,44 @@ def stack_age_hours(st):
         return 0.0
 
 
+# A stack older than this never counts as in flight, so a forgotten one cannot block builds forever.
+INFLIGHT_MAX_AGE_HOURS = float(os.environ.get("STACK_LAND_INFLIGHT_MAX_AGE_HOURS", "24"))
+_AGED_WARNED = set()
+_LOCK_HELD = []     # non-empty while this process holds the stack lock (dispatch), so a retire must not retake it
+DRAINED = []        # ids found with nothing left to land by stack_in_flight, retired by inflight_stacks
+
+
+def pr_merged(n):
+    """True when GitHub shows PR n MERGED (merged by any means). Unreadable counts as not merged (fail closed)."""
+    rc, out, _ = pc().sh_rc("gh", "pr", "view", str(n), "--repo", REPO, "--json", "state", "--jq", ".state",
+                            timeout=GH_STEP_TIMEOUT)
+    return rc == 0 and out.strip() == "MERGED"
+
+
+def left_to_land(st):
+    """The PRs of `st` neither recorded landed nor already MERGED on GitHub."""
+    return [x["pr"] for x in st["prs"] if x["pr"] not in st.get("landed", []) and not pr_merged(x["pr"])]
+
+
 def stack_in_flight(st):
     """True for a stack that still occupies a slot: its run is dispatched and not concluded, or concluded GREEN with
     PRs left to land (it may still land, so a new build must not take its PRs or files). Red and retired stacks do not.
-    An unreadable run counts as in flight for UNREADABLE_RUN_HOURS (fail closed), then stops with ONE warning line."""
+    A member already MERGED on GitHub is not left to land; a stack with nothing left is not in flight (its id is
+    queued in DRAINED for retirement). A stack older than INFLIGHT_MAX_AGE_HOURS never counts (ONE warning), and
+    needs no GitHub lookup. An unreadable run counts as in flight for UNREADABLE_RUN_HOURS (fail closed), then stops
+    with ONE warning line."""
     if not st.get("run_id") or (st.get("retired") or {}).get("done") or st.get("partial_landed"):
         return False
     if all(x["pr"] in st.get("landed", []) for x in st["prs"]):
+        return False
+    if stack_age_hours(st) > INFLIGHT_MAX_AGE_HOURS:
+        if st.get("id") not in _AGED_WARNED:
+            _AGED_WARNED.add(st.get("id"))
+            print(f"WARNING: stack {st.get('id')}: older than {INFLIGHT_MAX_AGE_HOURS:g}h "
+                  "(STACK_LAND_INFLIGHT_MAX_AGE_HOURS), not counted as in flight", file=sys.stderr)
+        return False
+    if not left_to_land(st):
+        DRAINED.append(st.get("id"))
         return False
     try:
         status, concl = run_info(st)[:2]
@@ -530,7 +562,27 @@ def inflight_stacks():
             continue
         if stack_in_flight(st):
             out.append(st)
+    retire_drained()
     return out
+
+
+def retire_drained():
+    """Retire the stacks stack_in_flight found with every member already landed or MERGED: the state is re-read under
+    the stack lock (held already by a build/land/split of this process, taken here otherwise) and the existing
+    retire path runs. A failure is a named warning: the scan must go on."""
+    ids = list(DRAINED)
+    DRAINED.clear()
+
+    def go():
+        for sid in ids:
+            try:
+                st = load(sid)
+                if not (st.get("retired") or {}).get("done"):
+                    warn_out(retire_stack(st, stack_tips(st), "every member already merged"))
+            except (Exception, SystemExit) as e:
+                print(f"WARNING: stack {sid}: not retired: {e}", file=sys.stderr)
+    if ids:
+        go() if _LOCK_HELD else retire_under_lock(go)
 
 
 def pr_files(n):
@@ -4125,6 +4177,8 @@ def dispatch(ap, a):
     lock = try_lock() if needs_lock else None   # kept open for the whole command: closing it releases the lock
     if needs_lock and lock is None:
         die("stack lock held by another build/land/split; retry when it finishes")
+    if lock is not None:
+        _LOCK_HELD.append(1)
     if a.precheck_only:
         return cmd_precheck_only(a.precheck_only)
     if a.plan or a.build:

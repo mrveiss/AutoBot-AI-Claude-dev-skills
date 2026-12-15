@@ -1,6 +1,7 @@
 """stack-land guard pre-check (dev-skills #196): the repo_tests/ guards run ONCE per stack on its tip, a red guard is
 attributed per member merge step, a guard red on the base ejects nobody, and timeout / budget / missing dependency are
 INFRA (exit 4) verdicts. The remote script runs for real over a temp git repo with a fake `python` (no pytest runs)."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, os, subprocess, tempfile, unittest
 from pathlib import Path
 from unittest import mock

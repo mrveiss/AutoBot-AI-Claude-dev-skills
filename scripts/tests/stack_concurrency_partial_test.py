@@ -1,5 +1,6 @@
 """stack-land: two concurrent stacks (refusal + deferral), partial land of a red stack (selection), and eligible-only
 --max planning (SKIPPED instead of STOP). Pure: no network, no git."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, unittest
 from pathlib import Path
 from unittest import mock
@@ -50,6 +51,9 @@ class Overlap(unittest.TestCase):
 
     def test_in_flight_means_dispatched_unconcluded_unfinished(self):
         st = {"run_id": 5, "prs": [{"pr": 1}], "landed": []}
+        self.enterpatch = mock.patch.object(SL, "pr_merged", return_value=False)
+        self.enterpatch.start()
+        self.addCleanup(self.enterpatch.stop)
         with mock.patch.object(SL, "run_info", return_value=("in_progress", "", "", "")):
             self.assertTrue(SL.stack_in_flight(st))
         with mock.patch.object(SL, "run_info", return_value=("completed", "failure", "", "")):
@@ -268,17 +272,20 @@ class UntestedMainMarker(unittest.TestCase):
 
 
 class StackSlots(unittest.TestCase):
-    ST = {"id": "s1", "run_id": 5, "prs": [{"pr": 1}], "landed": [], "created": "2026-01-01T00:00:00"}
+    ST = {"id": "s1", "run_id": 5, "prs": [{"pr": 1}], "landed": [],
+          "created": (SL.datetime.datetime.now() - SL.datetime.timedelta(hours=10)).isoformat()}   # past 6h, under 24h
 
     def test_green_but_unlanded_stack_still_holds_its_slot(self):
-        with mock.patch.object(SL, "run_info", return_value=("completed", "success", "", "")):
+        with mock.patch.object(SL, "run_info", return_value=("completed", "success", "", "")), \
+                mock.patch.object(SL, "pr_merged", return_value=False):
             self.assertTrue(SL.stack_in_flight(self.ST))
 
     def test_partial_landed_stack_holds_nothing(self):
         self.assertFalse(SL.stack_in_flight({**self.ST, "partial_landed": {"culprits": [1]}}))
 
     def test_unreadable_run_ages_out_with_one_warning_line(self):
-        with mock.patch.object(SL, "run_info", side_effect=SystemExit(1)), mock.patch("builtins.print") as pr:
+        with mock.patch.object(SL, "run_info", side_effect=SystemExit(1)), mock.patch("builtins.print") as pr, \
+                mock.patch.object(SL, "pr_merged", return_value=False):
             self.assertFalse(SL.stack_in_flight(self.ST))                  # created long ago: past the 6h default
             fresh = {**self.ST, "created": SL.datetime.datetime.now().isoformat()}
             self.assertTrue(SL.stack_in_flight(fresh))

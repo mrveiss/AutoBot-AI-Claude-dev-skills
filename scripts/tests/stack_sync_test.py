@@ -1,5 +1,6 @@
 """stack-land --plan/--build: a behind member is synced with update-branch, a conflicting one is dropped, a fork is
 refused, and the approve is carried across the sync merge (review_ok -> try_carry -> `ledger carry`)."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, unittest
 from pathlib import Path
 from unittest import mock

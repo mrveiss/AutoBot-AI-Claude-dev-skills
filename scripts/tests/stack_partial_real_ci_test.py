@@ -1,5 +1,6 @@
 """stack-land --land --partial against REAL CI data (fixtures in real_ci_fixtures/): the product repo's ci.yml graph,
 three real red stack runs (job lists + the owning stacks' member file sets) and trimmed real job logs. No network."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, json, unittest
 from pathlib import Path
 

@@ -1,5 +1,6 @@
 """stack-land scratch repo (dev-skills #200): a dirty scratch clone left by a killed build never refuses a healthy PR.
 Real temp git repo, no git mocking."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, os, subprocess, tempfile, unittest
 from pathlib import Path
 from unittest import mock
