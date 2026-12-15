@@ -248,10 +248,41 @@ class TscCoCulprit(unittest.TestCase):
 
 
 class FlakeTotal(unittest.TestCase):
+    HEAD = ("##[group]Run flake8", "##[endgroup]")
+    L = f"{BE}/api/embeddings.py:1:1: E501 long"
+    ECHO = "\u26a0\ufe0f flake8 linting issues found"
+
+    def gap(self, *lines):
+        return SL.parse_job_log(stamped(self.L, *lines, EXIT.format(1), head=self.HEAD))["gap"]
+
     def test_a_bare_integer_that_is_not_the_last_line_is_a_gap(self):
-        head = ("##[group]Run flake8", "##[endgroup]")
-        log = stamped(f"{BE}/api/embeddings.py:1:1: E501 long", "1", "some other output", EXIT.format(1), head=head)
-        self.assertIn("non-lint output", SL.parse_job_log(log)["gap"])
+        self.assertIn("non-lint output", self.gap("1", "some other output"))
+
+    def test_the_exact_workflow_echo_after_the_total_is_accepted_once(self):
+        self.assertEqual(self.gap("1     E501 long", "1", self.ECHO), "")
+        self.assertIn("non-lint output", self.gap("1", self.ECHO, self.ECHO))
+
+    def test_another_tools_linting_issues_found_line_is_a_gap_anywhere(self):
+        self.assertIn("non-lint output", self.gap("1", "eslint: 40 linting issues found"))            # P3
+        self.assertIn("non-lint output", self.gap("stylelint: 7 linting issues found", "1"))          # P4
+        self.assertIn("non-lint output", self.gap("1", "a linting issues found", "b linting issues found"))   # P6
+        self.assertIn("non-lint output", self.gap("1", "flake8 linting issues found"))     # not the exact echo
+
+    def test_the_echo_before_the_total_is_a_gap(self):
+        self.assertIn("non-lint output", self.gap(self.ECHO, "1"))
+
+    def test_a_trailer_before_the_total_is_a_gap_unless_it_is_flake8_statistics(self):
+        self.assertIn("non-lint output", self.gap("Found 3 errors in 2 files", "1"))
+        self.assertIn("non-lint output", self.gap("Errors  Files", "1"))
+        self.assertEqual(self.gap("1     E501 long", "1"), "")
+
+    def test_a_statistics_line_after_the_total_is_a_gap(self):
+        self.assertIn("non-lint output", self.gap("1", "1     E501 long"))
+
+    def test_a_tsc_summary_trailer_is_accepted_after_tsc_lines_only(self):
+        ts = "##[error]src/a.ts(1,1): error TS2322: x"
+        self.assertEqual(SL.parse_job_log(stamped(ts, "Found 1 error in src/a.ts:1", EXIT.format(2)))["gap"], "")
+        self.assertIn("non-lint output", SL.parse_job_log(stamped(ts, "1     E501 long", EXIT.format(2)))["gap"])
 
 
 class UpstreamGate(unittest.TestCase):

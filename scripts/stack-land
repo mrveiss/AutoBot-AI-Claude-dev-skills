@@ -3476,19 +3476,25 @@ def failing_step(lines):
 
 
 CARET_RE = re.compile(r"^\s*\^+\s*$")
-LINT_ECHO_RE = re.compile(r".*linting issues found$")       # the workflow's own echo after flake8's total
-LINT_TRAILER_RE = re.compile(r"^(?:\d+\s+[A-Z]+\d+ .*|Found \d+ errors? in .*|Errors\s+Files|.*linting issues found)$")
+# the workflow's own `|| { echo ...; exit 1; }` line after flake8's total, exact
+FLAKE8_ECHO = "\u26a0\ufe0f flake8 linting issues found"
+FLAKE8_STAT_RE = re.compile(r"^\d+\s+[A-Z]+\d+ .*$")           # `--statistics` line, flake8 only, before its total
+TSC_TRAILER_RE = re.compile(r"^(?:Found \d+ errors? in .*|Errors\s+Files)$")     # tsc / vue-tsc summary, tsc only
 
 
-def after_lint_kind(l, prev, nxt, last=False):
-    """What a non-blank, non-lint line after the first lint line is, given the kind of the previous one and the next
-    raw line: "total" (bare flake8 count), "trailer" (statistics / summary), "caret", "cont" (indented continuation
-    of a lint line), "source" (an unindented source line before its caret), or None (output nobody here reads). The
-    bare total counts only as the step's LAST non-blank line (`last`; the workflow's own echo after it is ignored)."""
+def after_lint_kind(l, prev, nxt, last=False, kind="", seen=()):
+    """What a non-blank, non-lint line after the first lint line is, given the kind of the previous one, the next raw
+    line, the tool `kind` of the last lint line and the kinds already `seen`: "total" (bare flake8 count, only the
+    step's LAST non-blank line apart from the echo), "echo" (the workflow's exact flake8 echo, once, after the total),
+    "trailer" (flake8 statistics before its total / tsc summary after tsc lines), "caret", "cont" (indented
+    continuation of a lint line), "source" (an unindented source line before its caret), or None (unread output)."""
     t = l.strip()
+    if t == FLAKE8_ECHO:
+        return "echo" if "total" in seen and "echo" not in seen else None
     if last and re.fullmatch(r"\d+", t):
         return "total"
-    if LINT_TRAILER_RE.match(t):
+    if (kind == "flake8" and "total" not in seen and FLAKE8_STAT_RE.match(t)) or \
+            (kind == "tsc" and TSC_TRAILER_RE.match(t)):
         return "trailer"
     if CARET_RE.match(l) and prev in ("lint", "source"):
         return "caret"
@@ -3502,8 +3508,8 @@ def step_lint(body):
     step's failures ("" = they are). Before the first lint line only blanks and `> ` npm banners are allowed; after it
     only lint lines and what after_lint_kind accepts. Anything else is output this parser does not read. flake8
     prints a total (count=True): it must equal the lines parsed."""
-    items, prev, total = [], "", None
-    end = max((i for i, l in enumerate(body) if l.strip() and not LINT_ECHO_RE.match(l.strip())), default=-1)
+    items, prev, total, seen = [], "", None, set()
+    end = max((i for i, l in enumerate(body) if l.strip() and l.strip() != FLAKE8_ECHO), default=-1)
     for i, l in enumerate(body):
         t = l.strip()
         if m := lint_match(t):
@@ -3514,10 +3520,12 @@ def step_lint(body):
         elif not items:
             if not t.startswith("> ") and t != "##[endgroup]":
                 return items, "the failing step prints output before its lint lines that this parser does not read"
-        elif not (prev := after_lint_kind(l, prev, body[i + 1] if i + 1 < len(body) else None, i == end)):
+        elif not (prev := after_lint_kind(l, prev, body[i + 1] if i + 1 < len(body) else None, i == end,
+                                          items[-1][0], seen)):
             return items, f"the failing step prints non-lint output after its lint lines ({t[:60]!r})"
-        elif prev == "total":
-            total = int(t)
+        elif prev in ("total", "echo"):
+            seen.add(prev)
+            total = int(t) if prev == "total" else total
     flake = sum(1 for k, _ in items if k == "flake8")
     if flake and total != flake:
         return items, f"flake8 printed a total of {total} but {flake} lint line(s) were parsed"
@@ -3774,7 +3782,8 @@ def log_cases(res):
 
 
 # files whose change can break a type check anywhere: sources of every extension tsc reads (`.d.ts` ends `.ts`), any
-# JSON (package.json, tsconfig*.json, lockfiles), tsconfig*, and the non-JSON lockfiles
+# JSON (package.json, tsconfig*.json, lockfiles; locales too: typed vue-i18n lets en.json break tsc), tsconfig*, and the
+# non-JSON lockfiles
 TS_AFFECTING_RE = re.compile(r"(?:\.(?:ts|tsx|mts|cts|vue|js|jsx|mjs|cjs|json)|^tsconfig[^/]*|^(?:yarn\.lock|"
                              r"pnpm-lock\.yaml|bun\.lockb?))$")
 
