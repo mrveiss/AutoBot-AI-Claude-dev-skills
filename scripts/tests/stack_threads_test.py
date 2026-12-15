@@ -50,7 +50,7 @@ class ThreadAdmission(unittest.TestCase):
 
 class BuildRefusal(unittest.TestCase):
     def test_refused_line_is_parseable(self):
-        def plan(nums, mx, refused=None, inflight=()):
+        def plan(nums, mx, refused=None, inflight=(), seen=None):
             refused.append((5, "2 unresolved review thread(s) (y)")); return [], "#5 failed a check"
         with mock.patch.object(SL, "plan_prs", side_effect=plan), \
                 mock.patch.object(SL, "die", side_effect=SystemExit(1)), mock.patch("builtins.print") as pr:

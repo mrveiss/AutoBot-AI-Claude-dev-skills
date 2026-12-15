@@ -616,17 +616,19 @@ def inflight_members(sts):
     return [(st["id"], member_files(st)) for st in sts]
 
 
-def plan_prs(nums, mx, refused=None, inflight=()):
+def plan_prs(nums, mx, refused=None, inflight=(), seen=None):
     """(ok list of (n, head), stop reason or None). Owner 2026-12-15: an ineligible PR never ends the plan. A PR that
     fails check_pr is `SKIPPED #n: <reasons>` (also appended to `refused` as (n, reason)); one that is a member of, or
     shares a file with, an in-flight stack (`inflight`: [(stack id, {pr: files})]) is `DEFERRED #n: ...`. Planning goes
     on through the candidates until `mx` ELIGIBLE PRs are taken (--max counts eligible members, not input positions).
-    `stop` is None unless nothing was eligible."""
+    `stop` is None unless nothing was eligible. `seen` (a list) collects the candidates examined, in order."""
     ok = []
     for i, n in enumerate(nums):
         if len(ok) >= mx:
             print(f"(--max {mx}: {', '.join('#%d' % m for m in nums[i:])} not considered)")
             break
+        if seen is not None:
+            seen.append(n)
         f = pr_facts(n)
         why = check_pr(n, f)
         if why:
@@ -2746,9 +2748,39 @@ def chained_base(on):
     return parent["tip"], parent["tip_tree"]
 
 
+MAX_EXAMINE_FACTOR = 3        # a build examines at most this many times --max candidates (API cost bound)
+
+
+def merge_admitted(ok, rest, examined, bounds, refused, inflight):
+    """(steps, kept, synced) of the admitted candidates: sync, then merge in order, dropping conflicting members. A
+    member dropped there (or refused by the sync) leaves the stack short of `mx`, so the walk goes on through `rest`
+    (the candidates plan_prs did not reach) until `mx` members MERGE or the list ends. At most MAX_EXAMINE_FACTOR x mx
+    candidates are examined in all; the others are printed as not considered. bounds = (mx, base, dry)."""
+    mx, base, dry = bounds
+    pool = rest[:max(0, MAX_EXAMINE_FACTOR * mx - examined)]
+    if cut := rest[len(pool):]:
+        print(f"(cost bound {MAX_EXAMINE_FACTOR} x --max {mx}: {', '.join('#%d' % m for m in cut)} not considered)")
+    prs = ok
+    while True:
+        synced = prs if dry else sync_members(prs)
+        steps, kept = [], []
+        if synced:
+            fetch_heads(synced)
+            steps, kept = merge_dropping_conflicts(base, synced)
+        if len(steps) >= mx or not pool:
+            return steps, kept, synced
+        seen = []
+        more, _ = plan_prs(pool, mx - len(steps), refused, inflight, seen)
+        pool = pool[len(seen):]
+        if not more or not seen:         # nothing left to try (and never loop without consuming a candidate)
+            return steps, kept, synced
+        print(f"backfilling {len(more)} candidate(s): {mx - len(steps)} member(s) short after the merge pass")
+        prs = kept + more
+
+
 def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=()):
-    refused = []
-    ok, stop = plan_prs(nums, mx, refused, inflight)
+    refused, seen = [], []
+    ok, stop = plan_prs(nums, mx, refused, inflight, seen)
     if not ok:
         for n, why in refused:
             print(f"REFUSED #{n}: {why}")
@@ -2760,11 +2792,9 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=(
     diff_base = base   # ci.yml requires base_sha on main: a chained run diffs the parent's changes AND its own
     if on:
         base, base_tree = chained_base(on)
-    prs = ok if dry else sync_members(ok)
-    if not prs:
+    steps, prs, synced = merge_admitted(ok, nums[len(seen):], len(seen), (mx, base, dry), refused, inflight)
+    if not synced:
         die("build refused: no member left after syncing with main")
-    fetch_heads(prs)
-    steps, prs = merge_dropping_conflicts(base, prs)
     if not steps:
         die("build refused: nothing merged")
     tip, tree = steps[-1]["merge_sha"], steps[-1]["tree"]
@@ -3022,6 +3052,19 @@ def land_preconditions(st):
     return member_gates(st)
 
 
+def require_main_at_base(st, live, resumed):
+    """The main-moved gate: main is at the stack base, the landing is resumed, a chained parent's base is reached, or
+    (#224) main is ahead only by landed disjoint stacks (then the landing is recorded as behind main)."""
+    if live != st["base"] and not resumed and not chained_base_reached(st, live):
+        why, definite = main_behind_refusal(st, live)
+        if why:
+            if definite:
+                retire_main_moved(st, why)
+            die(f"refused by gate main-moved: main is not at the stack base, rebuild ({why})")
+        # #224: landed disjoint stacks moved main, nothing else; main's tree will not be the tested tree
+        st["chain_start"], st["behind_landed"], st["untested_landing"] = live, True, True
+
+
 def member_gates(st, only=None, reconcile=True):
     """The live gates every landing shares: main where the stack expects it, and per member (`only` limits them to those
     PRs) the head unmoved, check_pr(metadata) clean and the findings gate. Returns the PRs that hold `land-next`.
@@ -3032,13 +3075,7 @@ def member_gates(st, only=None, reconcile=True):
     if not live:
         die("refused by gate main-tip-unreadable: main tip unreadable; re-run --land")
     resumed = bool(st.get("landed")) and live == st.get("expected_main")
-    if live != st["base"] and not resumed and not chained_base_reached(st, live):
-        why, definite = main_behind_refusal(st, live)
-        if why:
-            if definite:
-                retire_main_moved(st, why)
-            die(f"refused by gate main-moved: main is not at the stack base, rebuild ({why})")
-        st["chain_start"], st["behind_landed"] = live, True      # #224: landed disjoint stacks moved main, nothing else
+    require_main_at_base(st, live, resumed)
     had = {}
     for s in st["prs"]:
         if s["pr"] in st.get("landed", []) or (only is not None and s["pr"] not in only):
@@ -3109,7 +3146,9 @@ def refusal_hint(st, refused):
 
 
 def landed_stack_heads(st):
-    """Heads of every member that another stack's recorded state shows landed (`landed` plus the member's head)."""
+    """Heads of every member that another stack's recorded state shows landed (`landed` plus the member's head).
+    It TRUSTS those state files: a state file is only ever written by stack-land under the stack lock, and a landed PR
+    is recorded only after GitHub merged it at that head (land_one); nothing here re-asks GitHub."""
     heads = set()
     for f in sorted(STATE.glob("*.json")):
         try:
@@ -3121,23 +3160,39 @@ def landed_stack_heads(st):
     return heads
 
 
+def main_read_problem(live):
+    """Why main cannot be read right now ("" = fine): the fetch failed, or main moved while it was read."""
+    if git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", timeout=GIT_STEP_TIMEOUT)[0]:
+        return "main could not be fetched"
+    if git("rev-parse", "origin/main", timeout=GIT_STEP_TIMEOUT)[1] != live:
+        return "main moved while it was read"
+    return ""
+
+
 def main_behind_refusal(st, live):
     """("", False) when main is ahead of the stack base ONLY by landed stacks (#224): every first-parent commit since
     the base is a merge of a member head another stack's state records as landed, and the files main changed since the
-    base are disjoint from every member's. Else (why, definite): `definite` is True only for a verdict about main
-    itself (a foreign commit, overlapping files, a base that is no ancestor) that no re-run changes; a failed read, a
-    race on main, or another stack's pending untested mark is transient. Fail-closed on every read."""
+    base are disjoint from every member's (fixed `member_files`). Else (why, definite): `definite` is True only for a
+    verdict about main itself (a foreign commit, overlapping files, a base that is no ancestor) that no re-run changes;
+    a failed read, a race on main, or another stack's pending untested mark is transient. Fail-closed on every read. A
+    stack built `--on` a parent has the parent's tip as its base, which never becomes main's SHA: it waits
+    (non-definite) and is never judged here."""
+    if st.get("parent"):
+        return "a stack built --on a parent waits for the parent's landing (chained_base_reached)", False
     if untested_blocks(st):
         return f"another stack's untested-main mark ({untested_since()}) is pending", False
-    if git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", timeout=GIT_STEP_TIMEOUT)[0]:
-        return "main could not be fetched", False
-    if git("rev-parse", "origin/main", timeout=GIT_STEP_TIMEOUT)[1] != live:
-        return "main moved while it was read", False
+    if why := main_read_problem(live):
+        return why, False
     anc = git("merge-base", "--is-ancestor", st["base"], live, timeout=GIT_STEP_TIMEOUT)[0]
     if anc not in (0, 1):
         return "the stack base could not be compared with main", False
     if anc:
         return "the stack base is not an ancestor of main", True
+    return main_history_verdict(st, live)
+
+
+def main_history_verdict(st, live):
+    """(why, definite) for a stack whose base IS an ancestor of main: the commits and files main gained since."""
     rc, out, _ = git("rev-list", "--first-parent", "--parents", f"{st['base']}..{live}", timeout=GIT_STEP_TIMEOUT)
     rows = [l.split() for l in out.splitlines() if l.strip()]
     if rc:
@@ -3152,9 +3207,33 @@ def main_behind_refusal(st, live):
     return (("main's changes overlap the members' files: " + ", ".join(shared[:5]), True) if shared else ("", False))
 
 
+def behind_landing_problem(st):
+    """"" when, after the last merge of a stack landed behind main (#224), every first-parent commit from `chain_start`
+    to main is exactly one landed member's merge and the files that changed are within the landed members' files.
+    Else why not (main holds something this landing did not account for)."""
+    if git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", timeout=GIT_STEP_TIMEOUT)[0]:
+        return "main could not be fetched to verify the landing"
+    rc, out, _ = git("rev-list", "--first-parent", "--parents", f"{st['chain_start']}..origin/main",
+                     timeout=GIT_STEP_TIMEOUT)
+    heads = [x["head"] for x in st["prs"] if x["pr"] in st["landed"]]
+    got = [r[2] if len(r) == 3 else None for r in (l.split() for l in out.splitlines() if l.strip())]
+    if rc or sorted(map(str, got)) != sorted(heads):
+        return "main's first-parent commits since the landing began are not exactly the landed members' merges"
+    rc, out, _ = git("diff", "--no-renames", "--name-only", f"{st['chain_start']}..origin/main",
+                     timeout=GIT_STEP_TIMEOUT)
+    mine = set().union(*(f for n, f in member_files(st).items() if n in st["landed"]))
+    extra = sorted(set(out.split()) - mine)
+    if rc:
+        return "main's changed files could not be read to verify the landing"
+    return ("main's changed files are not within the landed members' files: " + ", ".join(extra[:5])) if extra else ""
+
+
 def retire_main_moved(st, why):
     """A green stack that main-moved can never land (#224's conditions do not hold) would hold its members and their
-    files out of every new build for ever: retire it so they rebuild on the next tick. Not a partly landed stack."""
+    files out of every new build for ever: retire it so they rebuild on the next tick. Any commit on main that is no
+    merge of a landed stack member is a definite verdict: the stack was tested on a main without it, the recorded
+    base can never be main's tip again, and the gate refuses every later --land the same way. Not a partly landed
+    stack (the `landed` guard): its merges stand and --land resumes it."""
     if st.get("landed"):
         return
     warn_out(retire_stack(st, stack_tips(st), f"main moved before landing: {why}"))
@@ -3304,6 +3383,14 @@ def reconcile_merged(st):
     say(f"reconciled: merged {[s['pr'] for s in merged]} recorded, expected main {live[:9]}")
 
 
+def mark_landing_untested(st):
+    """Write `.untested-main` the moment the first merge of a landing whose tree differs from the tested tip (behind
+    main, --partial, --without: `untested_landing`) is recorded, once, so an interrupt after merge 1 leaves the mark."""
+    if st.get("untested_landing") and not st.get("untested_marked"):
+        mark_untested(st["id"])
+        st["untested_marked"] = True
+
+
 def land_one(st, s, tree_check=True):
     n = s["pr"]
     expected = st.get("expected_main") or st["base"]
@@ -3314,6 +3401,7 @@ def land_one(st, s, tree_check=True):
     if why:
         return why
     st["landed"].append(n)                  # merged on GitHub NOW: nothing after this may re-label it as unmerged
+    mark_landing_untested(st)               # before anything that can be interrupted: main's tree is no tested tree
     save(st)
     try:
         why = merged_checks(st, s, n, tree_check and not st.get("behind_landed"))     # #224: no tested tree
@@ -3417,7 +3505,10 @@ def land_cleanup(st, warn, slow=None):
         slow.append(f"git push --delete {st['branch']} skipped (tree not verified, branch kept): "
                     "re-run --land to retry cleanup")
         return None
-    if tree != st["tip_tree"] and not st.get("behind_landed"):     # behind main by design (#224): no tested tree
+    if st.get("behind_landed"):         # behind main by design (#224): no tested tree, so verify the commits and files
+        if why := behind_landing_problem(st):
+            return f"refused by gate cleanup-tree-check: {why}; main STAYS marked untested (nothing was cleaned up)"
+    elif tree != st["tip_tree"]:
         return "refused by gate cleanup-tree-check: main's tree != stack tip tree after the last merge"
     unhold_merged(st, warn, slow)
     delete_stack_branch(st, warn, slow)
@@ -3458,12 +3549,6 @@ def refuse_partial_landed(st):
             f"{st['partial_landed'].get('culprits', [])}): it is retired; re-stack the PRs that did not merge")
 
 
-def mark_if_behind(st):
-    """A stack landed behind main (#224): main's tree is not the tested tip tree, the next stack run verifies it."""
-    if st.get("behind_landed") and st["landed"]:
-        mark_untested(st["id"])
-
-
 def cmd_land(sid):
     st = load(sid)
     refuse_partial_landed(st)
@@ -3492,7 +3577,6 @@ def cmd_land(sid):
             problem = land_cleanup(st, warn, slow)
     finally:
         restored, failed = restore_labels(st, had)
-    mark_if_behind(st)
     return land_report(st, problem, restored, failed, warn, slow)
 
 
@@ -4027,6 +4111,7 @@ def land_partial(st, culprits, landable, jobs):
                                                                  for n, sid in sorted(clash.items())))
     had = member_gates(st, set(landable), reconcile=False)
     freeze_heads(st, had)
+    st["untested_landing"] = True
     if not st.get("landed"):
         st["expected_main"] = st.get("chain_start") or st["base"]
     problem = None
@@ -4036,8 +4121,6 @@ def land_partial(st, culprits, landable, jobs):
                 break
     finally:
         restored, failed = restore_labels(st, had)
-    if st["landed"]:
-        mark_untested(st["id"])
     names = [j["name"] for j in jobs]
     bad = [] if problem else [e for n in culprits for e in eject_red(
         st, byn[n], names, "partial land: the failures name this PR's files")]
@@ -4170,6 +4253,7 @@ def land_without(st, ejected, landable, had):
     (its tree differs from the tested tip), retire the stack; once something landed, say who was ejected and why."""
     byn = {s["pr"]: s for s in st["prs"]}
     freeze_heads(st, had)
+    st["untested_landing"] = True
     if not st.get("landed"):
         st["expected_main"] = st.get("chain_start") or st["base"]
     problem = None
@@ -4181,7 +4265,6 @@ def land_without(st, ejected, landable, had):
         restored, failed = restore_labels(st, had)
     bad = []
     if st["landed"]:
-        mark_untested(st["id"])
         bad = record_ejections(st, ejected)
         st["partial_landed"] = {"culprits": sorted(ejected), "landed": list(st["landed"]), "without": True}
         save(st)

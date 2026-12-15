@@ -37,6 +37,8 @@ class Behind(unittest.TestCase):
         self.log = [("a1", "base", "h1"), ("a2", "a1", "h2")]      # first-parent commits, oldest first: (sha, p1, p2)
         self.main_files, self.fetch_rc, self.ancestor_rc = "x.py\n", 0, 0
         self.marked, self.merged, self.mark = [], [], ""
+        self.after_log = [("c1", "a2", "h11"), ("c2", "c1", "h12")]      # after the landing: chain_start..main
+        self.after_files = "m11.py\nm12.py\n"
         self.files = {11: {"m11.py"}, 12: {"m12.py"}}
         SL.load, SL.ensure_scratch, SL.live_main = lambda sid: self.st, lambda: None, lambda: "a2"
         SL.run_info = lambda st: ("completed", "success", "tip", "")
@@ -62,9 +64,9 @@ class Behind(unittest.TestCase):
         if a[:2] == ("merge-base", "--is-ancestor"):
             return self.ancestor_rc, "", ""
         if a[0] == "rev-list":
-            return 0, "\n".join(" ".join(r) for r in self.log), ""
+            return 0, "\n".join(" ".join(r) for r in (self.after_log if "origin/main" in a[-1] else self.log)), ""
         if a[0] == "diff":
-            return 0, self.main_files, ""
+            return 0, (self.after_files if "origin/main" in a[-1] else self.main_files), ""
         return 0, "", ""
 
     def land(self):
@@ -167,14 +169,51 @@ class Behind(unittest.TestCase):
         rc, _, _ = self.land()
         self.assertEqual((rc, self.st["landed"], self.marked), (0, [11, 12], ["s2"]))
 
-    def test_the_cleanup_tree_check_is_skipped_only_behind_main(self):
-        for behind, want in ((True, None), (False, "refused by gate cleanup-tree-check")):
-            st = {"id": "s2", "landed": [11], "tip_tree": "tt", "behind_landed": behind}
-            with mock.patch.object(SL, "cleanup_main_tree", return_value="other"), \
-                    mock.patch.object(SL, "unhold_merged"), mock.patch.object(SL, "delete_stack_branch"), \
-                    mock.patch.object(SL, "end_stack", return_value=[]), mock.patch.object(SL, "start_scan"):
-                why = REAL_CLEANUP(st, [])
-            self.assertEqual((why or "")[:len(want or "")], want or "")
+    def cleanup(self, behind=True, landed=(11, 12)):
+        st = {"id": "s2", "landed": list(landed), "tip_tree": "tt", "behind_landed": behind, "chain_start": "a2",
+              "prs": self.st["prs"]}
+        with mock.patch.object(SL, "cleanup_main_tree", return_value="other"), \
+                mock.patch.object(SL, "unhold_merged"), mock.patch.object(SL, "delete_stack_branch"), \
+                mock.patch.object(SL, "end_stack", return_value=[]), mock.patch.object(SL, "start_scan"):
+            return REAL_CLEANUP(st, [])
+
+    def test_a_clean_behind_landing_passes_the_cleanup_verification(self):
+        self.assertIsNone(self.cleanup())
+
+    def test_the_cleanup_refuses_commits_or_files_the_landing_does_not_account_for(self):
+        self.after_log = [("c1", "a2", "h11"), ("c9", "c1", "zzz"), ("c2", "c9", "h12")]     # a foreign merge between
+        why = self.cleanup()
+        self.assertIn("refused by gate cleanup-tree-check", why)
+        self.assertIn("not exactly the landed members' merges", why)
+        self.assertIn("main STAYS marked untested", why)
+        self.after_log = [("c1", "a2", "h11")]                                              # a member merge missing
+        self.assertIn("not exactly", self.cleanup())
+        self.after_log = [("c1", "a2", "h11"), ("c2", "c1", "h12")]
+        self.after_files = "m11.py\nm12.py\nsurprise.py\n"
+        self.assertIn("not within the landed members' files: surprise.py", self.cleanup())
+
+    def test_a_stack_not_behind_main_keeps_the_tree_check(self):
+        self.assertIn("main's tree != stack tip tree", self.cleanup(behind=False))
+
+    def test_a_chained_child_waiting_for_its_parent_is_refused_not_retired(self):
+        self.st["parent"] = "p0"
+        self.log = [("a1", "base", "zzz")]
+        rc, out, err = self.land()
+        self.assertEqual((rc, self.retired, self.st["landed"]), (1, [], []))
+        self.assertIn("waits for the parent's landing", err)
+        self.assertNotIn("retired", out)
+        self.ancestor_rc = 1                                            # the parent's tip is never an ancestor of main
+        self.land()
+        self.assertEqual(self.retired, [])
+
+    def test_an_interrupt_after_the_first_merge_leaves_the_untested_mark(self):
+        def merge(n, head):
+            if n == 12:
+                raise KeyboardInterrupt
+        SL.merge_pr = merge
+        with self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+            SL.cmd_land("s2")
+        self.assertEqual((self.st["landed"], self.marked), ([11], ["s2"]))
 
 
 if __name__ == "__main__":

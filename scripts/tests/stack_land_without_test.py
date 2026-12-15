@@ -56,6 +56,7 @@ class Without(unittest.TestCase):
     def land_one(self, st, s, tree_check=True):
         self.tree_check = tree_check
         st["landed"].append(s["pr"])
+        SL.mark_landing_untested(st)
 
     def run_cmd(self, fn, *a):
         out, err = io.StringIO(), io.StringIO()
@@ -206,6 +207,19 @@ class Without(unittest.TestCase):
                 SL.member_gates(self.st, only, False)
             self.assertEqual(cm.exception.refused, want)
         self.assertFalse(hasattr(SL, "_FIRST_REFUSED"))
+
+    def test_an_interrupt_after_the_first_merge_leaves_the_untested_mark(self):
+        self.heads[3] = "moved"
+        real = self.land_one
+
+        def interrupted(st, s, tree_check=True):
+            if s["pr"] == 2:
+                raise KeyboardInterrupt
+            real(st, s, tree_check)
+        SL.land_one = interrupted
+        with self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+            SL.cmd_land_without("s1", [3])
+        self.assertEqual((self.st["landed"], self.marked), ([1], ["s1"]))
 
     def test_a_resumed_stack_is_reconciled_first(self):
         self.st["landed"] = [1]
