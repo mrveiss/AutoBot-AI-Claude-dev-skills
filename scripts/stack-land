@@ -616,16 +616,18 @@ def inflight_members(sts):
     return [(st["id"], member_files(st)) for st in sts]
 
 
-def plan_prs(nums, mx, refused=None, inflight=(), seen=None):
+def plan_prs(nums, mx, refused=None, inflight=(), seen=None, report=True):
     """(ok list of (n, head), stop reason or None). Owner 2026-12-15: an ineligible PR never ends the plan. A PR that
     fails check_pr is `SKIPPED #n: <reasons>` (also appended to `refused` as (n, reason)); one that is a member of, or
     shares a file with, an in-flight stack (`inflight`: [(stack id, {pr: files})]) is `DEFERRED #n: ...`. Planning goes
     on through the candidates until `mx` ELIGIBLE PRs are taken (--max counts eligible members, not input positions).
-    `stop` is None unless nothing was eligible. `seen` (a list) collects the candidates examined, in order."""
+    `stop` is None unless nothing was eligible. `seen` (a list) collects the candidates examined, in order; `report`
+    False leaves the "not considered" line to the caller (a build prints it after its backfill)."""
     ok = []
     for i, n in enumerate(nums):
         if len(ok) >= mx:
-            print(f"(--max {mx}: {', '.join('#%d' % m for m in nums[i:])} not considered)")
+            if report:
+                print(f"(--max {mx}: {', '.join('#%d' % m for m in nums[i:])} not considered)")
             break
         if seen is not None:
             seen.append(n)
@@ -2751,15 +2753,16 @@ def chained_base(on):
 MAX_EXAMINE_FACTOR = 3        # a build examines at most this many times --max candidates (API cost bound)
 
 
-def merge_admitted(ok, rest, examined, bounds, refused, inflight):
+def merge_admitted(ok, rest, seen, bounds, refused, inflight):
     """(steps, kept, synced) of the admitted candidates: sync, then merge in order, dropping conflicting members. A
     member dropped there (or refused by the sync) leaves the stack short of `mx`, so the walk goes on through `rest`
     (the candidates plan_prs did not reach) until `mx` members MERGE or the list ends. At most MAX_EXAMINE_FACTOR x mx
-    candidates are examined in all; the others are printed as not considered. bounds = (mx, base, dry)."""
-    mx, base, dry = bounds
-    pool = rest[:max(0, MAX_EXAMINE_FACTOR * mx - examined)]
-    if cut := rest[len(pool):]:
-        print(f"(cost bound {MAX_EXAMINE_FACTOR} x --max {mx}: {', '.join('#%d' % m for m in cut)} not considered)")
+    candidates are examined in all (`seen`, the examined list, grows with the backfill). Backfilled members go through
+    the same targeted pre-check as the first ones (`--precheck-targeted`: failing ones dropped, no die: the stack
+    still builds with the others); `--precheck`'s reachability check runs once, before the build.
+    bounds = (mx, base, dry, targeted)."""
+    mx, base, dry, targeted = bounds
+    pool = rest[:max(0, MAX_EXAMINE_FACTOR * mx - len(seen))]
     prs = ok
     while True:
         synced = prs if dry else sync_members(prs)
@@ -2769,19 +2772,42 @@ def merge_admitted(ok, rest, examined, bounds, refused, inflight):
             steps, kept = merge_dropping_conflicts(base, synced)
         if len(steps) >= mx or not pool:
             return steps, kept, synced
-        seen = []
-        more, _ = plan_prs(pool, mx - len(steps), refused, inflight, seen)
-        pool = pool[len(seen):]
-        if not more or not seen:         # nothing left to try (and never loop without consuming a candidate)
+        more, pool = backfill_batch(pool, mx - len(steps), (refused, inflight, seen), targeted and not dry)
+        if not more:
             return steps, kept, synced
         print(f"backfilling {len(more)} candidate(s): {mx - len(steps)} member(s) short after the merge pass")
         prs = kept + more
 
 
+def backfill_batch(pool, need, ctx, targeted):
+    """(eligible candidates for the stack, the unexamined rest of `pool`): plan on through the pool until up to
+    `need` are eligible AND pass the targeted pre-check (failing ones dropped, no die: the stack builds with the
+    others), or the pool ends. ctx = (refused, inflight, seen); `seen` collects what was examined."""
+    refused, inflight, seen = ctx
+    while pool:
+        got = []
+        more, _ = plan_prs(pool, need, refused, inflight, got, report=False)
+        seen.extend(got)
+        pool = pool[len(got):] if got else []
+        if more and targeted:
+            more = drop_targeted_failures(more)
+        if more:
+            return more, pool
+    return [], pool
+
+
+def report_not_considered(nums, seen, mx):
+    """The candidates this build never examined (after the backfill), one line."""
+    if left := [n for n in nums if n not in seen]:
+        bound = f" [cost bound {MAX_EXAMINE_FACTOR} x --max]" if len(seen) >= MAX_EXAMINE_FACTOR * mx else ""
+        print(f"(--max {mx}: {', '.join('#%d' % m for m in left)} not considered){bound}")
+
+
 def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=()):
     refused, seen = [], []
-    ok, stop = plan_prs(nums, mx, refused, inflight, seen)
+    ok, stop = plan_prs(nums, mx, refused, inflight, seen, report=False)
     if not ok:
+        report_not_considered(nums, seen, mx)
         for n, why in refused:
             print(f"REFUSED #{n}: {why}")
         die(f"build refused: {stop or 'no eligible PR'}")
@@ -2792,7 +2818,8 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=(
     diff_base = base   # ci.yml requires base_sha on main: a chained run diffs the parent's changes AND its own
     if on:
         base, base_tree = chained_base(on)
-    steps, prs, synced = merge_admitted(ok, nums[len(seen):], len(seen), (mx, base, dry), refused, inflight)
+    steps, prs, synced = merge_admitted(ok, nums[len(seen):], seen, (mx, base, dry, targeted), refused, inflight)
+    report_not_considered(nums, seen, mx)
     if not synced:
         die("build refused: no member left after syncing with main")
     if not steps:
@@ -3160,6 +3187,18 @@ def landed_stack_heads(st):
     return heads
 
 
+def parent_finished(pid):
+    """True when the parent stack's recorded state shows it fully landed or retired: the chained child's base (the
+    parent's tip) can then never become main's SHA, so the child is judged like an unchained stack. An unreadable or
+    missing parent state is False (the child waits)."""
+    try:
+        p = json.loads((STATE / f"{pid}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    prs = p.get("prs") or []
+    return bool(prs) and all(x["pr"] in p.get("landed", []) for x in prs) or bool((p.get("retired") or {}).get("done"))
+
+
 def main_read_problem(live):
     """Why main cannot be read right now ("" = fine): the fetch failed, or main moved while it was read."""
     if git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", timeout=GIT_STEP_TIMEOUT)[0]:
@@ -3177,7 +3216,7 @@ def main_behind_refusal(st, live):
     a failed read, a race on main, or another stack's pending untested mark is transient. Fail-closed on every read. A
     stack built `--on` a parent has the parent's tip as its base, which never becomes main's SHA: it waits
     (non-definite) and is never judged here."""
-    if st.get("parent"):
+    if st.get("parent") and not parent_finished(st["parent"]):
         return "a stack built --on a parent waits for the parent's landing (chained_base_reached)", False
     if untested_blocks(st):
         return f"another stack's untested-main mark ({untested_since()}) is pending", False
@@ -3209,23 +3248,26 @@ def main_history_verdict(st, live):
 
 def behind_landing_problem(st):
     """"" when, after the last merge of a stack landed behind main (#224), every first-parent commit from `chain_start`
-    to main is exactly one landed member's merge and the files that changed are within the landed members' files.
-    Else why not (main holds something this landing did not account for)."""
+    to OUR last merge (`expected_main`, so later commits on main never fail the check or block a resumed cleanup) is
+    exactly one landed member's merge and the files that changed are within the landed members' files. Else why not."""
+    tip = st.get("expected_main")
+    if not tip or st.get("expected_main_stale"):
+        return "our last merge's tip is not recorded (re-run --land to reconcile)"
     if git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", timeout=GIT_STEP_TIMEOUT)[0]:
         return "main could not be fetched to verify the landing"
-    rc, out, _ = git("rev-list", "--first-parent", "--parents", f"{st['chain_start']}..origin/main",
-                     timeout=GIT_STEP_TIMEOUT)
+    rng = f"{st['chain_start']}..{tip}"
+    rc, out, _ = git("rev-list", "--first-parent", "--parents", rng, timeout=GIT_STEP_TIMEOUT)
     heads = [x["head"] for x in st["prs"] if x["pr"] in st["landed"]]
     got = [r[2] if len(r) == 3 else None for r in (l.split() for l in out.splitlines() if l.strip())]
     if rc or sorted(map(str, got)) != sorted(heads):
-        return "main's first-parent commits since the landing began are not exactly the landed members' merges"
-    rc, out, _ = git("diff", "--no-renames", "--name-only", f"{st['chain_start']}..origin/main",
-                     timeout=GIT_STEP_TIMEOUT)
+        return "main's first-parent commits of the landing are not exactly the landed members' merges"
+    rc, out, _ = git("diff", "--no-renames", "--name-only", rng, timeout=GIT_STEP_TIMEOUT)
     mine = set().union(*(f for n, f in member_files(st).items() if n in st["landed"]))
     extra = sorted(set(out.split()) - mine)
     if rc:
         return "main's changed files could not be read to verify the landing"
-    return ("main's changed files are not within the landed members' files: " + ", ".join(extra[:5])) if extra else ""
+    return ("main's changed files are not within the landed members' files: "
+            + ", ".join(extra[:5])) if extra else ""
 
 
 def retire_main_moved(st, why):
@@ -3385,10 +3427,13 @@ def reconcile_merged(st):
 
 def mark_landing_untested(st):
     """Write `.untested-main` the moment the first merge of a landing whose tree differs from the tested tip (behind
-    main, --partial, --without: `untested_landing`) is recorded, once, so an interrupt after merge 1 leaves the mark."""
+    main, --partial, --without: `untested_landing`) is recorded, once, so an interrupt after merge 1 leaves the mark.
+    True when it wrote the mark (the caller saves the flag)."""
     if st.get("untested_landing") and not st.get("untested_marked"):
         mark_untested(st["id"])
         st["untested_marked"] = True
+        return True
+    return False
 
 
 def land_one(st, s, tree_check=True):
@@ -3401,8 +3446,9 @@ def land_one(st, s, tree_check=True):
     if why:
         return why
     st["landed"].append(n)                  # merged on GitHub NOW: nothing after this may re-label it as unmerged
-    mark_landing_untested(st)               # before anything that can be interrupted: main's tree is no tested tree
-    save(st)
+    save(st)                                # recorded BEFORE the mark write, which can fail
+    if mark_landing_untested(st):           # first thing after the merge: main's tree is no tested tree
+        save(st)
     try:
         why = merged_checks(st, s, n, tree_check and not st.get("behind_landed"))     # #224: no tested tree
     except subprocess.TimeoutExpired as e:

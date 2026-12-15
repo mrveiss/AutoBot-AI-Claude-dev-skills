@@ -13,7 +13,7 @@ loader.exec_module(SL)
 
 
 class Backfill(unittest.TestCase):
-    def build(self, nums, mx, ineligible=(), conflicts=(), deferred=()):
+    def build(self, nums, mx, ineligible=(), conflicts=(), deferred=(), targeted=False):
         """Runs cmd_build; returns (member numbers of the built state, numbers whose facts were read, output)."""
         read, built = [], {}
         facts = lambda n: read.append(n) or {"headRefOid": f"{n:040d}"}
@@ -38,7 +38,7 @@ class Backfill(unittest.TestCase):
                        finish_build=finish, untested_since=mock.Mock(return_value=""))
         with mock.patch.multiple(SL, **patches), contextlib.redirect_stdout(out):
             try:
-                SL.cmd_build(nums, mx, True, inflight=[("s0", {})] if deferred else ())
+                SL.cmd_build(nums, mx, not targeted, targeted=targeted, inflight=[("s0", {})] if deferred else ())
             except SystemExit:                       # "nothing merged": no state was built
                 built["prs"] = []
         return [s["pr"] for s in built["prs"]], read, out.getvalue()
@@ -61,7 +61,21 @@ class Backfill(unittest.TestCase):
         members, read, out = self.build(nums, 2, conflicts=set(nums))         # nothing ever merges
         self.assertEqual(members, [])
         self.assertLessEqual(len(set(read)), 3 * 2)
-        self.assertIn("cost bound 3 x --max 2: #7", out)
+        self.assertIn("(--max 2: #7, #8,", out)
+        self.assertIn("[cost bound 3 x --max]", out)
+
+    def test_backfilled_members_get_the_targeted_precheck_too(self):
+        dropped = []
+
+        def drop(ok):                                # the targeted pre-check fails #9 only
+            dropped.extend(n for n, _ in ok if n == 9)
+            return [(n, h) for n, h in ok if n != 9]
+        nums = list(range(1, 16))
+        with mock.patch.object(SL, "drop_targeted_failures", side_effect=drop):
+            members, _, out = self.build(nums, 8, conflicts={1, 2}, targeted=True)
+        self.assertEqual(dropped, [9])               # #9 was backfilled, not admitted first: still pre-checked
+        self.assertNotIn(9, members)
+        self.assertEqual(len(members), 8)
 
     def test_a_short_list_builds_what_is_there(self):
         members, _, _ = self.build([1, 2, 3], 8, conflicts={2})

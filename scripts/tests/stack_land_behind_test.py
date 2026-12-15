@@ -38,7 +38,7 @@ class Behind(unittest.TestCase):
         self.main_files, self.fetch_rc, self.ancestor_rc = "x.py\n", 0, 0
         self.marked, self.merged, self.mark = [], [], ""
         self.after_log = [("c1", "a2", "h11"), ("c2", "c1", "h12")]      # after the landing: chain_start..main
-        self.after_files = "m11.py\nm12.py\n"
+        self.after_files, self.ranges = "m11.py\nm12.py\n", []
         self.files = {11: {"m11.py"}, 12: {"m12.py"}}
         SL.load, SL.ensure_scratch, SL.live_main = lambda sid: self.st, lambda: None, lambda: "a2"
         SL.run_info = lambda st: ("completed", "success", "tip", "")
@@ -64,10 +64,18 @@ class Behind(unittest.TestCase):
         if a[:2] == ("merge-base", "--is-ancestor"):
             return self.ancestor_rc, "", ""
         if a[0] == "rev-list":
-            return 0, "\n".join(" ".join(r) for r in (self.after_log if "origin/main" in a[-1] else self.log)), ""
+            return 0, "\n".join(" ".join(r) for r in self.rev_list(a[-1])), ""
         if a[0] == "diff":
-            return 0, (self.after_files if "origin/main" in a[-1] else self.main_files), ""
+            return 0, (self.after_files if a[-1].endswith("..c2") else self.main_files), ""
         return 0, "", ""
+
+    def rev_list(self, rng):
+        """The pre-landing log, or (a range ending at our last merge `c2`) the after-landing log cut at that merge."""
+        if not rng.endswith("..c2"):
+            return self.log
+        self.ranges.append(rng)
+        shas = [r[0] for r in self.after_log]
+        return self.after_log[:shas.index("c2") + 1] if "c2" in shas else self.after_log
 
     def land(self):
         out, err = io.StringIO(), io.StringIO()
@@ -171,7 +179,7 @@ class Behind(unittest.TestCase):
 
     def cleanup(self, behind=True, landed=(11, 12)):
         st = {"id": "s2", "landed": list(landed), "tip_tree": "tt", "behind_landed": behind, "chain_start": "a2",
-              "prs": self.st["prs"]}
+              "expected_main": "c2", "prs": self.st["prs"]}
         with mock.patch.object(SL, "cleanup_main_tree", return_value="other"), \
                 mock.patch.object(SL, "unhold_merged"), mock.patch.object(SL, "delete_stack_branch"), \
                 mock.patch.object(SL, "end_stack", return_value=[]), mock.patch.object(SL, "start_scan"):
@@ -192,6 +200,19 @@ class Behind(unittest.TestCase):
         self.after_files = "m11.py\nm12.py\nsurprise.py\n"
         self.assertIn("not within the landed members' files: surprise.py", self.cleanup())
 
+    def test_main_moving_on_after_the_landing_does_not_fail_the_cleanup(self):
+        self.after_log += [("c3", "c2", "zzz")]                      # a later, unrelated commit on main
+        self.after_files = "m11.py\nm12.py\n"
+        self.assertIsNone(self.cleanup())
+        self.assertEqual(self.ranges, ["a2..c2"])                    # bounded by OUR last merge, not origin/main
+
+    def test_a_missing_or_stale_expected_main_refuses_the_cleanup(self):
+        for st_patch in ({"expected_main": ""}, {"expected_main_stale": True}):
+            with mock.patch.object(SL, "behind_landing_problem", wraps=SL.behind_landing_problem):
+                st = {"id": "s2", "landed": [11, 12], "behind_landed": True, "chain_start": "a2",
+                      "expected_main": "c2", "prs": self.st["prs"], **st_patch}
+                self.assertIn("not recorded", SL.behind_landing_problem(st))
+
     def test_a_stack_not_behind_main_keeps_the_tree_check(self):
         self.assertIn("main's tree != stack tip tree", self.cleanup(behind=False))
 
@@ -205,6 +226,32 @@ class Behind(unittest.TestCase):
         self.ancestor_rc = 1                                            # the parent's tip is never an ancestor of main
         self.land()
         self.assertEqual(self.retired, [])
+
+    def test_a_chained_child_whose_parent_is_fully_landed_or_retired_is_retired_like_an_unchained_one(self):
+        self.st["parent"] = "p0"
+        self.log = [("a1", "base", "zzz")]
+        for state in ({"prs": [{"pr": 1}], "landed": [1]}, {"prs": [{"pr": 1}], "landed": [], "retired": {"done": 1}}):
+            self.retired.clear()
+            (SL.STATE / "p0.json").write_text(json.dumps(state), encoding="utf-8")
+            rc, out, err = self.land()
+            self.assertEqual((rc, self.st["landed"]), (1, []))
+            self.assertEqual(len(self.retired), 1)
+            self.assertIn("main moved before landing", self.retired[0])
+            self.assertNotIn("waits for the parent", err)
+        self.addCleanup((SL.STATE / "p0.json").unlink)
+        (SL.STATE / "p0.json").write_text(json.dumps({"prs": [{"pr": 1}], "landed": []}), encoding="utf-8")
+        self.retired.clear()
+        self.assertIn("waits for the parent", self.land()[2])             # a live parent: still waits
+        self.assertEqual(self.retired, [])
+
+    def test_a_failing_mark_write_cannot_lose_the_merged_record(self):
+        saved = []
+        SL.save = lambda st: saved.append(list(st["landed"]))
+        SL.mark_untested = lambda st: (_ for _ in ()).throw(OSError("disk full"))
+        with self.assertRaises(OSError), contextlib.redirect_stdout(io.StringIO()):
+            SL.cmd_land("s2")
+        self.assertIn([11], saved)                                    # #11's merge was persisted before the mark
+        self.assertEqual(self.st["landed"], [11])
 
     def test_an_interrupt_after_the_first_merge_leaves_the_untested_mark(self):
         def merge(n, head):
