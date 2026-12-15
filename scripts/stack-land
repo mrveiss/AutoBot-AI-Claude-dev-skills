@@ -45,7 +45,7 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
 import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, subprocess, sys
-import hashlib, tempfile, time, uuid
+import tempfile, time, uuid
 import urllib.parse
 from pathlib import Path
 
@@ -439,19 +439,22 @@ def head_cleared(n, rec, head):
 
 
 _OWN_MEMO = None            # {(pr, old, new): bool} while a planning pass is open (begin_planning_pass)
-_MAIN_FETCHED = [False]     # origin/main fetched once in this planning pass
+_MAIN_FETCHED = [False]     # origin/main fetched once per planning pass: False, True, or "failed" (for the pass)
+_HISTORY_WARNED = set()     # (pr, head) whose unreadable history was already named
 
 
 def own_commits_since(n, old, new):
     """Whether PR n's commits `old`..`new` include one of the PR's own (scan_own_commits), memoised per planning pass.
-    None, with a warning, when the history cannot be read: the record is kept (fail closed)."""
+    None, with ONE warning per (pr, head), when the history cannot be read: the record is kept (fail closed)."""
     key = (n, old, new)
     if _OWN_MEMO is not None and key in _OWN_MEMO:
         return _OWN_MEMO[key]
     try:
         got = scan_own_commits(n, old, new)
     except (SystemExit, OSError, subprocess.SubprocessError) as e:
-        print(f"warning: #{n}: history {old[:9]}..{new[:9]} unreadable ({e}); culprit record kept", file=sys.stderr)
+        if (n, new) not in _HISTORY_WARNED:
+            _HISTORY_WARNED.add((n, new))
+            print(f"warning: #{n}: history {old[:9]}..{new[:9]} unreadable ({e}); culprit record kept", file=sys.stderr)
         return None
     if _OWN_MEMO is not None:
         _OWN_MEMO[key] = got
@@ -460,10 +463,20 @@ def own_commits_since(n, old, new):
 
 def fetch_main_once():
     """Fetch origin/main (once per planning pass; every call outside one), then drop origin_main_sha's memo so the pass
-    resolves it fresh. OSError when the fetch fails."""
+    resolves it fresh. A failed fetch is remembered for the pass (one warning). OSError when it fails."""
+    if _MAIN_FETCHED[0] == "failed":
+        raise OSError("fetch of origin/main failed earlier in this pass")
     if _MAIN_FETCHED[0]:
         return
-    if git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")[0]:
+    try:
+        ensure_scratch(fetch=False)
+        rc = git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")[0]
+    except SystemExit:
+        rc = 1
+    if rc:
+        if _OWN_MEMO is not None:
+            _MAIN_FETCHED[0] = "failed"
+            print("warning: fetch of origin/main failed: culprit histories cannot be read this pass", file=sys.stderr)
         raise OSError("fetch of origin/main failed")
     _MAIN_SHA.clear()
     _MAIN_FETCHED[0] = _OWN_MEMO is not None
@@ -493,8 +506,8 @@ def scan_own_commits(n, old, new):
 
 def is_own_commit(row, line):
     """`row` = [sha, parents...]. A non-merge commit is the PR's own; a merge is not when it only merges origin/main
-    into the PR line (main_only_topology) and its tree is what that merge produces (merge_is_clean)."""
-    return len(row) < 3 or not (main_only_topology(row, line) and merge_is_clean(row))
+    into the PR line (main_only_topology) and adds nothing of its own (merge_is_clean)."""
+    return len(row) < 3 or not (main_only_topology(row, line) and merge_is_clean(row, line))
 
 
 def main_only_topology(row, line):
@@ -506,23 +519,74 @@ def main_only_topology(row, line):
                                   for p in parents if p not in line)
 
 
-def merge_is_clean(row):
-    """False for an evil merge: the commit's tree differs from `git merge-tree --write-tree <p1> <p2>` (its conflict
-    resolution or hand edits changed code, so it is the PR's own). An octopus merge is not verified (merge-tree takes
-    two parents). OSError when merge-tree cannot run (git older than 2.38 has no --write-tree): fail closed."""
-    if len(row) != 3:
-        return True
-    rc, out, err = git("merge-tree", "--write-tree", row[1], row[2])
-    if rc == 1:
-        return False                 # conflicts: the resolution is the PR's own work
-    if rc or not out.split():
-        raise OSError(f"git merge-tree failed ({err.strip()[:80]})")
-    return out.split()[0] == git("rev-parse", f"{row[0]}^{{tree}}")[1].strip()
+def merge_is_clean(row, line):
+    """False for an evil merge: it carries something besides main. With `git merge-tree --write-tree` (git 2.38+) the
+    commit's tree must equal the merge of its two parents (conflicts mean a resolution: own); without it (git errors
+    on `--write-tree`), or for an octopus merge, the file-set check (merge_files_clean). OSError when git cannot say."""
+    mine = next(p for p in row[1:] if p in line)
+    mains = [p for p in row[1:] if p != mine]
+    if len(row) == 3:
+        rc, out, err = git("merge-tree", "--write-tree", mine, mains[0])
+        if rc == 1:
+            return False             # conflicts: the resolution is the PR's own work
+        if not rc and out.split():
+            return out.split()[0] == git("rev-parse", f"{row[0]}^{{tree}}")[1].strip()
+        if not (rc in (128, 129) and ("write-tree" in err or "usage" in err.lower())):    # else: git without it
+            raise OSError(f"git merge-tree failed ({err.strip()[:80]})")
+    return merge_files_clean(row[0], mine, mains)
+
+
+def changed_names(a, b):
+    """The set of paths that differ between two commits; OSError when git cannot say."""
+    rc, out, err = git("diff", "-z", "--name-only", a, b)
+    if rc:
+        raise OSError(f"git diff {a[:9]} {b[:9]} failed ({err.strip()[:80]})")
+    return {x for x in out.split("\0") if x}
+
+
+def blob_of(ref, path):
+    """The object id of `path` at `ref`, "" when the path is absent there; OSError when git cannot say."""
+    rc, out, err = git("rev-parse", "--verify", "-q", f"{ref}:{path}")
+    if rc > 1:
+        raise OSError(f"git rev-parse {ref[:9]}:{path} failed ({err.strip()[:80]})")
+    return "" if rc else out.strip()
+
+
+def merge_files_clean(merge, mine, mains):
+    """File-set check of a merge of origin/main parents `mains` into PR parent `mine` (no merge-tree needed). For every
+    file the merge changed against `mine`: it must be one main changed and the PR did not (merge-base `mb`: changed
+    mb..main and not mb..mine), with the main parent's own content (deletions included); a file the PR changed too is a
+    conflict resolution, and a file no main parent changed is a hand edit: both are the PR's own work."""
+    sets = {}
+    for m in mains:
+        mb = git("merge-base", mine, m)[1].strip()
+        if not mb:
+            raise OSError("git merge-base failed")
+        sets[m] = (changed_names(mb, m), changed_names(mb, mine))
+    for f in changed_names(mine, merge):
+        explained = False
+        for m, (main_set, pr_set) in sets.items():
+            if f in main_set and f in pr_set:
+                return False
+            explained = explained or (f in main_set and blob_of(merge, f) == blob_of(m, f))
+        if not explained:
+            return False
+    return True
+
+
+def patch_id(patch):
+    """`git patch-id --stable` of one commit's patch text; OSError when it cannot be computed."""
+    scrub_git_env()
+    p = subprocess.run(["git", "-C", str(SCRATCH), "patch-id", "--stable"], input=patch, capture_output=True,
+                       text=True, encoding="utf-8", check=False)
+    if p.returncode or not p.stdout.split():
+        raise OSError(f"git patch-id failed ({p.stderr.strip()[:80]})")
+    return p.stdout.split()[0]
 
 
 def own_patch_ids(ref):
-    """Sorted patch fingerprints (diff without index lines and hunk numbers) of `ref`'s non-merge commits that
-    origin/main does not hold; OSError when git cannot list or show them."""
+    """Sorted patch ids of `ref`'s non-merge commits that origin/main does not hold; OSError when git cannot list or
+    show them."""
     rc, out, err = git("rev-list", "--no-merges", ref, "--not", "origin/main")
     if rc:
         raise OSError(err.strip()[:120])
@@ -531,8 +595,7 @@ def own_patch_ids(ref):
         rc, patch, err = git("show", "--format=", "--patch", "--no-color", sha)
         if rc:
             raise OSError(err.strip()[:120])
-        body = [re.sub(r"^@@ .*? @@", "@@", x) for x in patch.splitlines() if not x.startswith("index ")]
-        ids.append(hashlib.sha1("\n".join(body).encode("utf-8")).hexdigest())
+        ids.append(patch_id(patch))
     return sorted(ids)
 
 
@@ -1006,6 +1069,11 @@ def begin_planning_pass():
     global _RUN_READS, _OWN_MEMO
     _RUN_READS, _OWN_MEMO = {}, {}
     _MAIN_FETCHED[0] = False
+    if culprit_files():          # fetch origin/main now, before anything memoises it (one warning if that fails)
+        try:
+            fetch_main_once()
+        except OSError:
+            pass
 
 
 def run_status(st):
@@ -5424,6 +5492,7 @@ def main():
 def end_planning_pass():
     global _RUN_READS, _OWN_MEMO
     _RUN_READS = _OWN_MEMO = None
+    _MAIN_FETCHED[0] = False
 
 
 def dispatch_plan_build(a):

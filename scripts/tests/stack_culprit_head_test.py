@@ -153,8 +153,11 @@ class HeadMoves(Base):
         super().setUp()
         self.rows, self.rc, self.calls = [], {}, []               # rev-list rows; forced rc by subcommand; git calls
         self.anc, self.ids, self.mt = 0, {}, (0, TREE + "\n", "")   # old is an ancestor; patch shas per ref; merge-tree
+        self.names, self.blobs = {}, {}                           # `diff --name-only a b` sets; `rev-parse ref:path`
         p = mock.patch.multiple(SL, git=mock.Mock(side_effect=self.git), fetch_overlap=mock.DEFAULT,
+                                ensure_scratch=mock.DEFAULT, patch_id=lambda text: text,
                                 own_commits_since=REAL_OWN)
+        SL._HISTORY_WARNED.clear()
         p.start()
         self.addCleanup(p.stop)
 
@@ -164,6 +167,12 @@ class HeadMoves(Base):
             return self.rc[a[0]], "", "forced"
         if a[:2] == ("merge-base", "--is-ancestor"):
             return (0 if a[2] in (MS1, MS2) else 1) if a[3] == "origin/main" else self.anc, "", ""
+        if a[0] == "merge-base":
+            return 0, "mb\n", ""
+        if a[:3] == ("diff", "-z", "--name-only"):
+            return 0, "\0".join(sorted(self.names.get((a[3], a[4]), ()))), ""
+        if a[:3] == ("rev-parse", "--verify", "-q"):
+            return (0, self.blobs[a[3]] + "\n", "") if a[3] in self.blobs else (1, "", "")
         if a[:2] == ("rev-list", "--parents"):
             return 0, "\n".join(" ".join(r) for r in self.rows) + "\n", ""
         if a[:2] == ("rev-list", "--no-merges"):
@@ -219,18 +228,73 @@ class HeadMoves(Base):
         self.ids = {H1: ["p1", "p2"], C3: ["p1", "p9"]}
         self.assertEqual(self.refused(C3), 0)                     # a changed patch is the PR's own work
 
-    def test_an_evil_merge_counts_as_own_and_an_unverifiable_one_keeps_the_record(self):
+    def test_an_evil_merge_counts_as_own_by_merge_tree(self):
         SL.record_culprits(ST, [7])
         self.rows = [[C1, H1, MS1]]
         self.mt = (0, "ab" * 20 + "\n", "")                       # merge-tree's tree differs from the commit's
         self.assertEqual(self.refused(C1), 0)
         self.mt = (1, "", "")                                     # conflicts: the resolution is the PR's work
         self.assertEqual(self.refused(C1), 0)
-        self.mt = (129, "", "unknown option --write-tree")        # old git: cannot verify, fail closed
+        self.mt = (128, "", "boom")                               # a real merge-tree failure: fail closed
         err = io.StringIO()
         with redirect_stderr(err):
             self.assertEqual(self.refused(C1), 1)
         self.assertIn("merge-tree failed", err.getvalue())
+
+    def test_without_merge_tree_the_file_set_check_decides(self):
+        SL.record_culprits(ST, [7])
+        self.rows = [[C1, H1, MS1]]
+        self.mt = (129, "", "unknown option --write-tree")                     # git 2.34: no --write-tree
+        self.names = {("mb", MS1): {"m.txt"}, ("mb", H1): {"p.txt"}, (H1, C1): {"m.txt"}}
+        self.blobs = {f"{C1}:m.txt": "b1", f"{MS1}:m.txt": "b1"}
+        self.assertEqual(self.refused(C1), 1)                     # only main's file, with main's content: clean
+        self.blobs[f"{C1}:m.txt"] = "b2"                          # the merge changed it: evil
+        self.assertEqual(self.refused(C1), 0)
+        self.blobs[f"{C1}:m.txt"] = "b1"
+        self.names[(H1, C1)] = {"m.txt", "hand.txt"}              # a file no main parent changed: a hand edit
+        self.assertEqual(self.refused(C1), 0)
+        self.names[(H1, C1)] = {"m.txt"}
+        self.names[("mb", H1)] = {"m.txt"}                        # the PR changed it too: a conflict resolution
+        self.assertEqual(self.refused(C1), 0)
+
+    def test_a_file_deleted_by_main_and_by_the_merge_is_clean(self):
+        SL.record_culprits(ST, [7])
+        self.rows = [[C1, H1, MS1]]
+        self.mt = (129, "", "unknown option --write-tree")
+        self.names = {("mb", MS1): {"gone.txt"}, ("mb", H1): set(), (H1, C1): {"gone.txt"}}
+        self.assertEqual(self.refused(C1), 1)                     # absent in both: same blob ""
+        self.blobs[f"{C1}:gone.txt"] = "b1"                       # the merge kept it: not what main did
+        self.assertEqual(self.refused(C1), 0)
+
+    def test_an_unreadable_history_is_warned_once_per_pr_and_head(self):
+        SL.record_culprits(ST, [7])
+        self.rc["merge-base"] = 128
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.refused(C3)
+            self.refused(C3)
+            SL.begin_planning_pass()
+            self.addCleanup(SL.end_planning_pass)
+            self.refused(C3)
+        self.assertEqual(err.getvalue().count("unreadable"), 1)
+
+    def test_origin_main_is_fetched_eagerly_at_the_start_of_a_pass_when_a_record_exists(self):
+        SL.record_culprits(ST, [7])
+        SL.begin_planning_pass()
+        self.addCleanup(SL.end_planning_pass)
+        self.assertEqual(len([c for c in self.calls if c[0] == "fetch"]), 1)
+
+    def test_a_failed_main_fetch_is_remembered_for_the_pass_with_one_warning(self):
+        SL.record_culprits(ST, [7])
+        self.rc["fetch"] = 128
+        err = io.StringIO()
+        with redirect_stderr(err):
+            SL.begin_planning_pass()
+            self.addCleanup(SL.end_planning_pass)
+            self.assertEqual(self.refused(C1), 1)
+            self.assertEqual(self.refused(C1), 1)
+        self.assertEqual(len([c for c in self.calls if c[0] == "fetch"]), 1)
+        self.assertEqual(err.getvalue().count("fetch of origin/main failed:"), 1)
 
     def test_an_octopus_merge_of_main_only_is_main_only(self):
         SL.record_culprits(ST, [7])
@@ -260,8 +324,9 @@ class HeadMoves(Base):
 def clean_env():
     """No inherited GIT_* (a pre-commit hook runs with GIT_INDEX_FILE set: a test repo must never use it)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    return {**env, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
-            "GIT_COMMITTER_EMAIL": "t@t"}
+    ident = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+             "GIT_COMMITTER_EMAIL": "t@t"}
+    return {**env, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", **ident}
 
 
 def git_in(d, *a):
@@ -269,12 +334,18 @@ def git_in(d, *a):
                           check=True).stdout.strip()
 
 
+_WRITE_TREE = []
+
+
 def merge_tree_supported():
-    with tempfile.TemporaryDirectory() as d:
-        git_in(d, "init", "-q")
-        git_in(d, "commit", "-q", "--allow-empty", "-m", "x")
-        return subprocess.run(["git", "-C", d, "merge-tree", "--write-tree", "HEAD", "HEAD"], env=clean_env(),
-                              capture_output=True).returncode == 0
+    """Whether this git has `merge-tree --write-tree` (2.38+): probed on first use, never at import."""
+    if not _WRITE_TREE:
+        with tempfile.TemporaryDirectory() as d:
+            git_in(d, "init", "-q")
+            git_in(d, "commit", "-q", "--allow-empty", "-m", "x")
+            _WRITE_TREE.append(subprocess.run(["git", "-C", d, "merge-tree", "--write-tree", "HEAD", "HEAD"],
+                                              env=clean_env(), capture_output=True).returncode == 0)
+    return _WRITE_TREE[0]
 
 
 class RealRepo(Base):
@@ -306,11 +377,54 @@ class RealRepo(Base):
         git_in(self.o, "update-ref", "refs/pull/7/head", new)
         return new
 
-    @unittest.skipUnless(merge_tree_supported(), "git here has no merge-tree --write-tree (2.38+)")
-    def test_a_real_merge_of_main_keeps_the_record(self):
+    def main_moves(self, name="m.txt", text="main moved\n"):
         git_in(self.o, "checkout", "-q", "main")
-        self.commit("m.txt", "main moved\n")
+        self.commit(name, text)
         git_in(self.o, "checkout", "-q", "pr")
+
+    def test_a_real_merge_of_main_keeps_the_record(self):
+        self.main_moves()
+        git_in(self.o, "merge", "-q", "--no-ff", "main", "-m", "merge main")
+        self.assertIs(SL.own_commits_since(7, self.old, self.head()), False)
+
+    def test_a_real_merge_that_also_edits_a_file_is_the_prs_own(self):
+        self.main_moves()
+        git_in(self.o, "merge", "-q", "--no-ff", "--no-commit", "main")
+        (self.o / "hand.txt").write_text("smuggled\n", encoding="utf-8")
+        git_in(self.o, "add", "hand.txt")
+        git_in(self.o, "commit", "-q", "-m", "evil merge")
+        self.assertIs(SL.own_commits_since(7, self.old, self.head()), True)
+
+    def test_a_real_merge_that_resolved_a_conflict_is_the_prs_own(self):
+        self.main_moves("p.txt", "main changed the PR's file\n")
+        self.commit("p.txt", "pr changed it too\n")
+        self.assertEqual(subprocess.run(["git", "-C", str(self.o), "merge", "--no-ff", "-q", "main"],
+                                        env=clean_env(), capture_output=True).returncode, 1)
+        (self.o / "p.txt").write_text("resolved\n", encoding="utf-8")
+        git_in(self.o, "add", "p.txt")
+        git_in(self.o, "commit", "-q", "-m", "resolve")
+        self.assertIs(SL.own_commits_since(7, self.old, self.head()), True)
+
+    def test_a_real_octopus_merge_of_main_commits_keeps_the_record(self):
+        self.main_moves("m1.txt", "one\n")
+        git_in(self.o, "checkout", "-q", "-b", "side", "main~1")
+        self.commit("s.txt", "side\n")
+        git_in(self.o, "checkout", "-q", "main")
+        git_in(self.o, "merge", "-q", "--no-ff", "side", "-m", "main takes side")
+        m1, side = git_in(self.o, "rev-parse", "main^1"), git_in(self.o, "rev-parse", "main^2")
+        git_in(self.o, "checkout", "-q", "pr")
+        git_in(self.o, "merge", "-q", "--no-ff", m1, side, "-m", "octopus")
+        self.assertIs(SL.own_commits_since(7, self.old, self.head()), False)
+
+    def test_a_real_rebase_with_the_same_patches_keeps_the_record(self):
+        self.main_moves()
+        git_in(self.o, "rebase", "-q", "main")
+        self.assertIs(SL.own_commits_since(7, self.old, self.head()), False)
+
+    def test_a_real_merge_is_clean_by_merge_tree_where_git_has_it(self):
+        if not merge_tree_supported():
+            self.skipTest("git here has no merge-tree --write-tree (2.38+); the file-set tests above cover it")
+        self.main_moves()
         git_in(self.o, "merge", "-q", "--no-ff", "main", "-m", "merge main")
         self.assertIs(SL.own_commits_since(7, self.old, self.head()), False)
 
