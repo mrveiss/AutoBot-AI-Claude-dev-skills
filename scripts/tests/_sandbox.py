@@ -19,9 +19,10 @@ def _fixture_ids():
     test's own `keep`. A positive list: the live loop's files (.done-*, .red-*, *.keeper-seen, archive-retired-*, real
     stack ids) are never named here, so they can never be flagged."""
     ids = {"keep"}
+    live_shape = re.compile(r"\d{8}-\d{4}")
     for f in Path(__file__).resolve().parent.glob("stack*_test.py"):
         ids |= set(re.findall(r"""(?:"id"\s*:\s*|\bsid\s*=\s*)["']([\w-]+)["']""", f.read_text(encoding="utf-8")))
-    return ids
+    return {i for i in ids if not live_shape.fullmatch(i)}     # a live stack id is never a fixture id
 
 
 FIXTURE_IDS = _fixture_ids()

@@ -57,7 +57,7 @@ class Fetch(unittest.TestCase):
             jobs = SL.attributed_jobs([(5, "vitest", "failure")], FILES, None, TREE)
         f.assert_called_once_with(5)
         self.assertEqual(jobs[0]["gap"], "")
-        self.assertEqual(sorted(jobs[0]["who"]), [1, 3])
+        self.assertEqual(sorted(jobs[0]["who"]), [1, 2, 3])      # every .ts member of any package
 
     def test_an_empty_tip_tree_resolves_nothing(self):
         log = stamped("##[error]src/a.ts(19,61): error TS2551: nope", EXIT.format(2))
@@ -68,7 +68,7 @@ class Fetch(unittest.TestCase):
 
     def test_a_failed_fetch_stays_a_gap(self):
         with mock.patch.object(SL, "fetch_job_log", return_value=(1, "")):
-            self.assertTrue(SL.attributed_jobs([(5, "j", "failure")], FILES)[0]["gap"])
+            self.assertTrue(SL.attributed_jobs([(5, "j", "failure")], FILES, None, TREE)[0]["gap"])
 
 
 class Ansi(unittest.TestCase):
@@ -216,17 +216,42 @@ class Resolve(unittest.TestCase):
 
 
 class TscCoCulprit(unittest.TestCase):
-    def test_every_member_touching_ts_or_vue_of_the_sub_project_is_a_co_culprit(self):
-        files = {1: {f"{FE}/src/a.ts"}, 2: {f"{FE}/src/types/api.d.ts"}, 3: {f"{FE}/src/c.vue"}, 4: {f"{FE}/README.md"},
-                 5: {f"{SLM}/src/z.ts"}}
-        tree = set().union(*files.values())
-        _, _, who = read(stamped("##[error]src/a.ts(1,1): error TS2322: x", EXIT.format(2)), files, tree)
-        self.assertEqual(sorted(who), [1, 2, 3])
+    ERR = "##[error]src/a.ts(1,1): error TS2322: x"
 
-    def test_with_no_ts_member_in_the_sub_project_the_error_is_unattributed(self):
+    def who(self, other):
+        files = {7: {f"{FE}/src/a.ts"}, 8: other}
+        tree = {f for fs in files.values() for f in fs}
+        return sorted(read(stamped(self.ERR, EXIT.format(2)), files, tree)[2])
+
+    def test_every_ts_or_vue_member_of_any_package_is_a_co_culprit(self):
+        for f in (f"{FE}/src/types/api.d.ts", f"{FE}/src/c.vue", f"{FE}/src/c.tsx", f"{FE}/src/c.mts",
+                  "ts-shared/types.ts", f"{SLM}/src/z.ts"):
+            self.assertEqual(self.who({f}), [7, 8], f)
+
+    def test_the_four_bypasses_are_co_culprits(self):
+        for f in ("ts-shared/types.ts", f"{FE}/package.json", f"{FE}/src/a.js", f"{FE}/tsconfig.app.json"):
+            self.assertEqual(self.who({f}), [7, 8], f)
+
+    def test_other_js_extensions_lockfiles_and_tsconfigs_anywhere_are_co_culprits(self):
+        for f in (f"{FE}/x.jsx", f"{FE}/x.mjs", f"{FE}/x.cjs", f"{FE}/package-lock.json", "yarn.lock",
+                  "pnpm-lock.yaml", "tsconfig.base", "libs/ui/tsconfig.json"):
+            self.assertEqual(self.who({f}), [7, 8], f)
+
+    def test_a_backend_only_member_is_not_a_co_culprit(self):
+        for f in (f"{BE}/api/x.py", "docs/x.md", f"{BE}/api/t.pyi"):
+            self.assertEqual(self.who({f}), [7], f)
+
+    def test_with_no_ts_member_the_error_is_unattributed(self):
         files = {1: {f"{FE}/README.md"}}
-        _, _, who = read(stamped("##[error]src/a.ts(1,1): error TS2322: x", EXIT.format(2)), files, {f"{FE}/src/a.ts"})
+        _, _, who = read(stamped(self.ERR, EXIT.format(2)), files, {f"{FE}/src/a.ts"})
         self.assertEqual(who, {})
+
+
+class FlakeTotal(unittest.TestCase):
+    def test_a_bare_integer_that_is_not_the_last_line_is_a_gap(self):
+        head = ("##[group]Run flake8", "##[endgroup]")
+        log = stamped(f"{BE}/api/embeddings.py:1:1: E501 long", "1", "some other output", EXIT.format(1), head=head)
+        self.assertIn("non-lint output", SL.parse_job_log(log)["gap"])
 
 
 class UpstreamGate(unittest.TestCase):
@@ -248,7 +273,7 @@ class UpstreamGate(unittest.TestCase):
 
     def test_a_lone_gate_failure_stays_a_gap(self):
         with mock.patch.object(SL, "fetch_job_log", return_value=(0, fixture("job_gate_upstream.log"))):
-            jobs = SL.attributed_jobs([(1, "gate", "failure")], FILES)
+            jobs = SL.attributed_jobs([(1, "gate", "failure")], FILES, None, TREE)
         self.assertTrue(jobs[0]["gap"])
 
 

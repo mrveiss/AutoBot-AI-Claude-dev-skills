@@ -3476,15 +3476,17 @@ def failing_step(lines):
 
 
 CARET_RE = re.compile(r"^\s*\^+\s*$")
+LINT_ECHO_RE = re.compile(r".*linting issues found$")       # the workflow's own echo after flake8's total
 LINT_TRAILER_RE = re.compile(r"^(?:\d+\s+[A-Z]+\d+ .*|Found \d+ errors? in .*|Errors\s+Files|.*linting issues found)$")
 
 
-def after_lint_kind(l, prev, nxt):
+def after_lint_kind(l, prev, nxt, last=False):
     """What a non-blank, non-lint line after the first lint line is, given the kind of the previous one and the next
     raw line: "total" (bare flake8 count), "trailer" (statistics / summary), "caret", "cont" (indented continuation
-    of a lint line), "source" (an unindented source line before its caret), or None (output nobody here reads)."""
+    of a lint line), "source" (an unindented source line before its caret), or None (output nobody here reads). The
+    bare total counts only as the step's LAST non-blank line (`last`; the workflow's own echo after it is ignored)."""
     t = l.strip()
-    if re.fullmatch(r"\d+", t):
+    if last and re.fullmatch(r"\d+", t):
         return "total"
     if LINT_TRAILER_RE.match(t):
         return "trailer"
@@ -3501,6 +3503,7 @@ def step_lint(body):
     only lint lines and what after_lint_kind accepts. Anything else is output this parser does not read. flake8
     prints a total (count=True): it must equal the lines parsed."""
     items, prev, total = [], "", None
+    end = max((i for i, l in enumerate(body) if l.strip() and not LINT_ECHO_RE.match(l.strip())), default=-1)
     for i, l in enumerate(body):
         t = l.strip()
         if m := lint_match(t):
@@ -3511,7 +3514,7 @@ def step_lint(body):
         elif not items:
             if not t.startswith("> ") and t != "##[endgroup]":
                 return items, "the failing step prints output before its lint lines that this parser does not read"
-        elif not (prev := after_lint_kind(l, prev, body[i + 1] if i + 1 < len(body) else None)):
+        elif not (prev := after_lint_kind(l, prev, body[i + 1] if i + 1 < len(body) else None, i == end)):
             return items, f"the failing step prints non-lint output after its lint lines ({t[:60]!r})"
         elif prev == "total":
             total = int(t)
@@ -3739,11 +3742,12 @@ def fetch_job_log(jid):
     return gh_api(f"repos/{REPO}/actions/jobs/{jid}/logs", "--allow-escape-sequences")[:2]
 
 
-def attributed_jobs(rows, files_by_pr, graph=None, repo_files=None):
+def attributed_jobs(rows, files_by_pr, graph, repo_files):
     """[{name, conclusion, who, gap}] per failing job in `rows` that is not downstream of another failure (see
     downstream_failures; a reusable-workflow gate whose only error is `upstream failed: X ended ...` is downstream
     too, while another job fails); a job whose log cannot be read is unattributed. `repo_files`: the stack tip's file
-    list that lint paths resolve against (attribute_cases)."""
+    list that lint paths resolve against (attribute_cases); REQUIRED, so production cannot fall back to the
+    members' files."""
     skip, jobs = downstream_failures(rows, graph), []
     failing = [n for _, n, c in rows if c in FAIL_CONCLUSIONS]
     for jid, name, concl in rows:
@@ -3769,7 +3773,10 @@ def log_cases(res):
     return blocks + [(f, {**empty, "fails": [f], "fblk": []}) for f in extra] + lint
 
 
-TS_SOURCE = (".ts", ".tsx", ".mts", ".cts", ".vue")        # `.d.ts` ends `.ts`
+# files whose change can break a type check anywhere: sources of every extension tsc reads (`.d.ts` ends `.ts`), any
+# JSON (package.json, tsconfig*.json, lockfiles), tsconfig*, and the non-JSON lockfiles
+TS_AFFECTING_RE = re.compile(r"(?:\.(?:ts|tsx|mts|cts|vue|js|jsx|mjs|cjs|json)|^tsconfig[^/]*|^(?:yarn\.lock|"
+                             r"pnpm-lock\.yaml|bun\.lockb?))$")
 
 
 def resolve_lint_path(kind, rel, wd, repo_files):
@@ -3789,8 +3796,9 @@ def resolve_lint_path(kind, rel, wd, repo_files):
 
 def lint_who(item, files_by_pr, repo_files):
     """{pr: files} of one lint line (kind, path, wd): members changing the resolved file. A tsc error surfaces at the
-    USE site, not at the changed type (a member's edit to a type breaks every importer), so a tsc failure also makes
-    EVERY member touching a .ts/.vue/.d.ts file of the same sub-project (first path component) a co-culprit."""
+    USE site, not at the changed type, in whatever package the change sits (a shared types package, a package.json,
+    a tsconfig, a .js file), so a tsc failure makes EVERY member touching any file of TS_AFFECTING_RE, in ANY
+    package, a co-culprit; only members touching none of those (a backend-only .py member) stay clear."""
     kind, rel, wd = item
     path = resolve_lint_path(kind, rel, wd, repo_files)
     if path is None:
@@ -3798,7 +3806,7 @@ def lint_who(item, files_by_pr, repo_files):
     who = {pr: [path] for pr, fs in files_by_pr.items() if path in fs}
     if kind == "tsc":
         for pr, fs in files_by_pr.items():
-            if co := [f for f in fs if f.split("/")[0] == path.split("/")[0] and f.endswith(TS_SOURCE)]:
+            if co := [f for f in fs if TS_AFFECTING_RE.search(f.rsplit("/", 1)[-1])]:
                 who[pr] = sorted(set(who.get(pr, [])) | set(co))
     return who
 
