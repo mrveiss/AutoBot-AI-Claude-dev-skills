@@ -1,5 +1,6 @@
 """#183: stack-land retires its own stack/* branches (non-green run, rebuild, failed pre-check), tips recorded first,
 deletes leased on the recorded tip, outcomes recorded per branch."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import fcntl, importlib.machinery, importlib.util, json, tempfile, unittest
 from pathlib import Path
 from unittest import mock

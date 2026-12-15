@@ -1,5 +1,6 @@
 """stack-land venv key (dev-skills #200): every checkout runs in a venv keyed on, and built from, its own requirements.
 The shell snippet is run for real, with a fake python3 that records which requirements file it was built from."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import time
 import importlib.machinery, importlib.util, os, re, shutil, stat, subprocess, tempfile, unittest
 from pathlib import Path

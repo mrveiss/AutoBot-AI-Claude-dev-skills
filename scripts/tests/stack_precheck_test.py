@@ -1,5 +1,6 @@
 """stack-land sidepiece pre-check (dev-skills #152): pass -> dispatch; fail -> no dispatch, every failure listed;
 unreachable -> refuse without --no-precheck. ssh is mocked."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, os, subprocess, unittest
 from pathlib import Path
 from unittest import mock

@@ -1,4 +1,5 @@
 """stack-land targeted pre-check (dev-skills #157): selection, transport script, verdicts, wiring. ssh/gh are fakes."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, os, re, subprocess, unittest
 from pathlib import Path
 from unittest import mock

@@ -1,5 +1,6 @@
 """#188: an ejecting pre-check keeps its failure evidence. Behavioural: the awk extractor runs on a pytest-shaped log,
 the remote scripts run in real bash with a stub `python`, ssh/state/retire are fakes."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import contextlib, importlib.machinery, importlib.util, io, json, os, subprocess, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock

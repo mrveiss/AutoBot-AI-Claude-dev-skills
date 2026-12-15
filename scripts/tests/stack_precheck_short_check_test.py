@@ -1,6 +1,7 @@
 """stack-land short-check pre-check (dev-skills #194): the selection is read from the workflow at runtime, and a
 repo-wide guard failure (symbol-fork cluster) fails the pre-check. The remote script runs for real in a temp dir;
 only ssh, git and the state file are replaced."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, os, subprocess, tempfile, unittest
 from pathlib import Path
 from unittest import mock

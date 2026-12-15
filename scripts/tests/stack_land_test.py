@@ -1,5 +1,6 @@
 """stack-land --land (#96): labels are removed only to freeze syncs and put back on every PR that did not merge; each
 refusal names its gate. gh and the pr-coordinator module are faked; nothing touches git or GitHub."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import contextlib, importlib.machinery, importlib.util, io, unittest
 from pathlib import Path
 from unittest import mock
