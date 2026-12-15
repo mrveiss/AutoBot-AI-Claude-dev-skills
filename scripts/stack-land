@@ -360,34 +360,76 @@ def per_pr_ci_problems(n, head):
     return why + ([f"required contexts at head: {', '.join(bad)}"] if bad else [])
 
 
-CULPRITS = "culprit-heads"   # STATE/.culprit-heads: {pr: {head, stack}}; no .json suffix, it is not a stack state file
+CULPRIT_FILE = ".culprit-{}"   # STATE/.culprit-<pr>: {head, stack, main}, ONE file per PR (no read-modify-write, no
+#                                lock) and no .json suffix (not a stack state file); written only for a SOLE attribution
+CULPRIT_CONCLUSIONS = ("failure",)    # a cancelled, timed-out or never-started run/job is infrastructure, not a verdict
 
 
-def culprit_heads():
-    """{pr (str): {"head", "stack"}} of the recorded attributed culprits; {} when the file is absent or unreadable."""
+def read_culprit(n):
+    """The recorded culprit of PR n ({head, stack, main}), None when there is none; a corrupt file is warned about."""
+    p = STATE / CULPRIT_FILE.format(n)
     try:
-        data = json.loads((STATE / f".{CULPRITS}").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+        rec = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        print(f"warning: culprit record {p.name} unreadable ({e}); ignored", file=sys.stderr)
+        return None
+    if not isinstance(rec, dict) or not isinstance(rec.get("head"), str):
+        print(f"warning: culprit record {p.name} is not a {{head, stack, main}} object; ignored", file=sys.stderr)
+        return None
+    return rec
+
+
+def culprit_files():
+    return sorted(STATE.glob(CULPRIT_FILE.format("[0-9]*")))
+
+
+def sole_culprits(why, jobs):
+    """The members that are the ONLY owner of a failing case, when every failure is a definite test failure: [] when the
+    plan refused (`why`) or any job is not a plain `failure` (cancelled, timed out, ... is infrastructure). A case owned
+    by several members (tsc/vitest blame every frontend-affecting member), by a guard id only, or a churn co-culprit is
+    not a sole attribution: it names no one member."""
+    if why or any(j["conclusion"] not in CULPRIT_CONCLUSIONS for j in jobs):
+        return []
+    return sorted({n for j in jobs for c in j.get("cases", []) if len(c["who"]) == 1 for n in c["who"]})
 
 
 def record_culprits(st, culprits):
-    """Record each culprit of the concluded red stack `st` at the head the stack ran (a definite attribution only)."""
+    """Record each sole culprit of the concluded red stack `st` at the head the stack ran, with origin/main's sha now
+    (a main merge re-admits it), then prune records that are stale."""
     heads = {s["pr"]: s["head"] for s in st["prs"] if s.get("head")}
-    rec = culprit_heads()
-    rec.update({str(n): {"head": heads[n], "stack": st["id"]} for n in culprits if n in heads})
-    pc().write_atomic(STATE / f".{CULPRITS}", json.dumps(rec, indent=1))
+    main = origin_main_sha()
+    for n in culprits:
+        if n in heads:
+            pc().write_atomic(STATE / CULPRIT_FILE.format(n), json.dumps({"head": heads[n], "stack": st["id"],
+                                                                         "main": main}))
     print(f"recorded attributed culprits of {st['id']}: {', '.join('#%d' % n for n in culprits)}")
+    prune_culprits()
+
+
+def prune_culprits():
+    """Drop every record whose PR is no longer OPEN or whose current head differs from the recorded one (a PR whose
+    state cannot be read keeps its record)."""
+    for p in culprit_files():
+        rec, n = read_culprit(p.name.rsplit("-", 1)[1]), int(p.name.rsplit("-", 1)[1])
+        try:
+            f = pr_facts(n)
+        except SystemExit:
+            continue
+        if rec is None or f["state"] != "OPEN" or f["headRefOid"] != rec["head"]:
+            p.unlink(missing_ok=True)
 
 
 def culprit_problems(n, f):
-    """A PR whose head is its recorded attributed-culprit head is refused: the same head is the same failure. A head
-    move makes the record stale, so the PR is eligible again."""
-    rec = culprit_heads().get(str(n))
-    if not isinstance(rec, dict) or rec.get("head") != f["headRefOid"]:
+    """A PR whose head is its recorded attributed-culprit head is refused: the same head is the same failure. Eligible
+    again when the head moves, or when origin/main has moved past the recorded one (a different tree)."""
+    rec = read_culprit(n)
+    if rec is None or rec["head"] != f["headRefOid"]:
         return []
-    return [f"attributed culprit of {rec.get('stack')} at {rec['head'][:9]}; push a fix"]
+    if rec.get("main") and (now := origin_main_sha()) and now != rec["main"]:
+        return []
+    return [f"attributed culprit of {rec.get('stack')} at {rec['head'][:9]}; push a fix (a main merge also re-admits)"]
 
 
 def red_label_problems(n, f):
@@ -4464,17 +4506,17 @@ def attribute_red_stack(st):
 
 def note_attributed_culprits(st):
     """The partial land is refused (main untested) but the red stack may still be attributed: when its run concluded red
-    and EVERY failure is attributed (no refusal), record the culprits so --build does not re-admit them at that head."""
+    with a plain `failure` and EVERY failure attributed, record the SOLE culprits so --build does not re-admit them."""
     try:
         status, concl, _, _ = run_info(st)
-        if status != "completed" or concl not in RED_CONCLUSIONS:
+        if status != "completed" or concl not in CULPRIT_CONCLUSIONS:
             return
-        why, culprits, _, _, _ = attribute_red_stack(st)
+        why, _, _, _, jobs = attribute_red_stack(st)
     except SystemExit:
         print(f"culprits of {st['id']} not recorded: its run or jobs could not be read")
         return
-    if not why and culprits:
-        record_culprits(st, culprits)
+    if sole := sole_culprits(why, jobs):
+        record_culprits(st, sole)
 
 
 def cmd_land_partial(sid):
@@ -4487,8 +4529,8 @@ def cmd_land_partial(sid):
     if (stop := split_gate(st)) is not None:
         return stop
     why, culprits, landable, files, jobs = attribute_red_stack(st)
-    if not why and culprits:
-        record_culprits(st, culprits)
+    if sole := sole_culprits(why, jobs):
+        record_culprits(st, sole)
     for job, case, prs in slug_only_cases(jobs):
         print(f"  SLUG-ONLY: {job}: case `{case}` attributed to {['#%d' % n for n in prs]} by the guard id it names, "
               "not by a file it names; members adding or deleting files are co-culprits; main stays untested "

@@ -203,6 +203,12 @@ class PerCaseAttribution(unittest.TestCase):
         self.assertTrue(SL.partial_plan([22663], files, jobs)[0])
 
 
+def no_note():
+    """The partial-land refusal path reads the red run to record culprits (#228): tests of the refusal alone stub it."""
+    from unittest import mock
+    return mock.patch.object(SL, "note_attributed_culprits")
+
+
 class PartialCommand(unittest.TestCase):
     """cmd_land_partial end to end with the network and git stubbed: refusals and the slug-only report."""
     def run_cmd(self, logs, rid="49497113006", extra=None):
@@ -210,7 +216,7 @@ class PartialCommand(unittest.TestCase):
         st = {"id": "s1", "prs": [{"pr": n} for n in order], "landed": []}
         fake = lambda path, *a: (0, logs[int(path.split("/jobs/")[1].split("/")[0])], "")
         patches = dict(load=st, untested_since="", split_gate=None, ensure_scratch=None, member_files=files,
-                       run_jobs=rows, stack_graph=GRAPH, member_churn=churn(rid),
+                       run_jobs=rows, stack_graph=GRAPH, member_churn=churn(rid), record_culprits=None,
                        tip_files=set().union(*files.values()))
         from unittest import mock
         with mock.patch.multiple(SL, **{k: mock.Mock(return_value=v) for k, v in patches.items()}), \
@@ -225,8 +231,7 @@ class PartialCommand(unittest.TestCase):
     def test_a_second_partial_land_is_refused_before_anything_is_read(self):
         from unittest import mock
         with mock.patch.object(SL, "load", return_value={"id": "s2", "prs": []}), \
-                mock.patch.object(SL, "untested_since", return_value="s1"), \
-                mock.patch.object(SL, "note_attributed_culprits"), \
+                mock.patch.object(SL, "untested_since", return_value="s1"), no_note(), \
                 mock.patch.object(SL, "split_gate") as gate, mock.patch.object(SL, "run_jobs") as rj, \
                 mock.patch.object(SL, "die", side_effect=SystemExit(1)) as die:
             with self.assertRaises(SystemExit):
@@ -261,8 +266,8 @@ class SecondPartialLand(unittest.TestCase):
     def test_a_second_partial_land_is_refused_while_main_is_untested(self):
         from unittest import mock
         with mock.patch.object(SL, "load", return_value={"id": "s2", "prs": []}), \
-                mock.patch.object(SL, "untested_since", return_value="s1"), \
-                mock.patch.object(SL, "note_attributed_culprits"), mock.patch.object(SL, "split_gate") as gate:
+                mock.patch.object(SL, "untested_since", return_value="s1"), no_note(), \
+                mock.patch.object(SL, "split_gate") as gate:
             with self.assertRaises(SystemExit):
                 SL.cmd_land_partial("s2")
         gate.assert_not_called()
