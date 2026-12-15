@@ -1,0 +1,10 @@
+2026-12-15T10:00:00Z ##[group]Run python3 -m flake8 --config=.flake8 autobot-backend/ autobot-slm-backend/ autobot_...
+2026-12-15T10:00:00Z ##[endgroup]
+2026-12-15T10:00:01Z autobot-backend/api/embeddings.py:323:121: E501 line too long (133 > 120 characters)
+2026-12-15T10:00:01Z             detail="a switch claim is held but its state record is missing; it cannot be cance...
+2026-12-15T10:00:01Z                                                                                           ^
+2026-12-15T10:00:01Z 1     E501 line too long (133 > 120 characters)
+2026-12-15T10:00:01Z 1
+2026-12-15T10:00:01Z ⚠️ flake8 linting issues found
+2026-12-15T10:00:01Z ##[error]Process completed with exit code 1.
+2026-12-15T10:00:09Z Post job cleanup.

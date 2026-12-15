@@ -1,0 +1,29 @@
+2026-12-15T10:00:00Z ##[group]Run python3 -m pytest repo_tests
+2026-12-15T10:00:00Z ##[endgroup]
+2026-12-15T10:00:01Z =================================== FAILURES ===================================
+2026-12-15T10:00:01Z _______ test_no_new_fork_of_a_consolidated_concept[char-sanitizer-class] _______
+2026-12-15T10:00:01Z repo_tests/regex_concept_fork_guard_18093_test.py:316: in test_no_new_fork_of_a_consolidated_c...
+2026-12-15T10:00:01Z E   AssertionError: #18093: a new char-sanitizer-class pattern was written outside its canonic...
+2026-12-15T10:00:01Z E   assert not ['autobot_shared/release_info.py:111']
+2026-12-15T10:00:01Z __________________ test_the_sanitizer_concept_is_not_vacuous ___________________
+2026-12-15T10:00:01Z repo_tests/regex_concept_fork_guard_18093_test.py:354: in test_the_sanitizer_concept_is_not_va...
+2026-12-15T10:00:01Z E   AssertionError: sanitizer literals: ['autobot-backend/knowledge/rag_benchmarks.py', 'autob...
+2026-12-15T10:00:01Z E   assert {'autobot-bac..._rederive.py'} == {'autobot-bac..._rederive.py'}
+2026-12-15T10:00:01Z E     
+2026-12-15T10:00:01Z E     Extra items in the left set:
+2026-12-15T10:00:01Z E     'autobot_shared/release_info.py'
+2026-12-15T10:00:01Z E     
+2026-12-15T10:00:01Z E     Full diff: (-: missing in left side, +: extra in left side)
+2026-12-15T10:00:01Z E       {
+2026-12-15T10:00:01Z E           'autobot-backend/knowledge/rag_benchmarks.py',
+2026-12-15T10:00:01Z E           'autobot-backend/voice_processing/language_detection.py',
+2026-12-15T10:00:01Z E           'autobot-slm-backend/api/setup_wizard.py',
+2026-12-15T10:00:01Z E           'autobot-slm-frontend/scripts/extract-i18n.py',
+2026-12-15T10:00:01Z E     +     'autobot_shared/release_info.py',
+2026-12-15T10:00:01Z E           'repo_tests/_ui_literal_rederive.py',
+2026-12-15T10:00:01Z E       }
+2026-12-15T10:00:01Z ../../../../.cache/autobot-ci/venvs/backend/venv-python-suite-Linux-py3.14.11-51c60137a6385910...
+2026-12-15T10:00:01Z =========================== short test summary info ============================
+2026-12-15T10:00:01Z ===== 2 failed, 7822 passed, 56 skipped, 86 warnings in 982.39s (0:16:22) ======
+2026-12-15T10:00:01Z ##[error]Process completed with exit code 1.
+2026-12-15T10:00:09Z Post job cleanup.

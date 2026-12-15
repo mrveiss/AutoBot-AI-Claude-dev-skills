@@ -14,19 +14,25 @@ SANDBOX = tempfile.mkdtemp(prefix="stack-land-test-state-")
 os.environ["STACK_LAND_STATE"] = SANDBOX
 
 
-def _module_names():
-    """Top-level names under STATE that stack-land itself owns (scratch repos, logs, lock), read from the module."""
-    import importlib.machinery, importlib.util
-    path = str(Path(__file__).resolve().parents[1] / "stack-land")
-    ld = importlib.machinery.SourceFileLoader("sl_sandbox_names", path)
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("sl_sandbox_names", ld))
-    ld.exec_module(mod)
-    top = lambda p: p.relative_to(mod.STATE).parts[0]
-    return {top(mod.SCRATCH), top(mod.SCAN_SCRATCH), top(mod.SCAN_LOGS), ".lock", "verify-scratch"}
+def _fixture_ids():
+    """Stack ids the suite itself writes: every `"id": "X"` / `sid="X"` literal of the stack tests, plus the isolation
+    test's own `keep`. A positive list: the live loop's files (.done-*, .red-*, *.keeper-seen, archive-retired-*, real
+    stack ids) are never named here, so they can never be flagged."""
+    ids = {"keep"}
+    live_shape = re.compile(r"\d{8}-\d{4}")
+    for f in Path(__file__).resolve().parent.glob("stack*_test.py"):
+        ids |= set(re.findall(r"""(?:"id"\s*:\s*|\bsid\s*=\s*)["']([\w-]+)["']""", f.read_text(encoding="utf-8")))
+    return {i for i in ids if not live_shape.fullmatch(i)}     # a live stack id is never a fixture id
 
 
-OWNED = _module_names()
-LIVE_ID = re.compile(r"^\d{8}-\d{4}\.json$")
+FIXTURE_IDS = _fixture_ids()
+FIXTURE_NAME = re.compile(r"^(?:\d{8}-\d{4}-)?(?:%s)\.json$" % "|".join(map(re.escape, sorted(FIXTURE_IDS))))
+
+
+def suite_can_create(name):
+    """True for a name a stack test creates in a state dir: `<fixture id>.json`, `<date>-<hhmm>-<fixture id>.json`
+    or `.untested-main`."""
+    return name == ".untested-main" or bool(FIXTURE_NAME.match(name))
 
 
 def snapshot(d=REAL_STATE):
@@ -37,8 +43,8 @@ REAL_BEFORE = snapshot()
 
 
 def test_written():
-    """Names added to, or REWRITTEN in, the real state dir since import that are not a live stack id
-    (<date>-<hhmm>.json) or a stack-land-owned name (scratch, logs, lock): what a test fixture ("s1.json",
-    ".untested-main", "20261215-1426-s1.json") leaves. A live session may add or update its own stacks meanwhile."""
+    """Names added to, or REWRITTEN in, the real state dir since import that the suite can create (suite_can_create):
+    what a test fixture ("s1.json", ".untested-main", "20261215-1426-s1.json") leaves. Anything else there belongs to
+    the live loop and is not this suite's to judge."""
     now = snapshot()
-    return [n for n, m in now.items() if REAL_BEFORE.get(n) != m and n not in OWNED and not LIVE_ID.match(n)]
+    return [n for n, m in now.items() if REAL_BEFORE.get(n) != m and suite_can_create(n)]

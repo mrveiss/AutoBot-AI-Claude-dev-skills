@@ -20,11 +20,16 @@ class StateIsolation(unittest.TestCase):
 
 
 class Detector(unittest.TestCase):
-    def test_a_leaked_fixture_name_is_flagged_and_a_live_stack_id_is_not(self):
+    def test_a_leaked_fixture_name_is_flagged_and_the_live_loops_files_are_not(self):
+        live = {"20261215-1426.json": 1, ".lock": 1, "_scratch": 1, ".done-20261215-1426": 1, ".red-20261215-1426": 1,
+                "20261215-1426.keeper-seen": 1, "archive-retired-20261215-1426": 1, ".untested-main.bak": 1}
         with mock.patch.object(_sandbox, "snapshot", return_value={
-                "s1.json": 1, ".untested-main": 1, "20261215-1426.json": 1, "20261215-1426-s1.json": 1,
-                ".lock": 1, "_scratch": 1}):
+                "s1.json": 1, ".untested-main": 1, "20261215-1426-s1.json": 1, **live}):
             self.assertEqual(_sandbox.test_written(), ["s1.json", ".untested-main", "20261215-1426-s1.json"])
+
+    def test_the_flag_list_is_derived_from_the_suite_fixtures(self):
+        self.assertTrue({"s1", "s2", "keep"} <= _sandbox.FIXTURE_IDS)
+        self.assertFalse(any(_sandbox.suite_can_create(n) for n in ("20261215-1426.json", ".red-s1", "x.keeper-seen")))
 
     def test_a_rewrite_of_a_pre_existing_file_is_flagged(self):
         before = dict(_sandbox.REAL_BEFORE)
