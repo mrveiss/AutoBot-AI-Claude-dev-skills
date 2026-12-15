@@ -17,11 +17,12 @@ def load(name, fname):
 
 SL = load("sl_retire", "stack-land")
 A, B, C = "a" * 40, "b" * 40, "c" * 40
+REFUSED = {"verdict": "refused"}          # a recorded partial-land verdict: the red stack is no longer pending
 
 
 def stack(sid="20261213-1400", prs=(1, 2), **kw):
     return {"id": sid, "branch": f"stack/{sid}", "tip": A, "run_id": 7, "landed": [],
-            "prs": [{"pr": n} for n in prs], **kw}
+            "created": SL.datetime.datetime.now().isoformat(), "prs": [{"pr": n} for n in prs], **kw}
 
 
 class FakeRemote(unittest.TestCase):
@@ -72,20 +73,34 @@ class Retire(FakeRemote):
         self.remote = {"stack/20261213-1400": A}
 
     def test_red_run_records_the_tip_before_deleting(self):
-        st = stack(rerun=True)
+        st = stack(rerun=True, partial_verdict=REFUSED)
         self.assertEqual(SL.retire_if_concluded(st, "completed", "failure"), [])
         kinds = [e[0] for e in self.events]
         self.assertLess(kinds.index("save"), kinds.index("delete"))
         self.assertEqual(self.saved()[0]["retired"]["tips"], {"stack/20261213-1400": A})
         self.assertTrue(st["retired"]["done"])
 
+    def test_a_red_stack_with_a_pending_partial_land_is_not_retired_even_after_its_rerun(self):
+        st = stack(rerun=True)                                    # red, re-run done, no partial verdict yet
+        self.assertEqual(SL.retire_if_concluded(st, "completed", "failure"), [])
+        self.assertEqual(self.events, [])
+        st["partial_verdict"] = {"verdict": "refused"}            # the verdict releases it
+        SL.retire_if_concluded(st, "completed", "failure")
+        self.assertEqual(self.deleted(), ["stack/20261213-1400"])
+
+    def test_a_red_stack_with_no_verdict_past_the_age_cap_is_retired(self):
+        old = SL.datetime.datetime.now() - SL.datetime.timedelta(hours=SL.INFLIGHT_MAX_AGE_HOURS + 1)
+        st = stack(rerun=True, created=old.isoformat())
+        SL.retire_if_concluded(st, "completed", "failure")
+        self.assertEqual(self.deleted(), ["stack/20261213-1400"])
+
     def test_delete_is_leased_on_the_recorded_tip(self):
-        SL.retire_if_concluded(stack(rerun=True), "completed", "failure")
+        SL.retire_if_concluded(stack(rerun=True, partial_verdict=REFUSED), "completed", "failure")
         self.assertEqual(self.events[-2][:3], ("delete", "stack/20261213-1400", True))
 
     def test_ref_moved_after_the_check_is_rejected_by_the_lease_as_a_named_warning(self):
         self.move_after_check = True
-        st = stack(rerun=True)
+        st = stack(rerun=True, partial_verdict=REFUSED)
         warn = SL.retire_if_concluded(st, "completed", "failure")
         self.assertEqual(self.deleted(), [])
         self.assertEqual(self.remote["stack/20261213-1400"], C)
@@ -95,7 +110,7 @@ class Retire(FakeRemote):
 
     def test_ls_remote_failure_is_a_warning_not_a_gone_ref(self):
         self.ls_rc = (128, "", "fatal: unable to access")
-        st = stack(rerun=True)
+        st = stack(rerun=True, partial_verdict=REFUSED)
         warn = SL.retire_if_concluded(st, "completed", "failure")
         self.assertEqual(warn, ["stack/20261213-1400: ls-remote failed: fatal: unable to access"])
         self.assertFalse(st["retired"]["done"])
@@ -111,7 +126,7 @@ class Retire(FakeRemote):
 
     def test_failed_branch_is_retried_on_the_next_status(self):
         self.rc = {"stack/20261213-1400": (1, "", "permission denied")}
-        st = stack(rerun=True)
+        st = stack(rerun=True, partial_verdict=REFUSED)
         warn = SL.retire_if_concluded(st, "completed", "failure")
         self.assertEqual(warn, ["stack/20261213-1400: permission denied"])
         self.assertFalse(st["retired"]["done"])
@@ -123,7 +138,7 @@ class Retire(FakeRemote):
         self.assertEqual(self.deleted(), ["stack/20261213-1400"])         # done: never touched again
 
     def test_only_the_remaining_branch_is_retried(self):
-        st = stack(rerun=True)
+        st = stack(rerun=True, partial_verdict=REFUSED)
         self.remote["stack/p"] = B
         self.rc = {"stack/p": (1, "", "denied")}
         SL.retire_branches(st, {"stack/20261213-1400": A, "stack/p": B}, "t")
@@ -144,7 +159,8 @@ class Retire(FakeRemote):
 
     def test_queued_or_in_progress_run_is_never_deleted(self):
         for status in ("queued", "in_progress", "waiting"):
-            self.assertEqual(SL.retire_if_concluded(stack(rerun=True), status, ""), [])
+            st = stack(rerun=True, partial_verdict=REFUSED)
+            self.assertEqual(SL.retire_if_concluded(st, status, ""), [])
         self.assertEqual(self.events, [])
 
     def test_green_run_keeps_the_branch_for_land(self):
@@ -161,7 +177,7 @@ class Retire(FakeRemote):
 
     def test_a_moved_branch_is_not_ours_and_is_left_alone(self):
         self.remote["stack/20261213-1400"] = B
-        warn = SL.retire_if_concluded(stack(rerun=True), "completed", "failure")
+        warn = SL.retire_if_concluded(stack(rerun=True, partial_verdict=REFUSED), "completed", "failure")
         self.assertEqual(self.deleted(), [])
         self.assertIn("left alone", warn[0])
 
@@ -173,7 +189,7 @@ class Retire(FakeRemote):
 
     def test_an_already_gone_branch_is_not_a_failure(self):
         self.remote.clear()
-        st = stack(rerun=True)
+        st = stack(rerun=True, partial_verdict=REFUSED)
         self.assertEqual(SL.retire_if_concluded(st, "completed", "failure"), [])
         self.assertEqual(self.deleted(), [])
         self.assertTrue(st["retired"]["done"])
@@ -186,7 +202,7 @@ class Retire(FakeRemote):
         self.assertEqual(self.saved()[0]["retired"]["tips"]["stack/20261213-1400-p1"], C)
 
     def test_cleanup_rechecks_a_branch_recorded_as_gone_and_recreated(self):
-        st = stack(rerun=True)
+        st = stack(rerun=True, partial_verdict=REFUSED)
         SL.retire_branches(st, {"stack/20261213-1400": A}, "t")
         self.assertEqual(st["retired"]["gone"], ["stack/20261213-1400"])
         self.remote["stack/20261213-1400"] = A                    # recreated under the same name
@@ -196,7 +212,7 @@ class Retire(FakeRemote):
         self.assertEqual(self.deleted(), ["stack/20261213-1400"] * 2)
 
     def test_cleanup_recheck_still_leases_a_branch_recreated_elsewhere(self):
-        st = stack(rerun=True)
+        st = stack(rerun=True, partial_verdict=REFUSED)
         SL.retire_branches(st, {"stack/20261213-1400": A}, "t")
         self.remote["stack/20261213-1400"] = B                    # someone else's branch of the same name
         warn = SL.retire_branches(st, {"stack/20261213-1400": A}, "t", recheck=True)
@@ -214,11 +230,12 @@ class Retire(FakeRemote):
     def test_red_run_at_the_grace_boundary_is_retired(self):
         now, grace = 1_000_000.0, 3600 * SL.RETIRE_GRACE_HOURS
         with mock.patch.object(SL.time, "time", return_value=now):
-            self.assertEqual(SL.retire_if_concluded(stack(), "completed", "failure", lambda: now - grace), [])
+            done = stack(partial_verdict=REFUSED)
+            self.assertEqual(SL.retire_if_concluded(done, "completed", "failure", lambda: now - grace), [])
         self.assertEqual(self.deleted(), ["stack/20261213-1400"])
 
     def test_unreadable_completion_time_keeps_the_branch_with_a_warning(self):
-        warn = SL.retire_if_concluded(stack(), "completed", "failure", lambda: None)
+        warn = SL.retire_if_concluded(stack(partial_verdict=REFUSED), "completed", "failure", lambda: None)
         self.assertEqual(self.events, [])
         self.assertIn("completion time unreadable", warn[0])
 
@@ -258,11 +275,22 @@ class Supersede(FakeRemote):
         return stack("20261213-1500", prs)
 
     def test_older_red_stack_with_a_shared_pr_is_retired_through_the_real_helper(self):
-        self.put(stack("20261213-1400", (1, 9)))
+        self.put(stack("20261213-1400", (1, 9), partial_verdict=REFUSED))
         self.assertEqual(SL.supersede_older(self.new()), [])
         self.assertEqual(self.deleted(), ["stack/20261213-1400"])
         self.assertEqual(self.saved()[0]["retired"]["tips"], {"stack/20261213-1400": A})
         self.assertEqual(self.saved()[0]["retired"]["reason"], "superseded by stack 20261213-1500")
+
+    def test_a_red_stack_whose_partial_land_is_pending_is_not_superseded(self):
+        self.put(stack("20261213-1400", (1, 9)))                # concluded red, no partial verdict yet
+        self.assertEqual(SL.supersede_older(self.new()), [])
+        self.assertEqual(self.events, [])
+
+    def test_a_red_stack_past_the_age_cap_is_superseded_again(self):
+        old = SL.datetime.datetime.now() - SL.datetime.timedelta(hours=SL.INFLIGHT_MAX_AGE_HOURS + 1)
+        self.put(stack("20261213-1400", (1, 9), created=old.isoformat()))
+        SL.supersede_older(self.new())
+        self.assertEqual(self.deleted(), ["stack/20261213-1400"])
 
     def test_a_green_stack_is_never_superseded(self):
         self.put(stack("20261213-1400", (1,)))
@@ -299,7 +327,7 @@ class Supersede(FakeRemote):
         (Path(self.tmp.name) / "20261213-1000.json").write_text("{not json", encoding="utf-8")
         self.put(stack("20261213-1100", (1,)))
         self.run["20261213-1100"] = "die"
-        self.put(stack("20261213-1200", (1,)))
+        self.put(stack("20261213-1200", (1,), partial_verdict=REFUSED))
         warn = SL.supersede_older(self.new())
         self.assertEqual(len(warn), 2)
         self.assertTrue(warn[0].startswith("20261213-1000: not superseded"))
@@ -359,13 +387,13 @@ class CallSites(unittest.TestCase):
         return rb, pr
 
     def test_status_of_a_red_stack_with_its_rerun_spent_reaches_the_retire_helper(self):
-        st = stack(rerun=True)
+        st = stack(rerun=True, partial_verdict=REFUSED)
         rb, pr = self.status(st, ("completed", "failure", A, "u"))
         rb.assert_called_once_with(st, {st["branch"]: A}, "run concluded failure")
         pr.assert_any_call("WARNING: stack/x: boom", file=SL.sys.stderr)
 
     def test_status_of_an_abandoned_red_stack_past_the_grace_period_retires_it(self):
-        st = stack()                                        # run_ended_at is epoch 1: far past any grace period
+        st = stack(partial_verdict=REFUSED)                 # run_ended_at is epoch 1: far past any grace period
         rb, _ = self.status(st, ("completed", "failure", A, "u"))
         rb.assert_called_once_with(st, {st["branch"]: A}, "run concluded failure")
 
@@ -383,7 +411,7 @@ class CallSites(unittest.TestCase):
         return rb, pr
 
     def test_status_skips_retirement_with_a_warning_while_the_stack_lock_is_held(self):
-        st = stack(rerun=True)
+        st = stack(rerun=True, partial_verdict=REFUSED)
         held = open(Path(self.tmp.name) / ".lock", "w")
         self.addCleanup(held.close)
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -396,7 +424,7 @@ class CallSites(unittest.TestCase):
         for run in (("completed", "success", A, "u"), ("in_progress", "", A, "u")):
             held = open(Path(self.tmp.name) / ".lock", "w")
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            _, pr = self.status(stack(rerun=True), run)
+            _, pr = self.status(stack(rerun=True, partial_verdict=REFUSED), run)
             held.close()
             self.assertNotIn(mock.call("WARNING: retire skipped: stack lock held (build/land/split running)",
                                        file=SL.sys.stderr), pr.call_args_list)
@@ -436,7 +464,7 @@ class CallSites(unittest.TestCase):
         pr.assert_any_call("WARNING: retire skipped: stack lock held (build/land/split running)", file=SL.sys.stderr)
 
     def test_status_decides_on_the_run_read_under_the_lock_not_the_one_before(self):
-        st = stack(rerun=True)
+        st = stack(rerun=True, partial_verdict=REFUSED)
         reads = [("completed", "failure", A, "u"), ("in_progress", "", A, "u")]   # a re-run started in between
         with mock.patch.object(SL, "load", return_value=st), mock.patch.object(SL, "run_info", side_effect=reads), \
                 mock.patch.object(SL, "failing_jobs", return_value=[]), mock.patch.object(SL, "red_hints"), \
