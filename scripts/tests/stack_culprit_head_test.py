@@ -169,10 +169,11 @@ class HeadMoves(Base):
             return (0 if a[2] in (MS1, MS2) else 1) if a[3] == "origin/main" else self.anc, "", ""
         if a[0] == "merge-base":
             return 0, "mb\n", ""
-        if a[:3] == ("diff", "-z", "--name-only"):
-            return 0, "\0".join(sorted(self.names.get((a[3], a[4]), ()))), ""
-        if a[:3] == ("rev-parse", "--verify", "-q"):
-            return (0, self.blobs[a[3]] + "\n", "") if a[3] in self.blobs else (1, "", "")
+        if a[:4] == ("diff", "-z", "--name-only", "--no-renames"):
+            return 0, "\0".join(sorted(self.names.get((a[4], a[5]), ()))), ""
+        if a[:2] == ("ls-tree", "-z"):
+            blob = self.blobs.get(f"{a[2]}:{a[4]}")
+            return 0, f"100644 blob {blob}\t{a[4]}\0" if blob else "", ""
         if a[:2] == ("rev-list", "--parents"):
             return 0, "\n".join(" ".join(r) for r in self.rows) + "\n", ""
         if a[:2] == ("rev-list", "--no-merges"):
@@ -394,6 +395,30 @@ class RealRepo(Base):
         git_in(self.o, "add", "hand.txt")
         git_in(self.o, "commit", "-q", "-m", "evil merge")
         self.assertIs(SL.own_commits_since(7, self.old, self.head()), True)
+
+    def test_a_chmod_only_hand_edit_of_a_merge_is_the_prs_own(self):
+        self.main_moves()
+        git_in(self.o, "merge", "-q", "--no-ff", "--no-commit", "main")
+        git_in(self.o, "update-index", "--chmod=+x", "m.txt")        # same blob, different mode
+        git_in(self.o, "commit", "-q", "-m", "chmod merge")
+        self.assertIs(SL.own_commits_since(7, self.old, self.head()), True)
+
+    def test_a_rename_is_a_delete_and_an_add(self):
+        self.commit("q.txt", "x\n")
+        git_in(self.o, "mv", "q.txt", "r.txt")
+        git_in(self.o, "commit", "-q", "-m", "rename")
+        new = git_in(self.o, "rev-parse", "HEAD")
+        git_in(self.sc, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        self.assertEqual(SL.changed_names(f"{new}~1", new), {"q.txt", "r.txt"})
+
+    def test_an_empty_commit_has_no_patch_id_and_patch_id_is_bounded(self):
+        git_in(self.o, "commit", "-q", "--allow-empty", "-m", "empty")
+        git_in(self.sc, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        self.assertEqual(len(SL.own_patch_ids("origin/pr")), 1)       # only p.txt's patch, not the empty commit
+        with mock.patch.object(SL.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout="abc def\n", stderr="")
+            self.assertEqual(SL.patch_id("diff"), "abc")
+        self.assertEqual(run.call_args.kwargs["timeout"], SL.GIT_STEP_TIMEOUT)
 
     def test_a_real_merge_that_resolved_a_conflict_is_the_prs_own(self):
         self.main_moves("p.txt", "main changed the PR's file\n")

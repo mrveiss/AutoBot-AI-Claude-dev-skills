@@ -537,19 +537,21 @@ def merge_is_clean(row, line):
 
 
 def changed_names(a, b):
-    """The set of paths that differ between two commits; OSError when git cannot say."""
-    rc, out, err = git("diff", "-z", "--name-only", a, b)
+    """The set of paths that differ between two commits, a rename counted as delete + add (--no-renames); OSError when
+    git cannot say."""
+    rc, out, err = git("diff", "-z", "--name-only", "--no-renames", a, b)
     if rc:
         raise OSError(f"git diff {a[:9]} {b[:9]} failed ({err.strip()[:80]})")
     return {x for x in out.split("\0") if x}
 
 
 def blob_of(ref, path):
-    """The object id of `path` at `ref`, "" when the path is absent there; OSError when git cannot say."""
-    rc, out, err = git("rev-parse", "--verify", "-q", f"{ref}:{path}")
-    if rc > 1:
-        raise OSError(f"git rev-parse {ref[:9]}:{path} failed ({err.strip()[:80]})")
-    return "" if rc else out.strip()
+    """`mode type object-id` of `path` at `ref` (a chmod changes it), "" when the path is absent there; OSError when git
+    cannot say."""
+    rc, out, err = git("ls-tree", "-z", ref, "--", path)
+    if rc:
+        raise OSError(f"git ls-tree {ref[:9]} {path} failed ({err.strip()[:80]})")
+    return out.split("\t", 1)[0].strip()
 
 
 def merge_files_clean(merge, mine, mains):
@@ -575,10 +577,11 @@ def merge_files_clean(merge, mine, mains):
 
 
 def patch_id(patch):
-    """`git patch-id --stable` of one commit's patch text; OSError when it cannot be computed."""
+    """`git patch-id --stable` of one commit's patch text (bounded by GIT_STEP_TIMEOUT: a TimeoutExpired is a
+    SubprocessError the caller reads as an unreadable history); OSError when it cannot be computed."""
     scrub_git_env()
     p = subprocess.run(["git", "-C", str(SCRATCH), "patch-id", "--stable"], input=patch, capture_output=True,
-                       text=True, encoding="utf-8", check=False)
+                       text=True, encoding="utf-8", check=False, timeout=GIT_STEP_TIMEOUT)
     if p.returncode or not p.stdout.split():
         raise OSError(f"git patch-id failed ({p.stderr.strip()[:80]})")
     return p.stdout.split()[0]
@@ -595,7 +598,8 @@ def own_patch_ids(ref):
         rc, patch, err = git("show", "--format=", "--patch", "--no-color", sha)
         if rc:
             raise OSError(err.strip()[:120])
-        ids.append(patch_id(patch))
+        if patch.strip():                # an --allow-empty commit has no patch to fingerprint
+            ids.append(patch_id(patch))
     return sorted(ids)
 
 
