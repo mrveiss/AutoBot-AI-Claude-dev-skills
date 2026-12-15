@@ -183,12 +183,44 @@ class Continuations(unittest.TestCase):
 
     def test_a_real_tsc_continuation_is_accepted(self):                                           # Q4
         self.assertEqual(self.gap(self.TS, "  Type 'string' is not assignable to type 'number'."), "")
-        self.assertEqual(self.gap(self.TS, "  Property 'x' is missing in type", "    Did you mean 'y'?"), "")
+        prop = "  Property 'x' is missing in type 'A' but required in type 'B'."
+        self.assertEqual(self.gap(self.TS, prop, "    Did you mean 'y'?"), "")
 
     def test_an_indented_non_tsc_line_after_a_lint_line_is_a_gap(self):
         self.assertIn("non-lint output", self.gap(self.TS, "  3:1  error  no-undef 'x' is not defined"))        # Q1
         self.assertIn("non-lint output", self.gap(self.TS, "  Error: Build failed with 2 errors"))             # Q2
         self.assertIn("non-lint output", self.gap(self.TS, "    FAIL tests/a.spec.ts"))
+
+    PROBES = ("  Cannot read properties of undefined (reading 'x')",
+              "  Cannot find module './b' imported from src/a.ts",
+              '  Missing script: "test"',
+              "  Expected 3 assertions to be called but got 0",
+              "  'foo' is not defined  no-undef",
+              "  Consider adding a test",
+              "  Type 'Error' thrown in test setup",
+              "  Excess output: build killed",
+              "  Property 'x' of undefined: test crashed",
+              "  Parameter 'a' failed validation",
+              "  Variable 'X' not set; exiting",
+              "  Required in config: DB_URL missing",
+              "  No overload matches this call.")
+    REAL = ("  Type 'string' is not assignable to type 'number'.",
+            "  Property 'x' is missing in type 'A' but required in type 'B'.",
+            "  Property 'x' does not exist on type 'B'.",
+            "  Argument of type 'A' is not assignable to parameter of type 'B'.",
+            "    Types of property 'a' are incompatible.", "    Types of parameters 'p' and 'q' are incompatible.",
+            "  Overload 1 of 2, '(a: string): void', gave the following error.",
+            "    The expected type comes from property 'x' which is declared here on type 'T'",
+            "  'x' is declared here.", "    Did you mean 'y'?")
+
+    def test_every_non_tsc_indented_probe_after_a_tsc_line_is_a_gap(self):
+        for probe in self.PROBES:
+            self.assertIn("non-lint output", self.gap(self.TS, probe), probe)
+
+    def test_real_tsc_elaborations_are_accepted_at_any_indent(self):
+        for line in self.REAL:
+            self.assertEqual(self.gap(self.TS, line), "", line)
+        self.assertEqual(self.gap(self.TS, *self.REAL), "")
 
     def test_a_continuation_after_a_flake8_line_is_a_gap(self):
         head = ("##[group]Run flake8", "##[endgroup]")

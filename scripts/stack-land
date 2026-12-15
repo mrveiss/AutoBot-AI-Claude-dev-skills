@@ -3483,9 +3483,13 @@ TSC_TRAILER_RE = re.compile(r"^(?:Found \d+ errors? in .*|Errors\s+Files)$")    
 
 
 # tsc elaboration lines (indented, under an error line) and vue-tsc's `Errors  Files` table rows
-TSC_CONT_RE = re.compile(r"^\s+(?:Type '|Types of |Property '|Argument of |Did you mean|The expected |Overload \d|"
-                         r"No overload|Object literal|Index signature|Parameter '|Variable '|Cannot |Required in|"
-                         r"'[^']+' (?:is|are|was) |Expected \d|Consider |Type parameter|Missing |Excess )")
+TSC_CONT_RE = re.compile(
+    r"^\s+(?:Type '.+' is not assignable to type '.+'"
+    r"|Property '.+' (?:is missing in type '.+'|does not exist on type '.+')"
+    r"|Argument of type '.+' is not assignable to parameter of type '.+'"
+    r"|Types of (?:property|parameters) '.+' are incompatible"
+    r"|Overload \d+ of \d+, '.+', gave the following error|The expected type comes from property '.+'"
+    r"|'.+' is declared here|Did you mean '.+'\?)\.?\s*$")             # fullmatch of tsc's own elaboration phrasing
 TSC_ROW_RE = re.compile(r"^\s+\d+\s+\S+:\d+$")
 NPM_BANNER_RE = re.compile(r"^> [\w@./-]+@\S+ [\w:-]+$")     # `> autobot-vue@0.0.1 type-check`; its script line follows
 
