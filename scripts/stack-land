@@ -44,7 +44,8 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 (STATE/_scratch/repo, objects borrowed from the main checkout read-only); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
-import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, subprocess, sys, time, uuid
+import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, subprocess, sys
+import tempfile, time, uuid
 import urllib.parse
 from pathlib import Path
 
@@ -475,22 +476,184 @@ def slot_refusal(inflight_ids, limit=None):
             f"{limit} may run concurrently (STACK_LAND_MAX_CONCURRENT)")
 
 
-def inflight_overlap(n, files, inflight):
+LOCALE_RE = re.compile(r"(?:^|/)src/i18n/locales/[^/]+\.json$")   # hand-written locale JSON: shared by KEY SET (#220)
+
+
+def inflight_overlap(n, files, inflight, head=None):
+    """Why PR n (changing `files`, at `head`) is deferred beside the in-flight stacks, "" when it may join the build."""
     if files is None:
         return "changed files unreadable (deferred, fail closed, while a stack is in flight)"
-    return overlap_reason(n, files, inflight)
+    return overlap_reason(n, files, inflight, lambda sid, m, f: locale_clash(n, head, sid, m, f))
 
 
-def overlap_reason(n, files, inflight):
+def overlap_reason(n, files, inflight, locale=None):
     """"" when PR n (changing `files`) may join a new stack beside the in-flight ones, else why it is deferred: it is a
-    member of one, or shares a changed file with one of its members (pure). `inflight`: [(stack id, {pr: files})]."""
+    member of one, or shares a changed file with one of its members (pure). `inflight`: [(stack id, {pr: files})].
+    A shared locale JSON (LOCALE_RE) is judged by `locale(sid, m, file)`: "" (disjoint keys, merges) or why not."""
     for sid, members in inflight:
         if n in members:
             return f"is a member of in-flight stack {sid}"
         for m, fs in sorted(members.items()):
-            if shared := sorted(set(files) & set(fs)):
-                return f"shares {shared[0]} with #{m} of in-flight stack {sid}"
+            for f in sorted(set(files) & set(fs)):
+                why = locale(sid, m, f) if locale and LOCALE_RE.search(f) else ""
+                if not locale or not LOCALE_RE.search(f) or why:
+                    return f"shares {f} with #{m} of in-flight stack {sid}" + (f" ({why})" if why else "")
     return ""
+
+
+def locale_leaves(text, path=()):
+    """{key path tuple: value} of a locale JSON's leaves; an empty object is itself a leaf (it is a key's value, and a
+    sibling adding a child under it must clash). None when it does not parse as a JSON object (pure)."""
+    try:
+        data = json.loads(text) if isinstance(text, str) else text
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None if not path else {path: data}
+    out = {}
+    for k, v in data.items():
+        out.update(locale_leaves(v, path + (k,)) if isinstance(v, dict) and v else {path + (k,): v})
+    return out
+
+
+def locale_changed_keys(base, head):
+    """Key paths added, removed or changed between two locale JSON texts; None when either does not parse (pure)."""
+    b, h = locale_leaves(base), locale_leaves(head)
+    if b is None or h is None:
+        return None
+    return {k for k in set(b) | set(h) if b.get(k, _ABSENT) != h.get(k, _ABSENT)}
+
+
+_ABSENT = object()
+
+
+def locale_key_clash(mine, theirs):
+    """The first key both sides changed, or one side replaced a subtree the other changed (a path that is a prefix of
+    the other), as a dotted string; "" when the key sets are disjoint (pure)."""
+    for a in sorted(mine):
+        for b in theirs:
+            if a[:len(b)] == b or b[:len(a)] == a:
+                return ".".join(a)
+    return ""
+
+
+def locale_blob(ref, f):
+    """The text of `f` at `ref`; None when the file is absent there; OSError when git cannot say."""
+    rc, out, _ = git("ls-tree", "--name-only", ref, "--", f)
+    if rc:
+        raise OSError(f"git ls-tree {ref} failed")
+    if not out.strip():
+        return None
+    rc, text, _ = git("show", f"{ref}:{f}")
+    if rc:
+        raise OSError(f"git show {ref}:{f} failed")
+    return text
+
+
+def merge_base_sha(a, b):
+    """The merge base of two refs; OSError on a git failure or an empty answer (an empty ref would read the index)."""
+    rc, out, _ = git("merge-base", a, b)
+    if rc or not out.strip():
+        raise OSError(f"git merge-base {a} {b} failed")
+    return out.strip()
+
+
+_OVERLAP_FETCHED = set()          # (pr, head) already fetched into refs/overlap/<pr> this process
+LOCALE_UNREADABLE = "file or heads unreadable, deferred"
+_LOCALE_CLASH = {}                # (origin/main sha, candidate, head, member, member head, file) -> definite verdict
+
+
+def fetch_overlap(prs):
+    """Fetch each (pr, head) into its OWN ref refs/overlap/<pr> (never the stacks' own refs) once per
+    process; OSError when the fetch fails or the ref is not the expected head."""
+    todo = [(n, h) for n, h in prs if (n, h) not in _OVERLAP_FETCHED]
+    if todo and git("fetch", "-q", "origin", *[f"+refs/pull/{n}/head:refs/overlap/{n}" for n, _ in todo])[0]:
+        raise OSError("fetch of the pull heads failed")
+    for n, h in todo:
+        if git("rev-parse", f"refs/overlap/{n}")[1].strip() != h:
+            raise OSError(f"#{n}: fetched head is not {h[:9]} (head moved)")
+        _OVERLAP_FETCHED.add((n, h))
+
+
+def locale_textual_merge(f, texts):
+    """True when git's textual 3-way merge of the file (texts = base, ours, theirs) is clean (`git merge-file`)."""
+    with tempfile.TemporaryDirectory() as d:
+        paths = []
+        for i, t in enumerate(texts):
+            q = Path(d) / str(i)
+            q.write_text(t, encoding="utf-8")
+            paths.append(str(q))
+        rc = subprocess.run(["git", "merge-file", "-p", paths[1], paths[0], paths[2]], capture_output=True,
+                            check=False).returncode
+    return rc == 0
+
+
+def locale_texts(n, head, m, mh, f):
+    """((base_n, ours, base_m, theirs, common ancestor) texts of locale file `f`, "") or (None, why). A file absent at a
+    BASE or the ancestor (a new locale file) reads as the empty document; absent at a head it was deleted there."""
+    try:
+        fetch_overlap([(n, head), (m, mh)])
+        ours, theirs = locale_blob(head, f), locale_blob(mh, f)
+        if ours is None or theirs is None:
+            return None, "deleted on " + ("the candidate" if ours is None else f"#{m}") + ", deferred"
+        refs = (merge_base_sha("origin/main", head), merge_base_sha("origin/main", mh), merge_base_sha(head, mh))
+        base_n, base_m, anc = (locale_blob(r, f) or "{}" for r in refs)
+    except (SystemExit, OSError, subprocess.SubprocessError):
+        return None, LOCALE_UNREADABLE
+    return (base_n, ours, base_m, theirs, anc), ""
+
+
+_MAIN_SHA = []                    # origin/main's sha, resolved once per planning pass (plan_prs clears it)
+
+
+def origin_main_sha():
+    """origin/main's sha, resolved once per planning pass; "" (not remembered) unless git gave rc 0 and a 40-hex sha."""
+    if not _MAIN_SHA:
+        rc, out, _ = git("rev-parse", "origin/main")
+        if not rc and re.fullmatch(r"[0-9a-f]{40}", out.strip()):
+            _MAIN_SHA.append(out.strip())
+    return _MAIN_SHA[0] if _MAIN_SHA else ""
+
+
+def locale_clash(n, head, sid, m, f):
+    """"" when candidate PR n (at `head`) and member #m of in-flight stack `sid` change DISJOINT keys of locale file `f`
+    and git's textual 3-way merge of the file is clean, else why not. Fail closed: an unreadable head, an unfetchable
+    ref, a deleted file, a file that does not parse as JSON, a shared key or a textual conflict all defer. Answers are
+    cached per (n, m, f) at their heads and origin/main: one fetch per candidate and one read per pair per pass."""
+    mh = next((x["head"] for x in (stack_state(sid) or {}).get("prs", []) if x["pr"] == m), None)
+    if not head or not mh:
+        return LOCALE_UNREADABLE
+    main = origin_main_sha()
+    key = (main, n, head, m, mh, f)
+    if key in _LOCALE_CLASH:
+        return _LOCALE_CLASH[key]
+    why = locale_clash_reason(n, head, m, mh, f)
+    if main and why != LOCALE_UNREADABLE:           # only a definite verdict is cached, never a transient failure
+        _LOCALE_CLASH[key] = why
+    return why
+
+
+def locale_clash_reason(n, head, m, mh, f):
+    """locale_clash for known heads. Each side's keys are measured from its OWN merge base with main, not the common
+    ancestor: a key the other side's base lacks can read as changed on both: over-defers, never under-defers."""
+    texts, why = locale_texts(n, head, m, mh, f)
+    if texts is None:
+        return why
+    bn, ours, bm, theirs, anc = texts
+    ka, kb = locale_changed_keys(bn, ours), locale_changed_keys(bm, theirs)
+    if ka is None or kb is None:
+        return "does not parse as JSON, deferred"
+    if key := locale_key_clash(ka, kb):
+        return f"both change key {key}"
+    return "" if locale_textual_merge(f, (anc, ours, theirs)) else "the textual 3-way merge would conflict"
+
+
+def stack_state(sid):
+    """The stack's state dict from its file, None when unreadable."""
+    try:
+        return json.loads((STATE / f"{sid}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 UNREADABLE_RUN_HOURS = float(os.environ.get("STACK_LAND_UNREADABLE_RUN_HOURS", "6"))
@@ -624,6 +787,7 @@ def plan_prs(nums, mx, refused=None, inflight=(), seen=None, report=True):
     `stop` is None unless nothing was eligible. `seen` (a list) collects the candidates examined, in order; `report`
     False leaves the "not considered" line to the caller (a build prints it after its backfill)."""
     ok = []
+    _MAIN_SHA.clear()
     for i, n in enumerate(nums):
         if len(ok) >= mx:
             if report:
@@ -637,7 +801,7 @@ def plan_prs(nums, mx, refused=None, inflight=(), seen=None, report=True):
             print(f"SKIPPED #{n}: " + "; ".join(why))
             if refused is not None:
                 refused.append((n, "; ".join(why)))
-        elif clash := (inflight_overlap(n, pr_files(n), inflight) if inflight else ""):
+        elif clash := (inflight_overlap(n, pr_files(n), inflight, f["headRefOid"]) if inflight else ""):
             print(f"DEFERRED #{n}: {clash}; next stack after it concludes")
         else:
             behind = behind_by(f["headRefOid"])
@@ -3834,6 +3998,54 @@ def lint_gap(lines, lint_any):
     return [(k, p, step[1]) for k, p in items], gap
 
 
+# vitest: ` FAIL  <spec path> > <suite> > <case>` per failed case, summary lines `Test Files  N failed | ...` and
+# `     Tests  N failed | ...` (#225); a ` FAIL  path [ path ]` (a file that did not load) is not a case line
+VITEST_FAIL_RE = re.compile(r"^FAIL\s+(\S+" + TSC_EXT + r") > \S.*$")
+VITEST_TESTS_RE = re.compile(r"^Tests\s+(\d+) failed\b")
+VITEST_FILES_RE = re.compile(r"^Test Files\s+(\d+) failed\b")
+# exit 1 with every case parsing clean: the `Errors  N errors` summary or the `⎯⎯ Unhandled Errors ⎯⎯` header line
+VITEST_ERRORS_RE = re.compile(r"^Errors\s+\d+ errors?\b|^\u23af+\s*Unhandled Errors?\s*\u23af+$")
+
+
+def vitest_gap(lines):
+    """(items, gap) of a job that failed with no pytest count and has vitest FAIL lines: items are (`vitest`, spec path,
+    working-directory) per case of the failing step, a gap says why they cannot be ALL of its failures. The parsed FAIL
+    count must equal the `Tests  N failed` summary (one, in the step), the parsed spec files the `Test Files  N failed`
+    one, and no other FAIL line (a file that failed to load) or `##[error]` annotation may be in the log."""
+    if unparsed_errors(lines):
+        return [], "the job failed but its log has an error annotation vitest's FAIL lines do not explain"
+    step = failing_step(lines)
+    if step is None:
+        return [], "the job failed but its log has no single failing step (one exit-code annotation) for vitest cases"
+    body, wd = step
+    stripped = [l.strip() for l in body]
+    items = [m.group(1) for l in stripped if (m := VITEST_FAIL_RE.match(l))]
+    tests = [int(m.group(1)) for l in stripped if (m := VITEST_TESTS_RE.match(l))]
+    files = [int(m.group(1)) for l in stripped if (m := VITEST_FILES_RE.match(l))]
+    if any(l.startswith("FAIL ") and not VITEST_FAIL_RE.match(l) for l in stripped):
+        return [], "the failing step has a vitest FAIL line that is not a test case (a file that did not load)"
+    if any(VITEST_ERRORS_RE.search(l) for l in stripped):
+        return [], "the failing step has vitest `Errors  N errors` / unhandled errors that are not test cases"
+    if len(tests) != 1:
+        return [], "the failing step has no single vitest `Tests  N failed` summary to check the cases against"
+    if tests[0] != len(items):
+        return [], f"vitest reported {tests[0]} failed but {len(items)} FAIL case line(s) were parsed"
+    if files and files != [len(set(items))]:
+        return [], f"vitest reported {files} failed test file(s) but the FAIL lines name {len(set(items))}"
+    return [("vitest", p, wd) for p in items], ""
+
+
+def noncase_failures(lines, lint_any):
+    """(items, gap) of a failed job with no pytest count: vitest cases when the log has FAIL case lines and no lint
+    line, else the lint lines (lint_gap); with both, the lint lines and a gap that the vitest cases are not counted."""
+    vitest = any(VITEST_FAIL_RE.match(l.strip()) for l in lines)
+    if vitest and not lint_any:
+        return vitest_gap(lines)
+    items, gap = lint_gap(lines, lint_any)
+    return items, gap or ("its log has lint failures beside vitest failures: the vitest cases are not counted"
+                          if vitest else "")
+
+
 def parse_job_log(text, failed=True):
     """A job log -> the dict attribute() reads (fails, ptail, atail, fblk) plus `gap`: why the failures it names cannot
     be taken as ALL of the job's failures ("" = covered). A log is incomplete when empty, carrying GitHub's own
@@ -3845,8 +4057,9 @@ def parse_job_log(text, failed=True):
     lines = [LOG_STAMP_RE.sub("", l) for l in text.splitlines()]
     blocks = failure_blocks(lines)
     lint_any = any(lint_match(l.strip()) for l in lines)
+    vitest_any = any(VITEST_FAIL_RE.match(l.strip()) for l in lines)       # its cases are `lint` items, never `fails`
     cases, named = [b["name"] for b in blocks], [x for b in blocks for x in b["lines"]]
-    fails = [l.strip().split(" ", 1)[1] for l in lines if FAIL_LINE_RE.match(l)]
+    fails = [l.strip().split(" ", 1)[1] for l in lines if FAIL_LINE_RE.match(l) and not VITEST_FAIL_RE.match(l.strip())]
     extra = uncovered_fails(fails, blocks)
     reported, seen, gap, lint = reported_failures(lines), len(cases) + len(extra), "", []
     if not text.strip() or any(LOG_CUT_RE.match(l) for l in lines) or not any(m in text for m in LOG_END_MARKERS):
@@ -3855,10 +4068,10 @@ def parse_job_log(text, failed=True):
         gap = "its log carries an escape sequence the ANSI strip did not remove"
     elif seen < reported:
         gap = f"the log reports {reported} failed but only {seen} failure case(s) were parsed"
-    elif lint_any and reported:
-        gap = "its log has lint lines beside pytest failures: the lint failures are not counted"
+    elif (lint_any or vitest_any) and reported:
+        gap = "its log has lint or vitest failures beside pytest failures: those are not counted"
     elif failed and reported == 0:
-        lint, gap = lint_gap(lines, lint_any)
+        lint, gap = noncase_failures(lines, lint_any)
     return {"fails": fails, "ptail": [], "atail": [], "gap": gap, "fblk": named, "cases": cases, "blocks": blocks,
             "extra": extra, "reported": reported, "lint": lint}
 
@@ -4095,17 +4308,39 @@ def lint_who(item, files_by_pr, repo_files):
     """{pr: files} of one lint line (kind, path, wd): members changing the resolved file. A tsc error surfaces at the
     USE site, not at the changed type, in whatever package the change sits (a shared types package, a package.json,
     a tsconfig, a .js file), so a tsc failure makes EVERY member touching any file of TS_AFFECTING_RE, in ANY
-    package, a co-culprit; only members touching none of those (a backend-only .py member) stay clear."""
+    package, a co-culprit; only members touching none of those (a backend-only .py member) stay clear. A vitest
+    failure (the spec path) is the same: a spec can fail from any changed source (#225)."""
     kind, rel, wd = item
     path = resolve_lint_path(kind, rel, wd, repo_files)
     if path is None:
         return {}
     who = {pr: [path] for pr, fs in files_by_pr.items() if path in fs}
-    if kind == "tsc":
-        for pr, fs in files_by_pr.items():
-            if co := [f for f in fs if TS_AFFECTING_RE.search(f.rsplit("/", 1)[-1])]:
-                who[pr] = sorted(set(who.get(pr, [])) | set(co))
+    for pr, fs in files_by_pr.items():
+        if co := [f for f in fs if lint_co_culprit(kind, f, wd, path)]:
+            who[pr] = sorted(set(who.get(pr, [])) | set(co))
     return who
+
+
+# Files that cannot change a vitest run: Python sources and stubs, requirements files and anything inside a
+# `requirements*/` directory. NOT backend JSON/YAML (schemas, OpenAPI: a frontend test may read them), and NOT anything
+# under the frontend package (a `.py` there is still a co-culprit, see lint_co_culprit). Every other changed file is a
+# vitest co-culprit (root workflows, .nvmrc, .npmrc, package*.json, vitest.workspace.*, sibling packages' assets).
+VITEST_BACKEND_ONLY_RE = re.compile(r"\.pyi?$|(?:^|/)requirements[^/]*\.txt$|(?:^|/)requirements[^/]*/")
+
+
+def lint_co_culprit(kind, f, wd, path):
+    """True when changed file `f` makes its member a co-culprit of a lint line at `path`. tsc: any TS_AFFECTING_RE file.
+    vitest can depend on files in and outside its package (snapshots, styles, fixtures, vitest.config.*, root
+    workflows and tool-version files), so every changed file is one except VITEST_BACKEND_ONLY_RE files and `.md`
+    under a `docs/` directory OUTSIDE the spec's package (wd, else the resolved path's top directory). Fail closed."""
+    # Trade-off, intentional: a vitest failure blames every member that is not backend-only or out-of-package docs, so
+    # a partial land of a frontend-heavy stack recovers only those members.
+    if kind == "vitest":
+        pkg = (wd or path.split("/", 1)[0]) + "/"
+        if f.endswith(".md") and "docs" in f.split("/")[:-1] and not f.startswith(pkg):
+            return False
+        return f.startswith(pkg) or not VITEST_BACKEND_ONLY_RE.search(f)
+    return kind == "tsc" and bool(TS_AFFECTING_RE.search(f.rsplit("/", 1)[-1]))
 
 
 def attribute_cases(res, files_by_pr, repo_files=None):

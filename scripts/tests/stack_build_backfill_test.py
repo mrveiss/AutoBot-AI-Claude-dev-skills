@@ -18,7 +18,7 @@ class Backfill(unittest.TestCase):
         read, built = [], {}
         facts = lambda n: read.append(n) or {"headRefOid": f"{n:040d}"}
         check = lambda n, f: ["mergeable=CONFLICTING"] if n in ineligible else []
-        clash = lambda n, files, inflight: "shares a file" if n in deferred else ""
+        clash = lambda n, files, inflight, head=None: "shares a file" if n in deferred else ""
 
         def merge(base, prs):
             kept = [(n, h) for n, h in prs if n not in conflicts]
