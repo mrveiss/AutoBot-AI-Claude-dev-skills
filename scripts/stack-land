@@ -510,8 +510,11 @@ DRAINED = []        # ids found with nothing left to land by stack_in_flight, re
 
 def pr_merged(n):
     """True when GitHub shows PR n MERGED (merged by any means). Unreadable counts as not merged (fail closed)."""
-    rc, out, _ = pc().sh_rc("gh", "pr", "view", str(n), "--repo", REPO, "--json", "state", "--jq", ".state",
-                            timeout=GH_STEP_TIMEOUT)
+    try:
+        rc, out, _ = pc().sh_rc("gh", "pr", "view", str(n), "--repo", REPO, "--json", "state", "--jq", ".state",
+                                timeout=GH_STEP_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError):
+        return False       # no result is cached: every scan asks GitHub again
     return rc == 0 and out.strip() == "MERGED"
 
 
@@ -524,34 +527,43 @@ def stack_in_flight(st):
     """True for a stack that still occupies a slot: its run is dispatched and not concluded, or concluded GREEN with
     PRs left to land (it may still land, so a new build must not take its PRs or files). Red and retired stacks do not.
     A member already MERGED on GitHub is not left to land; a stack with nothing left is not in flight (its id is
-    queued in DRAINED for retirement). A stack older than INFLIGHT_MAX_AGE_HOURS never counts (ONE warning), and
-    needs no GitHub lookup. An unreadable run counts as in flight for UNREADABLE_RUN_HOURS (fail closed), then stops
-    with ONE warning line."""
+    queued in DRAINED for retirement). The run is read first: the age cap (INFLIGHT_MAX_AGE_HOURS) only silences a
+    concluded or unreadable run (ONE warning), never an unconcluded run or a green stack with PRs left to land."""
     if not st.get("run_id") or (st.get("retired") or {}).get("done") or st.get("partial_landed"):
         return False
     if all(x["pr"] in st.get("landed", []) for x in st["prs"]):
         return False
-    if stack_age_hours(st) > INFLIGHT_MAX_AGE_HOURS:
-        if st.get("id") not in _AGED_WARNED:
-            _AGED_WARNED.add(st.get("id"))
-            print(f"WARNING: stack {st.get('id')}: older than {INFLIGHT_MAX_AGE_HOURS:g}h "
-                  "(STACK_LAND_INFLIGHT_MAX_AGE_HOURS), not counted as in flight", file=sys.stderr)
-        return False
-    if not left_to_land(st):
-        DRAINED.append(st.get("id"))
-        return False
     try:
         status, concl = run_info(st)[:2]
     except SystemExit:
-        if stack_age_hours(st) < UNREADABLE_RUN_HOURS:
-            return True
-        print(f"WARNING: stack {st.get('id')}: run unreadable for over {UNREADABLE_RUN_HOURS:g}h, not counted as "
-              "in flight", file=sys.stderr)
+        return unreadable_in_flight(st)
+    if status == "completed" and concl != "success":
+        return age_ignored(st, "run concluded " + (concl or "without a conclusion"))   # red: never in flight
+    if not left_to_land(st):
+        DRAINED.append(st.get("id"))
         return False
-    return status != "completed" or concl == "success"
+    return True    # an unconcluded run, or a green stack with unlanded unmerged PRs, is never aged out
 
 
-def inflight_stacks():
+def age_ignored(st, why):
+    """False; names (once) a stack past INFLIGHT_MAX_AGE_HOURS whose run has concluded or is unreadable."""
+    if stack_age_hours(st) > INFLIGHT_MAX_AGE_HOURS and st.get("id") not in _AGED_WARNED:
+        _AGED_WARNED.add(st.get("id"))
+        print(f"WARNING: stack {st.get('id')}: older than {INFLIGHT_MAX_AGE_HOURS:g}h and {why} "
+              "(STACK_LAND_INFLIGHT_MAX_AGE_HOURS), not counted as in flight", file=sys.stderr)
+    return False
+
+
+def unreadable_in_flight(st):
+    """An unreadable run counts as in flight for UNREADABLE_RUN_HOURS (fail closed), then stops with ONE warning."""
+    if stack_age_hours(st) < min(UNREADABLE_RUN_HOURS, INFLIGHT_MAX_AGE_HOURS):
+        return True
+    print(f"WARNING: stack {st.get('id')}: run unreadable for over {UNREADABLE_RUN_HOURS:g}h, not counted as "
+          "in flight", file=sys.stderr)
+    return False
+
+
+def inflight_stacks(exclude=()):
     """State dicts of every in-flight stack. An unreadable state file is a named warning, not a silent skip."""
     out = []
     for f in sorted(STATE.glob("*.json")):
@@ -562,22 +574,22 @@ def inflight_stacks():
             continue
         if stack_in_flight(st):
             out.append(st)
-    retire_drained()
+    retire_drained(exclude)
     return out
 
 
-def retire_drained():
+def retire_drained(exclude=()):
     """Retire the stacks stack_in_flight found with every member already landed or MERGED: the state is re-read under
     the stack lock (held already by a build/land/split of this process, taken here otherwise) and the existing
     retire path runs. A failure is a named warning: the scan must go on."""
-    ids = list(DRAINED)
+    ids = [i for i in DRAINED if i not in exclude]     # never the stack being landed: its loop holds newer state
     DRAINED.clear()
 
     def go():
         for sid in ids:
             try:
                 st = load(sid)
-                if not (st.get("retired") or {}).get("done"):
+                if not (st.get("retired") or {}).get("done") and not left_to_land(st):
                     warn_out(retire_stack(st, stack_tips(st), "every member already merged"))
             except (Exception, SystemExit) as e:
                 print(f"WARNING: stack {sid}: not retired: {e}", file=sys.stderr)
@@ -3656,7 +3668,8 @@ def stack_graph(st):
 def inflight_clash(st, landable):
     """{pr: stack id} of the PRs about to merge that are members of ANOTHER in-flight stack (re-stacked since)."""
     mine = set(landable)
-    return {x["pr"]: o["id"] for o in inflight_stacks() if o["id"] != st["id"] for x in o["prs"] if x["pr"] in mine}
+    return {x["pr"]: o["id"] for o in inflight_stacks((st["id"],)) if o["id"] != st["id"]
+            for x in o["prs"] if x["pr"] in mine}
 
 
 def land_partial(st, culprits, landable, jobs):
@@ -4022,7 +4035,31 @@ def split_finish(st):
     return rc
 
 
+def landed_stack_green(sha):
+    """Id of a fully LANDED stack whose resulting main (`expected_main`) is `sha` and whose ci.yml run concluded
+    success, else "". CI runs only on landing stacks, so that green run IS the evidence for main at `sha`. A state
+    file or run that cannot be read is skipped, never an error."""
+    for f in sorted(STATE.glob("*.json"), reverse=True):
+        try:
+            st = json.loads(f.read_text(encoding="utf-8"))
+            if st.get("expected_main") != sha or not st.get("run_id") or not st.get("landed") \
+                    or not all(x["pr"] in st["landed"] for x in st["prs"]):
+                continue
+            status, concl = run_info(st)[:2]
+        except (ValueError, KeyError, SystemExit):
+            continue
+        if (status, concl) == ("completed", "success"):
+            return st["id"]
+    return ""
+
+
 def main_ci_why(sha):
+    """"" when main at `sha` is proven green: the landed stack that produced it ran green, or main's LATEST ci.yml run
+    at `sha` is completed+success. Else the reason a stack failure proves nothing."""
+    return "" if landed_stack_green(sha) else direct_main_ci_why(sha)
+
+
+def direct_main_ci_why(sha):
     """"" when main's LATEST ci.yml run at `sha` is completed+success, else the reason a stack failure proves nothing:
     the lookup failed, there is no completed run at all, or the latest run is not a success."""
     rc, out, err = gh_api(f"repos/{REPO}/actions/workflows/ci.yml/runs?head_sha={sha}&per_page=100", "--paginate",

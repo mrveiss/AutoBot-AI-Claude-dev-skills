@@ -2980,7 +2980,9 @@ LABEL_EDITS_PER_TICK = int(os.environ.get("PR_COORDINATOR_LABEL_EDITS", "20"))
 STACK_MAX = int(os.environ.get("STACK_LAND_MAX", "8"))   # next stack size, as stack-land (owner 2026-12-08)
 
 
-STACK_STATE = Path.home() / ".claude/state/autobot-ai-d0/stacks"   # stack-land's <id>.json, one per stack branch
+# stack-land's <id>.json, one per stack branch
+_STACK_DEFAULT = Path.home() / ".claude/state/autobot-ai-d0/stacks"
+STACK_STATE = Path(os.environ.get("STACK_LAND_STATE") or _STACK_DEFAULT)
 
 
 def running_stack_members():

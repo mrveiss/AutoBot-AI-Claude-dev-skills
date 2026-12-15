@@ -21,8 +21,16 @@ class StateIsolation(unittest.TestCase):
 
 class Detector(unittest.TestCase):
     def test_a_leaked_fixture_name_is_flagged_and_a_live_stack_id_is_not(self):
-        with mock.patch.object(_sandbox, "listing", return_value=["s1.json", ".untested-main", "20261215-1426.json"]):
-            self.assertEqual(_sandbox.test_written(), ["s1.json", ".untested-main"])
+        with mock.patch.object(_sandbox, "snapshot", return_value={
+                "s1.json": 1, ".untested-main": 1, "20261215-1426.json": 1, "20261215-1426-s1.json": 1,
+                ".lock": 1, "_scratch": 1}):
+            self.assertEqual(_sandbox.test_written(), ["s1.json", ".untested-main", "20261215-1426-s1.json"])
+
+    def test_a_rewrite_of_a_pre_existing_file_is_flagged(self):
+        before = dict(_sandbox.REAL_BEFORE)
+        with mock.patch.object(_sandbox, "REAL_BEFORE", {**before, "keep.json": 1}), \
+                mock.patch.object(_sandbox, "snapshot", return_value={**before, "keep.json": 2}):
+            self.assertEqual(_sandbox.test_written(), ["keep.json"])
 
 
 class ZzRealStateUntouchedAfterSuite(unittest.TestCase):
