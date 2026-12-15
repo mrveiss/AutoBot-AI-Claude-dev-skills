@@ -3484,12 +3484,16 @@ TSC_TRAILER_RE = re.compile(r"^(?:Found \d+ errors? in .*|Errors\s+Files)$")    
 
 # tsc elaboration lines (indented, under an error line) and vue-tsc's `Errors  Files` table rows
 TSC_CONT_RE = re.compile(
-    r"^\s+(?:Type '.+' is not assignable to type '.+'"
-    r"|Property '.+' (?:is missing in type '.+'|does not exist on type '.+')"
-    r"|Argument of type '.+' is not assignable to parameter of type '.+'"
-    r"|Types of (?:property|parameters) '.+' are incompatible"
-    r"|Overload \d+ of \d+, '.+', gave the following error|The expected type comes from property '.+'"
-    r"|'.+' is declared here|Did you mean '.+'\?)\.?\s*$")             # fullmatch of tsc's own elaboration phrasing
+    r"^\s+(?:Type '[^']*' is not assignable to type '[^']*'"
+    r"|Type '[^']*' is missing the following properties from type '[^']*': .+"
+    r"|Property '[^']*' (?:is missing in type '[^']*'(?: but required in type '[^']*')?|does not exist on type '[^']*')"
+    r"(?:\. Did you mean '[^']*'\?)?"
+    r"|Argument of type '[^']*' is not assignable to parameter of type '[^']*'"
+    r"|Types of (?:property|parameters) '[^']*'(?: and '[^']*')? are incompatible"
+    r"|The types returned by '[^']*' are incompatible between these types"
+    r"|Overload \d+ of \d+, '[^']*', gave the following error"
+    r"|The expected type comes from property '[^']*'(?: which is declared here on type '[^']*')?"
+    r"|'[^']*' is declared here|Did you mean '[^']*'\?)\.?\s*$")        # full match of tsc's own phrasing
 TSC_ROW_RE = re.compile(r"^\s+\d+\s+\S+:\d+$")
 NPM_BANNER_RE = re.compile(r"^> [\w@./-]+@\S+ [\w:-]+$")     # `> autobot-vue@0.0.1 type-check`; its script line follows
 

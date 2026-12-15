@@ -211,11 +211,23 @@ class Continuations(unittest.TestCase):
             "    Types of property 'a' are incompatible.", "    Types of parameters 'p' and 'q' are incompatible.",
             "  Overload 1 of 2, '(a: string): void', gave the following error.",
             "    The expected type comes from property 'x' which is declared here on type 'T'",
-            "  'x' is declared here.", "    Did you mean 'y'?")
+            "  'x' is declared here.", "    Did you mean 'y'?",
+            "  Type 'A' is missing the following properties from type 'B': x, y, z",
+            "    Type 'A' is missing the following properties from type 'B': x, y",
+            "  The types returned by 'f()' are incompatible between these types.",
+            "    The types returned by 'f()' are incompatible between these types",
+            "  Property 'x' does not exist on type 'B'. Did you mean 'y'?")
 
     def test_every_non_tsc_indented_probe_after_a_tsc_line_is_a_gap(self):
         for probe in self.PROBES:
             self.assertIn("non-lint output", self.gap(self.TS, probe), probe)
+
+    def test_a_real_tsc_prefix_followed_by_other_failure_text_is_a_gap(self):
+        for line in ("  Type 'a' is not assignable to type 'b' so FAIL 'x'",
+                     "  Type 'a' is missing the following properties from type 'b': x\nFAIL",
+                     "  The types returned by 'f' are incompatible between these types. FAIL 'x'",
+                     "  'a' is declared here, build FAIL 'b'"):
+            self.assertIn("non-lint output", self.gap(self.TS, line), line)
 
     def test_real_tsc_elaborations_are_accepted_at_any_indent(self):
         for line in self.REAL:
