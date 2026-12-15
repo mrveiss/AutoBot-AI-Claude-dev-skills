@@ -258,11 +258,22 @@ class Supersede(FakeRemote):
         return stack("20261213-1500", prs)
 
     def test_older_red_stack_with_a_shared_pr_is_retired_through_the_real_helper(self):
-        self.put(stack("20261213-1400", (1, 9)))
+        self.put(stack("20261213-1400", (1, 9), partial_verdict={"verdict": "refused"}))
         self.assertEqual(SL.supersede_older(self.new()), [])
         self.assertEqual(self.deleted(), ["stack/20261213-1400"])
         self.assertEqual(self.saved()[0]["retired"]["tips"], {"stack/20261213-1400": A})
         self.assertEqual(self.saved()[0]["retired"]["reason"], "superseded by stack 20261213-1500")
+
+    def test_a_red_stack_whose_partial_land_is_pending_is_not_superseded(self):
+        self.put(stack("20261213-1400", (1, 9)))                # concluded red, no partial verdict yet
+        self.assertEqual(SL.supersede_older(self.new()), [])
+        self.assertEqual(self.events, [])
+
+    def test_a_red_stack_past_the_age_cap_is_superseded_again(self):
+        old = SL.datetime.datetime.now() - SL.datetime.timedelta(hours=SL.INFLIGHT_MAX_AGE_HOURS + 1)
+        self.put(stack("20261213-1400", (1, 9), created=old.isoformat()))
+        SL.supersede_older(self.new())
+        self.assertEqual(self.deleted(), ["stack/20261213-1400"])
 
     def test_a_green_stack_is_never_superseded(self):
         self.put(stack("20261213-1400", (1,)))
@@ -299,7 +310,7 @@ class Supersede(FakeRemote):
         (Path(self.tmp.name) / "20261213-1000.json").write_text("{not json", encoding="utf-8")
         self.put(stack("20261213-1100", (1,)))
         self.run["20261213-1100"] = "die"
-        self.put(stack("20261213-1200", (1,)))
+        self.put(stack("20261213-1200", (1,), partial_verdict={"verdict": "refused"}))
         warn = SL.supersede_older(self.new())
         self.assertEqual(len(warn), 2)
         self.assertTrue(warn[0].startswith("20261213-1000: not superseded"))

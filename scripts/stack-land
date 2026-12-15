@@ -600,7 +600,8 @@ def overlap_reason(n, files, inflight, locale=None):
     A shared locale JSON (LOCALE_RE) is judged by `locale(sid, m, file)`: "" (disjoint keys, merges) or why not."""
     for sid, members in inflight:
         if n in members:
-            return f"is a member of in-flight stack {sid}"
+            return (f"member of red stack {sid}: partial land pending" if sid in RED_PENDING_IDS
+                    else f"is a member of in-flight stack {sid}")
         for m, fs in sorted(members.items()):
             for f in sorted(set(files) & set(fs)):
                 why = locale(sid, m, f) if locale and LOCALE_RE.search(f) else ""
@@ -839,6 +840,40 @@ def unreadable_in_flight(st):
     print(f"WARNING: stack {st.get('id')}: run unreadable for over {UNREADABLE_RUN_HOURS:g}h, not counted as "
           "in flight", file=sys.stderr)
     return False
+
+
+RED_PENDING_IDS = set()   # ids of the red stacks whose members the current plan defers (see red_pending_stacks)
+
+
+def partial_pending(st, run=None):
+    """True for a stack whose run concluded red and whose partial land has no final verdict yet (`partial_verdict`:
+    landed, refused or ejected, recorded by --land --partial): its members must not be re-admitted, nor the stack
+    superseded, before that verdict (#230). Not pending: a retired, partially landed, landed-into or bisected stack, or
+    one past INFLIGHT_MAX_AGE_HOURS (a forgotten stack never blocks builds). An unreadable run is pending (fail
+    closed, bounded by the age cap). `run` = (status, conclusion) when the caller already read it."""
+    if not st.get("run_id") or (st.get("retired") or {}).get("done") or st.get("partial_landed") \
+            or st.get("partial_verdict") or st.get("landed") or st.get("bisect"):
+        return False
+    if stack_age_hours(st) > INFLIGHT_MAX_AGE_HOURS:
+        return False
+    try:
+        status, concl = run or run_info(st)[:2]
+    except SystemExit:
+        return True
+    return status == "completed" and concl in RED_CONCLUSIONS
+
+
+def red_pending_stacks():
+    """State dicts of the red stacks with a partial land pending (a bad state file is inflight_stacks' warning)."""
+    out = []
+    for f in sorted(STATE.glob("*.json")):
+        try:
+            st = json.loads(f.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        if partial_pending(st):
+            out.append(st)
+    return out
 
 
 def inflight_stacks(exclude=()):
@@ -4523,11 +4558,29 @@ def land_partial(st, culprits, landable, jobs):
         st, byn[n], names, "partial land: the failures name this PR's files")]
     print("\n".join(f"EJECT FAILED: {e}" for e in bad), end="\n" if bad else "")
     print(f"PARTIAL LAND: culprits {culprits} (labelled `{RED_LABEL}`), re-stack the rest on the new main")
+    finish_partial(st, culprits, problem)
+    return land_report(st, problem, restored, failed) or (1 if bad else 0)
+
+
+def finish_partial(st, culprits, problem):
+    """Record the partial land's final verdict (`partial_verdict`: landed, or ejected when nothing merged and the
+    culprits were ejected; none when the merge failed midway, so it stays pending); then retire if merged."""
+    verdict = "landed" if st["landed"] else ("" if problem else "ejected")
+    if verdict:
+        st["partial_verdict"] = {"verdict": verdict}
     if st["landed"]:
         st["partial_landed"] = {"culprits": culprits, "landed": list(st["landed"])}
+    if verdict:
         save(st)
+    if st["landed"]:
         warn_out(retire_stack(st, stack_tips(st), "partial land"))
-    return land_report(st, problem, restored, failed) or (1 if bad else 0)
+
+
+def refuse_partial(st, why):
+    """A refused partial land is a final verdict: record it (the members are released to the next build) and die."""
+    st["partial_verdict"] = {"verdict": "refused", "why": why}
+    save(st)
+    die(f"partial land refused: {why}")
 
 
 def attribute_red_stack(st):
@@ -4565,7 +4618,7 @@ def cmd_land_partial(sid):
     refuse_partial_landed(st)
     if mark := untested_since():
         note_attributed_culprits(st)
-        die(f"partial land refused: {untested_line(mark)}; a second partial land would stack untested trees")
+        refuse_partial(st, f"{untested_line(mark)}; a second partial land would stack untested trees")
     if (stop := split_gate(st)) is not None:
         return stop
     why, culprits, landable, files, jobs = attribute_red_stack(st)
@@ -4579,7 +4632,7 @@ def cmd_land_partial(sid):
         print(f"  {j['name']} [{j['conclusion']}]: " + ("; ".join(f"#{n}: {', '.join(fl)}" for n, fl in
                                                          sorted(j["who"].items())) or "UNATTRIBUTED"))
     if why or not landable:
-        die(f"partial land refused: {why or 'every member is a culprit or touches a failing file'}")
+        refuse_partial(st, why or "every member is a culprit or touches a failing file")
     return land_partial(st, culprits, landable, jobs)
 
 
@@ -4926,8 +4979,8 @@ def supersede_one(new, mine, f):
             or old.get("bisect") or not old.get("run_id") or not mine & {s["pr"] for s in old["prs"]}:
         return []
     status, concl, _, _ = run_info(old)
-    if status != "completed" or concl == "success":
-        return []
+    if status != "completed" or concl == "success" or partial_pending(old, (status, concl)):
+        return []              # a red stack's partial land is attempted first (#230)
     return retire_stack(old, stack_tips(old), f"superseded by stack {new['id']}")
 
 
@@ -5191,7 +5244,10 @@ def dispatch_plan_build(a):
     running = inflight_stacks()
     if a.build and (why := slot_refusal([st["id"] for st in running])):
         die(why)
-    beside = inflight_members([st for st in running if st["id"] != a.on])   # a chained parent is not a clash
+    pending = red_pending_stacks()           # concluded red, partial land not yet attempted: members stay deferred
+    RED_PENDING_IDS.clear()
+    RED_PENDING_IDS.update(st["id"] for st in pending)
+    beside = inflight_members([st for st in running if st["id"] != a.on] + pending)   # a chained parent is no clash
     if a.plan:
         return cmd_plan(a.prs, a.max, beside)
     return cmd_build(a.prs, a.max, a.dry_run, a.precheck and not a.no_precheck, a.precheck_targeted, a.on, beside)
