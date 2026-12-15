@@ -111,7 +111,8 @@ STALE = "gh: expected head sha didn't match current head ref. (HTTP 422)"
 
 class HeadRace(unittest.TestCase):
     """#213: a head moved mid-build (the auto-sync bot merged main) is re-read, never reported as a conflict."""
-    def race(self, rows, files=("a.py", "a.py"), behind_mid=0, pure=True, second_put=(0, "", "")):
+    def race(self, rows, files=("a.py", "a.py"), behind_mid=0, pure=True, second_put=(0, "", ""), fetched=True):
+        self.order = order = []
         pcm = FakePC({OLD: 5, MID: behind_mid})
         puts = []
         def sh_rc(*a, **kw):
@@ -128,7 +129,14 @@ class HeadRace(unittest.TestCase):
             if "compare/main" in path:
                 return 0, next(seq), ""
             return 0, "\n".join("\t".join(r) for r in rows), ""
-        with mock.patch.object(SL, "gh_api", gh_api), mock.patch.object(SL, "pure_sync_merge", return_value=pure):
+        def fetch(n, new):
+            order.append("fetch")
+            return fetched
+        def pure_check(*a):
+            order.append("pure")
+            return pure
+        with mock.patch.object(SL, "gh_api", gh_api), mock.patch.object(SL, "pure_sync_merge", pure_check), \
+                mock.patch.object(SL, "fetch_moved_head", fetch):
             new, why = run(pcm)
         return new, why, puts, pcm
 
@@ -163,6 +171,23 @@ class HeadRace(unittest.TestCase):
         self.assertEqual(len(puts), 2)
         self.assertNotIn("conflicts with main", why)
         self.assertIn("rejected", why)
+
+    def test_moved_head_is_fetched_before_pure_sync_merge_reads_it(self):
+        self.race([(MID, SL.BOT, SL.BOT, f"{OLD},{MAIN}")])
+        self.assertEqual(self.order, ["fetch", "pure"])
+
+    def test_unfetchable_moved_head_is_refused_without_the_merge_check(self):
+        new, why, _, _ = self.race([(MID, SL.BOT, SL.BOT, f"{OLD},{MAIN}")], fetched=False)
+        self.assertIn("head moved", why)
+        self.assertEqual(self.order, ["fetch"])
+
+    def test_fetch_moved_head_requires_the_ref_to_equal_the_verified_head(self):
+        with mock.patch.object(SL, "git", side_effect=[(0, "", ""), (0, MID, "")]):
+            self.assertTrue(SL.fetch_moved_head(7, MID))
+        with mock.patch.object(SL, "git", side_effect=[(0, "", ""), (0, NEW, "")]):
+            self.assertFalse(SL.fetch_moved_head(7, MID))
+        with mock.patch.object(SL, "git", side_effect=[(1, "", "boom")]):
+            self.assertFalse(SL.fetch_moved_head(7, MID))
 
     def test_a_422_without_a_conflict_is_never_reported_as_one(self):
         self.assertNotIn("conflicts with main", SL.update_branch_refusal(1, "", STALE))

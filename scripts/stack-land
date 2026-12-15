@@ -21,6 +21,10 @@
   stack-land --split ID                        red stack: bisect by prefix sub-stacks (one CI run per probe, one step
                                                per call), land the green prefix, label the culprit `ci-red`, name
                                                the rest to re-stack; `--land` on a red stack does the same
+  stack-land --land ID --partial               red stack, every failure attributed to members: land the members that are
+                                               no culprit and touch no failing file at their own heads; culprits
+                                               `ci-red`.
+                                               RISK: the merged tree is not the tested tree (see --help)
   --preflight                                  legacy per-PR gate (only meaningful with PR_COORDINATOR_PER_PR_CI=1)
   stack-land --land ID                         re-verify everything live, then merge the PRs in order (--admin, see
                                                land_one); a refusal names its gate, `land-next` stays on unmerged PRs
@@ -425,24 +429,101 @@ def behind_by(head):
     return pc()._compare_ahead(head, strict=True)
 
 
-def plan_prs(nums, mx, refused=None):
-    """(ok list of (n, head), stop reason or None). Strict order: first failing PR ends the plan.
-    `refused`, if given, receives (n, reason) of the failing PR."""
+# Owner decision 2026-12-15: TWO concurrent stacks. A build may coexist with at most MAX_CONCURRENT_STACKS-1 other
+# in-flight (dispatched, run not concluded) stacks. The stack lock is held only while a build/land/split step runs,
+# never across the CI run, so it does not serialise the runs themselves.
+MAX_CONCURRENT_STACKS = int(os.environ.get("STACK_LAND_MAX_CONCURRENT", "2"))
+
+
+def slot_refusal(inflight_ids, limit=None):
+    """"" when one more stack may start, else the refusal naming the in-flight stacks (pure)."""
+    limit = MAX_CONCURRENT_STACKS if limit is None else limit
+    if len(inflight_ids) < limit:
+        return ""
+    return (f"build refused: {len(inflight_ids)} stack(s) already in flight ({', '.join(inflight_ids)}); at most "
+            f"{limit} may run concurrently (STACK_LAND_MAX_CONCURRENT)")
+
+
+def inflight_overlap(n, files, inflight):
+    """"" when PR n (changing `files`) may join a new stack beside the in-flight ones, else why it is deferred: it is a
+    member of one, or shares a changed file with one of its members (pure). `inflight`: [(stack id, {pr: files})]."""
+    for sid, members in inflight:
+        if n in members:
+            return f"is a member of in-flight stack {sid}"
+        for m, fs in sorted(members.items()):
+            if shared := sorted(set(files) & set(fs)):
+                return f"shares {shared[0]} with #{m} of in-flight stack {sid}"
+    return ""
+
+
+def stack_in_flight(st):
+    """True for a stack whose run is dispatched and not concluded, with something left to land. An unreadable run
+    counts as in flight (fail closed: a build must not start beside a stack it cannot see)."""
+    if not st.get("run_id") or (st.get("retired") or {}).get("done"):
+        return False
+    if all(x["pr"] in st.get("landed", []) for x in st["prs"]):
+        return False
+    try:
+        return run_info(st)[0] != "completed"
+    except SystemExit:
+        return True
+
+
+def inflight_stacks():
+    """State dicts of every in-flight stack. An unreadable state file is a named warning, not a silent skip."""
+    out = []
+    for f in sorted(STATE.glob("*.json")):
+        try:
+            st = json.loads(f.read_text(encoding="utf-8"))
+        except ValueError as e:
+            print(f"WARNING: {f.stem}: state unreadable, not counted as in flight: {e}", file=sys.stderr)
+            continue
+        if stack_in_flight(st):
+            out.append(st)
+    return out
+
+
+def pr_files(n):
+    """PR n's changed files (GitHub's list; empty when unreadable, which then defers nothing: stated, not silent)."""
+    rc, out, err = gh_api(f"repos/{REPO}/pulls/{n}/files?per_page=100", "--paginate", "--jq", ".[].filename")
+    if rc:
+        print(f"WARNING: #{n}: changed files unreadable ({err[:80]}): in-flight overlap not checked", file=sys.stderr)
+    return out.split() if not rc else []
+
+
+def inflight_members(sts):
+    """[(stack id, {pr: files})] for the in-flight stacks `sts` (scratch-clone diffs against each stack's base)."""
+    if not sts:
+        return []
+    ensure_scratch()
+    return [(st["id"], member_files(st)) for st in sts]
+
+
+def plan_prs(nums, mx, refused=None, inflight=()):
+    """(ok list of (n, head), stop reason or None). Owner 2026-12-15: an ineligible PR never ends the plan. A PR that
+    fails check_pr is `SKIPPED #n: <reasons>` (also appended to `refused` as (n, reason)); one that is a member of, or
+    shares a file with, an in-flight stack (`inflight`: [(stack id, {pr: files})]) is `DEFERRED #n: ...`. Planning goes
+    on through the candidates until `mx` ELIGIBLE PRs are taken (--max counts eligible members, not input positions).
+    `stop` is None unless nothing was eligible."""
     ok = []
-    for n in nums[:mx]:
+    for i, n in enumerate(nums):
+        if len(ok) >= mx:
+            print(f"(--max {mx}: {', '.join('#%d' % m for m in nums[i:])} not considered)")
+            break
         f = pr_facts(n)
         why = check_pr(n, f)
         if why:
-            print(f"#{n} STOP: " + "; ".join(why))
+            print(f"SKIPPED #{n}: " + "; ".join(why))
             if refused is not None:
                 refused.append((n, "; ".join(why)))
-            return ok, f"#{n} failed a check"
-        behind = behind_by(f["headRefOid"])
-        print(f"#{n} ok  head {f['headRefOid'][:9]}" + (f" (behind main {behind}: synced at build)" if behind else ""))
-        ok.append((n, f["headRefOid"]))
-    if len(nums) > mx:
-        print(f"(--max {mx}: {', '.join('#%d' % n for n in nums[mx:])} not considered)")
-    return ok, None
+        elif clash := (inflight_overlap(n, pr_files(n), inflight) if inflight else ""):
+            print(f"DEFERRED #{n}: {clash}; next stack after it concludes")
+        else:
+            behind = behind_by(f["headRefOid"])
+            sync = f" (behind main {behind}: synced at build)" if behind else ""
+            print(f"#{n} ok  head {f['headRefOid'][:9]}{sync}")
+            ok.append((n, f["headRefOid"]))
+    return ok, None if ok else "no eligible PR among the candidates"
 
 
 def generated_sharer(base, prs, n, files):
@@ -480,8 +561,9 @@ def plan_chain(base, ok):
         ok = [(m, h) for m, h in ok if m != conflict[0]]
 
 
-def cmd_plan(nums, mx):
-    ok, stop = plan_prs(nums, mx)
+def cmd_plan(nums, mx, inflight=()):
+    skipped = []
+    ok, stop = plan_prs(nums, mx, skipped, inflight)
     if ok:
         ensure_scratch()
         base = git("rev-parse", "origin/main")[1]
@@ -490,7 +572,7 @@ def cmd_plan(nums, mx):
         if conflict:
             print(f"#{conflict[0]} STOP: does not merge cleanly in order on origin/main {base[:9]}: {conflict[1]}")
             stop = f"#{conflict[0]} conflicts"
-    verdict = "complete" if not stop else "truncated: " + stop
+    verdict = ("complete" if not stop else "truncated: " + stop) + (f"; {len(skipped)} skipped" if skipped else "")
     print(f"PLAN ({verdict}): " + (" ".join(f"#{n}" for n, _ in ok) or "nothing landable"))
     return 0 if ok and not stop else 1
 
@@ -556,12 +638,24 @@ def pr_file_set(head):
     return None if rc or not out.strip() else out.strip()
 
 
+def fetch_moved_head(n, new):
+    """Bring the moved head's commits (and main's current tip) into the scratch clone BEFORE pure_sync_merge reads
+    them: it recomputes each merge from its parents there, and a head moved after the scratch fetch is not in it, so
+    without this the check fails closed on a missing parent (or reads stale objects). True when refs/stack-pr/<n> now
+    is `new` (a head that moved yet again is not the one that was verified)."""
+    rc = git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main",
+             f"+refs/pull/{n}/head:refs/stack-pr/{n}", timeout=GIT_STEP_TIMEOUT)[0]
+    return not rc and git("rev-parse", f"refs/stack-pr/{n}")[1] == new
+
+
 def bot_only_move(n, old, new):
     """(True, "") when every commit between `old` and `new` is a github-actions[bot] merge that pure_sync_merge verifies
     as main-only with no conflict hunks and the PR's file set is unchanged; else (False, who moved it)."""
     rows = moved_commits(n, old, new)
     if not rows:
         return False, "an unreadable author"
+    if not fetch_moved_head(n, new):
+        return False, "a head the scratch clone could not fetch"
     who = ", ".join(sorted({a or "an unknown author" for _, a, _, _ in rows}))
     if not all(a == BOT and c == BOT and pure_sync_merge(sha, ps.split(",")) for sha, a, c, ps in rows):
         return False, who
@@ -2516,13 +2610,13 @@ def chained_base(on):
     return parent["tip"], parent["tip_tree"]
 
 
-def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None):
+def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=()):
     refused = []
-    ok, stop = plan_prs(nums, mx, refused)
-    if (stop or len(ok) != len(nums[:mx])) and not dry:
+    ok, stop = plan_prs(nums, mx, refused, inflight)
+    if not ok:
         for n, why in refused:
             print(f"REFUSED #{n}: {why}")
-        die(f"build refused: plan is not clean ({stop})")
+        die(f"build refused: {stop or 'no eligible PR'}")
     ok = prebuild_prechecks(ok, dry, precheck, targeted)
     ensure_scratch()
     base = git("rev-parse", "origin/main")[1]
@@ -2530,7 +2624,7 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None):
     diff_base = base   # ci.yml requires base_sha on main: a chained run diffs the parent's changes AND its own
     if on:
         base, base_tree = chained_base(on)
-    prs = ok if not dry else [(n, pr_facts(n)["headRefOid"]) for n in nums[:mx]]
+    prs = ok
     if not dry:
         prs = sync_members(prs)
         if not prs:
@@ -2780,7 +2874,15 @@ def land_preconditions(st):
     if (status, concl, sha) != ("completed", "success", st["tip"]):
         die(f"refused by gate stack-run: run is {status}/{concl} at {sha[:9]}, "
             f"need completed/success at tip {st['tip'][:9]}")
-    reconcile_merged(st)
+    return member_gates(st)
+
+
+def member_gates(st, only=None, reconcile=True):
+    """The live gates every landing shares: main where the stack expects it, and per member (`only` limits them to those
+    PRs) the head unmoved, check_pr(metadata) clean and the findings gate. Returns the PRs that hold `land-next`.
+    `reconcile=False` for a partial land, whose merged trees differ from the recorded step trees by design."""
+    if reconcile:
+        reconcile_merged(st)
     live = live_main()
     if not live:
         die("refused by gate main-tip-unreadable: main tip unreadable; re-run --land")
@@ -2789,8 +2891,8 @@ def land_preconditions(st):
         die("refused by gate main-moved: main is not at the stack base, rebuild")
     had = {}
     for s in st["prs"]:
-        if s["pr"] in st.get("landed", []):
-            continue   # resume after a partial landing: this one is already on main
+        if s["pr"] in st.get("landed", []) or (only is not None and s["pr"] not in only):
+            continue   # resume after a partial landing: this one is already on main (or not part of this landing)
         f = pr_facts(s["pr"])
         if f["headRefOid"] != s["head"]:
             die(f"refused by gate head-moved: #{s['pr']} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}")
@@ -2898,8 +3000,10 @@ def main_after_merge(n):
     return out.strip() if rc == 0 and out.strip() else None
 
 
-def merged_checks(st, s, n):
-    """After the merge is recorded: remember main's new tip and check its tree. None when fine, else why not."""
+def merged_checks(st, s, n, tree_check=True):
+    """After the merge is recorded: remember main's new tip and check its tree. None when fine, else why not.
+    `tree_check=False` (partial land only): the merged tree differs from the tested one by design, so it is not
+    compared."""
     tip = main_after_merge(n)
     if not tip:
         st["expected_main_stale"] = True
@@ -2907,6 +3011,8 @@ def merged_checks(st, s, n):
         return f"#{n} merged (recorded), but main's tip could not be read; re-run --land to reconcile"
     st["expected_main"], st["expected_main_stale"] = tip, False
     save(st)
+    if not tree_check:
+        return None
     git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True, timeout=GIT_STEP_TIMEOUT)
     tree = git("rev-parse", "origin/main^{tree}", timeout=GIT_STEP_TIMEOUT)[1]
     if tree == s["tree"]:
@@ -2943,7 +3049,7 @@ def reconcile_merged(st):
     say(f"reconciled: merged {[s['pr'] for s in merged]} recorded, expected main {live[:9]}")
 
 
-def land_one(st, s):
+def land_one(st, s, tree_check=True):
     n = s["pr"]
     expected = st.get("expected_main") or st["base"]
     try:
@@ -2955,7 +3061,7 @@ def land_one(st, s):
     st["landed"].append(n)                  # merged on GitHub NOW: nothing after this may re-label it as unmerged
     save(st)
     try:
-        why = merged_checks(st, s, n)
+        why = merged_checks(st, s, n, tree_check)
     except subprocess.TimeoutExpired as e:
         st["expected_main_stale"] = True
         save(st)
@@ -3113,6 +3219,92 @@ def cmd_land(sid):
     return land_report(st, problem, restored, failed, warn, slow)
 
 
+# ------------------------------------------------------------ --land --partial (red stack, every failure attributed)
+INFRA_CONCLUSIONS = ("cancelled", "timed_out", "startup_failure")
+LOG_STAMP_RE = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ")
+FAIL_LINE_RE = re.compile(r"^\s*(?:FAILED|ERROR|FAIL)\s+\S")
+
+
+def parse_job_log(text):
+    """A job log -> the dict attribute() reads (fails, ptail, atail, fblk); timestamps stripped (pure)."""
+    lines = [LOG_STAMP_RE.sub("", l) for l in text.splitlines()]
+    return {"fails": [l.strip().split(" ", 1)[1] for l in lines if FAIL_LINE_RE.match(l)],
+            "ptail": lines[-PRECHECK_TAIL:], "atail": [],
+            "fblk": [l for l in lines if l.startswith(("E ", "> "))][:FAILURE_LINES]}
+
+
+def partial_plan(order, files_by_pr, jobs, landed=()):
+    """(refusal, culprits, landable) for a red stack (pure). `order`: member PRs in stack order; `jobs`: one dict per
+    failing job {name, conclusion, who: {pr: files}} (attribute()'s answer). Refused unless EVERY failing job is
+    attributed to a member and none is an infra failure (cancelled / timed out / never started). Landable = members, in
+    stack order, that are no culprit and touch none of the files the failures name."""
+    if not jobs:
+        return "no failing job could be read: the red cannot be attributed", [], []
+    for j in jobs:
+        if j["conclusion"] in INFRA_CONCLUSIONS:
+            return f"infra failure, not a test failure: {j['name']} [{j['conclusion']}]", [], []
+        if not j["who"]:
+            return f"unattributed failure: {j['name']} [{j['conclusion']}] names no file a member changes", [], []
+    culprits = [n for n in order if any(n in j["who"] for j in jobs)]
+    named = {f for j in jobs for fl in j["who"].values() for f in fl}
+    landable = [n for n in order if n not in culprits and n not in landed and not (files_by_pr.get(n, set()) & named)]
+    return "", culprits, landable
+
+
+def attributed_jobs(st, files_by_pr):
+    """[{name, conclusion, who}] per failing job of the stack run; a job whose log cannot be read is unattributed."""
+    rc, out, _ = gh_api(f"repos/{REPO}/actions/runs/{st['run_id']}/jobs?per_page=100", "--paginate", "--jq",
+                        '.jobs[]|select(.conclusion=="failure" or .conclusion=="timed_out" or '
+                        '.conclusion=="cancelled" or .conclusion=="startup_failure")|[.id,.name,.conclusion]|@tsv')
+    jobs = []
+    for line in out.splitlines() if not rc else []:
+        jid, name, concl = (line.split("\t") + ["", ""])[:3]
+        lrc, text, _ = gh_api(f"repos/{REPO}/actions/jobs/{jid}/logs")
+        who = attribute(parse_job_log(text), files_by_pr, with_blocks=True) if not lrc else {}
+        jobs.append({"name": name, "conclusion": concl, "who": who})
+    return jobs
+
+
+def land_partial(st, culprits, landable, jobs):
+    """Merge the landable members in stack order, each through land_one at ITS OWN head (never the stack branch), then
+    label every culprit `ci-red`. Prints LANDED / NOT landed like --land."""
+    byn = {s["pr"]: s for s in st["prs"]}
+    had = member_gates(st, set(landable), reconcile=False)
+    freeze_heads(st, had)
+    if not st.get("landed"):
+        st["expected_main"] = st.get("chain_start") or st["base"]
+    problem = None
+    try:
+        for n in landable:
+            if n not in st["landed"] and (problem := land_one(st, byn[n], tree_check=False)):
+                break
+    finally:
+        restored, failed = restore_labels(st, had)
+    names = [j["name"] for j in jobs]
+    bad = [] if problem else [e for n in culprits for e in eject_red(
+        st, byn[n], names, "partial land: the failures name this PR's files")]
+    print("\n".join(f"EJECT FAILED: {e}" for e in bad), end="\n" if bad else "")
+    print(f"PARTIAL LAND: culprits {culprits} (labelled `{RED_LABEL}`), re-stack the rest on the new main")
+    return land_report(st, problem, restored, failed) or (1 if bad else 0)
+
+
+def cmd_land_partial(sid):
+    """`--land ID --partial` on a red stack: see land_partial; refused when any failure is unattributed or infra."""
+    st = load(sid)
+    if (stop := split_gate(st)) is not None:
+        return stop
+    ensure_scratch()
+    files = member_files(st)
+    jobs = attributed_jobs(st, files)
+    why, culprits, landable = partial_plan([s["pr"] for s in st["prs"]], files, jobs, st.get("landed", []))
+    for j in jobs:
+        print(f"  {j['name']} [{j['conclusion']}]: " + ("; ".join(f"#{n}: {', '.join(fl)}" for n, fl in
+                                                         sorted(j["who"].items())) or "UNATTRIBUTED"))
+    if why or not landable:
+        die(f"partial land refused: {why or 'every member is a culprit or touches a failing file'}")
+    return land_partial(st, culprits, landable, jobs)
+
+
 # ---------------------------------------------------------------- --split (bisect a red stack)
 RED_CONCLUSIONS = ("failure", "timed_out", "startup_failure")
 RED_LABEL_COLOR, RED_LABEL_DESC = "B60205", "Ejected from a landing stack as the failing PR"
@@ -3188,14 +3380,16 @@ def record_red_head(n, head):
     pc().ci_red_record(n, head)
 
 
-def eject_red(st, culprit, jobs):
-    """Label + comment the culprit and record its head. Returns the list of failed steps (empty = ejected)."""
+def eject_red(st, culprit, jobs, how=None):
+    """Label + comment the culprit and record its head. Returns the list of failed steps (empty = ejected). `how`
+    replaces the default "first PR whose inclusion turned the stack red" wording (a partial land names the failures)."""
     n, bad = culprit["pr"], [e for e in [ensure_red_label()] if e]
     if not bad:
         rc, _, err = pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", RED_LABEL)
         bad += [f"add label {RED_LABEL} to #{n}: {err[:120]}"] if rc else []
-    body = (f"Red in the combined-tree run of stack {st['id']} (first PR whose inclusion turned the stack red, in "
-            f"landing order; re-run once to rule out a flake). Failing jobs: {', '.join(jobs) or 'see the run'}.")
+    how = how or "first PR whose inclusion turned the stack red, in landing order; re-run once to rule out a flake"
+    body = (f"Red in the combined-tree run of stack {st['id']} ({how}). "
+            f"Failing jobs: {', '.join(jobs) or 'see the run'}.")
     rc, _, err = pc().sh_rc("gh", "pr", "comment", str(n), "--repo", REPO, "--body", body)
     bad += [f"comment on #{n}: {err[:120]}"] if rc else []
     if not bad:
@@ -3318,7 +3512,9 @@ def supersede_one(new, mine, f):
 
 
 def supersede_older(new):
-    """A rebuild supersedes older non-green stacks (see supersede_one). The build holds the exclusive stack lock, so no
+    """A rebuild supersedes older CONCLUDED non-green stacks sharing a PR (see supersede_one); an in-flight stack is
+    never touched (it cannot share a PR with a new build, inflight_overlap, and supersede_one skips a run that has not
+    completed). The build holds the exclusive stack lock, so no
     --land runs meanwhile. One unreadable stack is a named warning and the rest go on: the dispatch already happened."""
     mine, warn = {s["pr"] for s in new["prs"]}, []
     for f in sorted(STATE.glob("*.json")):
@@ -3496,6 +3692,14 @@ def cmd_split_cleanup(sid):
     return 1 if bad else 0
 
 
+PARTIAL_HELP = ("with --land: land a RED stack partially (owner 2026-12-15). Only when every failing job is attributed "
+                "to member PRs (attribute()): no unattributed or infra failure. Merges, in stack order, each member "
+                "that is no culprit and touches none of the failing files, at its OWN head via land_one (mergeable and "
+                "metadata gates re-verified, never the stack branch); culprits get `ci-red`, the rest re-stack. RISK: "
+                "the tree that merges is NOT the tested tree (the culprits' changes are absent), so a member that "
+                "depends on a culprit can pass the gates here and break main; the stack's tree check is skipped.")
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="stack-land", description=__doc__.split("\n\n")[0], epilog=LANDING_RULES_POINTER)
     g = ap.add_mutually_exclusive_group()
@@ -3503,6 +3707,7 @@ def build_parser():
     g.add_argument("--build", action="store_true")
     g.add_argument("--status", metavar="ID")
     g.add_argument("--land", metavar="ID")
+    ap.add_argument("--partial", action="store_true", help=PARTIAL_HELP)
     g.add_argument("--split", metavar="ID", help="bisect a red stack, one step per call")
     g.add_argument("--precheck-only", metavar="REF", help="run the sidepiece pre-check on a branch/sha, build nothing")
     ap.add_argument("--precheck-targeted", action="store_true", help="targeted pre-check of the PRs' own tests on "
@@ -3529,6 +3734,20 @@ def main():
         die(f"stack-land: step timed out: {step_timeout_msg(e)}")
 
 
+def dispatch_plan_build(a):
+    """--plan / --build: the in-flight stacks first (a third concurrent build is refused; PRs clashing with a running
+    stack are deferred by the plan)."""
+    if not a.prs:
+        die("give PR numbers in landing order")
+    running = inflight_stacks()
+    if a.build and (why := slot_refusal([st["id"] for st in running])):
+        die(why)
+    beside = inflight_members([st for st in running if st["id"] != a.on])   # a chained parent is not a clash
+    if a.plan:
+        return cmd_plan(a.prs, a.max, beside)
+    return cmd_build(a.prs, a.max, a.dry_run, a.precheck and not a.no_precheck, a.precheck_targeted, a.on, beside)
+
+
 def dispatch(ap, a):
     if not (a.plan or a.build or a.status or a.land or a.split or a.precheck_only or a.precheck_targeted):
         ap.error("one of --plan --build --status --land --split --precheck-only --precheck-targeted is required")
@@ -3546,12 +3765,13 @@ def dispatch(ap, a):
     if a.precheck_only:
         return cmd_precheck_only(a.precheck_only)
     if a.plan or a.build:
-        if not a.prs:
-            die("give PR numbers in landing order")
-        return cmd_plan(a.prs, a.max) if a.plan else cmd_build(a.prs, a.max, a.dry_run,
-                                              a.precheck and not a.no_precheck, a.precheck_targeted, a.on)
+        return dispatch_plan_build(a)
     if a.split:
         return cmd_split_cleanup(a.split) if a.cleanup else cmd_split(a.split)
+    if a.partial and not a.land:
+        die("--partial goes with --land ID")
+    if a.land and a.partial:
+        return cmd_land_partial(a.land)
     return cmd_status(a.status) if a.status else cmd_land(a.land)
 
 
