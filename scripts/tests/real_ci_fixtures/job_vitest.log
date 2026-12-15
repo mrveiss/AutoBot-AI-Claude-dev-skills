@@ -1,0 +1,130 @@
+Complete job name: frontend-tests
+##[group]Run cd autobot-frontend
+cd autobot-frontend
+# test:coverage enforces the floors in autobot-frontend/vitest.config.ts
+# (source of truth, #17324); 70% is the long-term target, not the enforced value.
+npm run test:coverage
+shell: /usr/bin/bash -e {0}
+##[endgroup]
+
+> autobot-vue@0.0.1 test:coverage
+> vitest run --coverage
+
+
+ RUN  v5.1.2 /home/runner/work/AutoBot-AI/AutoBot-AI/autobot-frontend
+      Coverage enabled with v8
+     ✓ lists the versions of the chosen workflow 66ms
+     × diffs the two picked versions, older first 34ms
+     ✓ lists versions newest first through the typed route 6ms
+     × a failed list is an error, never an empty list read as success 6ms
+   ❯ WorkflowHistory duration labels (#19929) (3)
+     × shows the English suffixes unchanged in the English locale 51ms
+     × shows the German minute label from the locale file 11ms
+     × shows the Urdu labels from the locale file 18ms
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 5 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/composables/__tests__/useWorkflowVersions.spec.ts > useWorkflowVersions > a failed list is an error, never 
+HttpError: HTTP 500
+ ❯ src/composables/__tests__/useWorkflowVersions.spec.ts:36:32
+     34|
+     35|   it('a failed list is an error, never an empty list read as success',…
+     36|     mockCall.mockRejectedValue(new HttpError(500))
+       |                                ^
+     37|     const v = useWorkflowVersions()
+     38|     expect(await v.loadVersions('wf1')).toBe(false)
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯
+
+ FAIL  src/components/workflow/__tests__/WorkflowHistory.durationLabels.test.ts > WorkflowHistory duration labels (#19
+ FAIL  src/components/workflow/__tests__/WorkflowHistory.durationLabels.test.ts > WorkflowHistory duration labels (#19
+ FAIL  src/components/workflow/__tests__/WorkflowHistory.durationLabels.test.ts > WorkflowHistory duration labels (#19
+Error: [🍍]: "getActivePinia()" was called but there was no active Pinia. Are you trying to use a store before calling 
+See https://pinia.vuejs.org/core-concepts/outside-component-usage.html for help.
+This will fail in production.
+ ❯ useStore node_modules/pinia/dist/pinia.mjs:1706:19
+ ❯ setup src/components/workflow/WorkflowVersionHistory.vue:120:19
+    118| const { t, te } = useI18n()
+    119| const { confirm } = useConfirmDialog()
+    120| const userStore = useUserStore()
+       |                   ^
+    121| const { versions, total, restorable, diff, loading, busy, errorKey, lo…
+    122|   useWorkflowVersions()
+ ❯ callWithErrorHandling node_modules/@vue/runtime-core/dist/runtime-core.cjs.js:200:19
+ ❯ setupStatefulComponent node_modules/@vue/runtime-core/dist/runtime-core.cjs.js:8257:25
+ ❯ setupComponent node_modules/@vue/runtime-core/dist/runtime-core.cjs.js:8219:36
+ ❯ mountComponent node_modules/@vue/runtime-core/dist/runtime-core.cjs.js:6095:7
+ ❯ processComponent node_modules/@vue/runtime-core/dist/runtime-core.cjs.js:6061:9
+ ❯ patch node_modules/@vue/runtime-core/dist/runtime-core.cjs.js:5566:11
+ ❯ mountChildren node_modules/@vue/runtime-core/dist/runtime-core.cjs.js:5817:7
+ ❯ mountElement node_modules/@vue/runtime-core/dist/runtime-core.cjs.js:5733:7
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯
+
+ FAIL  src/components/workflow/__tests__/WorkflowVersionHistory.spec.ts > WorkflowVersionHistory > diffs the two picke
+AssertionError: expected 'Changed fieldsName' to contain 'name'
+
+Expected: "name"
+Received: "Changed fieldsName"
+
+ ❯ src/components/workflow/__tests__/WorkflowVersionHistory.spec.ts:82:59
+     80|     )
+     81|     expect(w.find('[data-test="added"]').text()).toContain('new step')
+     82|     expect(w.find('[data-test="changed-fields"]').text()).toContain('n…
+       |                                                           ^
+     83|   })
+     84|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/3]⎯
+
+
+ Test Files  3 failed | 768 passed (771)
+      Tests  5 failed | 7181 passed | 1 skipped (7187)
+   Start at  18:05:20
+   Duration  477.53s (environment 39%, setup 39%, tests 12%, transform 4%, import 3%, worker 3%)
+
+Environment  jsdom was created 771 times · 502.94s total, 39% of tracked time
+             create it once per worker with pool: 'vmThreads' (keeps per-file isolation) or isolate: false (shares it 
+             learn more: https://vitest.dev/guide/improving-performance#test-environments
+
+JUNIT report written to /home/runner/work/AutoBot-AI/AutoBot-AI/autobot-frontend/test-results/junit.xml
+##[error]Process completed with exit code 1.
+##[group]Run rm -rf autobot-frontend/node_modules autobot-frontend/dist || true
+rm -rf autobot-frontend/node_modules autobot-frontend/dist || true
+shell: /usr/bin/bash -e {0}
+##[endgroup]
+Post job cleanup.
+##[start-action display=Setup Node.js;id=__c004af73-105c-4a07-854f-fc9e0f4f1d4b.__actions_setup-node]
+##[end-action id=__c004af73-105c-4a07-854f-fc9e0f4f1d4b.__actions_setup-node;outcome=skipped;conclusion=skipped;durati
+Post job cleanup.
+[command]/usr/bin/git version
+git version 2.56.1
+Temporarily overriding HOME='/home/runner/work/_temp/20ac8042-404d-4d8d-a6ab-414386c28cbf' before making global git co
+Adding repository directory to the temporary git global config as a safe directory
+[command]/usr/bin/git config --global --add safe.directory /home/runner/work/AutoBot-AI/AutoBot-AI
+Removing SSH command configuration
+[command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+[command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshComma
+Removing HTTP extra header
+[command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+[command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\
+Removing includeIf entries pointing to credentials config files
+[command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+includeif.gitdir:/home/runner/work/AutoBot-AI/AutoBot-AI/.git.path
+includeif.gitdir:/home/runner/work/AutoBot-AI/AutoBot-AI/.git/worktrees/*.path
+includeif.gitdir:/github/workspace/.git.path
+includeif.gitdir:/github/workspace/.git/worktrees/*.path
+[command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/AutoBot-AI/AutoBot-AI/.git.path
+/home/runner/work/_temp/git-credentials-REDACTED.config
+[command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/AutoBot-AI/AutoBot-AI/.git.path \/home
+[command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/AutoBot-AI/AutoBot-AI/.git/worktrees
+/home/runner/work/_temp/git-credentials-REDACTED.config
+[command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/AutoBot-AI/AutoBot-AI/.git/worktrees/*
+[command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git.path
+/github/runner_temp/git-credentials-REDACTED.config
+[command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path \/github\/runner_temp\/git\-
+[command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+/github/runner_temp/git-credentials-REDACTED.config
+[command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path \/github\/runner
+[command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.o
+Removing credentials config '/home/runner/work/_temp/git-credentials-REDACTED.config'
+Cleaning up orphan processes

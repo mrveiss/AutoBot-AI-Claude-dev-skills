@@ -14,9 +14,13 @@ from unittest import mock
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
+# stack-land reads STACK_* knobs at import (timeouts, TTLs): load it with none of them from the ambient environment
+# (#222), keeping only the sandbox state dir `_sandbox` set.
+_AMBIENT = {k: v for k, v in os.environ.items() if not k.startswith("STACK_") or k == "STACK_LAND_STATE"}
 ld = importlib.machinery.SourceFileLoader("sl_parity", str(SCRIPTS / "stack-land"))
 SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("sl_parity", ld))
-ld.exec_module(SL)
+with mock.patch.dict(os.environ, _AMBIENT, clear=True):
+    ld.exec_module(SL)
 
 FAKE_PY3 = """#!/bin/bash
 [ "$1" = -V ] && { echo "Python 3.12.1"; exit 0; }
@@ -39,17 +43,22 @@ chmod +x "$d/bin/python" "$d/bin/pip"
 
 
 FARM = None
+# The tools the parity shell and its fakes run, linked from fixed system dirs in this order: the farm never depends on
+# the parent PATH's order or contents, and node/npm/npx are never in it (the fake node is the only one a test sees).
+FARM_TOOLS = ("awk", "basename", "bash", "cat", "chmod", "cp", "cut", "date", "dirname", "env", "find", "flock",
+              "grep", "head", "id", "ln", "mkdir", "mktemp", "mv", "nice", "readlink", "rm", "sed", "sh", "sha256sum",
+              "sleep", "sort", "stat", "tail", "tee", "timeout", "touch", "tr", "uname", "wc", "xargs")
+FARM_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
 
 
 def setUpModule():
-    """Every tool on the host's PATH but node/npm/npx, linked once: the fake node is the only one a test can see."""
     global FARM, _farm_dir
     _farm_dir = tempfile.TemporaryDirectory()
     FARM = Path(_farm_dir.name)
-    for d in os.environ["PATH"].split(os.pathsep):
-        for tool in (os.listdir(d) if os.path.isdir(d) else ()):
-            if tool not in ("node", "npm", "npx") and not os.path.lexists(FARM / tool):
-                (FARM / tool).symlink_to(Path(d) / tool)
+    for tool in FARM_TOOLS:
+        src = next((Path(d) / tool for d in FARM_DIRS if (Path(d) / tool).exists()), None)
+        if src:
+            (FARM / tool).symlink_to(src)
 
 
 def tearDownModule():
@@ -60,6 +69,10 @@ class Parity(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        keep = {k: os.environ[k] for k in ("PATH", "HOME", "STACK_LAND_STATE") if k in os.environ}
+        env = mock.patch.dict(os.environ, keep, clear=True)       # the minimum: no ambient STACK_*, TTLs or workspace
+        env.start()
+        self.addCleanup(env.stop)
         t = Path(self.tmp.name)
         self.root, self.bin, self.co = t / "root", t / "bin", t / "co"
         for d in (self.root / "venvs", self.bin, self.co / "requirements-ci", self.co / "constraints"):
@@ -76,7 +89,7 @@ class Parity(unittest.TestCase):
         if nvmrc is not None:
             (self.co / ".nvmrc").write_text(nvmrc)
         path = f"{self.bin}:{FARM}"
-        env = dict(os.environ, R=str(self.root), W=str(self.co), PATH=path, **extra)
+        env = {"R": str(self.root), "W": str(self.co), "PATH": path, "HOME": self.tmp.name, "LANG": "C", **extra}
         shell = (SL.venv_script(100, "false")
                  + 'echo "WS=$GITHUB_WORKSPACE"; command -v node; command -v npm; command -v pip\n')
         return subprocess.run([shutil.which("bash"), "-c", shell], cwd=self.co, env=env, text=True,
@@ -150,7 +163,8 @@ class Parity(unittest.TestCase):
             os.utime(self.root / "bt" / n, (1, 1))
         w = self.root / "work" / "stack_20261214-1956-g8c7d3967"
         p = subprocess.run([shutil.which("bash"), "-c", f'W="{w}"; {bt}echo "$BT"'],
-                           env=dict(os.environ, R=str(self.root)), text=True, capture_output=True)
+                           env={"PATH": str(FARM), "HOME": self.tmp.name, "R": str(self.root)}, text=True,
+                           capture_output=True)
         self.assertEqual(p.stdout.strip(), f"{self.root}/bt/g8c7d3967")
         self.assertFalse((self.root / "bt" / "old").exists())
         self.assertTrue((self.root / "bt" / "g8c7d3967").exists())      # stale by age, but it is this run's own
@@ -243,12 +257,12 @@ class ScanPasses(unittest.TestCase):
         self.assertIn("@@INFRA scan-crash: step 0 pytest rc=2 with no failing id", out)
 
     def test_a_first_pass_that_uses_the_budget_stops_the_second(self):
-        out, ran = self.scan(budget=1, PYTHON_SLEEP="5")
+        out, ran = self.scan(budget=3, PYTHON_SLEEP="20")
         self.assertEqual(ran, ["python"])          # killed by `timeout`; the SLM pass never starts
         self.assertIn("@@INFRA scan-timeout: step 0 did not finish in the attribution budget", out)
 
     def test_an_slm_pass_that_uses_the_budget_is_a_scan_timeout(self):
-        out, ran = self.scan(budget=1, SLMPY_SLEEP="5")
+        out, ran = self.scan(budget=3, SLMPY_SLEEP="20")
         self.assertEqual(ran, ["python", "slmpy"])
         self.assertIn("@@INFRA scan-timeout: step 0 did not finish in the attribution budget", out)
 
