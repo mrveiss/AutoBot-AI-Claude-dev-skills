@@ -3026,40 +3026,63 @@ def member_gates(st, only=None, reconcile=True):
     resumed = bool(st.get("landed")) and live == st.get("expected_main")
     if live != st["base"] and not resumed and not chained_base_reached(st, live):
         die("refused by gate main-moved: main is not at the stack base, rebuild")
-    had, bad = {}, []
+    had = {}
     for s in st["prs"]:
         if s["pr"] in st.get("landed", []) or (only is not None and s["pr"] not in only):
             continue   # resume after a partial landing: this one is already on main (or not part of this landing)
-        gate, why, f = member_refusal(s)
+        gate, why, f, _ = member_refusal(s)
         if gate:
-            bad.append((s["pr"], gate, why))
-            if only is not None:
-                break           # a partial / --without landing names its first refusal, as before
-            continue
+            _FIRST_REFUSED[:] = [s["pr"]] if only is None else []
+            die(f"refused by gate {gate}: {why}")
         had[s["pr"]] = SLOT_LABEL in [l["name"] for l in f.get("labels") or []]
-    if bad:
-        die(f"refused by gate {bad[0][1]}: {bad[0][2]}" + (without_hint(st, bad) if only is None else ""))
     return [n for n, has in had.items() if has]
 
 
+_FIRST_REFUSED = []        # the member a plain --land's per-member gate refused (refusal_hint reads it)
+
+
+FINDINGS_VERDICT_RE = re.compile(r"findings gate: (?!no conclusion|run not started)\w+")
+
+
 def member_refusal(s):
-    """(gate, why, facts) of the first per-member land gate PR `s` fails right now (head-moved, pr-checks,
-    findings-gate), gate None when it passes them all. The ONE per-member gate, shared by --land and --without."""
+    """(gate, why, facts, transient) of the first per-member land gate PR `s` fails right now (head-moved, pr-checks,
+    findings-gate), gate None when it passes them all. `transient`: the failure is no gate verdict (the findings gate
+    errored, timed out or could not run; mergeability still UNKNOWN), so it must never justify an eject. The ONE
+    per-member gate, shared by --land and --without."""
     n, f = s["pr"], pr_facts(s["pr"])
     if f["headRefOid"] != s["head"]:
-        return "head-moved", f"#{n} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}", f
+        return "head-moved", f"#{n} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}", f, False
     if why := check_pr(n, f, metadata=True):
-        return "pr-checks", f"#{n}: " + "; ".join(why), f
+        return "pr-checks", f"#{n}: " + "; ".join(why), f, f.get("mergeable") == "UNKNOWN"
     rc, out, _ = pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n), timeout=GH_STEP_TIMEOUT)
     if rc not in (0, 3):
-        return "findings-gate", f"#{n}: {out[:200]}", f
-    return None, "", f
+        return "findings-gate", f"#{n}: {out[:200]}", f, rc != 1 or not FINDINGS_VERDICT_RE.search(out)
+    return None, "", f, False
 
 
-def without_hint(st, bad):
-    """The exact command that lands the rest of a green stack whose members `bad` fail a per-member gate (#221)."""
-    return (f"\n  the other members are green: stack-land --land {st['id']} --without "
-            + ",".join(str(n) for n, _, _ in bad))
+def untested_blocks(st):
+    """True when an `.untested-main` mark belongs to ANOTHER stack (the verifying stack's own mark is cleared)."""
+    return bool((mark := untested_since()) and st.get("verifies_partial") != mark)
+
+
+def refusal_hint(st):
+    """After a plain --land refused on a per-member gate: the exact `--without` command for the members that FAIL a
+    gate verdict, when at least one other member passes everything. A second pass, one deadline per member, outside
+    the refusal: a timeout or read failure here drops the hint, never the refusal. "" = none."""
+    if not _FIRST_REFUSED or untested_blocks(st):
+        return ""
+    fails, ok = [], 0
+    for s in (x for x in st["prs"] if x["pr"] not in st.get("landed", [])):
+        try:
+            with pc().step_deadline(GH_STEP_TIMEOUT):
+                gate, _, _, transient = member_refusal(s)
+        except (subprocess.TimeoutExpired, SystemExit):
+            return ""
+        ok += not gate
+        if gate and not transient:
+            fails.append(str(s["pr"]))
+    return (f"  if the others pass: stack-land --land {st['id']} --without {','.join(fails)}"
+            if fails and ok else "")
 
 
 def merge_refusal(s, expected):
@@ -3362,7 +3385,13 @@ def refuse_partial_landed(st):
 def cmd_land(sid):
     st = load(sid)
     refuse_partial_landed(st)
-    red, had = land_gates(st)
+    _FIRST_REFUSED.clear()
+    try:
+        red, had = land_gates(st)
+    except SystemExit:
+        if hint := refusal_hint(st):
+            print(hint, file=sys.stderr)
+        raise
     if red:
         print(f"stack {sid} run is {red}: bisecting (--split), nothing lands from a red combined tree")
         return cmd_split(sid)
@@ -3977,30 +4006,81 @@ def parse_without(text):
     return ns or die("--without needs at least one PR number")
 
 
-def without_plan(st, without):
-    """(ejected {pr: why}, landable [pr], had) of a green stack: every `without` member must be an unlanded member
-    that fails a per-member land gate RIGHT NOW (else the eject is refused: this is no way to skip a PR); the rest
-    must pass them all (member_gates dies on the first that does not, naming the gate)."""
-    mine = {s["pr"]: s for s in st["prs"] if s["pr"] not in st.get("landed", [])}
-    if odd := [n for n in without if n not in mine]:
-        die(f"--without refused: {['#%d' % n for n in odd]} not an unlanded member of stack {st['id']}")
-    landable = [n for n in mine if n not in without]
-    if not landable:
-        die("--without refused: every unlanded member would be ejected, nothing to land")
-    had = member_gates(st, set(landable), reconcile=False)
+def eject_probe(mine, without):
+    """{pr: "gate: reason"} of the named members, each probed under its own deadline: each must fail a gate VERDICT
+    right now (not pass, not a tool error or a transient state), else the whole --without is refused."""
     ejected = {}
     for n in without:
-        gate, why, _ = member_refusal(mine[n])
+        try:
+            with pc().step_deadline(GH_STEP_TIMEOUT):
+                gate, why, _, transient = member_refusal(mine[n])
+        except subprocess.TimeoutExpired as e:
+            die(f"refused by gate step-timeout: {step_timeout_msg(e)} probing #{n}; nothing merged, re-run")
         if not gate:
             die(f"--without refused: #{n} passes every land gate (head, pr-checks, findings-gate); "
                 "not a way to skip a PR")
+        if transient:
+            die(f"--without refused: {why}: not a gate verdict (tool error or transient state); re-run")
         ejected[n] = f"{gate}: {why}"
-    return ejected, landable, had
+    return ejected
+
+
+def overlap_ejections(rest, ejected, files):
+    """{pr: reason} of the `rest` members sharing a changed file with an ejected member: their merged tree would lack
+    the ejected member's change (partial_plan's exclusion), so they are co-ejected, naming the shared files."""
+    out = {}
+    for n in rest:
+        for e in ejected:
+            if shared := sorted(files.get(n, set()) & files.get(e, set())):
+                more = f" (+{len(shared) - 5} more)" if len(shared) > 5 else ""
+                out[n] = f"overlap: shares changed file(s) with ejected #{e}: {', '.join(shared[:5])}{more}"
+                break
+    return out
+
+
+def without_plan(st, without):
+    """(ejected {pr: why}, landable [pr], had) of a green stack. The stack-level gates come first (main moved / tip
+    unreadable; a resumed stack is reconciled as plain --land does). Every named member must be an unlanded member
+    failing a gate verdict now; every member sharing a file with one is co-ejected; the rest must pass every gate
+    (member_gates dies on the first that does not, naming the gate)."""
+    try:
+        with pc().step_deadline(GH_STEP_TIMEOUT):
+            member_gates(st, set(), reconcile=bool(st.get("landed")))
+    except subprocess.TimeoutExpired as e:
+        die(f"refused by gate step-timeout: {step_timeout_msg(e)}; nothing merged")
+    mine = {s["pr"]: s for s in st["prs"] if s["pr"] not in st.get("landed", [])}
+    if odd := [n for n in without if n not in mine]:
+        die(f"--without refused: {['#%d' % n for n in odd]} not an unlanded member of stack {st['id']}")
+    if not (rest := [n for n in mine if n not in without]):
+        die("--without refused: every unlanded member would be ejected, nothing to land")
+    ejected = eject_probe(mine, without)
+    ejected.update(overlap_ejections(rest, list(ejected), member_files(st)))
+    if not (landable := [n for n in rest if n not in ejected]):
+        die("--without refused: every unlanded member would be ejected, nothing to land")
+    try:
+        with pc().step_deadline(GH_STEP_TIMEOUT):
+            return ejected, landable, member_gates(st, set(landable), reconcile=False)
+    except subprocess.TimeoutExpired as e:
+        die(f"refused by gate step-timeout: {step_timeout_msg(e)}; nothing merged")
+
+
+def record_ejections(st, ejected):
+    """Print who was ejected and why, and leave a durable comment on each ejected PR (stack id, gate, reason; the
+    repo is public). Returns the failed steps. No `ci-red` label: the member's CI is not red, and the red record would
+    block re-stacking an unchanged healthy head (a co-ejected member's)."""
+    bad = []
+    for n, why in sorted(ejected.items()):
+        print(f"EJECTED #{n} (not landed): {why}")
+        rc, _, err = pc().sh_rc("gh", "pr", "comment", str(n), "--repo", REPO, "--body",
+                                f"Not landed with stack {st['id']}: {why}. The other members landed; re-stack this "
+                                "PR once the gate passes.")
+        bad += [f"comment on #{n}: {err[:120]}"] if rc else []
+    return bad
 
 
 def land_without(st, ejected, landable, had):
     """Merge the landable members in stack order at THEIR OWN heads (land_one, as --partial does), mark main untested
-    (its tree differs from the tested tip), retire the stack, and say who landed and who was ejected and why."""
+    (its tree differs from the tested tip), retire the stack; once something landed, say who was ejected and why."""
     byn = {s["pr"]: s for s in st["prs"]}
     freeze_heads(st, had)
     if not st.get("landed"):
@@ -4012,40 +4092,43 @@ def land_without(st, ejected, landable, had):
                 break
     finally:
         restored, failed = restore_labels(st, had)
+    bad = []
     if st["landed"]:
         mark_untested(st["id"])
-    for n, why in sorted(ejected.items()):
-        print(f"EJECTED #{n} (not landed): {why}")
-    if st["landed"]:
+        bad = record_ejections(st, ejected)
         st["partial_landed"] = {"culprits": sorted(ejected), "landed": list(st["landed"]), "without": True}
         save(st)
         warn_out(retire_stack(st, stack_tips(st), "land without"))
-    return land_report(st, problem, restored, failed)
+    print("\n".join(f"EJECT NOTE FAILED: {e}" for e in bad), end="\n" if bad else "")
+    return land_report(st, problem, restored, failed) or (1 if bad else 0)
 
 
 def cmd_land_without(sid, without):
     """`--land ID --without N[,M]` on a GREEN stack (#221): see land_without. Stack-level gates (red run, main moved,
-    main tip unreadable) are the plain --land's, unchanged."""
+    main tip unreadable) are the plain --land's, unchanged; the verifying stack's own `.untested-main` mark is cleared
+    as --land does, another stack's mark refuses."""
     st = load(sid)
     refuse_partial_landed(st)
-    if mark := untested_since():
-        die(f"--without refused: {untested_line(mark)}; a second land of an untested tree would stack untested trees")
+    if untested_blocks(st):
+        die(f"--without refused: {untested_line(untested_since())}; a second land of an untested tree would stack "
+            "untested trees")
     try:
         with pc().step_deadline(GH_STEP_TIMEOUT):
             ensure_scratch()
             status, concl, sha, _ = run_info(st)
-            if status == "completed" and concl in RED_CONCLUSIONS:
-                print(f"stack {sid} run is {concl}: bisecting (--split), nothing lands from a red combined tree")
-                return cmd_split(sid)
-            if (status, concl, sha) != ("completed", "success", st["tip"]):
-                die(f"refused by gate stack-run: run is {status}/{concl} at {sha[:9]}, "
-                    f"need completed/success at tip {st['tip'][:9]}")
-            ejected, landable, had = without_plan(st, without)
     except subprocess.TimeoutExpired as e:
         die(f"refused by gate step-timeout: {step_timeout_msg(e)}; nothing merged")
+    if status == "completed" and concl in RED_CONCLUSIONS:
+        print(f"stack {sid} run is {concl}: bisecting (--split), nothing lands from a red combined tree")
+        return cmd_split(sid)
+    if (status, concl, sha) != ("completed", "success", st["tip"]):
+        die(f"refused by gate stack-run: run is {status}/{concl} at {sha[:9]}, "
+            f"need completed/success at tip {st['tip'][:9]}")
+    ejected, landable, had = without_plan(st, without)
     if clash := inflight_clash(st, landable):
         die("--without refused, nothing merged: " + ", ".join(f"#{n} is a member of in-flight stack {x}"
                                                               for n, x in sorted(clash.items())))
+    clear_untested(st)          # a green run of a stack built after a partial land is that land's verification
     print(f"WITHOUT: landing {landable}, ejecting {sorted(ejected)}")
     return land_without(st, ejected, landable, had)
 
@@ -4522,16 +4605,28 @@ def dispatch_plan_build(a):
     return cmd_build(a.prs, a.max, a.dry_run, a.precheck and not a.no_precheck, a.precheck_targeted, a.on, beside)
 
 
-def land_variant(a):
-    """`--land ID --without N[,M]` (--partial with it is a contradiction: red vs green stack)."""
-    if a.partial:
+def check_land_flags(a):
+    """--partial / --without need --land, exclude each other (red vs green stack) and --split."""
+    flags = a.partial or a.without is not None
+    if flags and a.split:
+        die("--partial and --without go with --land ID, not --split")
+    if flags and not a.land:
+        die("--partial and --without go with --land ID")
+    if a.partial and a.without is not None:
         die("--without is for a GREEN stack, --partial for a red one: not both")
-    return cmd_land_without(a.land, parse_without(a.without))
+
+
+def land_variant(a):
+    """`--land ID --partial` or `--land ID --without N[,M]`."""
+    if a.without is not None:
+        return cmd_land_without(a.land, parse_without(a.without))
+    return cmd_land_partial(a.land)
 
 
 def dispatch(ap, a):
     if not (a.plan or a.build or a.status or a.land or a.split or a.precheck_only or a.precheck_targeted):
         ap.error("one of --plan --build --status --land --split --precheck-only --precheck-targeted is required")
+    check_land_flags(a)
     if a.precheck_targeted and not a.build:
         if not a.prs:
             die("give PR numbers")
@@ -4551,10 +4646,8 @@ def dispatch(ap, a):
         return dispatch_plan_build(a)
     if a.split:
         return cmd_split_cleanup(a.split) if a.cleanup else cmd_split(a.split)
-    if (a.partial or a.without) and not a.land:
-        die("--partial and --without go with --land ID")
-    if a.land and (a.partial or a.without):
-        return cmd_land_partial(a.land) if a.partial and not a.without else land_variant(a)
+    if a.land and (a.partial or a.without is not None):
+        return land_variant(a)
     return cmd_status(a.status) if a.status else cmd_land(a.land)
 
 

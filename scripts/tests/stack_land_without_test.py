@@ -12,7 +12,7 @@ SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land
 loader.exec_module(SL)
 NAMES = ("load", "ensure_scratch", "run_info", "live_main", "pr_facts", "check_pr", "land_one", "save",
          "mark_untested", "retire_stack", "stack_tips", "inflight_clash", "untested_since", "cmd_split",
-         "reconcile_merged", "land_cleanup")
+         "reconcile_merged", "land_cleanup", "clear_untested", "member_files")
 
 
 class FakePC:
@@ -20,12 +20,15 @@ class FakePC:
     def step_deadline(self, secs): return contextlib.nullcontext()
     def sh_rc(self, *a, **kw):
         self.t.calls.append(a)
+        if a[:3] == ("gh", "pr", "comment") and self.t.comment_rc:
+            return self.t.comment_rc, "", "boom"
         return self.t.findings.get(a[-1], (0, "ok", "")) if "--findings-gate" in a else (0, "", "")
 
 
 class Without(unittest.TestCase):
     def setUp(self):
         self.calls, self.findings, self.heads, self.checks, self.marked, self.retired = [], {}, {}, {}, [], []
+        self.comment_rc, self.cleared, self.files, self.mergeable = 0, [], {}, "MERGEABLE"
         self.st = {"id": "s1", "prs": [{"pr": n, "head": f"h{n}"} for n in (1, 2, 3, 4)], "landed": [],
                    "tip": "tip", "base": "base"}
         saved = {k: getattr(SL, k) for k in NAMES}
@@ -35,13 +38,16 @@ class Without(unittest.TestCase):
         SL.load, SL.ensure_scratch, SL.live_main = lambda sid: self.st, lambda: None, lambda: "base"
         SL.run_info = lambda st: self.run
         self.run = ("completed", "success", "tip", "")
-        SL.pr_facts = lambda n: {"headRefOid": self.heads.get(n, f"h{n}"), "labels": [{"name": SL.SLOT_LABEL}]}
+        SL.pr_facts = lambda n: {"headRefOid": self.heads.get(n, f"h{n}"), "labels": [{"name": SL.SLOT_LABEL}],
+                                    "mergeable": self.mergeable}
         SL.check_pr = lambda n, f=None, metadata=False: self.checks.get(n, [])
         SL.land_one = self.land_one
         SL.save, SL.mark_untested = lambda st: None, self.marked.append
         SL.retire_stack = lambda st, tips, why: self.retired.append(why) or []
         SL.stack_tips, SL.inflight_clash = lambda st: [], lambda st, landable: {}
-        SL.untested_since, SL.reconcile_merged = lambda: "", lambda st: None
+        SL.untested_since, SL.reconcile_merged = lambda: "", lambda st: self.calls.append(("reconcile",))
+        SL.clear_untested = lambda st: self.cleared.append(st["id"])
+        SL.member_files = lambda st: self.files
         SL.cmd_split = lambda sid: "split"
 
     def land_one(self, st, s, tree_check=True):
@@ -72,11 +78,11 @@ class Without(unittest.TestCase):
 
     def test_each_per_member_gate_makes_a_member_ejectable(self):
         self.checks[2] = ["21 unresolved threads"]
-        self.findings["3"] = (1, "findings failed", "")
+        self.findings["3"] = (1, "#3 findings gate: failure", "")
         rc, out, _ = self.run_cmd(SL.cmd_land_without, "s1", [2, 3])
         self.assertEqual((rc, self.st["landed"]), (0, [1, 4]))
         self.assertIn("EJECTED #2 (not landed): pr-checks: #2: 21 unresolved threads", out)
-        self.assertIn("EJECTED #3 (not landed): findings-gate: #3: findings failed", out)
+        self.assertIn("EJECTED #3 (not landed): findings-gate: #3: #3 findings gate: failure", out)
 
     def test_a_member_that_passes_every_gate_is_not_ejectable(self):
         rc, _, err = self.run_cmd(SL.cmd_land_without, "s1", [2])
@@ -118,11 +124,87 @@ class Without(unittest.TestCase):
         self.assertEqual(self.run_cmd(SL.cmd_land_without, "s1", [3])[0], "split")      # red: bisects, as --land
         self.assertEqual(self.st["landed"], [])
 
-    def test_an_untested_main_refuses_a_second_untested_land(self):
+    def test_another_stacks_untested_mark_refuses_the_verifying_stacks_is_cleared(self):
+        self.heads[3] = "moved"
         SL.untested_since = lambda: "s0"
         rc, _, err = self.run_cmd(SL.cmd_land_without, "s1", [3])
-        self.assertEqual(rc, 1)
+        self.assertEqual((rc, self.cleared), (1, []))
         self.assertIn("untested", err)
+        self.st["verifies_partial"] = "s0"                     # s1 is the stack built to verify s0's partial land
+        rc, _, _ = self.run_cmd(SL.cmd_land_without, "s1", [3])
+        self.assertEqual((rc, self.cleared, self.st["landed"]), (0, ["s1"], [1, 2, 4]))
+        self.assertEqual(self.marked, ["s1"])                  # and the new landing marks main untested again
+
+    def test_a_member_sharing_a_file_with_an_ejected_one_is_co_ejected_with_the_files(self):
+        self.heads[3] = "moved"
+        self.files = {1: {"a.py"}, 2: {"shared.py", "z.py"}, 3: {"shared.py", "z.py", "c.py"}, 4: {"d.py"}}
+        rc, out, _ = self.run_cmd(SL.cmd_land_without, "s1", [3])
+        self.assertEqual((rc, self.st["landed"]), (0, [1, 4]))
+        self.assertIn("EJECTED #2 (not landed): overlap: shares changed file(s) with ejected #3: shared.py, z.py", out)
+        self.assertIn("EJECTED #3 (not landed): head-moved", out)
+        self.assertEqual(self.st["partial_landed"]["culprits"], [2, 3])
+
+    def test_everything_overlapping_leaves_nothing_to_land(self):
+        self.heads[3] = "moved"
+        self.files = {n: {"shared.py"} for n in (1, 2, 3, 4)}
+        rc, _, err = self.run_cmd(SL.cmd_land_without, "s1", [3])
+        self.assertEqual((rc, self.st["landed"]), (1, []))
+        self.assertIn("nothing to land", err)
+
+    def test_a_findings_tool_error_or_unknown_mergeability_is_not_ejectable(self):
+        self.findings["3"] = (1, "#3 findings gate: run not started within 600s", "")
+        rc, _, err = self.run_cmd(SL.cmd_land_without, "s1", [3])
+        self.assertEqual(rc, 1)
+        self.assertIn("not a gate verdict", err)
+        self.findings["3"] = (2, "crash", "")
+        self.assertIn("not a gate verdict", self.run_cmd(SL.cmd_land_without, "s1", [3])[2])
+        self.findings.clear()
+        self.mergeable, self.checks[3] = "UNKNOWN", ["mergeable=UNKNOWN"]
+        self.assertIn("not a gate verdict", self.run_cmd(SL.cmd_land_without, "s1", [3])[2])
+        self.assertEqual(self.st["landed"], [])
+
+    def test_a_resumed_stack_is_reconciled_first(self):
+        self.st["landed"] = [1]
+        self.heads[3] = "moved"
+        self.run_cmd(SL.cmd_land_without, "s1", [3])
+        self.assertIn(("reconcile",), self.calls)
+        self.calls.clear()
+        self.st.update(landed=[], partial_landed=None)
+        self.run_cmd(SL.cmd_land_without, "s1", [3])
+        self.assertNotIn(("reconcile",), self.calls)
+
+    def test_ejected_prs_get_a_durable_comment_only_once_something_landed(self):
+        self.heads[3] = "moved"
+        self.run_cmd(SL.cmd_land_without, "s1", [3])
+        comments = [a for a in self.calls if a[:3] == ("gh", "pr", "comment")]
+        self.assertEqual([a[3] for a in comments], ["3"])
+        self.assertIn("Not landed with stack s1: head-moved", comments[0][-1])
+        self.assertNotIn("ci-red", " ".join(" ".join(map(str, a)) for a in self.calls))
+        self.calls.clear()
+        SL.land_one = lambda st, s, tree_check=True: "#1 refused by gate merge: boom"
+        _, out, _ = self.run_cmd(SL.cmd_land_without, "s1", [3])
+        self.assertNotIn("EJECTED", out)
+        self.assertEqual([a for a in self.calls if a[:3] == ("gh", "pr", "comment")], [])
+
+    def test_a_failed_ejection_comment_is_reported_and_fails_the_rc(self):
+        self.heads[3], self.comment_rc = "moved", 1
+        rc, out, _ = self.run_cmd(SL.cmd_land_without, "s1", [3])
+        self.assertEqual((rc, self.st["landed"]), (1, [1, 2, 4]))
+        self.assertIn("EJECT NOTE FAILED: comment on #3", out)
+
+    def test_a_timeout_probing_a_named_member_is_a_named_refusal(self):
+        import subprocess
+        real = SL.member_refusal
+
+        def slow(s):
+            if s["pr"] == 3:
+                raise subprocess.TimeoutExpired(["gh", "api"], 60)
+            return real(s)
+        with mock.patch.object(SL, "member_refusal", slow):
+            rc, _, err = self.run_cmd(SL.cmd_land_without, "s1", [3])
+        self.assertEqual((rc, self.st["landed"]), (1, []))
+        self.assertIn("refused by gate step-timeout", err)
+        self.assertIn("probing #3", err)
 
     def test_a_plain_land_refusal_prints_the_exact_without_command(self):
         self.heads[3] = "moved"
@@ -130,8 +212,40 @@ class Without(unittest.TestCase):
         rc, _, err = self.run_cmd(SL.cmd_land, "s1")
         self.assertEqual(rc, 1)
         self.assertIn("refused by gate head-moved: #3", err)
-        self.assertIn("stack-land --land s1 --without 3,4", err)
+        self.assertIn("if the others pass: stack-land --land s1 --without 3,4", err)
         self.assertEqual(self.edits("--remove-label"), [])
+
+    def test_no_hint_when_no_member_passes_when_untested_blocks_or_the_failure_is_a_tool_error(self):
+        for n in (1, 2, 3, 4):
+            self.heads[n] = "moved"
+        self.assertNotIn("--without", self.run_cmd(SL.cmd_land, "s1")[2])      # nobody left to land
+        self.heads.clear()
+        self.heads[3] = "moved"
+        SL.untested_since = lambda: "s0"
+        self.assertNotIn("--without", self.run_cmd(SL.cmd_land, "s1")[2])
+        SL.untested_since = lambda: ""
+        self.heads.clear()
+        self.findings["2"] = (1, "tool exploded", "")
+        err = self.run_cmd(SL.cmd_land, "s1")[2]
+        self.assertIn("refused by gate findings-gate: #2", err)
+        self.assertNotIn("--without", err)
+
+    def test_a_timeout_in_the_hint_pass_drops_the_hint_never_the_refusal(self):
+        import subprocess
+        self.heads[3] = "moved"
+        calls = []
+        real = SL.member_refusal
+
+        def slow(s):
+            calls.append(s["pr"])
+            if len(calls) > 3:                          # the first refusal (members 1..3) was fine; the hint pass dies
+                raise subprocess.TimeoutExpired(["gh", "api"], 60)
+            return real(s)
+        with mock.patch.object(SL, "member_refusal", slow):
+            rc, _, err = self.run_cmd(SL.cmd_land, "s1")
+        self.assertEqual(rc, 1)
+        self.assertIn("refused by gate head-moved: #3", err)
+        self.assertNotIn("--without", err)
 
     def test_a_partial_land_refusal_prints_no_hint(self):
         self.heads[3] = "moved"
@@ -147,12 +261,22 @@ class Cli(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()):
                     SL.parse_without(bad)
 
-    def test_the_flag_needs_land_and_excludes_partial(self):
+    def test_the_flag_needs_land_and_excludes_partial_and_split(self):
         ap = SL.build_parser()
-        for argv in (["--status", "s1", "--without", "3"], ["--land", "s1", "--partial", "--without", "3"]):
+        for argv in (["--status", "s1", "--without", "3"], ["--land", "s1", "--partial", "--without", "3"],
+                     ["--split", "s1", "--without", "3"], ["--split", "s1", "--partial"]):
             with mock.patch.object(SL, "try_lock", return_value=None), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     SL.dispatch(ap, ap.parse_args(argv))
+
+    def test_an_empty_without_reaches_the_parse_error(self):
+        ap = SL.build_parser()
+        with mock.patch.object(SL, "try_lock", return_value=object()), \
+                mock.patch.object(SL, "cmd_land_without") as c, contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                SL.dispatch(ap, ap.parse_args(["--land", "s1", "--without", ""]))
+        c.assert_not_called()
+        self.assertIn("at least one PR number", err.getvalue())
 
     def test_land_without_dispatches(self):
         ap = SL.build_parser()
