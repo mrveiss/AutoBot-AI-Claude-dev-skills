@@ -428,8 +428,48 @@ def prune_culprits():
         except (Exception, SystemExit) as e:
             print(f"warning: culprit record {p.name} kept, PR state unreadable ({e})", file=sys.stderr)
             continue
-        if rec is None or f["state"] != "OPEN" or f["headRefOid"] != rec["head"] or culprit_expired(n):
+        if rec is None or f["state"] != "OPEN" or culprit_expired(n) or head_cleared(n, rec, f["headRefOid"]):
             p.unlink(missing_ok=True)
+
+
+def head_cleared(n, rec, head):
+    """True when PR n's head moved off the recorded one by a commit of the PR's own (own_commits_since); a move made
+    only of merges of origin/main keeps the record, and so does a history that cannot be read (warned there)."""
+    return head != rec["head"] and own_commits_since(n, rec["head"], head) is True
+
+
+def own_commits_since(n, old, new):
+    """Whether PR n's commits `old`..`new` include one of the PR's own: a non-merge commit, or a merge that is not a
+    merge of origin/main into the PR line (its parents are not [the line (`old` or a commit of the range), an
+    origin/main ancestor]). Commits origin/main already holds are not the PR's. A rewritten history (`old` no longer
+    an ancestor) counts as own. None, with a warning, when the history cannot be read: the record is kept (fail
+    closed)."""
+    try:
+        fetch_overlap([(n, new)])
+        if git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")[0]:
+            raise OSError("fetch of origin/main failed")
+        anc = git("merge-base", "--is-ancestor", old, new)[0]
+        if anc not in (0, 1):
+            raise OSError(f"{old[:9]} is not readable")
+        if anc == 1:
+            return True
+        rc, out, err = git("rev-list", "--parents", f"{old}..{new}", "--not", "origin/main")
+        if rc:
+            raise OSError(err.strip()[:120])
+    except (SystemExit, OSError, subprocess.SubprocessError) as e:
+        print(f"warning: #{n}: history {old[:9]}..{new[:9]} unreadable ({e}); culprit record kept", file=sys.stderr)
+        return None
+    rows = [line.split() for line in out.splitlines() if line.strip()]
+    return any(not main_only_merge(row, {old} | {r[0] for r in rows}) for row in rows)
+
+
+def main_only_merge(row, line):
+    """True for a two-parent commit `row` ([sha, parent, parent]) that merges an origin/main ancestor into the PR line
+    (`line`: the recorded head and the range's commits)."""
+    if len(row) != 3:
+        return False
+    return any(a in line and git("merge-base", "--is-ancestor", b, "origin/main")[0] == 0
+               for a, b in ((row[1], row[2]), (row[2], row[1])))
 
 
 def culprit_expired(n):
@@ -457,9 +497,10 @@ def culprit_problems(n, f):
     again when the head moves, or when origin/main changed a file of the record's scope since the recorded main (the
     PR's own files and the files the failure named): the partial land's own merges touch neither. Fail closed both
     ways: a main whose diff cannot be read stays refused, and a record with no main sha never expires on main. A record
-    older than STACK_CULPRIT_TTL_H is ignored (and pruned) either way."""
+    older than STACK_CULPRIT_TTL_H is ignored (and pruned) either way. A head that moved only by merges of origin/main
+    keeps the record (head_cleared: only a commit of the PR's own clears it), and so does an unreadable history."""
     rec = read_culprit(n)
-    if rec is None or rec["head"] != f["headRefOid"] or culprit_expired(n):
+    if rec is None or culprit_expired(n) or head_cleared(n, rec, f["headRefOid"]):
         return []
     if rec.get("main") and (changed := main_changed_files(n, rec["main"])) is not None \
             and changed & set(rec.get("files") or ()):

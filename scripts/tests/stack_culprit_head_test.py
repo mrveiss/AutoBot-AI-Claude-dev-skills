@@ -8,10 +8,12 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
+REAL_OWN = None
 PATH = str(Path(__file__).resolve().parents[1] / "stack-land")
 loader = importlib.machinery.SourceFileLoader("stack_land_culprit", PATH)
 SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_culprit", loader))
 loader.exec_module(SL)
+REAL_OWN = SL.own_commits_since
 H1, H2, M1, M2 = "a1" * 20, "b2" * 20, "c3" * 20, "d4" * 20
 ST = {"id": "s1", "prs": [{"pr": 7, "head": H1}, {"pr": 8, "head": H2}], "landed": []}
 FE = "autobot-frontend"
@@ -30,10 +32,12 @@ def job(cases, concl="failure"):
 class Base(unittest.TestCase):
     def setUp(self):
         self.clean()
+        self.own = [True]                                         # head moves carry a commit of the PR's own
         self.main, self.diff = [M1], [set()]                      # origin/main's sha; files main changed since a record
         self.facts = {7: dict(OPEN), 8: {"state": "OPEN", "headRefOid": H2}}
         for name, kw in (("fresh_main_sha", {"side_effect": lambda: self.main[0]}),
                          ("main_changed_files", {"side_effect": lambda n, old: self.diff[0]}),
+                         ("own_commits_since", {"side_effect": lambda n, old, new: self.own[0]}),
                          ("pr_facts", {"side_effect": lambda n: self.facts[n]})):
             p = mock.patch.object(SL, name, **kw)
             p.start()
@@ -138,6 +142,68 @@ class MainDiff(unittest.TestCase):
         self.assertIsNone(got)
         self.assertIn("#7", warn)
         self.assertIn("abababab", warn)
+
+
+C1, C2, C3, MS1, MS2, OTHER = ("c1" * 20, "c2" * 20, "c3" * 20, "e1" * 20, "e2" * 20, "f0" * 20)
+
+
+class HeadMoves(Base):
+    """A head move clears the record only with a commit of the PR's own; merges of origin/main alone do not (#232)."""
+    def setUp(self):
+        super().setUp()
+        self.rows, self.rc = [], {}                               # rev-list rows; forced rc by git subcommand
+        p = mock.patch.multiple(SL, git=mock.Mock(side_effect=self.git), fetch_overlap=mock.DEFAULT,
+                                own_commits_since=REAL_OWN)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def git(self, *a, **k):
+        if a[0] in self.rc:
+            return self.rc[a[0]], "", "forced"
+        if a[:2] == ("merge-base", "--is-ancestor"):
+            return (0 if a[2] in (MS1, MS2) else 1) if a[3] == "origin/main" else 0, "", ""   # old is an ancestor
+        if a[0] == "rev-list":
+            return 0, "\n".join(" ".join(r) for r in self.rows) + "\n", ""
+        return 0, "", ""
+
+    def refused(self, head):
+        return len(SL.culprit_problems(7, {"headRefOid": head}))
+
+    def test_a_head_made_only_of_merges_of_origin_main_keeps_the_record_and_the_refusal(self):
+        SL.record_culprits(ST, [7])
+        self.rows = [[C2, C1, MS2], [C1, H1, MS1]]                # two bot merges of main, the second on the first
+        self.assertEqual(self.refused(C2), 1)
+        SL.prune_culprits()
+        self.facts[7]["headRefOid"] = C2
+        SL.prune_culprits()
+        self.assertEqual([n for n, _ in SL.culprit_files()], [7])
+
+    def test_a_head_with_a_commit_of_the_prs_own_clears_the_record(self):
+        SL.record_culprits(ST, [7])
+        for rows in ([[C3, C2], [C2, C1, MS2], [C1, H1, MS1]],         # a non-merge commit after the merges
+                     [[C2, C1, OTHER], [C1, H1, MS1]]):                # a merge of something that is not main
+            self.rows = rows
+            self.assertEqual(self.refused(C3), 0, rows)
+        self.facts[7]["headRefOid"] = C3
+        SL.prune_culprits()
+        self.assertEqual(SL.culprit_files(), [])
+
+    def test_a_rewritten_history_clears_and_an_unreadable_one_keeps_the_record_with_a_warning(self):
+        SL.record_culprits(ST, [7])
+        self.rc["merge-base"] = 1                                 # `old` is no longer an ancestor: force-pushed
+        self.assertEqual(self.refused(C3), 0)
+        self.rc["merge-base"] = 128                               # git cannot read it
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(self.refused(C3), 1)
+        self.assertIn("unreadable", err.getvalue())
+
+    def test_main_moved_in_a_named_file_still_re_admits_a_merges_only_head(self):
+        SL.record_culprits(ST, [7], {7: {"own.ts"}}, [job([case(who=[7])])])
+        self.rows = [[C1, H1, MS1]]
+        self.assertEqual(self.refused(C1), 1)
+        self.diff[0] = {"own.ts"}                                 # main changed a file the failure named
+        self.assertEqual(self.refused(C1), 0)
 
 
 class Pruning(Base):
