@@ -428,8 +428,184 @@ def prune_culprits():
         except (Exception, SystemExit) as e:
             print(f"warning: culprit record {p.name} kept, PR state unreadable ({e})", file=sys.stderr)
             continue
-        if rec is None or f["state"] != "OPEN" or f["headRefOid"] != rec["head"] or culprit_expired(n):
+        if rec is None or f["state"] != "OPEN" or culprit_expired(n) or head_cleared(n, rec, f["headRefOid"]):
             p.unlink(missing_ok=True)
+
+
+def head_cleared(n, rec, head):
+    """True when PR n's head moved off the recorded one by a commit of the PR's own (own_commits_since); a move made
+    only of merges of origin/main keeps the record, and so does a history that cannot be read (warned there)."""
+    return head != rec["head"] and own_commits_since(n, rec["head"], head) is True
+
+
+_OWN_MEMO = None            # {(pr, old, new): bool} while a planning pass is open (begin_planning_pass)
+_MAIN_FETCHED = [False]     # origin/main fetched once per planning pass: False, True, or "failed" (for the pass)
+_HISTORY_WARNED = set()     # (pr, head) whose unreadable history was already named
+
+
+def own_commits_since(n, old, new):
+    """Whether PR n's commits `old`..`new` include one of the PR's own (scan_own_commits), memoised per planning pass.
+    None, with ONE warning per (pr, head), when the history cannot be read: the record is kept (fail closed)."""
+    key = (n, old, new)
+    if _OWN_MEMO is not None and key in _OWN_MEMO:
+        return _OWN_MEMO[key]
+    try:
+        got = scan_own_commits(n, old, new)
+    except (SystemExit, OSError, subprocess.SubprocessError) as e:
+        if (n, new) not in _HISTORY_WARNED:
+            _HISTORY_WARNED.add((n, new))
+            print(f"warning: #{n}: history {old[:9]}..{new[:9]} unreadable ({e}); culprit record kept", file=sys.stderr)
+        return None
+    if _OWN_MEMO is not None:
+        _OWN_MEMO[key] = got
+    return got
+
+
+def fetch_main_once():
+    """Fetch origin/main (once per planning pass; every call outside one), then drop origin_main_sha's memo so the pass
+    resolves it fresh. A failed fetch is remembered for the pass (one warning). OSError when it fails."""
+    if _MAIN_FETCHED[0] == "failed":
+        raise OSError("fetch of origin/main failed earlier in this pass")
+    if _MAIN_FETCHED[0]:
+        return
+    try:
+        ensure_scratch(fetch=False)
+        rc = git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")[0]
+    except SystemExit:
+        rc = 1
+    if rc:
+        if _OWN_MEMO is not None:
+            _MAIN_FETCHED[0] = "failed"
+            print("warning: fetch of origin/main failed: culprit histories cannot be read this pass", file=sys.stderr)
+        raise OSError("fetch of origin/main failed")
+    _MAIN_SHA.clear()
+    _MAIN_FETCHED[0] = _OWN_MEMO is not None
+
+
+def scan_own_commits(n, old, new):
+    """True when `old`..`new` holds a commit of the PR's own: a non-merge commit, or a merge that is not a merge of
+    origin/main into the PR line (is_own_commit). Commits origin/main already holds are not the PR's. A recorded head
+    that is gone, or no longer an ancestor, is a rewritten history: own, unless it is a pure rebase (same patches,
+    same_patches). OSError when git cannot read the history."""
+    fetch_overlap([(n, new)])
+    fetch_main_once()
+    if git("cat-file", "-e", f"{old}^{{commit}}")[0]:
+        return True                  # `old` is not in the repository any more: the branch was rewritten
+    anc = git("merge-base", "--is-ancestor", old, new)[0]
+    if anc not in (0, 1):
+        raise OSError(f"{old[:9]} is not readable")
+    if anc == 1:
+        return not same_patches(old, new)
+    rc, out, err = git("rev-list", "--parents", f"{old}..{new}", "--not", "origin/main")
+    if rc:
+        raise OSError(err.strip()[:120])
+    rows = [line.split() for line in out.splitlines() if line.strip()]
+    line = {old} | {r[0] for r in rows}
+    return any(is_own_commit(row, line) for row in rows)
+
+
+def is_own_commit(row, line):
+    """`row` = [sha, parents...]. A non-merge commit is the PR's own; a merge is not when it only merges origin/main
+    into the PR line (main_only_topology) and adds nothing of its own (merge_is_clean)."""
+    return len(row) < 3 or not (main_only_topology(row, line) and merge_is_clean(row, line))
+
+
+def main_only_topology(row, line):
+    """True when exactly one parent of the merge is on the PR line (`line`: the recorded head and the range's commits)
+    and every other parent is an origin/main ancestor (an octopus merge of main included)."""
+    parents = row[1:]
+    mine = [p for p in parents if p in line]
+    return len(mine) == 1 and all(git("merge-base", "--is-ancestor", p, "origin/main")[0] == 0
+                                  for p in parents if p not in line)
+
+
+def merge_is_clean(row, line):
+    """False for an evil merge: it carries something besides main. With `git merge-tree --write-tree` (git 2.38+) the
+    commit's tree must equal the merge of its two parents (conflicts mean a resolution: own); without it (git errors
+    on `--write-tree`), or for an octopus merge, the file-set check (merge_files_clean). OSError when git cannot say."""
+    mine = next(p for p in row[1:] if p in line)
+    mains = [p for p in row[1:] if p != mine]
+    if len(row) == 3:
+        rc, out, err = git("merge-tree", "--write-tree", mine, mains[0])
+        if rc == 1:
+            return False             # conflicts: the resolution is the PR's own work
+        if not rc and out.split():
+            return out.split()[0] == git("rev-parse", f"{row[0]}^{{tree}}")[1].strip()
+        if not (rc in (128, 129) and ("write-tree" in err or "usage" in err.lower())):    # else: git without it
+            raise OSError(f"git merge-tree failed ({err.strip()[:80]})")
+    return merge_files_clean(row[0], mine, mains)
+
+
+def changed_names(a, b):
+    """The set of paths that differ between two commits, a rename counted as delete + add (--no-renames); OSError when
+    git cannot say."""
+    rc, out, err = git("diff", "-z", "--name-only", "--no-renames", a, b)
+    if rc:
+        raise OSError(f"git diff {a[:9]} {b[:9]} failed ({err.strip()[:80]})")
+    return {x for x in out.split("\0") if x}
+
+
+def blob_of(ref, path):
+    """`mode type object-id` of `path` at `ref` (a chmod changes it), "" when the path is absent there; OSError when git
+    cannot say."""
+    rc, out, err = git("ls-tree", "-z", ref, "--", path)
+    if rc:
+        raise OSError(f"git ls-tree {ref[:9]} {path} failed ({err.strip()[:80]})")
+    return out.split("\t", 1)[0].strip()
+
+
+def merge_files_clean(merge, mine, mains):
+    """File-set check of a merge of origin/main parents `mains` into PR parent `mine` (no merge-tree needed). For every
+    file the merge changed against `mine`: it must be one main changed and the PR did not (merge-base `mb`: changed
+    mb..main and not mb..mine), with the main parent's own content (deletions included); a file the PR changed too is a
+    conflict resolution, and a file no main parent changed is a hand edit: both are the PR's own work."""
+    sets = {}
+    for m in mains:
+        mb = git("merge-base", mine, m)[1].strip()
+        if not mb:
+            raise OSError("git merge-base failed")
+        sets[m] = (changed_names(mb, m), changed_names(mb, mine))
+    for f in changed_names(mine, merge):
+        explained = False
+        for m, (main_set, pr_set) in sets.items():
+            if f in main_set and f in pr_set:
+                return False
+            explained = explained or (f in main_set and blob_of(merge, f) == blob_of(m, f))
+        if not explained:
+            return False
+    return True
+
+
+def patch_id(patch):
+    """`git patch-id --stable` of one commit's patch text (bounded by GIT_STEP_TIMEOUT: a TimeoutExpired is a
+    SubprocessError the caller reads as an unreadable history); OSError when it cannot be computed."""
+    scrub_git_env()
+    p = subprocess.run(["git", "-C", str(SCRATCH), "patch-id", "--stable"], input=patch, capture_output=True,
+                       text=True, encoding="utf-8", check=False, timeout=GIT_STEP_TIMEOUT)
+    if p.returncode or not p.stdout.split():
+        raise OSError(f"git patch-id failed ({p.stderr.strip()[:80]})")
+    return p.stdout.split()[0]
+
+
+def own_patch_ids(ref):
+    """Sorted patch ids of `ref`'s non-merge commits that origin/main does not hold; OSError when git cannot list or
+    show them."""
+    rc, out, err = git("rev-list", "--no-merges", ref, "--not", "origin/main")
+    if rc:
+        raise OSError(err.strip()[:120])
+    ids = []
+    for sha in out.split():
+        rc, patch, err = git("show", "--format=", "--patch", "--no-color", sha)
+        if rc:
+            raise OSError(err.strip()[:120])
+        if patch.strip():                # an --allow-empty commit has no patch to fingerprint
+            ids.append(patch_id(patch))
+    return sorted(ids)
+
+
+def same_patches(old, new):
+    """True when the PR's own commits are the same patches at `old` and `new` (a pure rebase or amend-less rewrite)."""
+    return own_patch_ids(old) == own_patch_ids(new)
 
 
 def culprit_expired(n):
@@ -457,9 +633,10 @@ def culprit_problems(n, f):
     again when the head moves, or when origin/main changed a file of the record's scope since the recorded main (the
     PR's own files and the files the failure named): the partial land's own merges touch neither. Fail closed both
     ways: a main whose diff cannot be read stays refused, and a record with no main sha never expires on main. A record
-    older than STACK_CULPRIT_TTL_H is ignored (and pruned) either way."""
+    older than STACK_CULPRIT_TTL_H is ignored (and pruned) either way. A head that moved only by merges of origin/main
+    keeps the record (head_cleared: only a commit of the PR's own clears it), and so does an unreadable history."""
     rec = read_culprit(n)
-    if rec is None or rec["head"] != f["headRefOid"] or culprit_expired(n):
+    if rec is None or culprit_expired(n) or head_cleared(n, rec, f["headRefOid"]):
         return []
     if rec.get("main") and (changed := main_changed_files(n, rec["main"])) is not None \
             and changed & set(rec.get("files") or ()):
@@ -893,8 +1070,14 @@ _RUN_READS = None       # {(stack id, run id): (status, conclusion)} of the conc
 
 def begin_planning_pass():
     """Start caching the concluded run reads (stack_in_flight and partial_pending read each run once per pass)."""
-    global _RUN_READS
-    _RUN_READS = {}
+    global _RUN_READS, _OWN_MEMO
+    _RUN_READS, _OWN_MEMO = {}, {}
+    _MAIN_FETCHED[0] = False
+    if culprit_files():          # fetch origin/main now, before anything memoises it (one warning if that fails)
+        try:
+            fetch_main_once()
+        except OSError:
+            pass
 
 
 def run_status(st):
@@ -5311,8 +5494,9 @@ def main():
 
 
 def end_planning_pass():
-    global _RUN_READS
-    _RUN_READS = None
+    global _RUN_READS, _OWN_MEMO
+    _RUN_READS = _OWN_MEMO = None
+    _MAIN_FETCHED[0] = False
 
 
 def dispatch_plan_build(a):
