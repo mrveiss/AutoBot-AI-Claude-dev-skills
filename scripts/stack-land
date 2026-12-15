@@ -382,7 +382,10 @@ def read_culprit(n):
 
 
 def culprit_files():
-    return sorted(STATE.glob(CULPRIT_FILE.format("[0-9]*")))
+    """[(pr number, path)] of the per-PR records; anything else matching `.culprit-*` (a write_atomic temp file
+    `.culprit-7.<pid>.tmp`) is not a record and is skipped."""
+    hits = ((re.fullmatch(r"\.culprit-(\d+)", p.name), p) for p in STATE.glob(".culprit-*"))
+    return sorted((int(m.group(1)), p) for m, p in hits if m)
 
 
 def sole_culprits(why, jobs):
@@ -395,41 +398,58 @@ def sole_culprits(why, jobs):
     return sorted({n for j in jobs for c in j.get("cases", []) if len(c["who"]) == 1 for n in c["who"]})
 
 
-def record_culprits(st, culprits):
-    """Record each sole culprit of the concluded red stack `st` at the head the stack ran, with origin/main's sha now
-    (a main merge re-admits it), then prune records that are stale."""
+def culprit_scope(n, files_by_pr, jobs):
+    """Sorted files whose change on main can alter the verdict on PR n: its own changed files and every file the failing
+    jobs' cases (or guards) named."""
+    named = {f for j in jobs for fl in j["who"].values() for f in fl}
+    return sorted(set((files_by_pr or {}).get(n, ())) | named)
+
+
+def record_culprits(st, culprits, files_by_pr=None, jobs=()):
+    """Record each sole culprit of the concluded red stack `st` at the head the stack ran, with origin/main's sha read
+    NOW and the files that make a main change relevant (culprit_scope), then prune records that are stale."""
     heads = {s["pr"]: s["head"] for s in st["prs"] if s.get("head")}
-    main = origin_main_sha()
+    main = fresh_main_sha()
     for n in culprits:
         if n in heads:
-            pc().write_atomic(STATE / CULPRIT_FILE.format(n), json.dumps({"head": heads[n], "stack": st["id"],
-                                                                         "main": main}))
+            rec = {"head": heads[n], "stack": st["id"], "main": main, "files": culprit_scope(n, files_by_pr, jobs)}
+            pc().write_atomic(STATE / CULPRIT_FILE.format(n), json.dumps(rec))
     print(f"recorded attributed culprits of {st['id']}: {', '.join('#%d' % n for n in culprits)}")
     prune_culprits()
 
 
 def prune_culprits():
-    """Drop every record whose PR is no longer OPEN or whose current head differs from the recorded one (a PR whose
-    state cannot be read keeps its record)."""
-    for p in culprit_files():
-        rec, n = read_culprit(p.name.rsplit("-", 1)[1]), int(p.name.rsplit("-", 1)[1])
+    """Drop every record whose PR is no longer OPEN or whose current head differs from the recorded one. A PR whose
+    state cannot be read (any error) keeps its record, with a warning."""
+    for n, p in culprit_files():
         try:
-            f = pr_facts(n)
-        except SystemExit:
+            rec, f = read_culprit(n), pr_facts(n)
+        except (Exception, SystemExit) as e:
+            print(f"warning: culprit record {p.name} kept, PR state unreadable ({e})", file=sys.stderr)
             continue
         if rec is None or f["state"] != "OPEN" or f["headRefOid"] != rec["head"]:
             p.unlink(missing_ok=True)
 
 
+def main_changed_files(old):
+    """Files changed on origin/main since `old`; None when git cannot say."""
+    rc, out, _ = git("diff", "--name-only", f"{old}..origin/main")
+    return None if rc else set(out.split())
+
+
 def culprit_problems(n, f):
     """A PR whose head is its recorded attributed-culprit head is refused: the same head is the same failure. Eligible
-    again when the head moves, or when origin/main has moved past the recorded one (a different tree)."""
+    again when the head moves, or when origin/main changed a file of the record's scope since the recorded main (the
+    PR's own files and the files the failure named): the partial land's own merges touch neither. Fail closed both
+    ways: a main whose diff cannot be read stays refused, and a record with no main sha never expires on main."""
     rec = read_culprit(n)
     if rec is None or rec["head"] != f["headRefOid"]:
         return []
-    if rec.get("main") and (now := origin_main_sha()) and now != rec["main"]:
+    if rec.get("main") and (changed := main_changed_files(rec["main"])) is not None \
+            and changed & set(rec.get("files") or ()):
         return []
-    return [f"attributed culprit of {rec.get('stack')} at {rec['head'][:9]}; push a fix (a main merge also re-admits)"]
+    return [f"attributed culprit of {rec.get('stack')} at {rec['head'][:9]}; "
+            "push a fix (a main change to its files also re-admits)"]
 
 
 def red_label_problems(n, f):
@@ -678,12 +698,16 @@ def locale_texts(n, head, m, mh, f):
 _MAIN_SHA = []                    # origin/main's sha, resolved once per planning pass (plan_prs clears it)
 
 
+def fresh_main_sha():
+    """origin/main's sha read now (never the planning pass's memo); "" unless git gave rc 0 and a 40-hex sha."""
+    rc, out, _ = git("rev-parse", "origin/main")
+    return out.strip() if not rc and re.fullmatch(r"[0-9a-f]{40}", out.strip()) else ""
+
+
 def origin_main_sha():
     """origin/main's sha, resolved once per planning pass; "" (not remembered) unless git gave rc 0 and a 40-hex sha."""
-    if not _MAIN_SHA:
-        rc, out, _ = git("rev-parse", "origin/main")
-        if not rc and re.fullmatch(r"[0-9a-f]{40}", out.strip()):
-            _MAIN_SHA.append(out.strip())
+    if not _MAIN_SHA and (sha := fresh_main_sha()):
+        _MAIN_SHA.append(sha)
     return _MAIN_SHA[0] if _MAIN_SHA else ""
 
 
@@ -4511,12 +4535,12 @@ def note_attributed_culprits(st):
         status, concl, _, _ = run_info(st)
         if status != "completed" or concl not in CULPRIT_CONCLUSIONS:
             return
-        why, _, _, _, jobs = attribute_red_stack(st)
+        why, _, _, files, jobs = attribute_red_stack(st)
     except SystemExit:
         print(f"culprits of {st['id']} not recorded: its run or jobs could not be read")
         return
     if sole := sole_culprits(why, jobs):
-        record_culprits(st, sole)
+        record_culprits(st, sole, files, jobs)
 
 
 def cmd_land_partial(sid):
@@ -4530,7 +4554,7 @@ def cmd_land_partial(sid):
         return stop
     why, culprits, landable, files, jobs = attribute_red_stack(st)
     if sole := sole_culprits(why, jobs):
-        record_culprits(st, sole)
+        record_culprits(st, sole, files, jobs)
     for job, case, prs in slug_only_cases(jobs):
         print(f"  SLUG-ONLY: {job}: case `{case}` attributed to {['#%d' % n for n in prs]} by the guard id it names, "
               "not by a file it names; members adding or deleting files are co-culprits; main stays untested "

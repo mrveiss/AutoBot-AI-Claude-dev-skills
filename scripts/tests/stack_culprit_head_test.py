@@ -29,23 +29,29 @@ def job(cases, concl="failure"):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        for p in SL.culprit_files():
-            p.unlink()
-        self.main = [M1]
+        self.clean()
+        self.main, self.diff = [M1], [set()]                      # origin/main's sha; files main changed since a record
         self.facts = {7: dict(OPEN), 8: {"state": "OPEN", "headRefOid": H2}}
-        for name, kw in (("origin_main_sha", {"side_effect": lambda: self.main[0]}),
+        for name, kw in (("fresh_main_sha", {"side_effect": lambda: self.main[0]}),
+                         ("main_changed_files", {"side_effect": lambda old: self.diff[0]}),
                          ("pr_facts", {"side_effect": lambda n: self.facts[n]})):
             p = mock.patch.object(SL, name, **kw)
             p.start()
             self.addCleanup(p.stop)
-        self.addCleanup(lambda: [p.unlink() for p in SL.culprit_files()])
+        self.addCleanup(self.clean)
+
+    @staticmethod
+    def clean():
+        for p in SL.STATE.glob(".culprit-*"):
+            p.unlink()
 
 
 class Refusal(Base):
     def test_a_recorded_culprit_is_refused_at_its_head_naming_the_stack(self):
         SL.record_culprits(ST, [7])
         why = SL.culprit_problems(7, {"headRefOid": H1})
-        self.assertEqual(why, [f"attributed culprit of s1 at {H1[:9]}; push a fix (a main merge also re-admits)"])
+        self.assertEqual(why, [f"attributed culprit of s1 at {H1[:9]}; "
+                               "push a fix (a main change to its files also re-admits)"])
         self.assertTrue(SL.reason_is_verdict(why[0]))
         self.assertEqual(SL.culprit_problems(8, {"headRefOid": H2}), [])
 
@@ -65,17 +71,37 @@ class Refusal(Base):
         SL.record_culprits(ST, [7])
         self.assertEqual(SL.culprit_problems(7, {"headRefOid": H2}), [])
 
-    def test_a_main_merge_re_admits_and_an_unreadable_main_stays_refused(self):
-        SL.record_culprits(ST, [7])
-        self.main[0] = M2
+    def test_a_main_change_to_a_named_file_re_admits(self):
+        SL.record_culprits(ST, [7], {7: {"own.ts"}}, [job([case(who=[7])])])
+        self.diff[0] = {"own.ts", "other.md"}                     # main changed the culprit's own file
         self.assertEqual(SL.culprit_problems(7, {"headRefOid": H1}), [])
-        self.main[0] = ""                                         # cannot say: fail closed
+        SL.record_culprits(ST, [7], {7: {"own.ts"}}, [{**job([case(who=[7])]), "who": {7: ["named.ts"]}}])
+        self.diff[0] = {"named.ts"}                               # ... or a file the failure named
+        self.assertEqual(SL.culprit_problems(7, {"headRefOid": H1}), [])
+
+    def test_the_partial_lands_own_merge_does_not_re_admit(self):
+        SL.record_culprits(ST, [7], {7: {"own.ts"}}, [job([case(who=[7])])])
+        self.main[0] = M2                                         # main advanced by the landable members' merge
+        self.diff[0] = {"landed_member.ts"}                       # files that share nothing with the culprit's scope
         self.assertEqual(len(SL.culprit_problems(7, {"headRefOid": H1})), 1)
 
-    def test_a_record_written_with_no_main_sha_never_expires_on_main(self):
+    def test_an_unreadable_main_diff_stays_refused_and_a_record_with_no_main_never_expires(self):
+        SL.record_culprits(ST, [7], {7: {"own.ts"}}, [job([case(who=[7])])])
+        self.diff[0] = None                                       # git cannot say: fail closed
+        self.assertEqual(len(SL.culprit_problems(7, {"headRefOid": H1})), 1)
         self.main[0] = ""
+        SL.record_culprits(ST, [7], {7: {"own.ts"}}, [job([case(who=[7])])])
+        self.diff[0] = {"own.ts"}
+        self.assertEqual(len(SL.culprit_problems(7, {"headRefOid": H1})), 1)
+
+    def test_the_record_stores_a_fresh_main_and_its_scope(self):
+        SL.record_culprits(ST, [7], {7: {"b.ts"}}, [{**job([case(who=[7])]), "who": {7: ["a.ts"]}}])
+        self.assertEqual(SL.read_culprit(7), {"head": H1, "stack": "s1", "main": M1, "files": ["a.ts", "b.ts"]})
+
+    def test_a_stray_temp_file_is_not_a_record_and_does_not_crash_pruning(self):
+        (SL.STATE / ".culprit-7.1.tmp").write_text("{}", encoding="utf-8")
         SL.record_culprits(ST, [7])
-        self.main[0] = M2
+        self.assertEqual([n for n, _ in SL.culprit_files()], [7])
         self.assertEqual(len(SL.culprit_problems(7, {"headRefOid": H1})), 1)
 
     def test_a_corrupt_or_non_object_record_warns_and_refuses_nothing(self):
@@ -90,14 +116,22 @@ class Refusal(Base):
 class Pruning(Base):
     def test_a_write_drops_records_whose_head_moved_or_whose_pr_is_closed(self):
         SL.record_culprits(ST, [7, 8])
-        self.assertEqual([p.name for p in SL.culprit_files()], [".culprit-7", ".culprit-8"])
+        self.assertEqual([n for n, _ in SL.culprit_files()], [7, 8])
         self.facts[7]["headRefOid"] = H2                          # #7's head moved
         self.facts[8]["state"] = "CLOSED"                         # #8 is no longer open
         self.facts[9] = {"state": "OPEN", "headRefOid": H1}
         SL.record_culprits({"id": "s2", "prs": [{"pr": 9, "head": H1}]}, [9])
-        self.assertNotIn(".culprit-7", [p.name for p in SL.culprit_files()])
-        self.assertNotIn(".culprit-8", [p.name for p in SL.culprit_files()])
-        self.assertIn(".culprit-9", [p.name for p in SL.culprit_files()])
+        self.assertEqual([n for n, _ in SL.culprit_files()], [9])
+
+    def test_an_unreadable_pr_keeps_its_record_with_a_warning_for_any_error(self):
+        SL.record_culprits(ST, [7])
+        for exc in (RuntimeError("boom"), SystemExit(1)):
+            self.facts = type("Boom", (), {"__getitem__": lambda self_, k, e=exc: (_ for _ in ()).throw(e)})()
+            err = io.StringIO()
+            with redirect_stderr(err):
+                SL.prune_culprits()
+            self.assertIn("kept, PR state unreadable", err.getvalue())
+            self.assertEqual([n for n, _ in SL.culprit_files()], [7])
 
     def test_two_writers_both_survive(self):
         self.facts[8] = {"state": "OPEN", "headRefOid": H2}
@@ -145,7 +179,7 @@ class Recording(Base):
     def test_a_refused_partial_land_still_records_a_sole_attribution(self):
         with self.attribute([job([case(who=[7])])]):
             SL.note_attributed_culprits(ST)
-        self.assertEqual(SL.read_culprit(7), {"head": H1, "stack": "s1", "main": M1})
+        self.assertEqual(SL.read_culprit(7)["main"], M1)
 
     def test_a_run_that_is_not_a_plain_failure_records_nothing(self):
         for rc in (("completed", c, "", "") for c in ("cancelled", "timed_out", "startup_failure")):
