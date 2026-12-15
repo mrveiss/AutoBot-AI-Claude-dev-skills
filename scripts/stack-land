@@ -3190,7 +3190,9 @@ def landed_stack_heads(st):
 def parent_finished(pid):
     """True when the parent stack's recorded state shows it fully landed or retired: the chained child's base (the
     parent's tip) can then never become main's SHA, so the child is judged like an unchained stack. An unreadable or
-    missing parent state is False (the child waits)."""
+    missing parent state is False (the child waits): stack-land keeps every stack's state file for good (an ended or
+    retired stack stays in STATE with `ended`/`retired`; there is no archive directory), so a missing file means the
+    parent never existed here or was removed by hand, and the child cannot be judged: an operator retires it."""
     try:
         p = json.loads((STATE / f"{pid}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -3544,6 +3546,8 @@ def land_cleanup(st, warn, slow=None):
     check itself times out, unhold and the scan (safe: the merges are recorded) still run; the branch delete, which
     needs the verified tree, is skipped by name."""
     slow = [] if slow is None else slow
+    if st.get("landed") and mark_landing_untested(st):      # a re-run after a failed first mark write: never skipped
+        save(st)
     tree = timed(slow, "cleanup tree check", cleanup_main_tree)
     if tree is None:
         unhold_merged(st, warn, slow)

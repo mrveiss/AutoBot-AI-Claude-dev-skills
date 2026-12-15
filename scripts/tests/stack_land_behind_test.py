@@ -38,7 +38,7 @@ class Behind(unittest.TestCase):
         self.main_files, self.fetch_rc, self.ancestor_rc = "x.py\n", 0, 0
         self.marked, self.merged, self.mark = [], [], ""
         self.after_log = [("c1", "a2", "h11"), ("c2", "c1", "h12")]      # after the landing: chain_start..main
-        self.after_files, self.ranges = "m11.py\nm12.py\n", []
+        self.after_files, self.ranges, self.saves = "m11.py\nm12.py\n", [], []
         self.files = {11: {"m11.py"}, 12: {"m12.py"}}
         SL.load, SL.ensure_scratch, SL.live_main = lambda sid: self.st, lambda: None, lambda: "a2"
         SL.run_info = lambda st: ("completed", "success", "tip", "")
@@ -212,6 +212,23 @@ class Behind(unittest.TestCase):
                 st = {"id": "s2", "landed": [11, 12], "behind_landed": True, "chain_start": "a2",
                       "expected_main": "c2", "prs": self.st["prs"], **st_patch}
                 self.assertIn("not recorded", SL.behind_landing_problem(st))
+
+    def test_a_rerun_straight_to_cleanup_writes_the_mark_a_failed_first_write_missed(self):
+        SL.mark_untested = self.marked.append
+        SL.save = lambda st: self.saves.append(st.get("untested_marked"))
+        st = {"id": "s2", "landed": [11, 12], "untested_landing": True, "tip_tree": "tt", "behind_landed": False,
+              "prs": self.st["prs"]}
+        with mock.patch.object(SL, "cleanup_main_tree", return_value="tt"), mock.patch.object(SL, "unhold_merged"), \
+                mock.patch.object(SL, "delete_stack_branch"), mock.patch.object(SL, "end_stack", return_value=[]), \
+                mock.patch.object(SL, "start_scan"):
+            self.assertIsNone(REAL_CLEANUP(st, []))
+            REAL_CLEANUP(st, [])                                         # marked once only
+            st2 = dict(st, landed=[], untested_marked=False)
+            REAL_CLEANUP(st2, [])                                        # nothing landed: no mark
+        self.assertEqual((self.marked, self.saves), (["s2"], [True]))
+
+    def test_a_missing_parent_state_file_waits(self):
+        self.assertFalse(SL.parent_finished("nosuch"))
 
     def test_a_stack_not_behind_main_keeps_the_tree_check(self):
         self.assertIn("main's tree != stack tip tree", self.cleanup(behind=False))
