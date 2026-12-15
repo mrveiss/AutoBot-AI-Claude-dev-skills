@@ -151,7 +151,7 @@ class LogCoverage(unittest.TestCase):
 
     def test_truncated_or_empty_or_unfinished_log_is_a_gap(self):
         self.assertTrue(SL.parse_job_log("")["gap"])
-        self.assertTrue(SL.parse_job_log("FAILED a.py::t\n[log truncated]\n" + self.END)["gap"])
+        self.assertTrue(SL.parse_job_log("FAILED a.py::t\nThe log was truncated\n" + self.END)["gap"])
         self.assertTrue(SL.parse_job_log("FAILED a.py::t\n")["gap"])          # no job-end marker
 
     def test_fewer_parsed_failures_than_reported_is_a_gap(self):
@@ -167,63 +167,6 @@ class LogCoverage(unittest.TestCase):
         self.assertEqual(landable, [])
         job["who"] = {1: ["a.py"]}
         self.assertIn("unattributed", SL.partial_plan([1], {1: {"a.py"}}, [job])[0])   # a gap wins over a partial match
-
-
-CI_YML = """
-jobs:
-  gate: {name: gate, runs-on: x}
-  lint: {runs-on: x, needs: gate}
-  python-suite: {runs-on: x, needs: [gate]}
-  smoke-test: {runs-on: x, needs: [gate]}
-  docs: {runs-on: x, needs: lint}
-  ci-gate: {runs-on: x, needs: [docs, python-suite]}
-"""
-
-
-class MaskedJobs(unittest.TestCase):
-    G = SL.needs_graph(CI_YML)
-
-    def rows(self, **c):
-        base = {"gate": "success", "lint": "success", "python-suite": "success", "smoke-test": "success",
-                "docs": "success", "ci-gate": "success"}
-        return [("1", n, v) for n, v in {**base, **c}.items()]
-
-    def test_graph_reads_needs_and_names(self):
-        self.assertEqual(self.G["lint"]["needs"], ["gate"])
-        self.assertEqual(self.G["ci-gate"]["needs"], ["docs", "python-suite"])
-
-    def test_unreadable_graph_refuses(self):
-        self.assertIn("could not be read", SL.coverage_problem(self.rows(), None))
-        self.assertIsNone(SL.needs_graph("jobs: [not a mapping"))
-
-    def test_gate_failure_with_downstream_skipped_is_refused(self):
-        rows = self.rows(gate="failure", lint="skipped", **{"python-suite": "skipped", "smoke-test": "skipped",
-                                                            "docs": "skipped", "ci-gate": "skipped"})
-        why = SL.coverage_problem(rows, self.G)
-        self.assertIn("masked by an upstream failure", why)
-        self.assertIn("docs", why)
-        # and the plan refuses on it, whatever else is attributed
-        job = {"name": "gate", "conclusion": "failure", "who": {1: ["a.py"]}, "gap": ""}
-        self.assertIn("run coverage", SL.partial_plan([1, 2], {1: {"a.py"}, 2: {"b.py"}}, [job], coverage=why)[0])
-
-    def test_transitive_mask_through_a_skipped_chain(self):
-        rows = self.rows(**{"python-suite": "failure", "ci-gate": "skipped"})
-        self.assertIn("ci-gate", SL.coverage_problem(rows, self.G))
-
-    def test_path_filter_skip_with_green_needs_is_fine(self):
-        self.assertEqual(SL.coverage_problem(self.rows(docs="skipped", **{"ci-gate": "skipped"}), self.G), "")
-        self.assertEqual(SL.coverage_problem(self.rows(lint="skipped", docs="skipped"), self.G), "")
-
-    def test_must_run_jobs_must_run_and_a_failing_shard_is_a_verdict(self):
-        self.assertEqual(SL.coverage_problem(self.rows(**{"python-suite": "failure"}), self.G), "")
-        self.assertIn("python-suite", SL.coverage_problem(self.rows(**{"python-suite": "cancelled"}), self.G))
-        self.assertIn("`smoke-test` is absent", SL.must_run_problem([("1", "python-suite (1/4)", "success")]))
-        shard = [("1", "python-suite (1/4)", "failure"), ("2", "smoke-test", "success")]
-        self.assertEqual(SL.must_run_problem(shard), "")
-
-    def test_unmappable_skipped_job_refuses(self):
-        rows = self.rows() + [("9", "mystery", "skipped")]
-        self.assertIn("mystery", SL.coverage_problem(rows, self.G))
 
 
 class UntestedMainMarker(unittest.TestCase):

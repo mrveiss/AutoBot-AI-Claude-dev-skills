@@ -1,0 +1,151 @@
+# Job graph of the real ci.yml (product repo, main, 2026-12-15): name and needs only; steps and if removed.
+jobs:
+  changes:
+    name: Detect changed paths
+  fan-out:
+    name: Dispatch the advisory workflows
+    needs:
+    - changes
+    - short-check
+  short-check:
+    name: short-check
+    needs: changes
+  provision-packages:
+    name: provision-packages${{ matrix.pool && (contains(toJSON(matrix.runner), 'autobot-kali') && ' (kali)'
+      || ' (pool)') || '' }}
+    needs:
+    - changes
+    - short-check
+  python-shard:
+    name: python-suite shard ${{ matrix.shard }}/${{ strategy.job-total }}
+    needs:
+    - changes
+    - provision-packages
+  run-python-frontend-guards:
+    needs:
+    - changes
+    - short-check
+  python-suite:
+    name: python-suite
+    needs:
+    - changes
+    - short-check
+    - provision-packages
+    - python-shard
+    - run-python-frontend-guards
+  frontend-related-specs:
+    name: frontend-related-specs
+    needs:
+    - changes
+    - short-check
+  frontend-tests:
+    needs:
+    - changes
+    - short-check
+  run-code-quality:
+    needs:
+    - changes
+    - short-check
+  code-quality:
+    name: code-quality
+    needs:
+    - changes
+    - short-check
+    - run-code-quality
+  run-startup-import-smoke:
+    needs:
+    - changes
+    - short-check
+  startup-import-smoke:
+    name: startup-import-smoke
+    needs:
+    - changes
+    - short-check
+    - run-startup-import-smoke
+  run-frontend-test:
+    needs:
+    - changes
+    - short-check
+  unit-tests:
+    name: Unit & Integration Tests
+    needs:
+    - changes
+    - short-check
+    - run-frontend-test
+  run-docker-smoke:
+    needs:
+    - changes
+    - short-check
+  smoke-test:
+    name: smoke-test
+    needs:
+    - changes
+    - short-check
+    - run-docker-smoke
+  run-api-wiring:
+    needs:
+    - changes
+    - short-check
+  api-wiring:
+    name: api-wiring
+    needs:
+    - changes
+    - short-check
+    - run-api-wiring
+  run-migration-gate:
+    needs:
+    - changes
+    - short-check
+  migration-matrix:
+    name: migration-matrix
+    needs:
+    - changes
+    - short-check
+    - run-migration-gate
+  run-generated-types:
+    needs:
+    - changes
+    - short-check
+  run-auto-fix-types:
+    needs:
+    - changes
+    - run-generated-types
+  verify-generated-types:
+    name: verify-generated-types
+    needs:
+    - changes
+    - short-check
+    - run-generated-types
+  run-precommit:
+    needs: changes
+  verify-precommit-config:
+    name: verify-precommit-config
+    needs:
+    - changes
+    - run-precommit
+  run-security:
+    needs:
+    - changes
+    - short-check
+  run-codeql:
+    needs:
+    - changes
+    - short-check
+  run-ai-security-review:
+    needs:
+    - changes
+    - short-check
+  run-npm-package-tests:
+    needs:
+    - changes
+    - short-check
+  run-slm-frontend:
+    needs:
+    - changes
+    - short-check
+  deployment-check:
+    needs:
+    - changes
+    - short-check
+    - python-suite
+    - frontend-tests

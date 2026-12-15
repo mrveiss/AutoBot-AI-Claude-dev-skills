@@ -3291,33 +3291,80 @@ def cmd_land(sid):
 # ------------------------------------------------------------ --land --partial (red stack, every failure attributed)
 INFRA_CONCLUSIONS = ("cancelled", "timed_out", "startup_failure")
 LOG_STAMP_RE = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ")
-FAIL_LINE_RE = re.compile(r"^\s*(?:FAILED|ERROR|FAIL)\s+\S")
-
-
-REPORTED_RE = re.compile(r"(\d+) (?:failed|errors?)\b")
+FAIL_LINE_RE = re.compile(r"^\s*(?:FAILED|ERROR|FAIL)\s+[\w./@-]+\.(?:py|ts|tsx|js|vue)\b")
+# pytest's summary line, `=== 1 failed, 9 passed in 5s ===`
+SUMMARY_RE = re.compile(r"^=+ (.+) in [\d.]+s(?: \([\d:]+\))? =+$")
+COUNT_RE = re.compile(r"(\d+) (?:failed|errors?)\b")
+FAILURES_RE = re.compile(r"^=+ (?:FAILURES|ERRORS) =+$")
+SECTION_RE = re.compile(r"^=+ [^=].* =+$")
+CASE_RE = re.compile(r"^_+ (.+?) _+$")                                       # `_ test_name[param] _` of a failure block
+# a traceback location, `path.py:347: in test_x` / `path.py:9: AssertionError`
+LOCATION_RE = re.compile(r"^[\w./@-]+\.(?:py|ts|tsx|js|vue):\d+: ")
 LOG_END_MARKERS = ("Complete job", "Post job cleanup", "Cleaning up orphan processes")
+LOG_CUT_RE = re.compile(r"^(?:##\[\w+\])?\s*(?:the )?(?:log|output) (?:was|has been|is) truncated\b", re.I)
 FAIL_CONCLUSIONS = ("failure", "timed_out", "cancelled", "startup_failure")
-MUST_RUN_JOBS = ("python-suite", "smoke-test")
+# ci.yml job ids that must run: the shards (the python-suite aggregate fails whenever a shard does) and smoke-test
+MUST_RUN_KEYS = ("python-shard", "smoke-test")
+
+
+def failure_blocks(lines):
+    """(case names, attribution lines) of the `=== FAILURES ===` / `=== ERRORS ===` section: each `___ name ___` header
+    is one case; its traceback `path:line:` locations and `E` lines name the files. App log noise
+    (`ERROR api.x: ...`, captured-log sections) matches neither and is ignored."""
+    cases, named, inside = [], [], False
+    for l in lines:
+        if FAILURES_RE.match(l):
+            inside = True
+        elif inside and SECTION_RE.match(l):
+            inside = False
+        elif inside and (m := CASE_RE.match(l)):
+            cases.append(m.group(1))
+        elif inside and (LOCATION_RE.match(l) or l.startswith(("E ", "> "))):
+            named.append(l)
+    return cases, named
+
+
+def reported_failures(lines):
+    """The failed + error count over every pytest summary line of the log (a job may run pytest more than once)."""
+    return sum(int(n) for l in lines if (m := SUMMARY_RE.match(l)) for n in COUNT_RE.findall(m.group(1)))
 
 
 def parse_job_log(text):
     """A job log -> the dict attribute() reads (fails, ptail, atail, fblk) plus `gap`: why the failures it names cannot
-    be taken as ALL of the job's failures ("" = covered). A log is incomplete when empty, marked truncated, or without
-    the job-end markers; so are parsed ids short of the failed count the runner printed (pytest `N failed`)."""
+    be taken as ALL of the job's failures ("" = covered). A log is incomplete when empty, carrying GitHub's own
+    truncation notice, or without the job-end markers; so are parsed cases short of the failed count the pytest summary
+    printed. Test NAMES that merely say "truncated" are not a notice."""
     lines = [LOG_STAMP_RE.sub("", l) for l in text.splitlines()]
+    cases, named = failure_blocks(lines)
     fails = [l.strip().split(" ", 1)[1] for l in lines if FAIL_LINE_RE.match(l)]
-    reported = max([sum(map(int, REPORTED_RE.findall(l))) for l in lines] or [0])
-    gap = ""
-    if not text.strip() or any("truncated" in l.lower() for l in lines) or not any(m in text for m in LOG_END_MARKERS):
+    reported, seen, gap = reported_failures(lines), max(len(fails), len(cases)), ""
+    if not text.strip() or any(LOG_CUT_RE.match(l) for l in lines) or not any(m in text for m in LOG_END_MARKERS):
         gap = "its log is empty, truncated or incomplete"
-    elif len(fails) < reported:
-        gap = f"the log reports {reported} failed but only {len(fails)} failure id(s) were parsed"
-    return {"fails": fails, "ptail": lines[-PRECHECK_TAIL:], "atail": [], "gap": gap,
-            "fblk": [l for l in lines if l.startswith(("E ", "> "))][:FAILURE_LINES]}
+    elif seen < reported:
+        gap = f"the log reports {reported} failed but only {seen} failure case(s) were parsed"
+    return {"fails": fails, "ptail": [], "atail": [], "gap": gap, "fblk": named, "cases": cases, "reported": reported}
+
+
+SLUG_RE = re.compile(r"\[([a-z0-9]+(?:-[a-z0-9]+){2,})\]")      # a guard id such as `[exception-text-to-client-scan]`
+SLUG_MIN = 12
+
+
+def slug_hits(res, files_by_pr):
+    """{pr: files} of members changing a file named after a guard id the failure names. A reach/ratchet failure reports
+    `[exception-text-to-client-scan]` and the failing test's own traceback names only the generic harness; the guard's
+    files (`exception_text_to_client_*`) are the owner's. The id is read from the case headers and `E` lines, hyphens
+    become underscores, a trailing `_scan` is dropped, and a file matches when its name starts with the result."""
+    text = res["cases"] + [l for l in res["fblk"] if l.startswith("E ")]
+    slugs = {re.sub(r"_scan$", "", g.replace("-", "_")) for l in text for g in SLUG_RE.findall(l)}
+    slugs = {g for g in slugs if len(g) >= SLUG_MIN}
+    hits = {pr: sorted(f for f in fs if any(f.rsplit("/", 1)[-1].startswith(g) for g in slugs))
+            for pr, fs in files_by_pr.items()}
+    return {pr: fl for pr, fl in hits.items() if fl}
 
 
 def needs_graph(yaml_text):
-    """{job id: {"name", "needs": [ids]}} of a workflow file, or None when it cannot be read (pure)."""
+    """{job id: {"name", "needs": [ids]}} of a workflow file, or None when it cannot be read (pure). `name` is the
+    display name (the id when the job has none: a reusable-workflow call shows as `id` or `id / inner job`)."""
     try:
         import yaml
         jobs = (yaml.safe_load(yaml_text) or {}).get("jobs")
@@ -3330,12 +3377,22 @@ def needs_graph(yaml_text):
             if isinstance(j, dict)}
 
 
+def name_matches(api_name, display):
+    """True when an API job name belongs to a job of this display name. A `${{ }}` template (matrix shard, pool suffix)
+    matches as a pattern with each expression a wildcard; a plain name matches itself, `name (matrix value)` and
+    `name / inner job` (reusable workflow)."""
+    if "${{" in display:
+        parts = re.split(r"\$\{\{.*?\}\}", display)
+        return re.fullmatch(".*".join(re.escape(x) for x in parts), api_name) is not None
+    return api_name == display or api_name.startswith((display + " (", display + " / "))
+
+
 def job_key(name, graph):
-    """The ci.yml job id an API job name belongs to (matrix `name (x)`, reusable `name / inner`), or None."""
+    """The ci.yml job id an API job name belongs to, or None. An exact display name wins over a pattern."""
     for k, g in graph.items():
-        if name == g["name"] or name.startswith((g["name"] + " (", g["name"] + " / ")):
+        if name == g["name"]:
             return k
-    return None
+    return next((k for k, g in graph.items() if name_matches(name, g["name"])), None)
 
 
 def tainted_keys(by_key, graph):
@@ -3350,35 +3407,49 @@ def tainted_keys(by_key, graph):
     return {k for k in graph if bad(k)}
 
 
-def coverage_problem(rows, graph):
-    """"" when the run's red is fully visible, else why not (pure). `rows`: (id, name, conclusion) of ALL jobs. Refused:
-    no needs graph; a job that cannot be mapped to it; a `skipped` job whose transitive need failed or was skipped
-    because of a failure (its result is unknown, masked); a must-run job (python-suite and shards, smoke-test) that
-    is missing or did not RUN (success or failure). A path-filter skip whose needs are green is fine."""
-    if graph is None:
-        return "the needs graph of ci.yml in the stack tree could not be read"
+def map_rows(rows, graph):
+    """({job id: [conclusions]}, [(name, conclusion)] of the jobs the graph does not know)."""
     by_key, loose = {}, []
     for _, name, concl in rows:
         k = job_key(name, graph)
         by_key.setdefault(k, []).append(concl) if k else loose.append((name, concl))
+    return by_key, loose
+
+
+def coverage_problem(rows, graph):
+    """"" when the run's red is fully visible, else why not (pure). `rows`: (id, name, conclusion) of ALL jobs. Refused:
+    no needs graph; a skipped job the graph does not know; a `skipped` job that would have run something (it is not a
+    leaf of the graph: a leaf such as deployment-check is a post-suite gate, skipped by design whenever the suite is
+    red) whose transitive need failed, so its result is unknown (masked); a must-run job (the shards, smoke-test) that
+    is absent or never ran. A path-filter skip whose needs are green is fine. Attribution plays no part: a job that
+    was skipped has no verdict to attribute."""
+    if graph is None:
+        return "the needs graph of ci.yml in the stack tree could not be read"
+    by_key, loose = map_rows(rows, graph)
     if odd := [n for n, c in loose if c == "skipped"]:
         return f"skipped job(s) not found in the ci.yml needs graph: {', '.join(odd)}"
     bad = tainted_keys(by_key, graph)
-    masked = sorted(k for k, c in by_key.items() if all(x == "skipped" for x in c)
+    leaves = {k for k in graph if not any(k in g["needs"] for g in graph.values())}
+    masked = sorted(k for k, c in by_key.items() if k not in leaves and all(x == "skipped" for x in c)
                     and any(n in bad for n in graph[k]["needs"]))
     if masked:
-        return f"masked by an upstream failure (skipped, result unknown): {', '.join(masked)}"
-    return must_run_problem(rows)
+        failed = {k for k, c in by_key.items() if any(x in FAIL_CONCLUSIONS for x in c)}
+        roots = sorted(k for k in failed if not any(n in failed for n in graph[k]["needs"]))
+        return (f"masked/upstream-failed downstream of {', '.join(roots) or 'a failed job'}: skipped "
+                f"{', '.join(masked)} (their results are unknown)")
+    return must_run_problem(rows, graph)
 
 
-def must_run_problem(rows):
-    """"" when every must-run job ran (concluded success or failure); else the first that is missing or did not."""
-    for want in MUST_RUN_JOBS:
-        mine = [(n, c) for _, n, c in rows if n == want or n.startswith((want + " (", want + "-", want + " / "))]
-        if not mine:
+def must_run_problem(rows, graph):
+    """"" when every must-run job ran to a verdict (success or failure), read through the graph's job ids; else why."""
+    by_key, _ = map_rows(rows, graph)
+    for want in MUST_RUN_KEYS:
+        if want not in graph:
+            return f"must-run job `{want}` is not in the ci.yml needs graph"
+        if not by_key.get(want):
             return f"must-run job `{want}` is absent from the run"
-        if odd := [f"{n} [{c or 'unfinished'}]" for n, c in mine if c not in ("success", "failure")]:
-            return f"must-run job did not run to a verdict: {', '.join(odd)}"
+        if odd := sorted(set(c or "unfinished" for c in by_key[want]) - {"success", "failure"}):
+            return f"must-run job `{want}` did not run to a verdict: {', '.join(odd)}"
     return ""
 
 
@@ -3413,17 +3484,37 @@ def run_jobs(st):
     return None if rc else [tuple((l.split("\t") + ["", ""])[:3]) for l in out.splitlines()]
 
 
-def attributed_jobs(rows, files_by_pr):
-    """[{name, conclusion, who, gap}] per failing job in `rows`; a job whose log cannot be read is unattributed."""
-    jobs = []
+def downstream_failures(rows, graph):
+    """Names of failed jobs that only failed because a need failed (aggregates: `upstream failed: X=failure`, no test
+    ids of their own): at least one need is a failing job, so the cause is read from that need, not from them."""
+    if graph is None:
+        return set()
+    by_key, _ = map_rows(rows, graph)
+    failed = {k for k, c in by_key.items() if any(x in FAIL_CONCLUSIONS for x in c)}
+    return {n for _, n, c in rows if c in FAIL_CONCLUSIONS and (k := job_key(n, graph))
+            and any(d in failed for d in graph[k]["needs"])}
+
+
+def attributed_jobs(rows, files_by_pr, graph=None):
+    """[{name, conclusion, who, gap}] per failing job in `rows` that is not downstream of another failure (see
+    downstream_failures); a job whose log cannot be read is unattributed."""
+    skip, jobs = downstream_failures(rows, graph), []
     for jid, name, concl in rows:
-        if concl not in FAIL_CONCLUSIONS:
+        if concl not in FAIL_CONCLUSIONS or name in skip:
             continue
         lrc, text, _ = gh_api(f"repos/{REPO}/actions/jobs/{jid}/logs")
         res = parse_job_log(text if not lrc else "")
-        who = attribute(res, files_by_pr, with_blocks=True) if not res["gap"] else {}
+        who = attribute_log(res, files_by_pr) if not res["gap"] else {}
         jobs.append({"name": name, "conclusion": concl, "who": who, "gap": res["gap"]})
     return jobs
+
+
+def attribute_log(res, files_by_pr):
+    """attribute() over the parsed log, plus the members owning the guard a failure names (slug_hits)."""
+    who = attribute(res, files_by_pr, with_blocks=True)
+    for pr, fl in slug_hits(res, files_by_pr).items():
+        who[pr] = sorted(set(who.get(pr, [])) | set(fl))
+    return who
 
 
 def stack_graph(st):
@@ -3465,15 +3556,18 @@ def cmd_land_partial(sid):
     """`--land ID --partial` on a red stack: see land_partial; refused when any failure is unattributed or infra."""
     st = load(sid)
     refuse_partial_landed(st)
+    if mark := untested_since():
+        die(f"partial land refused: {untested_line(mark)}; a second partial land would stack untested trees")
     if (stop := split_gate(st)) is not None:
         return stop
     ensure_scratch()
     files, rows = member_files(st), run_jobs(st)
     if rows is None:
         die("partial land refused: the run's jobs could not be read")
-    jobs = attributed_jobs(rows, files)
+    graph = stack_graph(st)
+    jobs = attributed_jobs(rows, files, graph)
     why, culprits, landable = partial_plan([s["pr"] for s in st["prs"]], files, jobs, st.get("landed", []),
-                                           coverage_problem(rows, stack_graph(st)))
+                                           coverage_problem(rows, graph))
     for j in jobs:
         print(f"  {j['name']} [{j['conclusion']}]: " + ("; ".join(f"#{n}: {', '.join(fl)}" for n, fl in
                                                          sorted(j["who"].items())) or "UNATTRIBUTED"))
