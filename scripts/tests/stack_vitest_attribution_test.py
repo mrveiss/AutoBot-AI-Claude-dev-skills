@@ -91,13 +91,42 @@ class Vitest(unittest.TestCase):
         self.assertEqual((why, culprits), ("", [1, 2, 3]))
         self.assertEqual(landable, [4, 5])
 
-    def test_any_file_of_the_frontend_package_but_docs_markdown_is_a_co_culprit(self):
+    def test_any_file_of_the_frontend_package_is_a_co_culprit_and_only_outside_docs_markdown_is_clear(self):
         files = {1: {f"{FE}/src/__snapshots__/a.snap"}, 2: {f"{FE}/src/x.css"}, 3: {f"{FE}/vitest.config.mts"},
                  4: {f"{FE}/docs/guide.md"}, 5: {"docs/x.md"}, 6: {"autobot-backend/a.py"}, 7: {f"{FE}/src/a.svg"}}
         tree = set().union(*files.values()) | {f"{FE}/{SPECS[0]}"}
         who = SL.lint_who(("vitest", SPECS[0], FE), files, tree)
-        self.assertEqual(sorted(who), [1, 2, 3, 7])
+        self.assertEqual(sorted(who), [1, 2, 3, 4, 7])                 # a package-internal docs .md stays a co-culprit
         self.assertEqual(sorted(SL.lint_who(("tsc", SPECS[0], FE), files, tree)), [3])     # tsc: its own set only
+
+    def test_files_outside_the_package_vitest_can_depend_on_are_co_culprits(self):
+        files = {1: {".github/workflows/ci.yml"}, 2: {".nvmrc"}, 3: {".npmrc"}, 4: {"package.json"},
+                 5: {"vitest.workspace.ts"}, 6: {"autobot-shared-ui/src/a.svg"}, 7: {f"{FE}/src/docs/a.md"},
+                 8: {"autobot-backend/data.json"}, 9: {"scripts/x.py"}, 10: {"docs/a.md"},
+                 11: {"requirements-ci/a.txt"}}
+        tree = set().union(*files.values()) | {f"{FE}/{SPECS[0]}"}
+        self.assertEqual(sorted(SL.lint_who(("vitest", SPECS[0], FE), files, tree)), [1, 2, 3, 4, 5, 6, 7, 11])
+
+    def test_only_a_docs_header_line_is_an_unhandled_errors_gap(self):
+        text = fixture().replace(" Test Files  3", " Vitest caught an Unhandled Errors note\n Test Files  3")
+        self.assertEqual(read(text)[0]["gap"], "")
+
+    def test_land_partial_lands_only_the_landable_members(self):
+        st = {"id": "x", "prs": [{"pr": n} for n in (1, 2, 3, 4, 5)], "landed": [], "base": "b", "tip": "t"}
+
+        def land(st_, member, **k):
+            st_["landed"].append(member["pr"])
+
+        names = ("inflight_clash", "member_gates", "freeze_heads", "restore_labels", "eject_red", "retire_stack",
+                 "stack_tips", "land_report", "warn_out", "save")
+        with mock.patch.multiple(SL, **{n: mock.DEFAULT for n in names}), \
+                mock.patch.object(SL, "land_one", side_effect=land) as lo:
+            SL.inflight_clash.return_value, SL.restore_labels.return_value = {}, ([], [])
+            SL.eject_red.return_value, SL.land_report.return_value = [], 0
+            SL.land_partial(st, [1, 2, 3], [4, 5], [{"name": "vitest"}])
+            ejected = [c.args[1]["pr"] for c in SL.eject_red.call_args_list]
+        self.assertEqual([c.args[1]["pr"] for c in lo.call_args_list], [4, 5])
+        self.assertEqual(ejected, [1, 2, 3])
 
     def test_lint_beside_vitest_cases_is_a_gap_not_a_silent_lint_answer(self):
         lines = ["src/a.ts(1,2): error TS2322: x", "FAIL  " + SPECS[0] + " > s > c"]

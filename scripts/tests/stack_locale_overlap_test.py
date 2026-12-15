@@ -23,6 +23,7 @@ class Locale(unittest.TestCase):
     def setUp(self):
         self.blobs = {"main": doc()}                       # ref -> file text; absent refs = the file is absent there
         self.bases = {}                                    # ref -> its merge base with main / with the other head
+        self.calls = []                                    # every git call: the args
         self.rc = {}                                       # git subcommand -> forced return code
         SL._LOCALE_CLASH.clear()
         SL._OVERLAP_FETCHED.clear()
@@ -34,6 +35,10 @@ class Locale(unittest.TestCase):
             self.addCleanup(x.stop)
 
     def git(self, *a, **k):
+        self.calls.append(a)
+        if a[0] == "rev-parse":
+            shas = {"origin/main": "mainsha", "refs/overlap/5": "hn", "refs/overlap/7": "hm"}
+            return 0, shas.get(a[1], "") + "\n", ""
         if a[0] in self.rc:
             return self.rc[a[0]], "", "forced"
         if a[0] == "merge-base":
@@ -90,12 +95,22 @@ class Locale(unittest.TestCase):
         self.assertIn("deleted on the candidate", SL.inflight_overlap(5, [F], [("s1", {7: {F}})], "hn"))
 
     def test_the_fetch_never_touches_the_stacks_refs(self):
-        with mock.patch.object(SL, "fetch_overlap", wraps=None) as f:
-            self.clash(doc(a="X"), doc(g="Y"))
-        self.assertEqual(f.call_args[0][0], [(5, "hn"), (7, "hm")])
-        import inspect
-        self.assertNotIn("refs/stack-pr", inspect.getsource(REAL_FETCH))
-        self.assertIn("refs/overlap/", inspect.getsource(REAL_FETCH))
+        self.blobs.update(hn=doc(a="X"), hm=doc(g="Y"))
+        with mock.patch.object(SL, "fetch_overlap", REAL_FETCH):
+            self.assertEqual(SL.inflight_overlap(5, [F], [("s1", {7: {F}})], "hn"), "")
+        fetches = [c for c in self.calls if c[0] == "fetch"]
+        specs = [x for c in fetches for x in c if x.startswith("+refs/pull/")]
+        self.assertEqual(specs, ["+refs/pull/5/head:refs/overlap/5", "+refs/pull/7/head:refs/overlap/7"])
+        self.assertFalse([c for c in self.calls if any("refs/stack-pr" in x for x in c)])
+
+    def test_a_transient_failure_is_not_cached_and_a_moved_main_is_a_new_key(self):
+        self.blobs.update(hn=doc(a="X"), hm=doc(g="Y"))
+        self.rc["merge-base"] = 1
+        self.assertIn("unreadable", SL.inflight_overlap(5, [F], [("s1", {7: {F}})], "hn"))
+        self.assertEqual(SL._LOCALE_CLASH, {})
+        self.rc.clear()
+        self.assertEqual(SL.inflight_overlap(5, [F], [("s1", {7: {F}})], "hn"), "")      # re-read, not the old failure
+        self.assertIn(("mainsha", 5, "hn", 7, "hm", F), SL._LOCALE_CLASH)
 
     def test_a_pair_is_judged_once_per_planning_pass(self):
         self.blobs.update(hn=doc(a="X"), hm=doc(g="Y"))

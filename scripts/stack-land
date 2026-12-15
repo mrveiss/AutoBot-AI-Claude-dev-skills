@@ -559,7 +559,8 @@ def merge_base_sha(a, b):
 
 
 _OVERLAP_FETCHED = set()          # (pr, head) already fetched into refs/overlap/<pr> this process
-_LOCALE_CLASH = {}                # (candidate, its head, member, member head, file) -> reason: one answer per pair
+LOCALE_UNREADABLE = "file or heads unreadable, deferred"
+_LOCALE_CLASH = {}                # (origin/main sha, candidate, head, member, member head, file) -> definite verdict
 
 
 def fetch_overlap(prs):
@@ -598,7 +599,7 @@ def locale_texts(n, head, m, mh, f):
         refs = (merge_base_sha("origin/main", head), merge_base_sha("origin/main", mh), merge_base_sha(head, mh))
         base_n, base_m, anc = (locale_blob(r, f) or "{}" for r in refs)
     except (SystemExit, OSError, subprocess.SubprocessError):
-        return None, "file or heads unreadable, deferred"
+        return None, LOCALE_UNREADABLE
     return (base_n, ours, base_m, theirs, anc), ""
 
 
@@ -606,14 +607,18 @@ def locale_clash(n, head, sid, m, f):
     """"" when candidate PR n (at `head`) and member #m of in-flight stack `sid` change DISJOINT keys of locale file `f`
     and git's textual 3-way merge of the file is clean, else why not. Fail closed: an unreadable head, an unfetchable
     ref, a deleted file, a file that does not parse as JSON, a shared key or a textual conflict all defer. Answers are
-    cached per (n, m, f) at their heads, so a planning pass costs one fetch per candidate and one read per pair."""
+    cached per (n, m, f) at their heads and origin/main: one fetch per candidate and one read per pair per pass."""
     mh = next((x["head"] for x in (stack_state(sid) or {}).get("prs", []) if x["pr"] == m), None)
     if not head or not mh:
-        return "file or heads unreadable, deferred"
-    key = (n, head, m, mh, f)
-    if key not in _LOCALE_CLASH:
-        _LOCALE_CLASH[key] = locale_clash_reason(n, head, m, mh, f)
-    return _LOCALE_CLASH[key]
+        return LOCALE_UNREADABLE
+    main = git("rev-parse", "origin/main")[1].strip()
+    key = (main, n, head, m, mh, f)
+    if key in _LOCALE_CLASH:
+        return _LOCALE_CLASH[key]
+    why = locale_clash_reason(n, head, m, mh, f)
+    if main and why != LOCALE_UNREADABLE:           # only a definite verdict is cached, never a transient failure
+        _LOCALE_CLASH[key] = why
+    return why
 
 
 def locale_clash_reason(n, head, m, mh, f):
@@ -3985,7 +3990,8 @@ def lint_gap(lines, lint_any):
 VITEST_FAIL_RE = re.compile(r"^FAIL\s+(\S+" + TSC_EXT + r") > \S.*$")
 VITEST_TESTS_RE = re.compile(r"^Tests\s+(\d+) failed\b")
 VITEST_FILES_RE = re.compile(r"^Test Files\s+(\d+) failed\b")
-VITEST_ERRORS_RE = re.compile(r"^Errors\s+\d+ errors?\b|Unhandled Errors?\b")     # exit 1 with every case parsing clean
+# exit 1 with every case parsing clean: the `Errors  N errors` summary or the `⎯⎯ Unhandled Errors ⎯⎯` header line
+VITEST_ERRORS_RE = re.compile(r"^Errors\s+\d+ errors?\b|^\u23af+\s*Unhandled Errors?\s*\u23af+$")
 
 
 def vitest_gap(lines):
@@ -4302,16 +4308,22 @@ def lint_who(item, files_by_pr, repo_files):
     return who
 
 
+# Files that cannot change a vitest run: Python sources and stubs, requirements files, and anything under the backend
+# package. Every other changed file is a vitest co-culprit (root workflows, .nvmrc, .npmrc, package*.json,
+# vitest.workspace.*, sibling frontend packages' assets): fail closed, the exemption list is the precise one.
+VITEST_BACKEND_ONLY_RE = re.compile(r"^autobot-backend/|\.pyi?$|(?:^|/)requirements[^/]*\.txt$")
+
+
 def lint_co_culprit(kind, f, wd, path):
     """True when changed file `f` makes its member a co-culprit of a lint line at `path`. tsc: any TS_AFFECTING_RE file.
-    vitest fails from snapshots, styles, html, svg, yaml fixtures, vitest.config.* and setup files too, so any file
-    under the spec's package (wd, else the resolved path's top directory) counts, plus the tsc set elsewhere (a
-    shared types package); only docs/*.md is clear. Fail closed."""
+    vitest can depend on files in and outside its package (snapshots, styles, fixtures, vitest.config.*, root
+    workflows and tool-version files), so every changed file is one except VITEST_BACKEND_ONLY_RE files and `.md`
+    under a `docs/` directory OUTSIDE the spec's package (wd, else the resolved path's top directory). Fail closed."""
     if kind == "vitest":
         pkg = (wd or path.split("/", 1)[0]) + "/"
-        if f.endswith(".md") and "docs" in f.split("/")[:-1]:
+        if f.endswith(".md") and "docs" in f.split("/")[:-1] and not f.startswith(pkg):
             return False
-        return f.startswith(pkg) or bool(TS_AFFECTING_RE.search(f.rsplit("/", 1)[-1]))
+        return not VITEST_BACKEND_ONLY_RE.search(f)
     return kind == "tsc" and bool(TS_AFFECTING_RE.search(f.rsplit("/", 1)[-1]))
 
 
