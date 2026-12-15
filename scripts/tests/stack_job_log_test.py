@@ -166,9 +166,44 @@ class Flake8(unittest.TestCase):
         log = self.f8(f"{BE}/api/embeddings.py:1:1: E501 long", EXIT.format(1))
         self.assertIn("total of None", SL.parse_job_log(log)["gap"])
 
-    def test_an_unindented_source_line_before_its_caret_is_accepted(self):
-        log = self.f8(f"{BE}/api/embeddings.py:1:1: E501 long", "x = 1", "^", "1     E501 long", "1", EXIT.format(1))
-        self.assertEqual(SL.parse_job_log(log)["gap"], "")
+    def test_an_indented_source_line_before_its_caret_is_accepted_an_unindented_one_is_a_gap(self):
+        tail = (f"{BE}/api/embeddings.py:1:1: E501 long", "{}", "^", "1     E501 long", "1", EXIT.format(1))
+        ok = stamped(*(x.format("    x = 1") for x in tail), head=self.HEAD)
+        self.assertEqual(SL.parse_job_log(ok)["gap"], "")
+        bad = stamped(*(x.format("error: something fatal") for x in tail), head=self.HEAD)       # Q5
+        self.assertIn("non-lint output", SL.parse_job_log(bad)["gap"])
+
+
+class Continuations(unittest.TestCase):
+    TS = "##[error]src/stores/foo.ts(1,1): error TS2322: x"
+    BANNER = ("", "> autobot-vue@0.0.1 type-check", "> vue-tsc --noEmit -p tsconfig.app.json", "")
+
+    def gap(self, *lines, pre=()):
+        return SL.parse_job_log(stamped(*pre, *lines, EXIT.format(2)))["gap"]
+
+    def test_a_real_tsc_continuation_is_accepted(self):                                           # Q4
+        self.assertEqual(self.gap(self.TS, "  Type 'string' is not assignable to type 'number'."), "")
+        self.assertEqual(self.gap(self.TS, "  Property 'x' is missing in type", "    Did you mean 'y'?"), "")
+
+    def test_an_indented_non_tsc_line_after_a_lint_line_is_a_gap(self):
+        self.assertIn("non-lint output", self.gap(self.TS, "  3:1  error  no-undef 'x' is not defined"))        # Q1
+        self.assertIn("non-lint output", self.gap(self.TS, "  Error: Build failed with 2 errors"))             # Q2
+        self.assertIn("non-lint output", self.gap(self.TS, "    FAIL tests/a.spec.ts"))
+
+    def test_a_continuation_after_a_flake8_line_is_a_gap(self):
+        head = ("##[group]Run flake8", "##[endgroup]")
+        log = stamped(f"{BE}/api/embeddings.py:1:1: E501 long", "  Type 'x' is not assignable", "1", EXIT.format(1),
+                      head=head)
+        self.assertIn("non-lint output", SL.parse_job_log(log)["gap"])
+
+    def test_the_npm_banner_is_accepted_only_in_its_shape(self):
+        self.assertEqual(self.gap(self.TS, pre=self.BANNER), "")
+        self.assertIn("before its lint lines", self.gap(self.TS, pre=("> FAIL build failed",)))              # Q6
+        self.assertIn("before its lint lines", self.gap(self.TS, pre=("> autobot-vue@0.0.1 type-check", "x")))
+
+    def test_a_vue_tsc_summary_table_is_accepted(self):
+        self.assertEqual(self.gap(self.TS, "Found 1 error in src/stores/foo.ts:1", "", "Errors  Files",
+                                  "     1  src/stores/foo.ts:1"), "")
 
 
 class Resolve(unittest.TestCase):

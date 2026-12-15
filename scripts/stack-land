@@ -3482,12 +3482,21 @@ FLAKE8_STAT_RE = re.compile(r"^\d+\s+[A-Z]+\d+ .*$")           # `--statistics` 
 TSC_TRAILER_RE = re.compile(r"^(?:Found \d+ errors? in .*|Errors\s+Files)$")     # tsc / vue-tsc summary, tsc only
 
 
+# tsc elaboration lines (indented, under an error line) and vue-tsc's `Errors  Files` table rows
+TSC_CONT_RE = re.compile(r"^\s+(?:Type '|Types of |Property '|Argument of |Did you mean|The expected |Overload \d|"
+                         r"No overload|Object literal|Index signature|Parameter '|Variable '|Cannot |Required in|"
+                         r"'[^']+' (?:is|are|was) |Expected \d|Consider |Type parameter|Missing |Excess )")
+TSC_ROW_RE = re.compile(r"^\s+\d+\s+\S+:\d+$")
+NPM_BANNER_RE = re.compile(r"^> [\w@./-]+@\S+ [\w:-]+$")     # `> autobot-vue@0.0.1 type-check`; its script line follows
+
+
 def after_lint_kind(l, prev, nxt, last=False, kind="", seen=()):
     """What a non-blank, non-lint line after the first lint line is, given the kind of the previous one, the next raw
     line, the tool `kind` of the last lint line and the kinds already `seen`: "total" (bare flake8 count, only the
     step's LAST non-blank line apart from the echo), "echo" (the workflow's exact flake8 echo, once, after the total),
-    "trailer" (flake8 statistics before its total / tsc summary after tsc lines), "caret", "cont" (indented
-    continuation of a lint line), "source" (an unindented source line before its caret), or None (unread output)."""
+    "trailer" (flake8 statistics before its total / tsc summary after tsc lines), "caret", "cont" (a tsc elaboration
+    line after a tsc line, or a vue-tsc table row after its summary), "source" (flake8's INDENTED source line before
+    its caret), or None (unread output: an indented line is not a continuation unless it has a tsc shape)."""
     t = l.strip()
     if t == FLAKE8_ECHO:
         return "echo" if "total" in seen and "echo" not in seen else None
@@ -3498,9 +3507,12 @@ def after_lint_kind(l, prev, nxt, last=False, kind="", seen=()):
         return "trailer"
     if CARET_RE.match(l) and prev in ("lint", "source"):
         return "caret"
-    if prev in ("lint", "cont") and l[:1].isspace():
+    if kind == "tsc" and ((prev in ("lint", "cont") and TSC_CONT_RE.match(l)) or
+                          (prev in ("trailer", "cont") and TSC_ROW_RE.match(l))):
         return "cont"
-    return "source" if prev == "lint" and nxt is not None and CARET_RE.match(nxt) else None
+    if kind == "flake8" and prev == "lint" and l[:1].isspace() and nxt is not None and CARET_RE.match(nxt):
+        return "source"
+    return None
 
 
 def step_lint(body):
@@ -3508,7 +3520,7 @@ def step_lint(body):
     step's failures ("" = they are). Before the first lint line only blanks and `> ` npm banners are allowed; after it
     only lint lines and what after_lint_kind accepts. Anything else is output this parser does not read. flake8
     prints a total (count=True): it must equal the lines parsed."""
-    items, prev, total, seen = [], "", None, set()
+    items, prev, total, seen, banner = [], "", None, set(), False
     end = max((i for i, l in enumerate(body) if l.strip() and l.strip() != FLAKE8_ECHO), default=-1)
     for i, l in enumerate(body):
         t = l.strip()
@@ -3518,8 +3530,9 @@ def step_lint(body):
         elif not t:
             continue
         elif not items:
-            if not t.startswith("> ") and t != "##[endgroup]":
+            if not (t == "##[endgroup]" or NPM_BANNER_RE.match(t) or (banner and t.startswith("> "))):
                 return items, "the failing step prints output before its lint lines that this parser does not read"
+            banner = bool(NPM_BANNER_RE.match(t))
         elif not (prev := after_lint_kind(l, prev, body[i + 1] if i + 1 < len(body) else None, i == end,
                                           items[-1][0], seen)):
             return items, f"the failing step prints non-lint output after its lint lines ({t[:60]!r})"
