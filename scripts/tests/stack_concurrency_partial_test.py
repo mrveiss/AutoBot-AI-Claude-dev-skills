@@ -106,13 +106,17 @@ class PartialSelection(unittest.TestCase):
     def test_landable_are_non_culprits_touching_no_failing_file_in_stack_order(self):
         why, culprits, landable = SL.partial_plan(self.ORDER, self.FILES, [self.job({2: ["t_b.py"]})])
         self.assertEqual((why, culprits), ("", [2]))
-        self.assertEqual(landable, [1, 3, 4])           # #4 touches b.py, but only t_b.py is named
-        self.assertEqual(SL.partial_plan(self.ORDER, self.FILES, [self.job({2: ["b.py"]})])[2], [1, 3])   # b.py named
+        self.assertEqual(landable, [1, 3])        # #4 shares b.py with culprit #2: untested tree, held back
+        self.assertEqual(SL.partial_plan(self.ORDER, self.FILES, [self.job({2: ["b.py"]})])[2], [1, 3])
+
+    def test_member_after_a_culprit_stays_eligible_when_it_shares_no_file(self):
+        files = {1: {"a.py"}, 2: {"b.py"}, 3: {"c.py"}}
+        self.assertEqual(SL.partial_plan([1, 2, 3], files, [self.job({2: ["b.py"]})])[2], [1, 3])
 
     def test_member_touching_a_named_file_is_held_back_even_if_unattributed(self):
         files = {**self.FILES, 3: {"c.py", "t_b.py"}}
         _, culprits, landable = SL.partial_plan(self.ORDER, files, [self.job({2: ["t_b.py"]})])
-        self.assertEqual(landable, [1, 4])
+        self.assertEqual(landable, [1])          # #3 names t_b.py; #4 shares b.py with culprit #2
 
     def test_unattributed_failure_refuses_and_names_it(self):
         why, _, landable = SL.partial_plan(self.ORDER, self.FILES, [self.job({2: ["b.py"]}), self.job({}, name="lint")])
@@ -134,22 +138,197 @@ class PartialSelection(unittest.TestCase):
         self.assertEqual((culprits, landable), ([1, 3], [2]))
 
     def test_job_log_parse_feeds_attribute(self):
-        log = "2026-12-15T10:00:00.1234567Z FAILED repo_tests/t_b.py::test_x - assert\n2026-12-15T10:00:01Z E  boom\n"
+        log = ("2026-12-15T10:00:00.1234567Z FAILED repo_tests/t_b.py::test_x - assert\n2026-12-15T10:00:01Z E  boom\n"
+               "2026-12-15T10:00:02Z Post job cleanup.\n")
         res = SL.parse_job_log(log)
+        self.assertEqual(res["gap"], "")
         self.assertEqual(res["fails"], ["repo_tests/t_b.py::test_x - assert"])
         self.assertEqual(SL.attribute(res, {2: {"repo_tests/t_b.py"}, 3: {"c.py"}}, True), {2: ["repo_tests/t_b.py"]})
 
 
+class LogCoverage(unittest.TestCase):
+    END = "Post job cleanup.\n"
+
+    def test_truncated_or_empty_or_unfinished_log_is_a_gap(self):
+        self.assertTrue(SL.parse_job_log("")["gap"])
+        self.assertTrue(SL.parse_job_log("FAILED a.py::t\n[log truncated]\n" + self.END)["gap"])
+        self.assertTrue(SL.parse_job_log("FAILED a.py::t\n")["gap"])          # no job-end marker
+
+    def test_fewer_parsed_failures_than_reported_is_a_gap(self):
+        log = "FAILED a.py::t1\n==== 3 failed, 9 passed in 5s ====\n" + self.END
+        self.assertIn("reports 3 failed but only 1", SL.parse_job_log(log)["gap"])
+        ok = "FAILED a.py::t1\nFAILED a.py::t2\n==== 2 failed, 9 passed ====\n" + self.END
+        self.assertEqual(SL.parse_job_log(ok)["gap"], "")
+
+    def test_a_gap_makes_the_job_unattributed_and_refuses(self):
+        job = {"name": "python-suite", "conclusion": "failure", "who": {}, "gap": "its log is empty, truncated"}
+        why, _, landable = SL.partial_plan([1], {1: {"a.py"}}, [job])
+        self.assertIn("unattributed failure: python-suite", why)
+        self.assertEqual(landable, [])
+        job["who"] = {1: ["a.py"]}
+        self.assertIn("unattributed", SL.partial_plan([1], {1: {"a.py"}}, [job])[0])   # a gap wins over a partial match
+
+
+CI_YML = """
+jobs:
+  gate: {name: gate, runs-on: x}
+  lint: {runs-on: x, needs: gate}
+  python-suite: {runs-on: x, needs: [gate]}
+  smoke-test: {runs-on: x, needs: [gate]}
+  docs: {runs-on: x, needs: lint}
+  ci-gate: {runs-on: x, needs: [docs, python-suite]}
+"""
+
+
+class MaskedJobs(unittest.TestCase):
+    G = SL.needs_graph(CI_YML)
+
+    def rows(self, **c):
+        base = {"gate": "success", "lint": "success", "python-suite": "success", "smoke-test": "success",
+                "docs": "success", "ci-gate": "success"}
+        return [("1", n, v) for n, v in {**base, **c}.items()]
+
+    def test_graph_reads_needs_and_names(self):
+        self.assertEqual(self.G["lint"]["needs"], ["gate"])
+        self.assertEqual(self.G["ci-gate"]["needs"], ["docs", "python-suite"])
+
+    def test_unreadable_graph_refuses(self):
+        self.assertIn("could not be read", SL.coverage_problem(self.rows(), None))
+        self.assertIsNone(SL.needs_graph("jobs: [not a mapping"))
+
+    def test_gate_failure_with_downstream_skipped_is_refused(self):
+        rows = self.rows(gate="failure", lint="skipped", **{"python-suite": "skipped", "smoke-test": "skipped",
+                                                            "docs": "skipped", "ci-gate": "skipped"})
+        why = SL.coverage_problem(rows, self.G)
+        self.assertIn("masked by an upstream failure", why)
+        self.assertIn("docs", why)
+        # and the plan refuses on it, whatever else is attributed
+        job = {"name": "gate", "conclusion": "failure", "who": {1: ["a.py"]}, "gap": ""}
+        self.assertIn("run coverage", SL.partial_plan([1, 2], {1: {"a.py"}, 2: {"b.py"}}, [job], coverage=why)[0])
+
+    def test_transitive_mask_through_a_skipped_chain(self):
+        rows = self.rows(**{"python-suite": "failure", "ci-gate": "skipped"})
+        self.assertIn("ci-gate", SL.coverage_problem(rows, self.G))
+
+    def test_path_filter_skip_with_green_needs_is_fine(self):
+        self.assertEqual(SL.coverage_problem(self.rows(docs="skipped", **{"ci-gate": "skipped"}), self.G), "")
+        self.assertEqual(SL.coverage_problem(self.rows(lint="skipped", docs="skipped"), self.G), "")
+
+    def test_must_run_jobs_must_run_and_a_failing_shard_is_a_verdict(self):
+        self.assertEqual(SL.coverage_problem(self.rows(**{"python-suite": "failure"}), self.G), "")
+        self.assertIn("python-suite", SL.coverage_problem(self.rows(**{"python-suite": "cancelled"}), self.G))
+        self.assertIn("`smoke-test` is absent", SL.must_run_problem([("1", "python-suite (1/4)", "success")]))
+        shard = [("1", "python-suite (1/4)", "failure"), ("2", "smoke-test", "success")]
+        self.assertEqual(SL.must_run_problem(shard), "")
+
+    def test_unmappable_skipped_job_refuses(self):
+        rows = self.rows() + [("9", "mystery", "skipped")]
+        self.assertIn("mystery", SL.coverage_problem(rows, self.G))
+
+
+class UntestedMainMarker(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patch = mock.patch.object(SL, "STATE", Path(self.tmp.name))
+        self.patch.start()
+        self.pcm = mock.Mock(write_atomic=lambda p, t: Path(p).write_text(t, encoding="utf-8"))
+        self.pcp = mock.patch.object(SL, "pc", return_value=self.pcm)
+        self.pcp.start()
+
+    def tearDown(self):
+        self.pcp.stop(); self.patch.stop(); self.tmp.cleanup()
+
+    def test_mark_print_and_clear_only_by_the_verifying_stack(self):
+        with mock.patch("builtins.print") as pr:
+            SL.mark_untested("s1")
+            self.assertEqual(SL.untested_since(), "s1")
+            SL.clear_untested({"id": "s2", "verifies_partial": ""})       # built before the mark: not the verifier
+            self.assertEqual(SL.untested_since(), "s1")
+            SL.clear_untested({"id": "s3", "verifies_partial": "s1"})
+        self.assertEqual(SL.untested_since(), "")
+        pr.assert_any_call("main untested since partial land of s1: next stack run is the verification")
+
+    def test_marker_is_not_a_stack_state_file(self):
+        SL.mark_untested("s1") if False else (SL.STATE / f".{SL.UNTESTED}").write_text("s1", encoding="utf-8")
+        self.assertEqual(list(SL.STATE.glob("*.json")), [])
+
+
+class StackSlots(unittest.TestCase):
+    ST = {"id": "s1", "run_id": 5, "prs": [{"pr": 1}], "landed": [], "created": "2026-01-01T00:00:00"}
+
+    def test_green_but_unlanded_stack_still_holds_its_slot(self):
+        with mock.patch.object(SL, "run_info", return_value=("completed", "success", "", "")):
+            self.assertTrue(SL.stack_in_flight(self.ST))
+
+    def test_partial_landed_stack_holds_nothing(self):
+        self.assertFalse(SL.stack_in_flight({**self.ST, "partial_landed": {"culprits": [1]}}))
+
+    def test_unreadable_run_ages_out_with_one_warning_line(self):
+        with mock.patch.object(SL, "run_info", side_effect=SystemExit(1)), mock.patch("builtins.print") as pr:
+            self.assertFalse(SL.stack_in_flight(self.ST))                  # created long ago: past the 6h default
+            fresh = {**self.ST, "created": SL.datetime.datetime.now().isoformat()}
+            self.assertTrue(SL.stack_in_flight(fresh))
+        self.assertEqual(pr.call_count, 1)
+        self.assertIn("not counted as in flight", pr.call_args.args[0])
+
+    def test_unreadable_changed_files_defer_fail_closed(self):
+        self.assertIn("unreadable", SL.inflight_overlap(7, None, [("s1", {1: {"a.py"}})]))
+        facts = lambda n: {"headRefOid": "h" * 40}
+        with mock.patch.object(SL, "pr_facts", side_effect=facts), mock.patch.object(SL, "check_pr", return_value=[]), \
+                mock.patch.object(SL, "behind_by", return_value=0), \
+                mock.patch.object(SL, "pr_files", return_value=None), \
+                mock.patch("builtins.print") as pr:
+            ok, stop = SL.plan_prs([7], 8, [], [("s1", {1: {"a.py"}})])
+        self.assertEqual(ok, [])
+        self.assertTrue(any(str(c.args[0]).startswith("DEFERRED #7") for c in pr.call_args_list))
+
+    def test_chained_parent_counts_toward_the_limit(self):
+        a = mock.Mock(prs=[7], build=True, plan=False, on="p", max=8)
+        with mock.patch.object(SL, "inflight_stacks", return_value=[{"id": "p"}, {"id": "q"}]), \
+                mock.patch.object(SL, "die", side_effect=SystemExit(1)) as die:
+            with self.assertRaises(SystemExit):
+                SL.dispatch_plan_build(a)
+        self.assertIn("at most 2", die.call_args.args[0])
+
+
+class PartialLandedRefusal(unittest.TestCase):
+    def test_land_and_split_refuse_a_partially_landed_stack(self):
+        st = {"id": "s1", "partial_landed": {"culprits": [2]}, "landed": [1], "prs": []}
+        with mock.patch.object(SL, "load", return_value=st):
+            for fn in (SL.cmd_land, SL.cmd_split, SL.cmd_land_partial):
+                with self.assertRaises(SystemExit):
+                    fn("s1")
+
+    def test_land_partial_marks_untested_retires_and_flags_the_stack(self):
+        st = {"id": "s1", "base": "m", "landed": [], "branch": "stack/s1", "tip": "t",
+              "prs": [{"pr": n, "head": f"h{n}", "tree": "t"} for n in (1, 2)]}
+        def land(st, s, tree_check=True):
+            st["landed"].append(s["pr"])
+        with mock.patch.object(SL, "member_gates", return_value=[1]), mock.patch.object(SL, "freeze_heads"), \
+                mock.patch.object(SL, "restore_labels", return_value=([], [])), \
+                mock.patch.object(SL, "land_one", land), \
+                mock.patch.object(SL, "eject_red", return_value=[]), mock.patch.object(SL, "mark_untested") as mark, \
+                mock.patch.object(SL, "save"), mock.patch.object(SL, "retire_stack", return_value=[]) as retire, \
+                mock.patch("builtins.print"):
+            SL.land_partial(st, [2], [1], [{"name": "j"}])
+        mark.assert_called_once_with("s1")
+        retire.assert_called_once()
+        self.assertEqual(st["partial_landed"]["culprits"], [2])
+
+
 class PartialLand(unittest.TestCase):
     def test_lands_each_member_at_its_own_head_without_the_tree_check_and_labels_culprits(self):
-        st = {"id": "s1", "base": "m", "landed": [],
+        st = {"id": "s1", "base": "m", "landed": [], "branch": "stack/s1", "tip": "t",
               "prs": [{"pr": n, "head": f"h{n}", "tree": f"t{n}"} for n in (1, 2, 3)]}
         calls = []
         with mock.patch.object(SL, "member_gates", return_value=[1, 3]) as gates, \
                 mock.patch.object(SL, "freeze_heads"), mock.patch.object(SL, "restore_labels", return_value=([], [])), \
                 mock.patch.object(SL, "land_one", side_effect=lambda st, s, tree_check=True:
                                   calls.append((s["pr"], tree_check)) or st["landed"].append(s["pr"])), \
-                mock.patch.object(SL, "eject_red", return_value=[]) as eject, mock.patch("builtins.print"):
+                mock.patch.object(SL, "eject_red", return_value=[]) as eject, mock.patch.object(SL, "save"), \
+                mock.patch.object(SL, "mark_untested"), mock.patch.object(SL, "retire_stack", return_value=[]), \
+                mock.patch("builtins.print"):
             rc = SL.land_partial(st, [2], [1, 3], [{"name": "j"}])
         self.assertEqual(calls, [(1, False), (3, False)])
         self.assertEqual(gates.call_args.args[1], {1, 3})
