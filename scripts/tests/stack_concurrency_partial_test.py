@@ -330,6 +330,7 @@ class PartialLandedRefusal(unittest.TestCase):
               "prs": [{"pr": n, "head": f"h{n}", "tree": "t"} for n in (1, 2)]}
         def land(st, s, tree_check=True):
             st["landed"].append(s["pr"])
+            SL.mark_landing_untested(st)         # land_one's own marker: written at the first recorded merge
         with mock.patch.object(SL, "member_gates", return_value=[1]), mock.patch.object(SL, "freeze_heads"), \
                 mock.patch.object(SL, "restore_labels", return_value=([], [])), \
                 mock.patch.object(SL, "land_one", land), \
