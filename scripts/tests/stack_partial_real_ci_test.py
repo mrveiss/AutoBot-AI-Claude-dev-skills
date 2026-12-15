@@ -226,6 +226,7 @@ class PartialCommand(unittest.TestCase):
         from unittest import mock
         with mock.patch.object(SL, "load", return_value={"id": "s2", "prs": []}), \
                 mock.patch.object(SL, "untested_since", return_value="s1"), \
+                mock.patch.object(SL, "note_attributed_culprits"), \
                 mock.patch.object(SL, "split_gate") as gate, mock.patch.object(SL, "run_jobs") as rj, \
                 mock.patch.object(SL, "die", side_effect=SystemExit(1)) as die:
             with self.assertRaises(SystemExit):
@@ -261,7 +262,7 @@ class SecondPartialLand(unittest.TestCase):
         from unittest import mock
         with mock.patch.object(SL, "load", return_value={"id": "s2", "prs": []}), \
                 mock.patch.object(SL, "untested_since", return_value="s1"), \
-                mock.patch.object(SL, "split_gate") as gate:
+                mock.patch.object(SL, "note_attributed_culprits"), mock.patch.object(SL, "split_gate") as gate:
             with self.assertRaises(SystemExit):
                 SL.cmd_land_partial("s2")
         gate.assert_not_called()
