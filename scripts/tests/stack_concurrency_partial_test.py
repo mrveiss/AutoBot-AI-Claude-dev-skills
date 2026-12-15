@@ -243,6 +243,79 @@ class LogCoverage(unittest.TestCase):
         self.assertIn("unattributed", SL.partial_plan([1], {1: {"a.py"}}, [job])[0])   # a gap wins over a partial match
 
 
+class JobLogFetchAndLint(unittest.TestCase):
+    """Real log shapes: ANSI-escaped job logs, tsc, flake8, and a guard assertion naming a file."""
+    END = "2026-12-15T10:00:09Z Post job cleanup.\n"
+    ESC = "\x1b[36;1m"
+    RST = "\x1b[0m"
+    FILES = {1: {"autobot-frontend/src/utils/documentTitle.ts"}, 2: {"autobot-backend/api/embeddings.py"},
+             3: {"autobot_shared/release_info.py"}, 4: {"docs/x.md"}}
+
+    def stamped(self, *lines):
+        return "".join(f"2026-12-15T10:00:0{i}.1234567Z {l}\n" for i, l in enumerate(lines)) + self.END
+
+    def who(self, text, files=None):
+        res = SL.parse_job_log(text)
+        return res["gap"], SL.attribute_log(res, files or self.FILES), res
+
+    def test_fetch_passes_allow_escape_sequences_and_strips_ansi(self):
+        raw = f"{self.ESC}##[group]Run x{self.RST}\nplain\n"
+        with mock.patch.object(SL, "gh_api", return_value=(0, raw, "")) as g:
+            rc, text = SL.fetch_job_log(77)
+        self.assertIn("--allow-escape-sequences", g.call_args.args)
+        self.assertTrue(g.call_args.args[0].endswith("/actions/jobs/77/logs"))
+        self.assertEqual((rc, text), (0, "##[group]Run x\nplain\n"))
+
+    def test_attributed_jobs_reads_the_log_through_the_helper(self):
+        log = self.stamped("##[error]src/utils/documentTitle.ts(19,61): error TS2551: Property 'x' does not exist")
+        rows = [(5, "frontend-vitest", "failure")]
+        with mock.patch.object(SL, "fetch_job_log", return_value=(0, log)) as f:
+            jobs = SL.attributed_jobs(rows, self.FILES)
+        f.assert_called_once_with(5)
+        self.assertEqual((jobs[0]["gap"], jobs[0]["who"]), ("", {1: ["autobot-frontend/src/utils/documentTitle.ts"]}))
+
+    def test_a_failed_fetch_stays_a_gap(self):
+        with mock.patch.object(SL, "fetch_job_log", return_value=(1, "")):
+            self.assertTrue(SL.attributed_jobs([(5, "j", "failure")], self.FILES)[0]["gap"])
+
+    def test_ansi_escaped_ts_error_is_attributed_by_path_suffix(self):
+        line = f"{self.ESC}##[error]{self.RST}src/utils/documentTitle.ts(19,61): error TS2551: nope"
+        gap, who, _ = self.who(self.stamped(line))
+        self.assertEqual((gap, who), ("", {1: ["autobot-frontend/src/utils/documentTitle.ts"]}))
+
+    def test_flake8_line_is_attributed_to_the_member_changing_the_file(self):
+        line = "autobot-backend/api/embeddings.py:323:121: E501 line too long (130 > 120)"
+        gap, who, _ = self.who(self.stamped(line))
+        self.assertEqual((gap, who), ("", {2: ["autobot-backend/api/embeddings.py"]}))
+
+    def test_guard_assertion_naming_a_file_is_attributed(self):
+        log = self.stamped("=== FAILURES ===", "_ test_release_info_home _", "t_guard.py:9: in test_release_info_home",
+                           "E AssertionError: #18093 x outside its canonical home: "
+                           "['autobot_shared/release_info.py:111']",
+                           "=== 1 failed, 4 passed in 1.00s ===")
+        gap, who, _ = self.who(log)
+        self.assertEqual((gap, who), ("", {3: ["autobot_shared/release_info.py"]}))
+
+    def test_unknown_lint_path_is_unattributed_and_refuses(self):
+        log = self.stamped("##[error]src/other/nobody.ts(1,2): error TS2304: Cannot find name")
+        job = {"name": "vitest", "conclusion": "failure", "gap": SL.parse_job_log(log)["gap"],
+               "cases": SL.attribute_cases(SL.parse_job_log(log), self.FILES), "who": {}}
+        why, _, landable = SL.partial_plan([1, 2, 3, 4], self.FILES, [job])
+        self.assertIn("unattributed failure: vitest", why)
+        self.assertEqual(landable, [])
+
+    def test_suffix_match_is_on_a_path_boundary(self):
+        self.assertTrue(SL.path_ends_with("autobot-frontend/src/a.ts", "src/a.ts"))
+        self.assertFalse(SL.path_ends_with("autobot-frontend/src/xa.ts", "a.ts"))
+        self.assertFalse(SL.path_ends_with("src/a.ts", ""))
+
+    def test_a_truncated_or_incomplete_log_with_lint_lines_is_still_a_gap(self):
+        line = "src/utils/documentTitle.ts(19,61): error TS2551: x\n"
+        self.assertTrue(SL.parse_job_log(line)["gap"])                                  # no job-end marker
+        self.assertTrue(SL.parse_job_log(line + "The log was truncated\n" + self.END)["gap"])
+        self.assertTrue(SL.parse_job_log(f"{self.ESC}{self.RST}\n")["gap"])
+
+
 class UntestedMainMarker(unittest.TestCase):
     def setUp(self):
         import tempfile
