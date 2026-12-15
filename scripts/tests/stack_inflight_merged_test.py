@@ -11,7 +11,8 @@ ld = importlib.machinery.SourceFileLoader("sl_inflight", str(SCRIPTS / "stack-la
 SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("sl_inflight", ld))
 ld.exec_module(SL)
 
-GREEN = ("completed", "success", "", "")
+TIP = "t" * 40
+GREEN = ("completed", "success", TIP, "")
 RED = ("completed", "failure", "", "")
 
 
@@ -173,7 +174,7 @@ class MainGreenViaLandedStack(unittest.TestCase):
         self.d = Path(tmp.name)
 
     def put(self, **kw):
-        st = {**stack("L1", prs=(1, 2)), "landed": [1, 2], "expected_main": self.BASE, **kw}
+        st = {**stack("L1", prs=(1, 2)), "landed": [1, 2], "expected_main": self.BASE, "tip": TIP, **kw}
         (self.d / "L1.json").write_text(json.dumps(st), encoding="utf-8")
 
     def why(self, run=GREEN, direct="no completed ci.yml run at base aaaaaaaaa"):
@@ -196,6 +197,10 @@ class MainGreenViaLandedStack(unittest.TestCase):
     def test_direct_green_run_still_accepted_without_a_stack(self):
         why, _ = self.why(direct="")
         self.assertEqual(why, "")
+
+    def test_green_run_of_a_different_head_is_not_evidence(self):
+        self.put()
+        self.assertNotEqual(self.why(run=("completed", "success", "f" * 40, ""))[0], "")
 
     def test_red_or_partly_landed_stack_is_not_evidence(self):
         self.put()

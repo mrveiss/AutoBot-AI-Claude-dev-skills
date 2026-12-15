@@ -4037,18 +4037,19 @@ def split_finish(st):
 
 def landed_stack_green(sha):
     """Id of a fully LANDED stack whose resulting main (`expected_main`) is `sha` and whose ci.yml run concluded
-    success, else "". CI runs only on landing stacks, so that green run IS the evidence for main at `sha`. A state
-    file or run that cannot be read is skipped, never an error."""
+    success on the stack's own tip (run head_sha == `tip`, set once at build), else "".
+    CI runs only on landing stacks, so that green run IS the evidence for main at `sha`. A state file or run that
+    cannot be read is skipped, never an error."""
     for f in sorted(STATE.glob("*.json"), reverse=True):
         try:
             st = json.loads(f.read_text(encoding="utf-8"))
             if st.get("expected_main") != sha or not st.get("run_id") or not st.get("landed") \
                     or not all(x["pr"] in st["landed"] for x in st["prs"]):
                 continue
-            status, concl = run_info(st)[:2]
+            status, concl, head = run_info(st)[:3]
         except (ValueError, KeyError, SystemExit):
             continue
-        if (status, concl) == ("completed", "success"):
+        if (status, concl, head) == ("completed", "success", st.get("tip")):   # the run CI'd the stack's own tip
             return st["id"]
     return ""
 
