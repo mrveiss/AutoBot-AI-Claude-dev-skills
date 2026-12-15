@@ -136,14 +136,12 @@ class Locale(unittest.TestCase):
         facts = {"headRefOid": "hn"}
         seen = []
         judge = lambda *a: seen.append(SL.origin_main_sha()) or ""
-        patches = {"pr_facts": {"return_value": facts}, "check_pr": {"return_value": []},
-                   "pr_files": {"return_value": [F]}, "behind_by": {"return_value": 0},
-                   "inflight_overlap": {"side_effect": judge}}
-        for name, kw in patches.items():
-            p = mock.patch.object(SL, name, **kw)
-            p.start()
-            self.addCleanup(p.stop)
-        ok, _ = SL.plan_prs([5], 1, inflight=[("s1", {7: {F}})], report=False)
+        with mock.patch.multiple(SL, pr_facts=mock.DEFAULT, check_pr=mock.DEFAULT, pr_files=mock.DEFAULT,
+                                 behind_by=mock.DEFAULT, inflight_overlap=mock.DEFAULT) as m:
+            m["pr_facts"].return_value, m["check_pr"].return_value = facts, []
+            m["pr_files"].return_value, m["behind_by"].return_value = [F], 0
+            m["inflight_overlap"].side_effect = judge
+            ok, _ = SL.plan_prs([5], 1, inflight=[("s1", {7: {F}})], report=False)
         self.assertEqual(ok, [(5, "hn")])
         self.assertEqual(seen, [MAIN])                           # re-resolved, not the stale memo
 
