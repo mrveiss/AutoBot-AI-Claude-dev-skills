@@ -3485,7 +3485,7 @@ TSC_TRAILER_RE = re.compile(r"^(?:Found \d+ errors? in .*|Errors\s+Files)$")    
 # tsc elaboration lines (indented, under an error line) and vue-tsc's `Errors  Files` table rows
 TSC_CONT_RE = re.compile(
     r"^\s+(?:Type '[^']*' is not assignable to type '[^']*'"
-    r"|Type '[^']*' is missing the following properties from type '[^']*': .+"
+    r"|Type '[^']*' is missing the following properties from type '[^']*': [\w$]+(?:, [\w$]+)*(?:, and \d+ more)?"
     r"|Property '[^']*' (?:is missing in type '[^']*'(?: but required in type '[^']*')?|does not exist on type '[^']*')"
     r"(?:\. Did you mean '[^']*'\?)?"
     r"|Argument of type '[^']*' is not assignable to parameter of type '[^']*'"

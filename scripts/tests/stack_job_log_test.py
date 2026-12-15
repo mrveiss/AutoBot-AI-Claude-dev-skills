@@ -229,6 +229,13 @@ class Continuations(unittest.TestCase):
                      "  'a' is declared here, build FAIL 'b'"):
             self.assertIn("non-lint output", self.gap(self.TS, line), line)
 
+    def test_the_missing_properties_tail_is_only_a_property_list(self):
+        head = "  Type 'A' is missing the following properties from type 'B': "
+        for tail in ("a. FAIL tests/a.spec.ts: boom", "Error: build failed with 3 errors", "a, b FAIL x", "a b"):
+            self.assertIn("non-lint output", self.gap(self.TS, head + tail), tail)
+        for tail in ("a", "a, b, c", "a, b, c, and 2 more", "a, $b, c_d.", "a, b, c, and 2 more."):
+            self.assertEqual(self.gap(self.TS, head + tail), "", tail)
+
     def test_real_tsc_elaborations_are_accepted_at_any_indent(self):
         for line in self.REAL:
             self.assertEqual(self.gap(self.TS, line), "", line)
