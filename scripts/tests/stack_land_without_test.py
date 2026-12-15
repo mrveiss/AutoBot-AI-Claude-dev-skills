@@ -25,6 +25,9 @@ class FakePC:
         return self.t.findings.get(a[-1], (0, "ok", "")) if "--findings-gate" in a else (0, "", "")
 
 
+THREADS = "21 unresolved review thread(s) (answer every CodeRabbit before CI)"
+
+
 class Without(unittest.TestCase):
     def setUp(self):
         self.calls, self.findings, self.heads, self.checks, self.marked, self.retired = [], {}, {}, {}, [], []
@@ -77,11 +80,11 @@ class Without(unittest.TestCase):
         self.assertEqual(self.edits("--remove-label"), [1, 2, 4])
 
     def test_each_per_member_gate_makes_a_member_ejectable(self):
-        self.checks[2] = ["21 unresolved threads"]
+        self.checks[2] = [THREADS]
         self.findings["3"] = (1, "#3 findings gate: failure", "")
         rc, out, _ = self.run_cmd(SL.cmd_land_without, "s1", [2, 3])
         self.assertEqual((rc, self.st["landed"]), (0, [1, 4]))
-        self.assertIn("EJECTED #2 (not landed): pr-checks: #2: 21 unresolved threads", out)
+        self.assertIn("EJECTED #2 (not landed): pr-checks: #2: " + THREADS, out)
         self.assertIn("EJECTED #3 (not landed): findings-gate: #3: #3 findings gate: failure", out)
 
     def test_a_member_that_passes_every_gate_is_not_ejectable(self):
@@ -163,6 +166,47 @@ class Without(unittest.TestCase):
         self.assertIn("not a gate verdict", self.run_cmd(SL.cmd_land_without, "s1", [3])[2])
         self.assertEqual(self.st["landed"], [])
 
+    def test_only_a_failure_conclusion_is_a_findings_verdict(self):
+        for concl in ("cancelled", "startup_failure", "timed_out", "skipped", "stale", ""):
+            self.findings["3"] = (1, f"#3 findings gate: {concl}", "")
+            self.assertIn("not a gate verdict", self.run_cmd(SL.cmd_land_without, "s1", [3])[2], concl)
+        self.assertEqual(self.st["landed"], [])
+        self.findings["3"] = (1, "#3 findings gate: failure", "")
+        self.assertEqual(self.run_cmd(SL.cmd_land_without, "s1", [3])[0], 0)
+
+    def test_pr_check_reasons_are_classified_verdict_or_transient(self):
+        verdicts = ("ledger hold pr:3 is set", "no ledger approve at head abc", THREADS, "ci-red: ejected at this head",
+                    "ci-red label with no ejection record: not re-stacked", "not an open non-draft PR into main (x)",
+                    "metadata checks at head: no-trailers:failure")
+        transient = ("pr-coordinator --proof-check failed", "mergeable=UNKNOWN", "mergeable=CONFLICTING",
+                     "metadata checks at head: no-trailers:pending", "metadata checks at head: a:missing, b:cancelled",
+                     "something new")
+        self.assertTrue(all(SL.reason_is_verdict(w) for w in verdicts))
+        self.assertFalse(any(SL.reason_is_verdict(w) for w in transient))
+
+    def test_a_transient_pr_check_is_not_ejectable_but_a_verdict_beside_it_is(self):
+        self.checks[3] = ["pr-coordinator --proof-check failed", "metadata checks at head: a:pending"]
+        self.assertIn("not a gate verdict", self.run_cmd(SL.cmd_land_without, "s1", [3])[2])
+        self.checks[3] = ["pr-coordinator --proof-check failed", "no ledger approve at head abc"]
+        self.assertEqual(self.run_cmd(SL.cmd_land_without, "s1", [3])[0], 0)
+
+    def test_overlap_co_ejection_is_transitive_to_a_fixpoint(self):
+        self.heads[3] = "moved"
+        self.files = {1: {"y.py"}, 2: {"x.py", "y.py"}, 3: {"x.py"}, 4: {"d.py"}}     # 3~2 (x), 2~1 (y): 1 only via 2
+        rc, out, _ = self.run_cmd(SL.cmd_land_without, "s1", [3])
+        self.assertEqual((rc, self.st["landed"]), (0, [4]))
+        self.assertIn("EJECTED #2 (not landed): overlap: shares changed file(s) with ejected #3: x.py", out)
+        self.assertIn("EJECTED #1 (not landed): overlap: shares changed file(s) with ejected #2: y.py", out)
+        self.assertEqual(self.st["partial_landed"]["culprits"], [1, 2, 3])
+
+    def test_the_refusing_member_rides_the_system_exit_not_a_global(self):
+        self.heads[3] = "moved"
+        for only, want in ((None, 3), ({1, 3}, None)):
+            with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
+                SL.member_gates(self.st, only, False)
+            self.assertEqual(cm.exception.refused, want)
+        self.assertFalse(hasattr(SL, "_FIRST_REFUSED"))
+
     def test_a_resumed_stack_is_reconciled_first(self):
         self.st["landed"] = [1]
         self.heads[3] = "moved"
@@ -208,11 +252,12 @@ class Without(unittest.TestCase):
 
     def test_a_plain_land_refusal_prints_the_exact_without_command(self):
         self.heads[3] = "moved"
-        self.checks[4] = ["threads"]
+        self.checks[4] = [THREADS]
         rc, _, err = self.run_cmd(SL.cmd_land, "s1")
         self.assertEqual(rc, 1)
         self.assertIn("refused by gate head-moved: #3", err)
         self.assertIn("if the others pass: stack-land --land s1 --without 3,4", err)
+        self.assertEqual(self.run_cmd(SL.cmd_land, "s1")[2].count("--without"), 1)
         self.assertEqual(self.edits("--remove-label"), [])
 
     def test_no_hint_when_no_member_passes_when_untested_blocks_or_the_failure_is_a_tool_error(self):

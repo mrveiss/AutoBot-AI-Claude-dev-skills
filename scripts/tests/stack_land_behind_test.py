@@ -1,0 +1,181 @@
+"""stack-land --land on a green stack whose base is behind main (#224): lands when main moved ONLY by landed stacks
+whose files are disjoint from every member's, marks main untested, follows the #223 untested-mark rules; anything else
+is the plain main-moved refusal. git, gh and pr-coordinator are faked; stack state files live in the sandbox."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
+import contextlib, importlib.machinery, importlib.util, io, json, unittest
+from pathlib import Path
+from unittest import mock
+
+PATH = str(Path(__file__).resolve().parents[1] / "stack-land")
+loader = importlib.machinery.SourceFileLoader("stack_land_bh", PATH)
+SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_bh", loader))
+loader.exec_module(SL)
+REAL_CLEANUP = SL.land_cleanup
+NAMES = ("load", "ensure_scratch", "run_info", "live_main", "pr_facts", "check_pr", "save", "mark_untested", "git",
+         "untested_since", "clear_untested", "member_files", "merge_refusal", "merge_pr", "merged_checks",
+         "land_cleanup", "reconcile_merged", "freeze_heads", "restore_labels", "chained_base_reached",
+         "retire_stack", "stack_tips", "warn_out")
+
+
+class FakePC:
+    def step_deadline(self, secs): return contextlib.nullcontext()
+    def sh_rc(self, *a, **kw): return (0, "ok", "")
+
+
+class Behind(unittest.TestCase):
+    def setUp(self):
+        self.st = {"id": "s2", "landed": [], "tip": "tip", "base": "base", "tip_tree": "tt",
+                   "prs": [{"pr": n, "head": f"h{n}", "tree": f"t{n}"} for n in (11, 12)]}
+        self.other = {"id": "s1", "landed": [1, 2],
+                      "prs": [{"pr": 1, "head": "h1"}, {"pr": 2, "head": "h2"}, {"pr": 3, "head": "h3"}]}
+        saved = {k: getattr(SL, k) for k in NAMES}
+        self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
+        self.addCleanup(SL._PC.__setitem__, slice(None), list(SL._PC))
+        SL._PC[:] = [FakePC()]
+        self.addCleanup(lambda: [f.unlink() for f in SL.STATE.glob("s?.json")])
+        (SL.STATE / "s1.json").write_text(json.dumps(self.other), encoding="utf-8")
+        self.log = [("a1", "base", "h1"), ("a2", "a1", "h2")]      # first-parent commits, oldest first: (sha, p1, p2)
+        self.main_files, self.fetch_rc, self.ancestor_rc = "x.py\n", 0, 0
+        self.marked, self.merged, self.mark = [], [], ""
+        self.files = {11: {"m11.py"}, 12: {"m12.py"}}
+        SL.load, SL.ensure_scratch, SL.live_main = lambda sid: self.st, lambda: None, lambda: "a2"
+        SL.run_info = lambda st: ("completed", "success", "tip", "")
+        SL.pr_facts = lambda n: {"headRefOid": f"h{n}", "labels": [], "mergeable": "MERGEABLE"}
+        SL.check_pr = lambda n, f=None, metadata=False: []
+        SL.save, SL.mark_untested, SL.git = lambda st: None, self.marked.append, self.git
+        SL.untested_since, SL.clear_untested = lambda: self.mark, lambda st: None
+        SL.member_files, SL.reconcile_merged = lambda st: self.files, lambda st: None
+        SL.freeze_heads, SL.restore_labels = lambda st, had: None, lambda st, had: ([], [])
+        SL.chained_base_reached = lambda st, live: False
+        self.retired = []
+        SL.retire_stack = lambda st, tips, why: self.retired.append(why) or []
+        SL.stack_tips, SL.warn_out = lambda st: {}, lambda w: None
+        SL.merge_refusal, SL.merge_pr = lambda s, e: "", lambda n, h: None
+        SL.merged_checks = lambda st, s, n, tree_check=True: self.merged.append((n, tree_check))
+        SL.land_cleanup = lambda st, warn, slow=None: None
+
+    def git(self, *a, **kw):
+        if a[0] == "fetch":
+            return self.fetch_rc, "", ""
+        if a[:2] == ("rev-parse", "origin/main"):
+            return 0, "a2", ""
+        if a[:2] == ("merge-base", "--is-ancestor"):
+            return self.ancestor_rc, "", ""
+        if a[0] == "rev-list":
+            return 0, "\n".join(" ".join(r) for r in self.log), ""
+        if a[0] == "diff":
+            return 0, self.main_files, ""
+        return 0, "", ""
+
+    def land(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = SL.cmd_land("s2")
+            except SystemExit as e:
+                rc = e.code
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_two_disjoint_stacks_the_second_lands_untested_without_a_tree_check(self):
+        rc, _, _ = self.land()
+        self.assertEqual((rc, self.st["landed"], self.marked), (0, [11, 12], ["s2"]))
+        self.assertEqual(self.st["chain_start"], "a2")             # merges expect main where the first stack left it
+        self.assertEqual(self.merged, [(11, False), (12, False)])
+
+    def test_a_stack_at_its_base_is_unchanged(self):
+        SL.live_main = lambda: "base"
+        rc, _, _ = self.land()
+        self.assertEqual((rc, self.marked, self.merged), (0, [], [(11, True), (12, True)]))
+        self.assertNotIn("behind_landed", self.st)
+
+    def test_a_non_stack_commit_on_main_refuses_main_moved(self):
+        for log in ([("a1", "base", "h1"), ("a2", "a1", "zzz")],           # a merge of an unknown head
+                    [("a1", "base", "h1"), ("a2", "a1")],                  # a direct commit (one parent)
+                    [("a1", "base", "h1", "h2")],                           # octopus
+                    []):
+            self.log = log
+            rc, _, err = self.land()
+            self.assertEqual((rc, self.st["landed"]), (1, []))
+            self.assertIn("refused by gate main-moved: main is not at the stack base, rebuild", err)
+
+    def test_a_definite_main_moved_verdict_retires_the_stack_so_its_members_rebuild(self):
+        self.log = [("a1", "base", "h1"), ("a2", "a1", "zzz")]
+        rc, out, err = self.land()
+        self.assertEqual((rc, self.st["landed"]), (1, []))
+        self.assertEqual(self.retired, ["main moved before landing: main holds commits that are not merges of "
+                                        "landed stack members"])
+        self.assertIn("stack s2 retired: main moved before landing", out)
+        self.assertIn("refused by gate main-moved", err)
+        self.retired.clear()
+        self.log, self.main_files = [("a1", "base", "h1"), ("a2", "a1", "h2")], "m12.py\n"
+        self.land()
+        self.assertEqual(len(self.retired), 1)
+        self.assertIn("overlap the members' files", self.retired[0])
+        self.retired.clear()
+        self.ancestor_rc = 1
+        self.land()
+        self.assertIn("not an ancestor", self.retired[0])
+
+    def test_a_transient_read_failure_or_a_pending_foreign_mark_never_retires(self):
+        self.fetch_rc = 1
+        self.assertEqual(self.land()[0], 1)
+        self.fetch_rc, self.ancestor_rc = 0, 2
+        self.assertEqual(self.land()[0], 1)
+        self.ancestor_rc, self.mark = 0, "s0"
+        self.assertEqual(self.land()[0], 1)
+        SL.live_main = lambda: "a3"                                     # main moved while it was read
+        self.mark = ""
+        self.assertEqual(self.land()[0], 1)
+        self.assertEqual(self.retired, [])
+        real = self.git
+        SL.git = lambda *a, **k: (1, "", "boom") if a[0] in ("rev-list", "diff") else real(*a, **k)
+        SL.live_main = lambda: "a2"
+        self.assertEqual(self.land()[0], 1)
+        self.assertEqual(self.retired, [])
+
+    def test_a_partly_landed_stack_is_never_retired_by_the_main_moved_gate(self):
+        self.st["landed"] = [11]
+        self.log = [("a1", "base", "zzz")]
+        self.land()
+        self.assertEqual(self.retired, [])
+
+    def test_the_landed_stacks_must_be_recorded_landed(self):
+        self.other["landed"] = [1]                                    # #2's head is not recorded as landed
+        (SL.STATE / "s1.json").write_text(json.dumps(self.other), encoding="utf-8")
+        rc, _, err = self.land()
+        self.assertEqual(rc, 1)
+        self.assertIn("main-moved", err)
+
+    def test_files_overlapping_a_member_refuse(self):
+        self.main_files = "m12.py\nx.py\n"
+        rc, _, err = self.land()
+        self.assertEqual((rc, self.st["landed"]), (1, []))
+        self.assertIn("main's changes overlap the members' files: m12.py", err)
+
+    def test_unreadable_main_or_a_non_ancestor_base_refuse(self):
+        self.fetch_rc = 1
+        self.assertIn("main-moved", self.land()[2])
+        self.fetch_rc, self.ancestor_rc = 0, 1
+        self.assertIn("the stack base is not an ancestor of main", self.land()[2])
+
+    def test_a_foreign_untested_mark_refuses_the_verifying_stacks_does_not(self):
+        self.mark = "s0"
+        rc, _, err = self.land()
+        self.assertEqual(rc, 1)
+        self.assertIn("another stack's untested-main mark (s0) is pending", err)
+        self.st["verifies_partial"] = "s0"
+        rc, _, _ = self.land()
+        self.assertEqual((rc, self.st["landed"], self.marked), (0, [11, 12], ["s2"]))
+
+    def test_the_cleanup_tree_check_is_skipped_only_behind_main(self):
+        for behind, want in ((True, None), (False, "refused by gate cleanup-tree-check")):
+            st = {"id": "s2", "landed": [11], "tip_tree": "tt", "behind_landed": behind}
+            with mock.patch.object(SL, "cleanup_main_tree", return_value="other"), \
+                    mock.patch.object(SL, "unhold_merged"), mock.patch.object(SL, "delete_stack_branch"), \
+                    mock.patch.object(SL, "end_stack", return_value=[]), mock.patch.object(SL, "start_scan"):
+                why = REAL_CLEANUP(st, [])
+            self.assertEqual((why or "")[:len(want or "")], want or "")
+
+
+if __name__ == "__main__":
+    unittest.main()
