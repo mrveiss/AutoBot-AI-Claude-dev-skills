@@ -1,0 +1,9 @@
+2026-12-15T10:00:00Z ##[group]Run set -eo pipefail
+2026-12-15T10:00:00Z ##[endgroup]
+2026-12-15T10:00:01Z 
+2026-12-15T10:00:01Z > autobot-vue@0.0.1 type-check
+2026-12-15T10:00:01Z > vue-tsc --noEmit -p tsconfig.app.json
+2026-12-15T10:00:01Z 
+2026-12-15T10:00:01Z ##[error]src/utils/documentTitle.ts(19,61): error TS2551: Property 'value' does not exist on t...
+2026-12-15T10:00:01Z ##[error]Process completed with exit code 2.
+2026-12-15T10:00:09Z Post job cleanup.

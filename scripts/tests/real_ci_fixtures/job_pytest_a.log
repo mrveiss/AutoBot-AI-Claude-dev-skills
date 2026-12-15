@@ -1,0 +1,15 @@
+2026-12-15T10:00:00Z ##[group]Run python3 -m pytest repo_tests
+2026-12-15T10:00:00Z ##[endgroup]
+2026-12-15T10:00:01Z =================================== FAILURES ===================================
+2026-12-15T10:00:01Z _____________ test_a_wire_set_metadata_user_is_not_a_verified_user _____________
+2026-12-15T10:00:01Z autobot-backend/api/kb_agent_readers_16665_test.py:160: in test_a_wire_set_metadata_user_is_no...
+2026-12-15T10:00:01Z E   assert 'user_id' not in '{"request_i...": "alice"}}'
+2026-12-15T10:00:01Z E     
+2026-12-15T10:00:01Z E     'user_id' is contained here:
+2026-12-15T10:00:01Z E       adata": {"user_id": "alice"}}
+2026-12-15T10:00:01Z E     ?           +++++++
+2026-12-15T10:00:01Z ../../../.venv-python-suite/lib/python3.14/site-packages/langsmith/_internal/_beta_decorator.p...
+2026-12-15T10:00:01Z =========================== short test summary info ============================
+2026-12-15T10:00:01Z ===== 1 failed, 9082 passed, 134 skipped, 84 warnings in 543.73s (0:09:03) =====
+2026-12-15T10:00:01Z ##[error]Process completed with exit code 1.
+2026-12-15T10:00:09Z Post job cleanup.

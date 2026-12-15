@@ -1350,22 +1350,13 @@ def member_churn(st):
             if parse_churn(git("diff", "--name-status", f"{st['base']}...{s['head']}")[1])]
 
 
-def path_ends_with(member_file, rel):
-    """True when `rel` (a lint/tsc path, relative to a sub-project such as autobot-frontend/) is `member_file` or its
-    tail on a path-component boundary (`src/a.ts` ends `autobot-frontend/src/a.ts`; `a.ts` never ends `xa.ts`)."""
-    rel = rel.removeprefix("./")
-    return bool(rel) and (member_file == rel or member_file.endswith("/" + rel))
-
-
 def attribute(res, files_by_pr, with_blocks=False):
     """Failing test files and every member-touched path named in the failure output -> {pr: sorted files}.
     with_blocks also reads the failure blocks (the assertion text names the offending file, #194)."""
     named = {f.split("::")[0].split(" ")[0] for f in res["fails"]}
     text = res["fails"] + res["ptail"] + res["atail"] + (res["fblk"] if with_blocks else [])
     named |= set(PATH_RE.findall("\n".join(text)))
-    lint = set(res.get("lint", []))
-    hits = {pr: sorted((named & fs) | {f for f in fs if any(path_ends_with(f, p) for p in lint)})
-            for pr, fs in files_by_pr.items()}
+    hits = {pr: sorted(named & fs) for pr, fs in files_by_pr.items()}
     return {pr: fl for pr, fl in hits.items() if fl}
 
 
@@ -3384,10 +3375,15 @@ SECTION_RE = re.compile(r"^=+ [^=].* =+$")
 CASE_RE = re.compile(r"^_+ (.+?) _+$")                                       # `_ test_name[param] _` of a failure block
 # a traceback location, `path.py:347: in test_x` / `path.py:9: AssertionError`
 LOCATION_RE = re.compile(r"^[\w./@-]+\.(?:py|ts|tsx|js|vue):\d+: ")
-ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-# non-pytest failure lines: tsc/vue-tsc `##[error]src/a.ts(19,61): error TS2551`, flake8 `pkg/a.py:323:121: E501 ...`
-LINT_RES = (re.compile(r"^(?:##\[error\])?([\w./@-]+\.(?:ts|tsx|vue|js))\(\d+,\d+\): error TS\d+"),
-            re.compile(r"^([\w./@-]+\.py):\d+:\d+: [A-Z]\d+ "))
+# full ECMA-48 escapes: CSI (incl. private `\x1b[?25l`), OSC (BEL or ST terminated), charset selects, 2-byte Fe/Fp/Fs
+ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()*+][ -~]|[@-Z\\^_=>78c])")
+# non-pytest failure lines, (kind, regex): tsc/vue-tsc `##[error]src/a.ts(19,61): error TS2551` (a sub-project-relative
+# path), flake8 `pkg/a.py:323:121: E501 ...` (a repo-root-relative path; any plugin code `[A-Z]+\d+`, `.py` or `.pyi`)
+TSC_EXT = r"\.(?:ts|tsx|mts|cts|vue|js|jsx|mjs|cjs)"
+LINT_RES = (("tsc", re.compile(r"^(?:##\[error\])?(\S+?" + TSC_EXT + r")\(\d+,\d+\): error TS\d+")),
+            ("flake8", re.compile(r"^(\S+?\.pyi?):\d+:\d+: [A-Z]+\d+ ")))
+EXIT_RE = re.compile(r"^##\[error\]Process completed with exit code \d+\.?$")
+UPSTREAM_RE = re.compile(r"^##\[error\]upstream failed: \S+ ended '[^']*'(?:, not success)?$")
 # `##[error]` annotations that are not a failure of their own (the step's exit-code summary)
 ERROR_NOTE_RE = re.compile(r"^##\[error\](?!Process completed with exit code \d+\.?$)")
 LOG_END_MARKERS = ("Complete job", "Post job cleanup", "Cleaning up orphan processes")
@@ -3440,31 +3436,130 @@ def uncovered_fails(fails, blocks):
     return [f for f in fails if not covered(f)]
 
 
+def lint_match(line):
+    """(kind, path) of a tsc / flake8 failure line, else None."""
+    return next(((k, m.group(1)) for k, r in LINT_RES if (m := r.match(line))), None)
+
+
 def unparsed_errors(lines):
     """The `##[error]` annotations of a log that are neither a parsed lint line nor the exit-code summary: a failure
     this parser does not read, so the lint cases cannot be taken as ALL of the job's failures."""
-    return [l for l in lines if ERROR_NOTE_RE.match(l.strip()) and not any(r.match(l.strip()) for r in LINT_RES)]
+    return [l for l in lines if ERROR_NOTE_RE.match(l.strip()) and not lint_match(l.strip())]
+
+
+def upstream_only(text):
+    """True when every `##[error]` annotation of a job log is a `upstream failed: X ended '...'` gate line: the job
+    is a reusable-workflow aggregate that failed only because another job did (it has no failure of its own)."""
+    errs = [l.strip() for l in (LOG_STAMP_RE.sub("", x) for x in ANSI_RE.sub("", text).splitlines())
+            if ERROR_NOTE_RE.match(l.strip())]
+    return bool(errs) and all(UPSTREAM_RE.match(e) for e in errs)
+
+
+WORKDIR_RE = re.compile(r"^\s*(?:working-directory:|(?:##\[group\]Run )?cd)\s+(\S+)\s*$")
+
+
+def failing_step(lines):
+    """(body lines, working-directory or None) of THE failing step: the `##[group]Run` section that ends at the one
+    `##[error]Process completed with exit code` of the log; None when there is not exactly one such annotation or
+    its step header cannot be found. The working directory is the step's `working-directory:` (or its single `cd X`)."""
+    exits = [i for i, l in enumerate(lines) if EXIT_RE.match(l.strip())]
+    if len(exits) != 1:
+        return None
+    e = exits[0]
+    s = max((i for i in range(e) if lines[i].strip().startswith("##[group]Run ")), default=None)
+    end = next((i for i in range(s, e) if lines[i].strip() == "##[endgroup]"), None) if s is not None else None
+    if end is None:
+        return None
+    dirs = {m.group(1) for l in lines[s:end] if (m := WORKDIR_RE.match(l))}
+    wd = dirs.pop().removeprefix("./").rstrip("/") if len(dirs) == 1 else None
+    return lines[end + 1:e], wd if wd and not wd.startswith(("/", "$", "..", "~")) else None
+
+
+CARET_RE = re.compile(r"^\s*\^+\s*$")
+LINT_TRAILER_RE = re.compile(r"^(?:\d+\s+[A-Z]+\d+ .*|Found \d+ errors? in .*|Errors\s+Files|.*linting issues found)$")
+
+
+def after_lint_kind(l, prev, nxt):
+    """What a non-blank, non-lint line after the first lint line is, given the kind of the previous one and the next
+    raw line: "total" (bare flake8 count), "trailer" (statistics / summary), "caret", "cont" (indented continuation
+    of a lint line), "source" (an unindented source line before its caret), or None (output nobody here reads)."""
+    t = l.strip()
+    if re.fullmatch(r"\d+", t):
+        return "total"
+    if LINT_TRAILER_RE.match(t):
+        return "trailer"
+    if CARET_RE.match(l) and prev in ("lint", "source"):
+        return "caret"
+    if prev in ("lint", "cont") and l[:1].isspace():
+        return "cont"
+    return "source" if prev == "lint" and nxt is not None and CARET_RE.match(nxt) else None
+
+
+def step_lint(body):
+    """(items, gap): the lint lines of the failing step's body as (kind, path), and why they cannot be ALL of that
+    step's failures ("" = they are). Before the first lint line only blanks and `> ` npm banners are allowed; after it
+    only lint lines and what after_lint_kind accepts. Anything else is output this parser does not read. flake8
+    prints a total (count=True): it must equal the lines parsed."""
+    items, prev, total = [], "", None
+    for i, l in enumerate(body):
+        t = l.strip()
+        if m := lint_match(t):
+            items.append(m)
+            prev = "lint"
+        elif not t:
+            continue
+        elif not items:
+            if not t.startswith("> ") and t != "##[endgroup]":
+                return items, "the failing step prints output before its lint lines that this parser does not read"
+        elif not (prev := after_lint_kind(l, prev, body[i + 1] if i + 1 < len(body) else None)):
+            return items, f"the failing step prints non-lint output after its lint lines ({t[:60]!r})"
+        elif prev == "total":
+            total = int(t)
+    flake = sum(1 for k, _ in items if k == "flake8")
+    if flake and total != flake:
+        return items, f"flake8 printed a total of {total} but {flake} lint line(s) were parsed"
+    return items, ("" if items else "the failing step has no lint line")
+
+
+def lint_gap(lines, lint_any):
+    """(items, gap) of a job that failed with no pytest count: its lint lines are the whole failure only when the log
+    has no unparsed `##[error]` and exactly one failing step whose output is nothing but lint lines."""
+    if not lint_any:
+        return [], "the job failed but its log has no pytest failed/error count to check the cases against"
+    if unparsed_errors(lines):
+        return [], "the job failed but its log has no pytest failed/error count to check the cases against"
+    step = failing_step(lines)
+    if step is None:
+        return [], "the job failed but its log has no single failing step (one exit-code annotation) for its lint lines"
+    items, gap = step_lint(step[0])
+    return [(k, p, step[1]) for k, p in items], gap
 
 
 def parse_job_log(text, failed=True):
     """A job log -> the dict attribute() reads (fails, ptail, atail, fblk) plus `gap`: why the failures it names cannot
     be taken as ALL of the job's failures ("" = covered). A log is incomplete when empty, carrying GitHub's own
-    truncation notice, or without the job-end markers; so are parsed cases short of the failed count the pytest summary
-    printed. Test NAMES that merely say "truncated" are not a notice."""
+    truncation notice, without the job-end markers, or with an escape sequence the ANSI strip did not remove; so are
+    parsed cases short of the failed count the pytest summary printed. Test NAMES that merely say "truncated" are not
+    a notice. Lint lines (`lint`: (kind, path, working-directory)) count only from the failing step (lint_gap). The
+    ONE ANSI strip is here: callers pass the raw log."""
     text = ANSI_RE.sub("", text)
     lines = [LOG_STAMP_RE.sub("", l) for l in text.splitlines()]
     blocks = failure_blocks(lines)
-    lint = [m.group(1) for l in lines for r in LINT_RES if (m := r.match(l.strip()))]
+    lint_any = any(lint_match(l.strip()) for l in lines)
     cases, named = [b["name"] for b in blocks], [x for b in blocks for x in b["lines"]]
     fails = [l.strip().split(" ", 1)[1] for l in lines if FAIL_LINE_RE.match(l)]
     extra = uncovered_fails(fails, blocks)
-    reported, seen, gap = reported_failures(lines), len(cases) + len(extra), ""
+    reported, seen, gap, lint = reported_failures(lines), len(cases) + len(extra), "", []
     if not text.strip() or any(LOG_CUT_RE.match(l) for l in lines) or not any(m in text for m in LOG_END_MARKERS):
         gap = "its log is empty, truncated or incomplete"
+    elif "\x1b" in text:
+        gap = "its log carries an escape sequence the ANSI strip did not remove"
     elif seen < reported:
         gap = f"the log reports {reported} failed but only {seen} failure case(s) were parsed"
-    elif failed and reported == 0 and (not lint or unparsed_errors(lines)):
-        gap = "the job failed but its log has no pytest failed/error count to check the cases against"
+    elif lint_any and reported:
+        gap = "its log has lint lines beside pytest failures: the lint failures are not counted"
+    elif failed and reported == 0:
+        lint, gap = lint_gap(lines, lint_any)
     return {"fails": fails, "ptail": [], "atail": [], "gap": gap, "fblk": named, "cases": cases, "blocks": blocks,
             "extra": extra, "reported": reported, "lint": lint}
 
@@ -3638,24 +3733,29 @@ def downstream_failures(rows, graph):
 
 
 def fetch_job_log(jid):
-    """(rc, text) of one job's log, ANSI-stripped. GitHub job logs carry colour codes, so `gh api` refuses them unless
-    told `--allow-escape-sequences` (else rc != 0 and an empty text, read as a truncated log). The ONE job-log fetch."""
-    rc, text, _ = gh_api(f"repos/{REPO}/actions/jobs/{jid}/logs", "--allow-escape-sequences")
-    return rc, ANSI_RE.sub("", text)
+    """(rc, RAW text) of one job's log. GitHub job logs carry colour codes, so `gh api` refuses them unless told
+    `--allow-escape-sequences` (else rc != 0 and an empty text, read as a truncated log). The ONE job-log fetch; the
+    ANSI strip is parse_job_log's alone (it must see what survives it)."""
+    return gh_api(f"repos/{REPO}/actions/jobs/{jid}/logs", "--allow-escape-sequences")[:2]
 
 
-def attributed_jobs(rows, files_by_pr, graph=None):
+def attributed_jobs(rows, files_by_pr, graph=None, repo_files=None):
     """[{name, conclusion, who, gap}] per failing job in `rows` that is not downstream of another failure (see
-    downstream_failures); a job whose log cannot be read is unattributed."""
+    downstream_failures; a reusable-workflow gate whose only error is `upstream failed: X ended ...` is downstream
+    too, while another job fails); a job whose log cannot be read is unattributed. `repo_files`: the stack tip's file
+    list that lint paths resolve against (attribute_cases)."""
     skip, jobs = downstream_failures(rows, graph), []
+    failing = [n for _, n, c in rows if c in FAIL_CONCLUSIONS]
     for jid, name, concl in rows:
         if concl not in FAIL_CONCLUSIONS or name in skip:
             continue
         lrc, text = fetch_job_log(jid)
+        if not lrc and len(failing) > 1 and upstream_only(text):
+            continue
         res = parse_job_log(text if not lrc else "")
-        cases = attribute_cases(res, files_by_pr) if not res["gap"] else []
+        cases = attribute_cases(res, files_by_pr, repo_files) if not res["gap"] else []
         jobs.append({"name": name, "conclusion": concl, "gap": res["gap"], "cases": cases,
-                     "who": attribute_log(res, files_by_pr) if cases else {}})
+                     "who": attribute_log(res, files_by_pr, repo_files) if cases else {}})
     return jobs
 
 
@@ -3665,29 +3765,73 @@ def log_cases(res):
     empty = {"ptail": [], "atail": []}
     blocks = [(b["name"], {**empty, "fails": [], "fblk": [b["name"]] + b["lines"]}) for b in res.get("blocks", [])]
     extra = res["fails"] if not blocks else res.get("extra", [])       # a FAILED line no block covers is a case too
-    lint = [(p, {**empty, "fails": [], "fblk": [], "lint": [p]}) for p in dict.fromkeys(res.get("lint", []))]
+    lint = [(i[1], {**empty, "fails": [], "fblk": [], "lint": i}) for i in dict.fromkeys(res.get("lint", []))]
     return blocks + [(f, {**empty, "fails": [f], "fblk": []}) for f in extra] + lint
 
 
-def attribute_cases(res, files_by_pr):
+TS_SOURCE = (".ts", ".tsx", ".mts", ".cts", ".vue")        # `.d.ts` ends `.ts`
+
+
+def resolve_lint_path(kind, rel, wd, repo_files):
+    """The ONE repo path a lint line names, or None (a gap: nothing is attributed). flake8 prints repo-root paths: an
+    exact file of `repo_files` (the stack tip's `git ls-files`). tsc prints sub-project-relative paths: `wd/rel` when
+    the step's working directory is known, else the single repo file ending `/rel`. Zero or several candidates, an
+    unknown working directory or a path leaving the tree resolve to nothing."""
+    rel = re.sub(r"^.*?/_work/[^/]+/[^/]+/", "", rel.replace("\\", "/")).removeprefix("./")
+    if not rel or rel.startswith("/") or ".." in rel.split("/"):
+        return None
+    if kind == "flake8":
+        return rel if rel in repo_files else None
+    cands = [f for f in repo_files if f == rel or f.endswith("/" + rel)] if wd is None else \
+        [f for f in (f"{wd}/{rel}",) if f in repo_files]
+    return cands[0] if len(cands) == 1 else None
+
+
+def lint_who(item, files_by_pr, repo_files):
+    """{pr: files} of one lint line (kind, path, wd): members changing the resolved file. A tsc error surfaces at the
+    USE site, not at the changed type (a member's edit to a type breaks every importer), so a tsc failure also makes
+    EVERY member touching a .ts/.vue/.d.ts file of the same sub-project (first path component) a co-culprit."""
+    kind, rel, wd = item
+    path = resolve_lint_path(kind, rel, wd, repo_files)
+    if path is None:
+        return {}
+    who = {pr: [path] for pr, fs in files_by_pr.items() if path in fs}
+    if kind == "tsc":
+        for pr, fs in files_by_pr.items():
+            if co := [f for f in fs if f.split("/")[0] == path.split("/")[0] and f.endswith(TS_SOURCE)]:
+                who[pr] = sorted(set(who.get(pr, [])) | set(co))
+    return who
+
+
+def attribute_cases(res, files_by_pr, repo_files=None):
     """[{name, who, slug}] one per failed case, each attributed ON ITS OWN evidence: `who` = members whose changed
-    files the case names (attribute()); `slug` = members owning the guard the case names (slug_hits), looked up only
-    when `who` is empty. A case with neither is a case nobody owns."""
+    files the case names (attribute(), lint_who for a lint line); `slug` = members owning the guard the case names
+    (slug_hits), looked up only when `who` is empty. A case with neither is a case nobody owns. `repo_files`: the
+    paths lint lines resolve against (default the members' changed files only; production passes the tip's tree,
+    an empty set resolves nothing)."""
+    repo = set().union(*files_by_pr.values()) if repo_files is None else repo_files
     out = []
     for name, r in log_cases(res):
-        who = attribute(r, files_by_pr, with_blocks=True)
+        who = lint_who(r["lint"], files_by_pr, repo) if "lint" in r else attribute(r, files_by_pr, with_blocks=True)
         slug = {} if who else slug_hits({**r, "cases": [name]}, files_by_pr)
         out.append({"name": name, "who": who, "slug": slug})
     return out
 
 
-def attribute_log(res, files_by_pr):
+def attribute_log(res, files_by_pr, repo_files=None):
     """{pr: files} over every case of the log (exact and guard-id hits together)."""
     who = {}
-    for c in attribute_cases(res, files_by_pr):
+    for c in attribute_cases(res, files_by_pr, repo_files):
         for pr, fl in {**c["slug"], **c["who"]}.items():
             who[pr] = sorted(set(who.get(pr, [])) | set(fl))
     return who
+
+
+def tip_files(st):
+    """Every file of the stack tree (what lint paths resolve against); an unreadable tree is the empty set, which
+    resolves nothing (every lint line then stays unattributed)."""
+    rc, out, _ = git("ls-tree", "-r", "--name-only", st["tip"])
+    return frozenset() if rc else frozenset(out.splitlines())
 
 
 def stack_graph(st):
@@ -3748,7 +3892,7 @@ def cmd_land_partial(sid):
     if rows is None:
         die("partial land refused: the run's jobs could not be read")
     graph = stack_graph(st)
-    jobs = attributed_jobs(rows, files, graph)
+    jobs = attributed_jobs(rows, files, graph, tip_files(st))
     why, culprits, landable = partial_plan([s["pr"] for s in st["prs"]], files, jobs, st.get("landed", []),
                                            coverage_problem(rows, graph), member_churn(st))
     for job, case, prs in slug_only_cases(jobs):

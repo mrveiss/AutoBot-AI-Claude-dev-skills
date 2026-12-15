@@ -210,7 +210,8 @@ class PartialCommand(unittest.TestCase):
         st = {"id": "s1", "prs": [{"pr": n} for n in order], "landed": []}
         fake = lambda path, *a: (0, logs[int(path.split("/jobs/")[1].split("/")[0])], "")
         patches = dict(load=st, untested_since="", split_gate=None, ensure_scratch=None, member_files=files,
-                       run_jobs=rows, stack_graph=GRAPH, member_churn=churn(rid))
+                       run_jobs=rows, stack_graph=GRAPH, member_churn=churn(rid),
+                       tip_files=set().union(*files.values()))
         from unittest import mock
         with mock.patch.multiple(SL, **{k: mock.Mock(return_value=v) for k, v in patches.items()}), \
                 mock.patch.object(SL, "gh_api", side_effect=fake), \

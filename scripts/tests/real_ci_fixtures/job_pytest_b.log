@@ -1,0 +1,16 @@
+2026-12-15T10:00:00Z ##[group]Run python3 -m pytest repo_tests
+2026-12-15T10:00:00Z ##[endgroup]
+2026-12-15T10:00:01Z =================================== FAILURES ===================================
+2026-12-15T10:00:01Z ____________ test_forged_metadata_user_does_not_own_the_diary_entry ____________
+2026-12-15T10:00:01Z autobot-backend/agents/base_agent_diary_owner_16968_test.py:39: in test_forged_metadata_user_d...
+2026-12-15T10:00:01Z autobot-backend/agents/base_agent_diary_owner_16968_test.py:30: in _written_user
+2026-12-15T10:00:01Z E   AttributeError: 'NoneType' object has no attribute 'kwargs'
+2026-12-15T10:00:01Z _________ test_producer_user_owns_the_diary_entry_over_forged_metadata _________
+2026-12-15T10:00:01Z autobot-backend/agents/base_agent_diary_owner_16968_test.py:44: in test_producer_user_owns_the...
+2026-12-15T10:00:01Z autobot-backend/agents/base_agent_diary_owner_16968_test.py:30: in _written_user
+2026-12-15T10:00:01Z E   AttributeError: 'NoneType' object has no attribute 'kwargs'
+2026-12-15T10:00:01Z ../../../.venv-python-suite/lib/python3.14/site-packages/langsmith/_internal/_beta_decorator.p...
+2026-12-15T10:00:01Z =========================== short test summary info ============================
+2026-12-15T10:00:01Z ===== 2 failed, 8447 passed, 35 skipped, 135 warnings in 637.71s (0:10:37) =====
+2026-12-15T10:00:01Z ##[error]Process completed with exit code 1.
+2026-12-15T10:00:09Z Post job cleanup.
