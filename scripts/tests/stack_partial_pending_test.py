@@ -14,7 +14,8 @@ RED = ("completed", "failure")
 
 
 def red(**kw):
-    return {"id": "s1", "run_id": 5, "landed": [], "prs": [{"pr": 7, "head": "h7"}, {"pr": 8, "head": "h8"}], **kw}
+    return {"id": "s1", "run_id": 5, "landed": [], "created": SL.datetime.datetime.now().isoformat(),
+            "prs": [{"pr": 7, "head": "h7"}, {"pr": 8, "head": "h8"}], **kw}
 
 
 class Pending(unittest.TestCase):
@@ -35,18 +36,45 @@ class Pending(unittest.TestCase):
             old = SL.datetime.datetime.now() - SL.datetime.timedelta(hours=SL.INFLIGHT_MAX_AGE_HOURS + 1)
             self.assertFalse(SL.partial_pending(red(created=old.isoformat())))
 
+    def test_a_missing_or_unparseable_created_is_aged_so_it_is_never_pending_forever(self):
+        for created in (None, "not a date"):
+            st = red()
+            st.pop("created")
+            if created:
+                st["created"] = created
+            self.assertFalse(SL.partial_pending(st, RED), created)
+
     def test_the_members_of_a_pending_stack_are_deferred_with_the_partial_land_reason(self):
-        SL.RED_PENDING_IDS.add("s1")
-        self.addCleanup(SL.RED_PENDING_IDS.clear)
-        why = SL.overlap_reason(7, {"a.py"}, [("s1", {7: {"a.py"}, 8: {"b.py"}})])
+        why = SL.overlap_reason(7, {"a.py"}, [("s1", SL.RedPending({7: {"a.py"}, 8: {"b.py"}}))])
         self.assertEqual(why, "member of red stack s1: partial land pending")
         self.assertIn("in-flight stack s2", SL.overlap_reason(7, {"a.py"}, [("s2", {7: {"a.py"}})]))
 
+    def test_a_shared_hand_written_file_names_the_red_stack_and_generated_files_are_exempt(self):
+        red_entry = [("s1", SL.RedPending({8: {"a.py", "autobot-frontend/src/i18n/locales/en.json"}}))]
+        self.assertEqual(SL.overlap_reason(5, {"a.py"}, red_entry),
+                         "shares a.py with #8 of red stack s1: partial land pending")
+        self.assertEqual(SL.overlap_reason(5, {"autobot-frontend/src/i18n/locales/en.json"}, red_entry), "")
+        gen = sorted(SL.GENERATED_FILES)[0]
+        self.assertEqual(SL.overlap_reason(5, {gen}, [("s1", SL.RedPending({8: {gen}}))]), "")
+        self.assertIn("shares " + gen, SL.overlap_reason(5, {gen}, [("s1", {8: {gen}})]))    # in-flight: still defers
+
+    def test_run_reads_are_cached_per_planning_pass_and_only_when_concluded(self):
+        calls = []
+        read = lambda st: calls.append(1) or ("completed", "failure", "", "")
+        with mock.patch.object(SL, "run_info", side_effect=read):
+            SL.run_status(red())
+            SL.run_status(red())
+            self.assertEqual(len(calls), 2)                              # no pass open: every read asks
+            SL.begin_planning_pass()
+            self.addCleanup(setattr, SL, "_RUN_READS", None)
+            SL.run_status(red())
+            SL.run_status(red())
+            SL.partial_pending(red())
+        self.assertEqual(len(calls), 3)
+
     def test_plan_prs_defers_a_pending_stacks_member_and_admits_it_once_released(self):
-        SL.RED_PENDING_IDS.add("s1")
-        self.addCleanup(SL.RED_PENDING_IDS.clear)
         facts = {"headRefOid": "h7"}
-        beside = [("s1", {7: {"a.py"}})]
+        beside = [("s1", SL.RedPending({7: {"a.py"}}))]
         with mock.patch.multiple(SL, pr_facts=mock.Mock(return_value=facts), check_pr=mock.Mock(return_value=[]),
                                  pr_files=mock.Mock(return_value=["a.py"]), behind_by=mock.Mock(return_value=0),
                                  inflight_overlap=mock.DEFAULT) as m, mock.patch("builtins.print") as pr:
@@ -79,11 +107,27 @@ class Verdict(unittest.TestCase):
         SL.finish_partial(st, [7, 8], None)
         self.assertEqual(self.saved[-1]["partial_verdict"], {"verdict": "ejected"})
 
-    def test_a_merge_that_failed_midway_with_nothing_landed_stays_pending(self):
+    def test_a_merge_that_failed_midway_with_nothing_landed_stays_pending_until_the_tries_run_out(self):
         st = red()
+        for tries in range(1, SL.PARTIAL_MAX_TRIES):
+            SL.finish_partial(st, [8], "merge failed")
+            self.assertNotIn("partial_verdict", st)
+            self.assertEqual(st["partial_tries"], tries)
         SL.finish_partial(st, [8], "merge failed")
+        self.assertEqual(st["partial_verdict"]["verdict"], "refused")
+        self.assertIn("merge failed", st["partial_verdict"]["why"])
+        self.assertEqual(SL.PARTIAL_MAX_TRIES, 3)
+
+    def test_failed_ejects_are_not_ejected_they_are_a_try(self):
+        st = red()
+        SL.finish_partial(st, [7, 8], None, ["#7: label failed"])
         self.assertNotIn("partial_verdict", st)
-        self.assertEqual(self.saved, [])
+        self.assertEqual(st["partial_tries"], 1)
+
+    def test_clear_ejects_record_ejected(self):
+        st = red()
+        SL.finish_partial(st, [7, 8], None, [])
+        self.assertEqual(st["partial_verdict"], {"verdict": "ejected"})
 
     def test_a_refused_partial_land_records_refused_and_releases_the_members(self):
         st = red()
@@ -101,6 +145,37 @@ class Verdict(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     SL.cmd_land_partial("s1")
             self.assertEqual(self.saved[-1]["partial_verdict"]["verdict"], "refused")
+
+    def test_the_main_ci_and_branch_refusals_of_the_gate_record_refused(self):
+        st = red(created=SL.datetime.datetime.now().isoformat(), rerun=True, base="m")
+        with mock.patch.object(SL, "run_info", return_value=("completed", "failure", "", "")), \
+                mock.patch.object(SL, "main_ci_why", return_value="main ci red"), mock.patch("builtins.print"):
+            with self.assertRaises(SystemExit):
+                SL.split_gate(st, lambda why: SL.refuse_partial(st, why))
+        self.assertIn("main ci red", self.saved[-1]["partial_verdict"]["why"])
+        st2 = red(retired={"reason": "x", "tips": {}}, branch="stack/s1", tip="t")
+        with mock.patch.object(SL, "remote_tip", return_value=""), mock.patch("builtins.print"):
+            with self.assertRaises(SystemExit):
+                SL.need_branch(st2, "re-running", lambda why: SL.refuse_partial(st2, why))
+        self.assertEqual(self.saved[-1]["partial_verdict"]["verdict"], "refused")
+
+    def test_an_in_flight_clash_in_land_partial_records_refused(self):
+        st = red(base="m")
+        newer = {"id": "new", "prs": [{"pr": 8}]}
+        with mock.patch.object(SL, "inflight_stacks", return_value=[newer]), mock.patch("builtins.print"):
+            with self.assertRaises(SystemExit):
+                SL.land_partial(st, [], [7, 8], [{"name": "j"}])
+        self.assertEqual(self.saved[-1]["partial_verdict"]["verdict"], "refused")
+        self.assertIn("nothing merged", self.saved[-1]["partial_verdict"]["why"])
+
+    def test_unreadable_jobs_stay_pending_with_a_named_line(self):
+        with mock.patch.multiple(SL, ensure_scratch=mock.DEFAULT, member_files=mock.DEFAULT, run_jobs=mock.DEFAULT), \
+                mock.patch("builtins.print") as pr:
+            SL.run_jobs.return_value = None
+            with self.assertRaises(SystemExit):
+                SL.attribute_red_stack(red())
+        self.assertIn("partial land pending: the run's jobs could not be read", pr.call_args_list[0].args[0])
+        self.assertEqual(self.saved, [])
 
     def test_the_rerun_once_path_records_no_verdict(self):
         st = red()

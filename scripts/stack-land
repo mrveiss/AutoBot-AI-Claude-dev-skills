@@ -587,6 +587,11 @@ def slot_refusal(inflight_ids, limit=None):
 LOCALE_RE = re.compile(r"(?:^|/)src/i18n/locales/[^/]+\.json$")   # hand-written locale JSON: shared by KEY SET (#220)
 
 
+class RedPending(dict):
+    """{pr: files} of a concluded red stack whose partial land is pending: an `inflight` entry marked as such, so the
+    plan defers its members with the partial-land reason and lets generated files be shared (#230)."""
+
+
 def inflight_overlap(n, files, inflight, head=None):
     """Why PR n (changing `files`, at `head`) is deferred beside the in-flight stacks, "" when it may join the build."""
     if files is None:
@@ -596,17 +601,32 @@ def inflight_overlap(n, files, inflight, head=None):
 
 def overlap_reason(n, files, inflight, locale=None):
     """"" when PR n (changing `files`) may join a new stack beside the in-flight ones, else why it is deferred: it is a
-    member of one, or shares a changed file with one of its members (pure). `inflight`: [(stack id, {pr: files})].
-    A shared locale JSON (LOCALE_RE) is judged by `locale(sid, m, file)`: "" (disjoint keys, merges) or why not."""
+    member of one, or shares a changed file with one of its members (pure). `inflight`: [(stack id, {pr: files})]; a
+    RedPending entry is a red stack awaiting its partial land. A shared locale JSON (LOCALE_RE) is judged by
+    `locale(sid, m, file)`: "" (disjoint keys, merges) or why not."""
     for sid, members in inflight:
+        red = isinstance(members, RedPending)
         if n in members:
-            return (f"member of red stack {sid}: partial land pending" if sid in RED_PENDING_IDS
+            return (f"member of red stack {sid}: partial land pending" if red
                     else f"is a member of in-flight stack {sid}")
         for m, fs in sorted(members.items()):
-            for f in sorted(set(files) & set(fs)):
-                why = locale(sid, m, f) if locale and LOCALE_RE.search(f) else ""
-                if not locale or not LOCALE_RE.search(f) or why:
-                    return f"shares {f} with #{m} of in-flight stack {sid}" + (f" ({why})" if why else "")
+            if hit := shared_file_reason(sid, m, sorted(set(files) & set(fs)), locale, red):
+                return hit
+    return ""
+
+
+def shared_file_reason(sid, m, shared, locale, red):
+    """Why the first of the `shared` files defers a candidate beside member #m of stack `sid`, "" when none does. For a
+    red stack awaiting its partial land only a hand-written file counts: generated files and locale JSON are regenerated
+    or merged at build, as beside any other stack."""
+    kind = f"red stack {sid}: partial land pending" if red else f"in-flight stack {sid}"
+    for f in shared:
+        is_locale = bool(LOCALE_RE.search(f))
+        if red and (f in GENERATED_FILES or is_locale):
+            continue
+        why = locale(sid, m, f) if locale and is_locale else ""
+        if not (locale and is_locale) or why:
+            return f"shares {f} with #{m} of {kind}" + (f" ({why})" if why else "")
     return ""
 
 
@@ -772,6 +792,14 @@ def stack_state(sid):
 UNREADABLE_RUN_HOURS = float(os.environ.get("STACK_LAND_UNREADABLE_RUN_HOURS", "6"))
 
 
+def created_age_hours(st):
+    """Hours since the stack was built, None when `created` is missing or unparseable."""
+    try:
+        return (datetime.datetime.now() - datetime.datetime.fromisoformat(st["created"])).total_seconds() / 3600
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
 def stack_age_hours(st):
     """Hours since the stack was built (state `created`); 0 when unreadable, so it is never aged out by a bad stamp."""
     try:
@@ -813,7 +841,7 @@ def stack_in_flight(st):
     if all(x["pr"] in st.get("landed", []) for x in st["prs"]):
         return False
     try:
-        status, concl = run_info(st)[:2]
+        status, concl = run_status(st)
     except SystemExit:
         return unreadable_in_flight(st)
     if status == "completed" and concl != "success":
@@ -842,9 +870,6 @@ def unreadable_in_flight(st):
     return False
 
 
-RED_PENDING_IDS = set()   # ids of the red stacks whose members the current plan defers (see red_pending_stacks)
-
-
 def partial_pending(st, run=None):
     """True for a stack whose run concluded red and whose partial land has no final verdict yet (`partial_verdict`:
     landed, refused or ejected, recorded by --land --partial): its members must not be re-admitted, nor the stack
@@ -854,13 +879,33 @@ def partial_pending(st, run=None):
     if not st.get("run_id") or (st.get("retired") or {}).get("done") or st.get("partial_landed") \
             or st.get("partial_verdict") or st.get("landed") or st.get("bisect"):
         return False
-    if stack_age_hours(st) > INFLIGHT_MAX_AGE_HOURS:
-        return False
+    if (age := created_age_hours(st)) is None or age > INFLIGHT_MAX_AGE_HOURS:
+        return False                 # a missing or unparseable `created` counts as aged: never pending forever
     try:
-        status, concl = run or run_info(st)[:2]
+        status, concl = run or run_status(st)
     except SystemExit:
         return True
     return status == "completed" and concl in RED_CONCLUSIONS
+
+
+_RUN_READS = None       # {(stack id, run id): (status, conclusion)} of the concluded runs read in this planning pass
+
+
+def begin_planning_pass():
+    """Start caching the concluded run reads (stack_in_flight and partial_pending read each run once per pass)."""
+    global _RUN_READS
+    _RUN_READS = {}
+
+
+def run_status(st):
+    """(status, conclusion) of the stack's run; a concluded read is cached while a planning pass is open."""
+    key = (st.get("id"), st.get("run_id"))
+    if _RUN_READS is not None and key in _RUN_READS:
+        return _RUN_READS[key]
+    got = tuple(run_info(st)[:2])
+    if _RUN_READS is not None and got[0] == "completed":
+        _RUN_READS[key] = got
+    return got
 
 
 def red_pending_stacks():
@@ -918,12 +963,14 @@ def pr_files(n):
     return None if rc else out.split()
 
 
-def inflight_members(sts):
-    """[(stack id, {pr: files})] for the in-flight stacks `sts` (scratch-clone diffs against each stack's base)."""
+def inflight_members(sts, red=False):
+    """[(stack id, {pr: files})] for the in-flight stacks `sts` (scratch-clone diffs against each stack's base); with
+    `red` the files are RedPending (red stacks whose partial land is pending)."""
     if not sts:
         return []
     ensure_scratch()
-    return [(st["id"], member_files(st)) for st in sts]
+    kind = RedPending if red else dict
+    return [(st["id"], kind(member_files(st))) for st in sts]
 
 
 def plan_prs(nums, mx, refused=None, inflight=(), seen=None, report=True):
@@ -4539,8 +4586,8 @@ def land_partial(st, culprits, landable, jobs):
     label every culprit `ci-red`. Prints LANDED / NOT landed like --land."""
     byn = {s["pr"]: s for s in st["prs"]}
     if clash := inflight_clash(st, landable):
-        die("partial land refused, nothing merged: " + ", ".join(f"#{n} is a member of in-flight stack {sid}"
-                                                                 for n, sid in sorted(clash.items())))
+        refuse_partial(st, "nothing merged: " + ", ".join(f"#{n} is a member of in-flight stack {sid}"
+                                                          for n, sid in sorted(clash.items())))
     had = member_gates(st, set(landable), reconcile=False)
     freeze_heads(st, had)
     st["untested_landing"] = True
@@ -4558,20 +4605,30 @@ def land_partial(st, culprits, landable, jobs):
         st, byn[n], names, "partial land: the failures name this PR's files")]
     print("\n".join(f"EJECT FAILED: {e}" for e in bad), end="\n" if bad else "")
     print(f"PARTIAL LAND: culprits {culprits} (labelled `{RED_LABEL}`), re-stack the rest on the new main")
-    finish_partial(st, culprits, problem)
+    finish_partial(st, culprits, problem, bad)
     return land_report(st, problem, restored, failed) or (1 if bad else 0)
 
 
-def finish_partial(st, culprits, problem):
-    """Record the partial land's final verdict (`partial_verdict`: landed, or ejected when nothing merged and the
-    culprits were ejected; none when the merge failed midway, so it stays pending); then retire if merged."""
-    verdict = "landed" if st["landed"] else ("" if problem else "ejected")
-    if verdict:
-        st["partial_verdict"] = {"verdict": verdict}
+PARTIAL_MAX_TRIES = int(os.environ.get("STACK_LAND_PARTIAL_MAX_TRIES", "3"))   # failed attempts before `refused`
+
+
+def finish_partial(st, culprits, problem, bad=()):
+    """Record the partial land's final verdict (`partial_verdict`) and retire the stack if anything merged: `landed`
+    when a member merged; `ejected` when nothing merged and every culprit ejected. A failed merge or eject with nothing
+    landed is a try (`partial_tries`): pending until PARTIAL_MAX_TRIES, then `refused` with the problem."""
+    failed = problem or (f"eject failed: {'; '.join(bad)}" if bad else "")
     if st["landed"]:
         st["partial_landed"] = {"culprits": culprits, "landed": list(st["landed"])}
-    if verdict:
-        save(st)
+        st["partial_verdict"] = {"verdict": "landed"}
+    elif not failed:
+        st["partial_verdict"] = {"verdict": "ejected"}
+    else:
+        st["partial_tries"] = st.get("partial_tries", 0) + 1
+        if st["partial_tries"] >= PARTIAL_MAX_TRIES:
+            st["partial_verdict"] = {"verdict": "refused", "why": f"{failed} ({st['partial_tries']} tries)"}
+        else:
+            print(f"partial land pending: {failed} (try {st['partial_tries']} of {PARTIAL_MAX_TRIES})")
+    save(st)
     if st["landed"]:
         warn_out(retire_stack(st, stack_tips(st), "partial land"))
 
@@ -4589,6 +4646,7 @@ def attribute_red_stack(st):
     ensure_scratch()
     files, rows = member_files(st), run_jobs(st)
     if rows is None:
+        print("partial land pending: the run's jobs could not be read (transient: no verdict recorded)")
         die("partial land refused: the run's jobs could not be read")
     graph = stack_graph(st)
     jobs = attributed_jobs(rows, files, graph, tip_files(st))
@@ -4619,7 +4677,7 @@ def cmd_land_partial(sid):
     if mark := untested_since():
         note_attributed_culprits(st)
         refuse_partial(st, f"{untested_line(mark)}; a second partial land would stack untested trees")
-    if (stop := split_gate(st)) is not None:
+    if (stop := split_gate(st, lambda why: refuse_partial(st, why))) is not None:
         return stop
     why, culprits, landable, files, jobs = attribute_red_stack(st)
     if sole := sole_culprits(why, jobs):
@@ -4966,6 +5024,8 @@ def retire_if_concluded(st, status, concl, ended=None):
         return retire_stack(st, rec["tips"], rec["reason"])
     if status != "completed" or concl == "success":
         return []
+    if partial_pending(st, (status, concl)):
+        return []              # the partial land has no final verdict yet: its members stay deferred (#230)
     if concl in RED_CONCLUSIONS and not st.get("rerun") and (wait := red_grace_over(st, ended)):
         return [w for w in wait if w != "wait"]
     return retire_stack(st, {st["branch"]: st["tip"]}, f"run concluded {concl or 'without a conclusion'}")
@@ -5128,18 +5188,18 @@ def main_ci_ok(sha):
     return not main_ci_why(sha)
 
 
-def need_branch(st, why):
+def need_branch(st, why, refuse=None):
     """What needs a stack's own branch (`why`) dies with a named message when a retire already deleted it, naming the
     recorded tip and the restore command. An unreadable remote is left to the caller's own git call."""
     rec = st.get("retired")
     if not rec or remote_tip(st["branch"], []) != "":
         return
     tip = rec["tips"].get(st["branch"], st["tip"])
-    die(f"stack {st['id']} was retired ({rec['reason']}): {st['branch']} is gone and {why} needs it. "
-        f"restore: git push origin {tip}:refs/heads/{st['branch']}")
+    (refuse or die)(f"stack {st['id']} was retired ({rec['reason']}): {st['branch']} is gone and {why} needs it. "
+                    f"restore: git push origin {tip}:refs/heads/{st['branch']}")
 
 
-def split_gate(st):
+def split_gate(st, refuse=None):
     """Preconditions for bisecting, in order: run completed (else wait, rc 2), red conclusion (else refuse), red twice
     (re-run once), main green at the stack base. Returns an rc to stop with, or None to go on."""
     status, concl, _, _ = run_info(st)
@@ -5151,14 +5211,14 @@ def split_gate(st):
     if concl not in RED_CONCLUSIONS:
         die(f"stack run ended {concl}: not a red verdict, nothing to bisect")
     if not st.get("rerun"):
-        need_branch(st, "re-running the stack run (gh run rerun --failed)")
+        need_branch(st, "re-running the stack run (gh run rerun --failed)", refuse)
         rerun_run(st["run_id"])
         st["rerun"] = True
         save(st)
         print(f"stack run {st['run_id']} red: re-running once before counting it red")
         return 2
     if "main_ok" not in st and (why := main_ci_why(st["base"])):
-        die(f"refused: {why}: fix main before bisecting")
+        (refuse or die)(f"refused: {why}: fix main before bisecting")
     st["main_ok"] = True
     return None
 
@@ -5236,18 +5296,30 @@ def main():
         die(f"stack-land: step timed out: {step_timeout_msg(e)}")
 
 
+def end_planning_pass():
+    global _RUN_READS
+    _RUN_READS = None
+
+
 def dispatch_plan_build(a):
     """--plan / --build: the in-flight stacks first (a third concurrent build is refused; PRs clashing with a running
-    stack are deferred by the plan)."""
+    stack are deferred by the plan). The run reads are cached for this pass only."""
     if not a.prs:
         die("give PR numbers in landing order")
+    begin_planning_pass()
+    try:
+        return plan_build_pass(a)
+    finally:
+        end_planning_pass()
+
+
+def plan_build_pass(a):
+    """The in-flight and the red-pending stacks beside which --plan / --build plans."""
     running = inflight_stacks()
     if a.build and (why := slot_refusal([st["id"] for st in running])):
         die(why)
     pending = red_pending_stacks()           # concluded red, partial land not yet attempted: members stay deferred
-    RED_PENDING_IDS.clear()
-    RED_PENDING_IDS.update(st["id"] for st in pending)
-    beside = inflight_members([st for st in running if st["id"] != a.on] + pending)   # a chained parent is no clash
+    beside = inflight_members([st for st in running if st["id"] != a.on]) + inflight_members(pending, red=True)
     if a.plan:
         return cmd_plan(a.prs, a.max, beside)
     return cmd_build(a.prs, a.max, a.dry_run, a.precheck and not a.no_precheck, a.precheck_targeted, a.on, beside)
