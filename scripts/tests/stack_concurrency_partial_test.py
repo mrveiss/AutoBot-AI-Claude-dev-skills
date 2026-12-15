@@ -309,6 +309,14 @@ class JobLogFetchAndLint(unittest.TestCase):
         self.assertFalse(SL.path_ends_with("autobot-frontend/src/xa.ts", "a.ts"))
         self.assertFalse(SL.path_ends_with("src/a.ts", ""))
 
+    def test_lint_beside_an_unparsed_error_or_with_exit_summary(self):
+        ts = "##[error]src/utils/documentTitle.ts(19,61): error TS2551: x"
+        ok = self.stamped(ts, "##[error]Process completed with exit code 1.")
+        self.assertEqual(SL.parse_job_log(ok)["gap"], "")
+        other = self.stamped(ts, "##[error]FAIL src/a.spec.ts > renders",
+                             "##[error]Process completed with exit code 1.")
+        self.assertIn("no pytest failed/error count", SL.parse_job_log(other)["gap"])
+
     def test_a_truncated_or_incomplete_log_with_lint_lines_is_still_a_gap(self):
         line = "src/utils/documentTitle.ts(19,61): error TS2551: x\n"
         self.assertTrue(SL.parse_job_log(line)["gap"])                                  # no job-end marker

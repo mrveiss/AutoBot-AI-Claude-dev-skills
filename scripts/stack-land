@@ -3388,6 +3388,8 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # non-pytest failure lines: tsc/vue-tsc `##[error]src/a.ts(19,61): error TS2551`, flake8 `pkg/a.py:323:121: E501 ...`
 LINT_RES = (re.compile(r"^(?:##\[error\])?([\w./@-]+\.(?:ts|tsx|vue|js))\(\d+,\d+\): error TS\d+"),
             re.compile(r"^([\w./@-]+\.py):\d+:\d+: [A-Z]\d+ "))
+# `##[error]` annotations that are not a failure of their own (the step's exit-code summary)
+ERROR_NOTE_RE = re.compile(r"^##\[error\](?!Process completed with exit code \d+\.?$)")
 LOG_END_MARKERS = ("Complete job", "Post job cleanup", "Cleaning up orphan processes")
 LOG_CUT_RE = re.compile(r"^(?:##\[\w+\])?\s*(?:the )?(?:log|output) (?:was|has been|is) truncated\b", re.I)
 FAIL_CONCLUSIONS = ("failure", "timed_out", "cancelled", "startup_failure")
@@ -3438,6 +3440,12 @@ def uncovered_fails(fails, blocks):
     return [f for f in fails if not covered(f)]
 
 
+def unparsed_errors(lines):
+    """The `##[error]` annotations of a log that are neither a parsed lint line nor the exit-code summary: a failure
+    this parser does not read, so the lint cases cannot be taken as ALL of the job's failures."""
+    return [l for l in lines if ERROR_NOTE_RE.match(l.strip()) and not any(r.match(l.strip()) for r in LINT_RES)]
+
+
 def parse_job_log(text, failed=True):
     """A job log -> the dict attribute() reads (fails, ptail, atail, fblk) plus `gap`: why the failures it names cannot
     be taken as ALL of the job's failures ("" = covered). A log is incomplete when empty, carrying GitHub's own
@@ -3455,7 +3463,7 @@ def parse_job_log(text, failed=True):
         gap = "its log is empty, truncated or incomplete"
     elif seen < reported:
         gap = f"the log reports {reported} failed but only {seen} failure case(s) were parsed"
-    elif failed and reported == 0 and not lint:
+    elif failed and reported == 0 and (not lint or unparsed_errors(lines)):
         gap = "the job failed but its log has no pytest failed/error count to check the cases against"
     return {"fails": fails, "ptail": [], "atail": [], "gap": gap, "fblk": named, "cases": cases, "blocks": blocks,
             "extra": extra, "reported": reported, "lint": lint}
