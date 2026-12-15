@@ -11,6 +11,7 @@ loader = importlib.machinery.SourceFileLoader("stack_land_loc", PATH)
 SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_loc", loader))
 loader.exec_module(SL)
 REAL_FETCH = SL.fetch_overlap                                   # before any test patches it
+MAIN = "ab" * 20                                               # a 40-hex sha
 F = "autobot-frontend/src/i18n/locales/en.json"
 
 
@@ -38,7 +39,7 @@ class Locale(unittest.TestCase):
     def git(self, *a, **k):
         self.calls.append(a)
         if a[0] == "rev-parse":
-            shas = {"origin/main": "mainsha", "refs/overlap/5": "hn", "refs/overlap/7": "hm"}
+            shas = {"origin/main": MAIN, "refs/overlap/5": "hn", "refs/overlap/7": "hm"}
             return 0, shas.get(a[1], "") + "\n", ""
         if a[0] in self.rc:
             return self.rc[a[0]], "", "forced"
@@ -111,7 +112,7 @@ class Locale(unittest.TestCase):
         self.assertEqual(SL._LOCALE_CLASH, {})
         self.rc.clear()
         self.assertEqual(SL.inflight_overlap(5, [F], [("s1", {7: {F}})], "hn"), "")      # re-read, not the old failure
-        self.assertIn(("mainsha", 5, "hn", 7, "hm", F), SL._LOCALE_CLASH)
+        self.assertIn((MAIN, 5, "hn", 7, "hm", F), SL._LOCALE_CLASH)
 
     def test_origin_main_is_resolved_once_per_planning_pass(self):
         self.blobs.update(hn=doc(a="X"), hm=doc(g="Y"))
@@ -122,6 +123,29 @@ class Locale(unittest.TestCase):
         SL._MAIN_SHA.clear()                                   # the next pass resolves it again
         SL.locale_clash(5, "hn", "s1", 7, F)
         self.assertEqual(len([c for c in self.calls if c == ("rev-parse", "origin/main")]), 2)
+
+    def test_a_malformed_or_failed_main_sha_is_not_accepted_or_remembered(self):
+        for rc, out in ((1, MAIN), (0, ""), (0, "mainsha"), (0, MAIN + "0")):
+            with mock.patch.object(SL, "git", return_value=(rc, out + "\n", "")):
+                self.assertEqual(SL.origin_main_sha(), "")
+            self.assertEqual(SL._MAIN_SHA, [])
+        self.assertEqual(SL.origin_main_sha(), MAIN)
+
+    def test_plan_prs_drops_a_stale_main_memo_before_judging_candidates(self):
+        SL._MAIN_SHA[:] = ["f" * 40]
+        facts = {"headRefOid": "hn"}
+        seen = []
+        judge = lambda *a: seen.append(SL.origin_main_sha()) or ""
+        patches = {"pr_facts": {"return_value": facts}, "check_pr": {"return_value": []},
+                   "pr_files": {"return_value": [F]}, "behind_by": {"return_value": 0},
+                   "inflight_overlap": {"side_effect": judge}}
+        for name, kw in patches.items():
+            p = mock.patch.object(SL, name, **kw)
+            p.start()
+            self.addCleanup(p.stop)
+        ok, _ = SL.plan_prs([5], 1, inflight=[("s1", {7: {F}})], report=False)
+        self.assertEqual(ok, [(5, "hn")])
+        self.assertEqual(seen, [MAIN])                           # re-resolved, not the stale memo
 
     def test_a_pair_is_judged_once_per_planning_pass(self):
         self.blobs.update(hn=doc(a="X"), hm=doc(g="Y"))

@@ -607,9 +607,11 @@ _MAIN_SHA = []                    # origin/main's sha, resolved once per plannin
 
 
 def origin_main_sha():
-    """origin/main's sha, resolved once per planning pass; "" (not remembered) when git cannot say."""
-    if not _MAIN_SHA and (sha := git("rev-parse", "origin/main")[1].strip()):
-        _MAIN_SHA.append(sha)
+    """origin/main's sha, resolved once per planning pass; "" (not remembered) unless git gave rc 0 and a 40-hex sha."""
+    if not _MAIN_SHA:
+        rc, out, _ = git("rev-parse", "origin/main")
+        if not rc and re.fullmatch(r"[0-9a-f]{40}", out.strip()):
+            _MAIN_SHA.append(out.strip())
     return _MAIN_SHA[0] if _MAIN_SHA else ""
 
 
