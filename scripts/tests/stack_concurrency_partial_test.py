@@ -146,6 +146,36 @@ class PartialSelection(unittest.TestCase):
         self.assertEqual(SL.attribute(res, {2: {"repo_tests/t_b.py"}, 3: {"c.py"}}, True), {2: ["repo_tests/t_b.py"]})
 
 
+class FailedLinesBesideBlocks(unittest.TestCase):
+    """F1: blocks exist, yet FAILED lines no block covers are cases of their own."""
+    LOG = ("=== FAILURES ===\n_ test_a _\na_test.py:1: in test_a\nE boom\n_ test_c _\nc_test.py:3: in test_c\nE boom\n"
+           "=== short test summary info ===\nFAILED a_test.py::test_a - boom\n"
+           "FAILED b_test.py::TestB::test_b - boom\nFAILED c_test.py::test_c - boom\n"
+           "=== 3 failed, 5 passed in 2.00s ===\nPost job cleanup.\n")
+    FILES = {1: {"a_test.py"}, 2: {"b_test.py"}, 3: {"c_test.py"}, 4: {"d.py"}}
+
+    def job(self, text=None):
+        res = SL.parse_job_log(text or self.LOG)
+        return {"name": "shard", "conclusion": "failure", "gap": res["gap"],
+                "cases": SL.attribute_cases(res, self.FILES), "who": SL.attribute_log(res, self.FILES)}
+
+    def test_the_uncovered_failed_line_is_a_case_and_its_owner_a_culprit(self):
+        res = SL.parse_job_log(self.LOG)
+        self.assertEqual(res["gap"], "")
+        self.assertEqual(res["extra"], ["b_test.py::TestB::test_b - boom"])
+        why, culprits, landable = SL.partial_plan([1, 2, 3, 4], self.FILES, [self.job()])
+        self.assertEqual((why, culprits, landable), ("", [1, 2, 3], [4]))
+
+    def test_an_uncovered_failed_line_in_nobody_s_file_refuses(self):
+        text = self.LOG.replace("b_test.py::TestB", "z_test.py::TestZ")
+        why = SL.partial_plan([1, 2, 3, 4], self.FILES, [self.job(text)])[0]
+        self.assertIn("unattributed failure case(s)", why)
+
+    def test_fewer_cases_than_reported_is_a_gap(self):
+        text = self.LOG.replace("FAILED b_test.py::TestB::test_b - boom\n", "")
+        self.assertIn("reports 3 failed but only 2", SL.parse_job_log(text)["gap"])
+
+
 class LogCoverage(unittest.TestCase):
     END = "Post job cleanup.\n"
 
@@ -249,6 +279,11 @@ class StackSlots(unittest.TestCase):
 
 
 class PartialLandedRefusal(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(SL, "inflight_stacks", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_land_and_split_refuse_a_partially_landed_stack(self):
         st = {"id": "s1", "partial_landed": {"culprits": [2]}, "landed": [1], "prs": []}
         with mock.patch.object(SL, "load", return_value=st):
@@ -273,12 +308,38 @@ class PartialLandedRefusal(unittest.TestCase):
         self.assertEqual(st["partial_landed"]["culprits"], [2])
 
 
+class InflightMemberRefusal(unittest.TestCase):
+    def test_a_member_re_stacked_into_an_in_flight_stack_is_not_merged_by_the_old_stack(self):
+        st = {"id": "old", "base": "m", "landed": [], "prs": [{"pr": 1}, {"pr": 2}]}
+        newer = {"id": "new", "prs": [{"pr": 2}, {"pr": 9}]}
+        with mock.patch.object(SL, "inflight_stacks", return_value=[newer, {"id": "old", "prs": [{"pr": 1}]}]), \
+                mock.patch.object(SL, "member_gates") as gates, mock.patch.object(SL, "land_one") as land, \
+                mock.patch.object(SL, "die", side_effect=SystemExit(1)) as die:
+            with self.assertRaises(SystemExit):
+                SL.land_partial(st, [], [1, 2], [{"name": "j"}])
+        self.assertIn("#2 is a member of in-flight stack new", die.call_args.args[0])
+        gates.assert_not_called()
+        land.assert_not_called()
+
+    def test_clash_ignores_the_stack_itself_and_unrelated_prs(self):
+        st = {"id": "old"}
+        with mock.patch.object(SL, "inflight_stacks", return_value=[{"id": "old", "prs": [{"pr": 1}]},
+                                                                     {"id": "x", "prs": [{"pr": 5}]}]):
+            self.assertEqual(SL.inflight_clash(st, [1, 2]), {})
+
+
 class PartialLand(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(SL, "inflight_stacks", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_lands_each_member_at_its_own_head_without_the_tree_check_and_labels_culprits(self):
         st = {"id": "s1", "base": "m", "landed": [], "branch": "stack/s1", "tip": "t",
               "prs": [{"pr": n, "head": f"h{n}", "tree": f"t{n}"} for n in (1, 2, 3)]}
         calls = []
-        with mock.patch.object(SL, "member_gates", return_value=[1, 3]) as gates, \
+        with mock.patch.object(SL, "inflight_stacks", return_value=[]), \
+                mock.patch.object(SL, "member_gates", return_value=[1, 3]) as gates, \
                 mock.patch.object(SL, "freeze_heads"), mock.patch.object(SL, "restore_labels", return_value=([], [])), \
                 mock.patch.object(SL, "land_one", side_effect=lambda st, s, tree_check=True:
                                   calls.append((s["pr"], tree_check)) or st["landed"].append(s["pr"])), \
