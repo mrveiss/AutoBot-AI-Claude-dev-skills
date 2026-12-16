@@ -11,7 +11,7 @@ loader = importlib.machinery.SourceFileLoader("stack_land_identical_red", PATH)
 SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_identical_red", loader))
 loader.exec_module(SL)
 H = {62: "a" * 40, 262: "b" * 40, 265: "c" * 40}
-MASKED = ("run coverage: masked/upstream-failed downstream of run-precommit, short-check: skipped python-shard "
+MASKED = (f"run coverage: {SL.MASKED_COVERAGE} downstream of run-precommit, short-check: skipped python-shard "
           "(their results are unknown)")
 
 
@@ -29,59 +29,136 @@ def job(cases, root=True, concl="failure"):
     return {"name": "j", "conclusion": concl, "who": who, "gap": "", "cases": cases, "root_gate": root}
 
 
+RED = ["completed", "failure", "x", "u"]
+BASE, OTHER = "1" * 40, "2" * 40
+
+
 class IdenticalRed(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.d = Path(tmp.name)
-        p = mock.patch.object(SL, "STATE", self.d)
-        p.start()
-        self.addCleanup(p.stop)
+        self.run = {"s1": RED}
+        for p in (mock.patch.object(SL, "STATE", self.d), mock.patch.object(SL, "run_info", side_effect=self.info)):
+            p.start()
+            self.addCleanup(p.stop)
+        SL.REBUILD_RED[0] = False
+        self.addCleanup(lambda: SL.REBUILD_RED.__setitem__(0, False))
+
+    def info(self, st):
+        if isinstance(self.run.get(st["id"]), SystemExit):
+            raise self.run[st["id"]]
+        return self.run.get(st["id"], ["completed", "success", "x", "u"])
 
     def put(self, st):
+        st = {"run_id": 5, "base": BASE, **st}
         (self.d / f"{st['id']}.json").write_text(json.dumps(st), encoding="utf-8")
 
-    def refused(self, st):
+    def refused(self, heads=None, base=BASE):
         err = io.StringIO()
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
-            SL.refuse_identical_red(st)
+            SL.refuse_identical_red(dict(H if heads is None else heads), base)
         return err.getvalue()
 
-    def test_a_build_equal_to_a_retired_red_stack_is_refused_and_names_it(self):
-        self.put(stack("20261216-1321", retired={"reason": "run concluded failure", "done": True}))
-        msg = self.refused(stack("20261216-1337"))
-        self.assertIn("build refused: stack 20261216-1321 ran the same members at the same heads", msg)
+    def test_a_build_equal_to_a_red_stack_is_refused_and_names_it(self):
+        self.put(stack("s1", retired={"reason": "run concluded failure", "done": True}))
+        msg = self.refused()
+        self.assertIn("build refused: stack s1 ran the same members at the same heads", msg)
         self.assertIn("run concluded failure", msg)
+        self.assertIn("--rebuild-red", msg)
 
-    def test_a_red_stack_that_is_not_retired_yet_counts_too(self):
-        for key, val in (("partial_verdict", {"verdict": "refused"}), ("bisect", {"red": 3}), ("rerun", True)):
-            (self.d / "s1.json").unlink(missing_ok=True)
-            self.put(stack("s1", **{key: val}))
-            self.assertIn("stack s1", self.refused(stack("s2")), key)
+    def test_a_rerun_flag_does_not_make_a_stack_red_its_final_conclusion_does(self):         # F1
+        self.put(stack("s1", rerun=True, partial_verdict={"verdict": "refused"}, bisect={"red": 1}))
+        self.run["s1"] = ["completed", "success", "x", "u"]                  # re-run, then green
+        SL.refuse_identical_red(dict(H), BASE)
 
-    def test_a_different_head_a_different_set_or_a_stack_that_was_not_red_is_a_new_build(self):
+    def test_only_a_plain_failure_is_red_infrastructure_conclusions_are_a_new_build(self):   # F2
+        for concl in ("timed_out", "startup_failure", "cancelled", "skipped"):
+            self.put(stack("s1", retired={"reason": f"run concluded {concl}"}))
+            self.run["s1"] = ["completed", concl, "x", "u"]
+            SL.refuse_identical_red(dict(H), BASE)
+        self.run["s1"] = SystemExit(1)                                       # run unreadable: the record decides
+        for reason, red in (("run concluded timed_out", False), ("run concluded startup_failure", False),
+                            ("run concluded failure", True)):
+            self.put(stack("s1", retired={"reason": reason}))
+            self.assertEqual(SL.red_stack_reason(json.loads((self.d / "s1.json").read_text())) != "", red, reason)
+
+    def test_a_pre_check_failure_never_dispatched_counts_as_red(self):                        # F9
+        self.put(stack("s1", run_id=None, retired={"reason": SL.PRECHECK_RETIRE_REASON}))
+        self.assertIn(SL.PRECHECK_RETIRE_REASON, self.refused())
+        self.put(stack("s1", run_id=None, retired={"reason": SL.METADATA_RETIRE_REASON}))
+        SL.refuse_identical_red(dict(H), BASE)
+
+    def test_the_same_heads_on_a_new_base_are_refused_unless_main_changed_the_members_scope(self):   # F3
         self.put(stack("s1", retired={"reason": "run concluded failure"}))
-        SL.refuse_identical_red(stack("s2", {**H, 62: "d" * 40}))                     # a head moved
-        SL.refuse_identical_red(stack("s2", {62: H[62], 262: H[262]}))                # a member dropped
-        SL.refuse_identical_red(stack("s2", {**H, 7: "e" * 40}))                      # a member added
-        (self.d / "s1.json").unlink()
-        for st in (stack("g1", retired={"reason": "every member already merged"}),
-                   stack("g2", retired={"reason": "run concluded cancelled"}),         # infrastructure, not red
-                   stack("g3", retired={"reason": "run concluded success"}), stack("g4")):
-            self.put(st)
-        SL.refuse_identical_red(stack("s2"))
+        files = {62: {"a.py"}, 262: {"b.py"}, 265: {"c.py"}}
+        with mock.patch.object(SL, "member_files", return_value=files):
+            with mock.patch.object(SL, "main_changed_files", return_value={"docs/x.md"}):
+                self.assertIn("stack s1", self.refused(base=OTHER))               # main moved, not in the scope
+            with mock.patch.object(SL, "main_changed_files", return_value=None):
+                self.assertIn("stack s1", self.refused(base=OTHER))               # unreadable diff: fail closed
+            with mock.patch.object(SL, "main_changed_files", return_value={"b.py"}):
+                SL.refuse_identical_red(dict(H), OTHER)                           # a member file changed on main
+            with mock.patch.object(SL, "main_changed_files") as diff:
+                self.assertIn("stack s1", self.refused(base=BASE))                # same base: no diff needed
+            diff.assert_not_called()
 
-    def test_an_unreadable_or_odd_state_file_is_skipped(self):
+    def test_the_newest_identical_stack_decides_and_rebuild_red_is_the_explicit_override(self):   # F4
+        self.put(stack("s1", retired={"reason": "run concluded failure"}))
+        self.put(stack("s2"))                                                  # newer, green
+        self.run.update(s1=RED, s2=["completed", "success", "x", "u"])
+        SL.refuse_identical_red(dict(H), BASE)
+        self.run["s2"] = RED                                                    # newer, red: it is the one named
+        self.assertIn("stack s2", self.refused())
+        SL.REBUILD_RED[0] = True
+        with mock.patch("builtins.print") as pr:
+            SL.refuse_identical_red(dict(H), BASE)
+        self.assertIn("--rebuild-red: rebuilding the members of red stack s2", pr.call_args.args[0])
+
+    def test_a_different_head_or_member_set_is_a_new_build(self):
+        self.put(stack("s1", retired={"reason": "run concluded failure"}))
+        for heads in ({**H, 62: "d" * 40}, {62: H[62], 262: H[262]}, {**H, 7: "e" * 40}):
+            SL.refuse_identical_red(dict(heads), BASE)
+
+    def test_dry_run_reports_the_refusal_without_dying(self):                                # F5
+        self.put(stack("s1", retired={"reason": "run concluded failure"}))
+        with mock.patch("builtins.print") as pr:
+            SL.refuse_identical_red(dict(H), BASE, dry=True)
+        self.assertIn("DRY-RUN: this build would be refused: build refused: stack s1", pr.call_args.args[0])
+
+    def test_the_check_runs_right_after_planning_before_the_pre_check(self):                 # F5
+        self.put(stack("s1", retired={"reason": "run concluded failure"}))
+        with mock.patch.object(SL, "ensure_scratch") as scratch, mock.patch.object(SL, "origin_main_sha",
+                                                                                   return_value=BASE), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            SL.refuse_planned_identical(list(H.items()), None, False)
+        scratch.assert_not_called()                                    # pre-check unreachable refusals come first
+        with mock.patch.object(SL, "origin_main_sha", return_value=OTHER):      # a new base: finish_build decides
+            SL.refuse_planned_identical(list(H.items()), None, False)
+        with mock.patch.object(SL, "origin_main_sha", return_value=""):
+            SL.refuse_planned_identical(list(H.items()), None, False)
+        SL.refuse_planned_identical(list(H.items()), "other-stack", False)           # chained: finish_build decides
+        with mock.patch.object(SL, "plan_prs", return_value=(list(H.items()), None)), \
+                mock.patch.object(SL, "refuse_planned_identical", side_effect=SystemExit(1)), \
+                mock.patch.object(SL, "prebuild_prechecks") as pre, self.assertRaises(SystemExit):
+            SL.cmd_build([62], 8, False)
+        pre.assert_not_called()
+
+    def test_an_unreadable_or_odd_state_file_is_skipped_with_one_warning_line(self):         # F10
         (self.d / "bad.json").write_text("not json", encoding="utf-8")
         (self.d / "odd.json").write_text(json.dumps({"id": "odd", "prs": [1]}), encoding="utf-8")
-        (self.d / "nil.json").write_text("null", encoding="utf-8")
-        self.assertIsNone(SL.identical_red_stack(dict(H)))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(SL.identical_red_stack(dict(H), BASE))
+        self.assertEqual(sorted(l.split(":")[0] for l in err.getvalue().splitlines()),
+                         ["WARNING", "WARNING"])
+        self.assertIn("bad.json", err.getvalue())
 
     def test_finish_build_refuses_before_pushing_or_dispatching(self):
         self.put(stack("s1", retired={"reason": "run concluded failure"}))
         with mock.patch.object(SL, "git") as git, mock.patch.object(SL, "dispatch_stack") as dispatch, \
                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            SL.finish_build(stack("s2", base="b", tip="t", branch="stack/s2"), False)
+            SL.finish_build(stack("s2", base=BASE, tip="t", branch="stack/s2"), False)
         git.assert_not_called()
         dispatch.assert_not_called()
 
@@ -102,16 +179,32 @@ class MaskedRoot(unittest.TestCase):
         for why in ("run coverage: must-run job `python-shard` is absent from the run", "unattributed failure: j"):
             self.assertEqual(SL.sole_culprits(why, [job([case([62])])]), [], why)
 
-    def test_attribute_red_stack_tags_the_root_gate_jobs_by_ci_job_id(self):
-        graph = {"short-check": {"name": "short-check", "needs": []}, "python-shard": {"name": "p", "needs": []}}
-        jobs = [{"name": "short-check", "conclusion": "failure", "who": {62: ["f"]}, "gap": "", "cases": []},
-                {"name": "p", "conclusion": "failure", "who": {62: ["f"]}, "gap": "", "cases": []}]
+    def test_the_roots_are_derived_from_the_graph_not_from_a_list_of_gate_names(self):        # F7, F8
+        graph = {"short-check": {"name": "short-check", "needs": []},
+                 "run-precommit": {"name": "run-precommit / Pre-commit Configuration", "needs": []},
+                 "python-shard": {"name": "python-shard (${{ matrix.n }})", "needs": ["short-check"]},
+                 "tests": {"name": "tests", "needs": ["python-shard"]}}
+        rows = [("1", "short-check", "failure"), ("2", "run-precommit / Pre-commit Configuration", "failure"),
+                ("3", "python-shard (3)", "failure"), ("4", "tests", "skipped")]
+        self.assertEqual(SL.failed_roots(rows, graph), {"short-check", "run-precommit"})
+        names = ["short-check", "run-precommit / Pre-commit Configuration", "python-shard (3)", "unrelated-job"]
+        jobs = [{"name": n, "conclusion": "failure", "who": {62: ["f"]}, "gap": "", "cases": []} for n in names]
         with mock.patch.multiple(SL, ensure_scratch=mock.DEFAULT, member_files=mock.Mock(return_value={62: {"f"}}),
-                                 run_jobs=mock.Mock(return_value=[("1", "short-check", "failure")]),
-                                 stack_graph=mock.Mock(return_value=graph), tip_files=mock.Mock(return_value=set()),
-                                 attributed_jobs=mock.Mock(return_value=jobs), member_churn=mock.Mock(return_value=[])):
+                                 run_jobs=mock.Mock(return_value=rows), stack_graph=mock.Mock(return_value=graph),
+                                 tip_files=mock.Mock(return_value=set()), attributed_jobs=mock.Mock(return_value=jobs),
+                                 member_churn=mock.Mock(return_value=[])):
             out = SL.attribute_red_stack(stack("s1", {62: H[62]}))
-        self.assertEqual([j["root_gate"] for j in out[4]], [True, False])
+        self.assertEqual([j["root_gate"] for j in out[4]], [True, True, False, False])   # wildcard, unrelated
+
+    def test_coverage_problem_emits_the_prefix_masked_root_ok_reads(self):                    # F6
+        graph = {"short-check": {"name": "short-check", "needs": []},
+                 "build": {"name": "build", "needs": ["short-check"]}, "tests": {"name": "tests", "needs": ["build"]}}
+        rows = [("1", "short-check", "failure"), ("2", "build", "skipped"), ("3", "tests", "skipped")]
+        cov = SL.coverage_problem(rows, graph)
+        self.assertTrue(cov.startswith(SL.MASKED_COVERAGE), cov)
+        why = SL.partial_plan([62], {62: {"f"}}, [job([case([62])])], coverage=cov)[0]
+        self.assertTrue(SL.masked_root_ok(why, [job([case([62])])]), why)
+        self.assertEqual(SL.sole_culprits(why, [job([case([62])])]), [62])
 
     def test_cmd_land_partial_records_the_culprit_of_a_masked_refusal_and_still_refuses(self):
         recorded = []
