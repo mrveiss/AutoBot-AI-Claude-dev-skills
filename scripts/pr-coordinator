@@ -1792,6 +1792,7 @@ def _epoch(iso):
 def _inflight_findings_run(n, sha):
     """The newest not-yet-completed findings run THIS gate dispatched for PR n at `sha` (run-name `PR #n @ sha`), still
     inside the queue bound, else None. Never adopts a completed run: its verdict may predate a changed finding."""
+    # Accepted residual of Q8: an adopted in-progress run may have read findings up to FINDINGS_WAIT_SECS earlier.
     runs = [r for r in (_dispatched_runs(sha) or []) if (r.get("path") or "").endswith("/" + FINDINGS_WORKFLOW)
             and r.get("status") != "completed" and r.get("display_title") == f"PR #{n} @ {sha}"
             and r.get("created_at", "") >= _iso(time.time() - FINDINGS_QUEUE_SECS)]
@@ -1839,15 +1840,21 @@ def _wait_findings(n, sha, t0, run_id=None, budget=None, queued_since=None, star
         time.sleep(min(10, call_deadline - now) if call_deadline is not None else 10)
 
 
+def _job_ran(job):
+    """A job that really executed: in_progress or completed (not skipped), with a started_at."""
+    return bool(job.get("started_at")) and (job.get("status") == "in_progress" or (
+        job.get("status") == "completed" and job.get("conclusion") != "skipped"))
+
+
 def _job_started(run_id):
     """Epoch of the earliest job of run `run_id` that is really executing (status in_progress or completed: waiting,
     pending, requested and queued jobs have not started), else None. The run's own `run_started_at` equals
     `created_at`, so it says nothing about when a queued run began executing (#240)."""
     rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100", "--jq",
-                       ".jobs[]|{status,started_at}|tojson")
+                       ".jobs[]|{status,conclusion,started_at}|tojson")
     try:
         jobs = [json.loads(x) for x in out.splitlines() if x.strip()] if rc == 0 else []
-        live = [j for j in jobs if j.get("status") in ("in_progress", "completed")]
+        live = [j for j in jobs if _job_ran(j)]
         return min((_epoch(j["started_at"]) for j in live), default=None)
     except (ValueError, TypeError, KeyError):
         return None
@@ -1858,7 +1865,7 @@ def _in_progress_deadline(run, now, hard, n=0):
     one printed line, when that cannot be read), never past `hard` (created + queue bound + wait bound)."""
     started = _job_started(run.get("id")) if run and run.get("id") else None
     if started is None:
-        print(f"#{n} findings gate: job start time unreadable; timing the run from now")
+        print(f"#{n} findings gate: no job has started yet; timing the run from now")
     return min((started or now) + FINDINGS_WAIT_SECS, hard)
 
 

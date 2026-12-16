@@ -498,6 +498,22 @@ class FindingsGate(Base):
         self.assertIsNone(PC._job_started(5))
         self.assertEqual(self._adopted_in_progress(400, "waiting"), 4)   # fallback = now: not timed out
 
+    def _jobs_out(self, *jobs):
+        real = PC.sh_rc
+        out = "\n".join(json.dumps(j) for j in jobs)
+        PC.sh_rc = lambda *a, **k: (0, out, "") if "/jobs" in " ".join(a) else real(*a, **k)
+        self.addCleanup(setattr, PC, "sh_rc", real)
+
+    def test_a_null_started_at_does_not_discard_the_valid_jobs(self):
+        self._jobs_out({"status": "in_progress", "conclusion": None, "started_at": None},
+                       {"status": "in_progress", "conclusion": None, "started_at": "2026-01-01T00:00:10Z"})
+        self.assertEqual(PC._job_started(5), PC._epoch("2026-01-01T00:00:10Z"))
+
+    def test_a_skipped_completed_job_is_not_a_started_job(self):
+        self._jobs_out({"status": "completed", "conclusion": "skipped", "started_at": "2026-01-01T00:00:00Z"},
+                       {"status": "completed", "conclusion": "success", "started_at": "2026-01-01T00:00:30Z"})
+        self.assertEqual(PC._job_started(5), PC._epoch("2026-01-01T00:00:30Z"))
+
     def test_a_job_started_400s_ago_times_out(self):
         self.assertEqual(self._adopted_in_progress(400), 1)
 
