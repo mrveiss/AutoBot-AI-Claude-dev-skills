@@ -13,6 +13,7 @@ SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("sl_path_re
 loader.exec_module(SL)
 MON = "autobot-infrastructure/shared/scripts/monitoring/start_monitoring.py"
 GEN = "autobot-infrastructure/shared/scripts/gen_frontend_types.py"
+SETTINGS = "autobot-backend/settings.py"
 MONTEST = "repo_tests/infra_monitoring_import_path_15643_test.py"
 FILES = {
     MONTEST: "p = ROOT / 'monitoring' / 'start_monitoring.py'\n",
@@ -21,6 +22,8 @@ FILES = {
     "repo_tests/conftest.py": "# names start_monitoring.py but is not a test file\n",
     "autobot-backend/tests/test_imports_script.py": "import gen_frontend_types\n",
     "autobot-backend/tests/helper_data.py": "start_monitoring.py gen_frontend_types.py\n",
+    "repo_tests/test_docstring_only.py": '"""Mentions settings in prose; the settings are not imported here."""\n',
+    "repo_tests/test_loads_settings.py": "from settings import LIMIT\n",
     "tools/helper.py": "start_monitoring.py\n",
     "docs/notes.md": "see start_monitoring.py\n",
     "tests_not/x_test.py": "start_monitoring.py\n",
@@ -62,25 +65,37 @@ class Fixture(unittest.TestCase):
         return SL.path_ref_refs(7, sha or self.sha, needles)
 
     def sel(self, refs, initial=("a_test.py",), failed=""):
-        """(SEL, output lines) of the remote fragment run in the work tree, as the host runs it."""
-        script = (f'set -u; SEL=({" ".join(initial)})\n' + SL.path_ref_script(refs, failed)
-                  + 'printf "SEL %s\\n" "${SEL[@]}"\n')
+        """(SEL, output lines, HS) of the remote fragment run in the work tree, as the host runs it."""
+        script = (f'set -u; HS=0; SEL=({" ".join(initial)})\n' + SL.path_ref_script(refs, failed)
+                  + 'printf "SEL %s\\n" "${SEL[@]}"; echo "HS=$HS"\n')
         out = subprocess.run(["bash", "-c", script], cwd=self.work, capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)
         lines = out.stdout.splitlines()
-        return [l[4:] for l in lines if l.startswith("SEL ")], [l for l in lines if not l.startswith("SEL ")]
+        return ([l[4:] for l in lines if l.startswith("SEL ")],
+                [l for l in lines if not l.startswith(("SEL ", "HS="))], lines[-1])
 
 
 class Search(Fixture):
     def test_a_changed_script_selects_the_test_that_names_it_by_path_and_says_why(self):
         refs, why_not = self.refs([MON])
         self.assertEqual(why_not, "")
-        self.assertEqual(refs, [(MONTEST, f"{MONTEST} names start_monitoring.py, start_monitoring")])
+        self.assertEqual(refs, [(MONTEST, f"{MONTEST} names start_monitoring.py")])
 
     def test_a_test_that_only_imports_the_module_is_found_by_the_stem(self):
         refs, _ = self.refs([GEN])
         self.assertEqual([t for t, _ in refs], ["autobot-backend/tests/test_imports_script.py"])
-        self.assertIn("names gen_frontend_types", refs[0][1])
+        self.assertIn("names import gen_frontend_types", refs[0][1])
+
+    def test_a_stem_matches_import_shapes_only_never_prose(self):
+        refs, _ = self.refs([SETTINGS])
+        self.assertEqual([t for t, _ in refs], ["repo_tests/test_loads_settings.py"])
+        self.assertEqual(refs[0][1], "repo_tests/test_loads_settings.py names from settings")
+
+    def test_the_merge_ref_is_one_forced_ref_per_pr_that_never_accumulates(self):
+        for _ in range(2):
+            self.refs([MON])
+        listed = run(self.scratch, "for-each-ref", "--format=%(refname)", "refs/stack-pr-merge").split()
+        self.assertEqual(listed, ["refs/stack-pr-merge/7"])
 
     def test_a_name_in_a_non_test_file_pulls_nothing_in(self):
         refs, _ = self.refs([MON, GEN])
@@ -110,7 +125,8 @@ class Search(Fixture):
 class Needles(unittest.TestCase):
     def test_tiers_stem_parent_and_generic_names(self):
         self.assertEqual(SL.path_ref_needles([MON, "a/__init__.py", "x/a.py", "docs/CLAUDE.md", "README.md"])[0],
-                         ["start_monitoring.py", "start_monitoring", "a/__init__.py", "x/a.py", "docs/CLAUDE.md"])
+                         ["start_monitoring.py", "import start_monitoring", "from start_monitoring",
+                          '"start_monitoring"', "'start_monitoring'", "a/__init__.py", "x/a.py", "docs/CLAUDE.md"])
         for name in ("pyproject.toml", "requirements.txt", "tsconfig.json", "docker-compose.yml", "ci.yml",
                      ".gitignore", "package.json"):
             self.assertEqual(SL.path_ref_needles([f"d/{name}"])[0], [f"d/{name}"], name)
@@ -131,8 +147,8 @@ class Remote(Fixture):
         for n in ("a", "b", "c"):
             (self.work / f"repo_tests/{n}_test.py").write_text("x\n", encoding="utf-8")
         with mock.patch.object(SL, "TARGETED_REF_MAX", 2):
-            sel, lines = self.sel(self.refs3())
-        self.assertEqual(sel, ["a_test.py", "repo_tests/a_test.py", "repo_tests/b_test.py"])
+            sel, lines, hs = self.sel(self.refs3())
+        self.assertEqual((sel, hs), (["a_test.py", "repo_tests/a_test.py", "repo_tests/b_test.py"], "HS=1"))
         self.assertEqual([l for l in lines if l.startswith("@@WHY")],
                          ["@@WHY repo_tests/a_test.py names thing", "@@WHY repo_tests/b_test.py names thing"])
         self.assertIn("@@HALFSKIP path-ref-too-many", lines)
@@ -142,20 +158,21 @@ class Remote(Fixture):
         for n in ("a", "b", "c"):
             (self.work / f"repo_tests/{n}_test.py").write_text("x\n", encoding="utf-8")
         with mock.patch.object(SL, "TARGETED_MAX", 3):
-            sel, lines = self.sel(self.refs3(), initial=["p_test.py", "q_test.py", "r_test.py"])
+            sel, lines, _ = self.sel(self.refs3(), initial=["p_test.py", "q_test.py", "r_test.py"])
         self.assertEqual(sel, ["p_test.py", "q_test.py", "r_test.py"])
         self.assertFalse([l for l in lines if l.startswith("@@WHY")])
         self.assertIn("@@HALFSKIP path-ref-too-many", lines)
         self.assertIn("repo_tests/a_test.py repo_tests/b_test.py repo_tests/c_test.py", " ".join(lines))
 
     def test_a_missing_file_and_an_already_selected_test_add_nothing(self):
-        sel, lines = self.sel([(MONTEST, "x")], initial=[MONTEST])
-        self.assertEqual((sel, lines), ([MONTEST], []))
-        sel, lines = self.sel([("repo_tests/gone_test.py", "x")])
+        sel, lines, hs = self.sel([(MONTEST, "x")], initial=[MONTEST])
+        self.assertEqual((sel, lines, hs), ([MONTEST], [], "HS=0"))
+        sel, lines, _ = self.sel([("repo_tests/gone_test.py", "x")])
         self.assertEqual((sel, lines), (["a_test.py"], []))
 
     def test_a_failed_search_warns_and_is_a_halfskip(self):
-        _, lines = self.sel([], failed="git grep failed rc=2: x")
+        _, lines, hs = self.sel([], failed="git grep failed rc=2: x")
+        self.assertEqual(hs, "HS=1")                     # so an empty selection cannot be reported as no-tests
         self.assertIn("@@HALFSKIP path-ref-failed", lines)
         self.assertTrue(lines[0].startswith("@@WARN path-ref: git grep failed rc=2: x"), lines)
 
@@ -165,6 +182,8 @@ class Remote(Fixture):
         self.assertIn("REFT=(", script)
         self.assertEqual(subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True).returncode, 0)
         self.assertNotIn("REFT", SL.targeted_script(7, ["a_test.py"], "t", "m" * 40, "h" * 40))
+        self.assertLess(script.index("\nHS=0\n"), script.index("@@HALFSKIP path-ref-failed"))
+        self.assertIn('[ "$HS" = 1 ] || echo "@@SKIP no-tests"', script)
 
     def test_the_verdict_of_an_over_full_or_failed_search_is_skipped_never_pass(self):
         for tag in ("path-ref-too-many", "path-ref-failed"):
@@ -200,8 +219,9 @@ class One(unittest.TestCase):
         self.assertIn(f"REFT=({MONTEST})", ssh.call_args.args[0])
 
     def test_a_failed_search_with_nothing_else_to_run_is_named_never_no_tests(self):
-        v, ssh, _, _ = self.one(["docs/notes.md"], ([], "git grep failed rc=2: x"))
+        v, ssh, _, err = self.one(["docs/notes.md"], ([], "git grep failed rc=2: x"))
         self.assertEqual(v, "skipped path-ref-failed")
+        self.assertIn("path-ref: git grep failed rc=2: x", err)
         ssh.assert_not_called()
 
     def test_a_failed_search_beside_other_tests_still_runs_them_and_carries_the_halfskip(self):

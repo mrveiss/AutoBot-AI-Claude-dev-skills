@@ -2758,13 +2758,14 @@ TARGETED_REF_MAX = int(os.environ.get("STACK_LAND_TARGETED_REF_MAX", "20"))   # 
 
 
 def path_ref_names_of(f):
-    """The needles for one changed non-test path: its basename and, for a long enough `.py`, its module stem
-    (`import gen_frontend_types`); a generic or short basename is searched as `<parent>/<basename>` instead."""
+    """The needles for one changed non-test path: its basename and, for a long enough `.py`, its module stem in
+    import shape only (`import <stem>`, `from <stem>`, `"<stem>"`, `'<stem>'`: a bare stem is also an English word);
+    a generic or short basename is searched as `<parent>/<basename>` instead."""
     base, parent = f.rsplit("/", 1)[-1], f.rpartition("/")[0].rpartition("/")[2]
     if base in PATH_REF_GENERIC or len(base) < PATH_REF_MIN_NAME:
         return [f"{parent}/{base}"] if parent else []
     stem = base[:-3] if base.endswith(".py") and len(base) - 3 >= PATH_REF_MIN_NAME else ""
-    return [base] + ([stem] if stem else [])
+    return [base] + ([f"import {stem}", f"from {stem}", f'"{stem}"', f"'{stem}'"] if stem else [])
 
 
 def path_ref_needles(files):
@@ -2782,11 +2783,6 @@ def path_ref_needles(files):
     return list(dict.fromkeys(out)), skipped
 
 
-def path_ref_named(text, needles):
-    """The needles that occur in `text`."""
-    return [n for n in needles if n in text]
-
-
 def path_ref_order(hits):
     """[(test, needles)] with the tests that name a changed file by a path-shaped needle (`<parent>/<name>`) first:
     they are the precise ones, so they win the room when it is short."""
@@ -2794,38 +2790,36 @@ def path_ref_order(hits):
 
 
 def path_ref_grep(n, merge_sha, needles):
-    """(test paths of the merged tree that contain any needle, why-not): ONE `git grep -l -z` in the scratch clone,
-    so no path is ever split on a separator. A failed fetch, a moved merge ref or git grep rc>1 is the why-not."""
+    """({test path: [needles it contains]}, why-not): ONE `git grep -o -z -F` of the PR's merged tree in the scratch
+    clone; each match is `<sha>:<path>\\0<needle>\\n`, so no path is ever split on a separator and no hit is re-read.
+    A failed fetch, a moved merge ref or git grep rc>1 is the why-not."""
     try:
         ensure_scratch(fetch=False)
-        ref = "refs/stack-pr-merge/" + merge_sha[:12]
+        ref = f"refs/stack-pr-merge/{n}"      # one ref per PR, force-updated: they never accumulate
         rc, _, err = git("fetch", "-q", "origin", f"+refs/pull/{n}/merge:{ref}", timeout=GIT_STEP_TIMEOUT)
         tip = git("rev-parse", ref)[1].strip() if not rc else ""
         if rc or tip != merge_sha:
-            return [], f"the merge ref is unreadable or moved ({err[:100] or tip[:9]})"
-        args = [x for n in needles for x in ("-e", n)]
-        rc, out, err = git("grep", "-I", "-l", "-z", "-F", *args, merge_sha, "--", *PATH_REF_SPECS,
+            return {}, f"the merge ref is unreadable or moved ({err[:100] or tip[:9]})"
+        args = [x for nd in needles for x in ("-e", nd)]
+        rc, out, err = git("grep", "-I", "-o", "-z", "-F", *args, merge_sha, "--", *PATH_REF_SPECS,
                            timeout=GIT_STEP_TIMEOUT)
     except (SystemExit, subprocess.TimeoutExpired, OSError) as e:
-        return [], f"git is unavailable ({str(e)[:100]})"
+        return {}, f"git is unavailable ({str(e)[:100]})"
     if rc > 1:
-        return [], f"git grep failed rc={rc}: {err[:120]}"
-    return [x[len(merge_sha) + 1:] for x in out.split("\0") if x.startswith(merge_sha + ":")], ""
+        return {}, f"git grep failed rc={rc}: {err[:120]}"
+    hits = {}
+    for line in out.split("\n"):
+        head, nul, needle = line.partition("\0")
+        if nul and head.startswith(merge_sha + ":") and is_test_file(head):
+            hits.setdefault(head[len(merge_sha) + 1:], {})[needle] = None
+    return {p: list(names) for p, names in hits.items()}, ""
 
 
 def path_ref_refs(n, merge_sha, needles):
     """([(test, why)], why-not): the test files of PR `n`'s merged tree that name a changed file, precise ones first,
     and why each was found. Local, before anything is sent to the host (a PR no test names never goes there)."""
-    paths, why_not = path_ref_grep(n, merge_sha, needles)
-    hits = []
-    for p in paths:
-        try:
-            rc, text, _ = git("show", f"{merge_sha}:{p}", timeout=GIT_STEP_TIMEOUT)
-        except (subprocess.TimeoutExpired, OSError):
-            rc, text = 1, ""
-        if is_test_file(p) and (names := path_ref_named(text, needles) if not rc else list(needles)):
-            hits.append((p, names))
-    return [(t, f"{t} names {', '.join(names)}") for t, names in path_ref_order(hits)], why_not
+    hits, why_not = path_ref_grep(n, merge_sha, needles)
+    return [(t, f"{t} names {', '.join(names)}") for t, names in path_ref_order(list(hits.items()))], why_not
 
 
 def path_ref_script(refs, failed=""):
@@ -2836,7 +2830,7 @@ def path_ref_script(refs, failed=""):
     out = ""
     if failed:
         out += (f'echo {q("@@WARN path-ref: " + failed + ": tests naming a changed file were NOT selected")}\n'
-                'echo "@@HALFSKIP path-ref-failed"\n')
+                'echo "@@HALFSKIP path-ref-failed"; HS=1\n')
     if not refs:
         return out
     return out + (f'REFT=({" ".join(q(t) for t, _ in refs)})\nREFW=({" ".join(q(w) for _, w in refs)})\n'
@@ -2847,7 +2841,7 @@ def path_ref_script(refs, failed=""):
                   '  [[ " ${SEL[*]:-} " == *" $t "* ]] && continue\n'
                   '  if [ "$ADDED" -lt "$ROOM" ]; then SEL+=("$t"); ADDED=$((ADDED+1)); echo "@@WHY ${REFW[$i]}"\n'
                   '  else DROP+=("$t"); fi; done\n'
-                  'if [ "${#DROP[@]}" -gt 0 ]; then echo "@@HALFSKIP path-ref-too-many"\n'
+                  'if [ "${#DROP[@]}" -gt 0 ]; then echo "@@HALFSKIP path-ref-too-many"; HS=1\n'
                   '  echo "@@WARN path-ref: no room for ${#DROP[@]} test(s) naming a changed file: ${DROP[*]}"; fi\n')
 
 
@@ -3223,7 +3217,7 @@ def fe_scan_shell(fe_changed):
     args = " ".join(shlex.quote(str(a)) for a in (FE_ROOT, TARGETED_FE_MAX, TARGETED_FE_SCAN_FILES,
                                                    TARGETED_FE_SCAN_BYTES, *fe_changed))
     return (f'command -v python3 >/dev/null || {{ echo "@@SETUP python3-missing"; exit 3; }}\n'
-            f"FESCAN=$(cat <<'FESCANPY'\n{FE_SCAN_PY}FESCANPY\n)\nHS=0; FSEL=()\n"
+            f"FESCAN=$(cat <<'FESCANPY'\n{FE_SCAN_PY}FESCANPY\n)\nFSEL=()\n"
             f'if python3 -I -c "$FESCAN" {args} </dev/null >"$W.fsel"; then mapfile -t FSEL <"$W.fsel"\n'
             f'else frc=$?; echo "@@HALFSKIP fe-unavailable"; HS=1\n'
             f'  echo "@@WARN fe-unavailable: the frontend import scan crashed (rc=$frc): its specs were NOT selected"\n'
@@ -3235,7 +3229,7 @@ def targeted_select_script(fe_changed):
     over its cap is skipped (`@@HALFSKIP too-many`) and the other half still runs; a selection that config files may
     have widened is named `fe-selection-incomplete`."""
     if not fe_changed:
-        return (f'[ "${{#SEL[@]}}" -gt 0 ] || {{ echo "@@SKIP no-tests"; exit 0; }}\n'
+        return (f'[ "${{#SEL[@]}}" -gt 0 ] || {{ [ "$HS" = 1 ] || echo "@@SKIP no-tests"; exit 0; }}\n'
                 f'[ "${{#SEL[@]}}" -le {TARGETED_MAX} ] || {{ echo "@@SKIP too-many"; exit 0; }}\n')
     incomplete = ""
     if any(FE_CONFIG_RE.match(f) for f in fe_changed):
@@ -3267,6 +3261,7 @@ trap cleanup EXIT
 {targeted_merge_check(n, merge_sha, head_sha)}mkdir -p "$R/work"; git -C "$M" worktree add -q --detach "$W" "$MR" \\
   || {{ echo "@@SKIP worktree-failed"; exit 0; }}
 cd "$W"; SEL=(); for f in {" ".join(q(c) for c in cands)}; do [ -f "$f" ] && SEL+=("$f"); done
+HS=0
 {path_ref_script(*refs)}\
 {targeted_select_script(fe_changed)}{venv_script(VENV_BUILD_TIMEOUT, TARGETED_SLM_COND, py_cond)}\
 {targeted_groups_script(bool(fe_changed))}'''
@@ -3343,6 +3338,8 @@ def targeted_one(n):
         return f"skipped {skip}"
     refs = path_ref_refs(n, merge, needles) if needles else ([], "")
     if not cands and not fe and not refs[0]:
+        if refs[1]:
+            print(f"WARNING #{n}: path-ref: {refs[1]}: tests naming a changed file were NOT selected", file=sys.stderr)
         return "skipped path-ref-failed" if refs[1] else "skipped no-tests"
     tag = f"{n}-{uuid.uuid4().hex[:8]}"
     try:

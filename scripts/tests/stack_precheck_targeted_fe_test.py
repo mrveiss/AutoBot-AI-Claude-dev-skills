@@ -691,7 +691,7 @@ class SelectShell(unittest.TestCase):
         with contextlib.ExitStack() as st:
             for name, value in patch.items():
                 st.enter_context(mock.patch.object(SL, name, value))
-            prog = (f'set -u; W={self.d}/w; cd {self.d}; SEL=({" ".join(sel)})\n'
+            prog = (f'set -u; W={self.d}/w; cd {self.d}; SEL=({" ".join(sel)}); HS=0\n'
                     + SL.targeted_select_script(fe) + 'echo REACHED\n')
         r = subprocess.run([shutil.which("bash"), "-c", prog], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
