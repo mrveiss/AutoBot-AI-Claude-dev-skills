@@ -765,28 +765,12 @@ def partial_land_commit(mark):
     return main or ""
 
 
-def main_range(old, new):
-    """(first-parent main commits `old..new`, "") or ([], why) when the scratch repo cannot list them."""
-    try:
-        rc, out, err = git("rev-list", "--first-parent", f"{old}..{new}", timeout=GIT_STEP_TIMEOUT)
-    except (subprocess.TimeoutExpired, OSError) as e:
-        return [], str(e)[:120]
-    return ([], err[:120] or f"git rev-list failed ({rc})") if rc else (out.split(), "")
-
-
 def proven_by_verifier(st, mark):
-    """The commits a green verifying stack proves (#236): its own base, the commit the partial land of `mark` left on
-    main, and every first-parent main commit between them, so a red stack built on any of them has a proven base
-    (`main_ci_why`). When the range cannot be listed only the two endpoints are recorded, with a warning."""
-    base, landed_main = st.get("base"), partial_land_commit(mark)
-    shas = {x for x in (base, landed_main) if x}
-    if base and landed_main:
-        between, why = main_range(landed_main, base)
-        if why:
-            print(f"WARNING: cannot list main commits {landed_main[:9]}..{base[:9]}: {why}; only the two endpoints "
-                  "are recorded as proven", file=sys.stderr)
-        shas |= set(between)
-    return sorted(shas)
+    """The commits a green verifying stack proves (#236): its own base and the commit the partial land of `mark` left
+    on main, so a red stack built on either has a proven base (`main_ci_why`). The main commits between them are
+    deliberately NOT recorded: they were never CI'd by this stack, and any that a green stack produced is already
+    proven by `landed_green`."""
+    return sorted({x for x in (st.get("base"), partial_land_commit(mark)) if x})
 
 
 def slot_refusal(inflight_ids, limit=None):

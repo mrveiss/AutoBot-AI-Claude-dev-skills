@@ -11,7 +11,7 @@ loader = importlib.machinery.SourceFileLoader("stack_land_base_proof", PATH)
 SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_base_proof", loader))
 loader.exec_module(SL)
 REAL_RUN_INFO = SL.run_info
-B, TIP, PARTIAL, MID = "b" * 40, "t" * 40, "p" * 40, "m" * 40
+B, TIP, PARTIAL = "b" * 40, "t" * 40, "p" * 40
 GREEN, RED = ["completed", "success", TIP, ""], ["completed", "failure", "", ""]     # lists, like the real run_info
 NONE = SL.MainWhy(f"no completed ci.yml run at base {B[:9]}", SL.NO_RUN)
 
@@ -39,19 +39,14 @@ class BaseProof(unittest.TestCase):
         self.put(stack("p1", expected_main=PARTIAL, partial_landed={"culprits": [8]}))
         (self.d / f".{SL.UNTESTED}").write_text("p1", encoding="utf-8")
         verifier = stack("v1", base=B, verifies_partial="p1", landed=[7])
-        with mock.patch.object(SL, "git", return_value=(0, f"{B}\n{MID}\n", "")) as git:
+        with mock.patch.object(SL, "git") as git:
             SL.clear_untested(verifier)
-        git.assert_called_once()
-        self.assertEqual(git.call_args.args[:2], ("rev-list", "--first-parent"))
-        self.assertEqual(verifier["proves"], sorted([B, PARTIAL, MID]))
+        git.assert_not_called()                    # the commits between the two are deliberately not recorded
+        self.assertEqual(verifier["proves"], sorted([B, PARTIAL]))
         self.assertEqual(json.loads((self.d / "v1.json").read_text(encoding="utf-8"))["proves"], verifier["proves"])
         self.assertEqual(SL.untested_since(), "")
 
-    def test_an_unlistable_range_records_the_two_endpoints_and_a_missing_commit_warns(self):
-        self.put(stack("p1", expected_main=PARTIAL))
-        with mock.patch.object(SL, "git", return_value=(1, "", "bad revision")), mock.patch("builtins.print") as pr:
-            self.assertEqual(SL.proven_by_verifier(stack("v1", base=B), "p1"), sorted([B, PARTIAL]))
-        self.assertIn("only the two endpoints", pr.call_args.args[0])
+    def test_a_partial_land_commit_missing_from_the_state_warns_and_records_only_the_base(self):
         self.put(stack("p2"))
         with mock.patch("builtins.print") as pr:
             self.assertEqual(SL.proven_by_verifier(stack("v1", base=B), "p2"), [B])
