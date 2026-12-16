@@ -1213,7 +1213,7 @@ def yield_queued_preflights(prs, seen, log):
 
 def _dispatched_runs(sha):
     rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/actions/runs?head_sha={sha}&event=workflow_dispatch&per_page=100", "--paginate", "--jq",
-                       ".workflow_runs[]|{id,path,status,conclusion,created_at,run_started_at,"
+                       ".workflow_runs[]|{id,path,status,conclusion,created_at,"
                        "head_branch,display_title}|tojson")
     try:
         return [json.loads(line) for line in out.splitlines() if line.strip()] if rc == 0 else None
@@ -1825,7 +1825,7 @@ def _wait_findings(n, sha, t0, run_id=None, budget=None, queued_since=None, star
             return 0 if concl == "success" else 1
         now = time.time()
         if status == "in_progress" and run_deadline is None:
-            run_deadline = _run_started(newest, now) + FINDINGS_WAIT_SECS
+            run_deadline = _in_progress_deadline(newest, now, queue_deadline + FINDINGS_WAIT_SECS)
         if run_deadline is not None and now >= run_deadline:
             print(f"#{n} findings gate: no conclusion within {FINDINGS_WAIT_SECS}s of starting")
             return 1
@@ -1839,12 +1839,22 @@ def _wait_findings(n, sha, t0, run_id=None, budget=None, queued_since=None, star
         time.sleep(min(10, call_deadline - now) if call_deadline is not None else 10)
 
 
-def _run_started(run, default):
-    """When the run itself began (its `run_started_at`), so an adopted run is not granted a fresh FINDINGS_WAIT_SECS."""
+def _job_started(run_id):
+    """Epoch of the earliest job of run `run_id` that has left the queue (its real `started_at`), else None. The run's
+    own `run_started_at` equals `created_at`, so it says nothing about when a queued run began executing (#240)."""
+    rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/actions/runs/{run_id}/jobs", "--jq",
+                       '[.jobs[]|select(.status!="queued")|.started_at]|min')
     try:
-        return _epoch(run["run_started_at"])
-    except (KeyError, TypeError, ValueError):
-        return default
+        return _epoch(out.strip().strip('"')) if rc == 0 else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _in_progress_deadline(run, now, hard):
+    """When an in_progress run must have concluded: FINDINGS_WAIT_SECS after its first job really started (now when
+    that cannot be read), never past `hard` (created + queue bound + wait bound)."""
+    started = _job_started(run.get("id")) if run and run.get("id") else None
+    return min((started or now) + FINDINGS_WAIT_SECS, hard)
 
 
 def _main_status(sha):

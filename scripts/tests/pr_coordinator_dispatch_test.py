@@ -468,13 +468,27 @@ class FindingsGate(Base):
         self.assertEqual(self.posts, [])
         self.assertEqual(self.dispatched(), [])
 
-    def test_an_adopted_run_gets_its_wait_from_its_own_start(self):
-        """#240: run_started_at, not the adopting call's clock, starts the in-progress deadline."""
+    def _adopted_in_progress(self, job_started_ago):
+        """A run created 600s ago (queued past FINDINGS_WAIT_SECS), now in_progress; first job started `ago` s back."""
         run = self._inflight("in_progress")
-        ago = time.time() - PC.FINDINGS_WAIT_SECS - 60
-        run["run_started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ago))
+        run["created_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))
+        run["run_started_at"] = run["created_at"]                  # GitHub: equal to created_at, not the real start
         self.runs = [run]
-        self.assertEqual(PC.findings_gate_cli(7), 1)
+        started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - job_started_ago))
+        real = PC.sh_rc
+        PC.sh_rc = lambda *a, **k: (0, started, "") if "/jobs" in " ".join(a) else real(*a, **k)
+        self.addCleanup(setattr, PC, "sh_rc", real)
+        clock = [time.time()]
+        with mock.patch.object(PC.time, "time", lambda: clock[0]), \
+                mock.patch.object(PC.time, "sleep", lambda secs: clock.__setitem__(0, clock[0] + secs)):
+            return PC.findings_gate_cli(7)
+
+    def test_a_run_queued_600s_that_just_started_is_not_timed_out(self):
+        """#176/#240: the in-progress clock is the job's started_at, never created_at / run_started_at."""
+        self.assertEqual(self._adopted_in_progress(0), 4)           # still running at the call budget: pending, not 1
+
+    def test_a_job_started_400s_ago_times_out(self):
+        self.assertEqual(self._adopted_in_progress(400), 1)
 
     def test_another_prs_inflight_run_is_not_adopted(self):
         self.runs = [self._inflight("queued", "PR #8 @ " + HEAD)]
