@@ -389,12 +389,25 @@ def culprit_files():
     return sorted((int(m.group(1)), p) for m, p in hits if m)
 
 
+MASKED_PREFIX = "run coverage: masked/upstream-failed"   # coverage_problem's refusal when a root gate hides the rest
+ROOT_GATE_KEYS = ("short-check", "run-precommit")        # ci.yml job ids every other job needs: their red masks the run
+
+
+def masked_root_ok(why, jobs):
+    """True when `why` is the masked-coverage refusal ALONE (#242): every failing job is a root gate and every one of
+    its cases is owned, so the masked jobs only add unknown results, not another culprit. The land stays refused;
+    the attribution of the root failures is still sound and is recorded."""
+    return why.startswith(MASKED_PREFIX) and bool(jobs) and all(j.get("root_gate") for j in jobs) \
+        and not case_refusal(jobs)
+
+
 def sole_culprits(why, jobs):
     """The members that are the ONLY owner of a failing case, when every failure is a definite test failure: [] when the
-    plan refused (`why`) or any job is not a plain `failure` (cancelled, timed out, ... is infrastructure). A case owned
-    by several members (tsc/vitest blame every frontend-affecting member), by a guard id only, or a churn co-culprit is
-    not a sole attribution: it names no one member."""
-    if why or any(j["conclusion"] not in CULPRIT_CONCLUSIONS for j in jobs):
+    plan refused (`why`, except a masked-coverage refusal whose root-gate failures are all owned: masked_root_ok) or
+    any job is not a plain `failure` (cancelled, timed out, ... is infrastructure). A case owned by several members
+    (tsc/vitest blame every frontend-affecting member), by a guard id only, or a churn co-culprit is not a sole
+    attribution: it names no one member."""
+    if (why and not masked_root_ok(why, jobs)) or any(j["conclusion"] not in CULPRIT_CONCLUSIONS for j in jobs):
         return []
     return sorted({n for j in jobs for c in j.get("cases", []) if len(c["who"]) == 1 for n in c["who"]})
 
@@ -3591,8 +3604,45 @@ def note_verification(st):
         print(untested_line(st["verifies_partial"]) + " (this stack records it; its green verdict clears it)")
 
 
-def finish_build(st, dry):
+def red_stack_reason(st):
+    """Why the stack state `st` counts as RED (#242), "" when it does not: retired for a red conclusion, a recorded
+    partial verdict, a bisect, or a red re-run. A cancelled or never-started run is infrastructure, not red."""
+    reason = (st.get("retired") or {}).get("reason", "")
+    if reason.startswith("run concluded ") and reason[len("run concluded "):] in RED_CONCLUSIONS:
+        return reason
+    return next((f"{k} recorded" for k in ("partial_verdict", "bisect", "rerun") if st.get(k)), "")
+
+
+def identical_red_stack(heads):
+    """(stack id, why red) of a stack whose {pr: head} set equals `heads` and that went red, retired or not; None.
+    An unreadable or odd state file is skipped."""
+    for f in sorted(STATE.glob("*.json")):
+        try:
+            st = json.loads(f.read_text(encoding="utf-8"))
+            if {s["pr"]: s["head"] for s in st["prs"]} == heads and (why := red_stack_reason(st)):
+                return st["id"], why
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
+            continue
+    return None
+
+
+def refuse_identical_red(st):
+    """A rebuild of the same members at the same heads as a red stack fails the same way and costs a full CI run on the
+    shared pool (#242): refuse, naming the earlier stack. A changed head or member set is a different stack."""
+    if dup := identical_red_stack({s["pr"]: s["head"] for s in st["prs"]}):
+        die(f"build refused: stack {dup[0]} ran the same members at the same heads and went red ({dup[1]}); a rebuild "
+            "fails the same way. Change a head (fix the culprit) or drop the member that turned it red")
+
+
+def vet_new_stack(st):
+    """What a freshly built stack must pass before anything is pushed: not a rebuild of a red stack, then its
+    verification note."""
+    refuse_identical_red(st)
     note_verification(st)
+
+
+def finish_build(st, dry):
+    vet_new_stack(st)
     steps = [(s['pr'], s['head'][:9], s['merge_sha'][:9], s['tree'][:9]) for s in st["prs"]]
     print(json.dumps({k: v for k, v in st.items() if k != "prs"} | {"prs": steps}))
     if dry:
@@ -4983,6 +5033,8 @@ def attribute_red_stack(st):
         die("partial land refused: the run's jobs could not be read")
     graph = stack_graph(st)
     jobs = attributed_jobs(rows, files, graph, tip_files(st))
+    for j in jobs:
+        j["root_gate"] = graph is not None and job_key(j["name"], graph) in ROOT_GATE_KEYS
     why, culprits, landable = partial_plan([s["pr"] for s in st["prs"]], files, jobs, st.get("landed", []),
                                            coverage_problem(rows, graph), member_churn(st))
     return why, culprits, landable, files, jobs
