@@ -26,7 +26,7 @@ def case(who=()):
 
 def job(cases, root=True, concl="failure"):
     who = {n: fl for c in cases for n, fl in c["who"].items()}
-    return {"name": "j", "conclusion": concl, "who": who, "gap": "", "cases": cases, "root_gate": root}
+    return {"name": "j", "conclusion": concl, "who": who, "gap": "", "cases": cases, "failed_root": root}
 
 
 RED = ["completed", "failure", "x", "u"]
@@ -43,6 +43,7 @@ class IdenticalRed(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         SL.REBUILD_RED[0] = False
+        SL.IDENTICAL_REPORTED.clear()
         self.addCleanup(lambda: SL.REBUILD_RED.__setitem__(0, False))
 
     def info(self, st):
@@ -114,6 +115,8 @@ class IdenticalRed(unittest.TestCase):
         with mock.patch("builtins.print") as pr:
             SL.refuse_identical_red(dict(H), BASE)
         self.assertIn("--rebuild-red: rebuilding the members of red stack s2", pr.call_args.args[0])
+        SL.refuse_identical_red(dict(H), BASE)                       # reported once only
+        self.assertEqual(pr.call_count, 1)
 
     def test_a_different_head_or_member_set_is_a_new_build(self):
         self.put(stack("s1", retired={"reason": "run concluded failure"}))
@@ -124,25 +127,56 @@ class IdenticalRed(unittest.TestCase):
         self.put(stack("s1", retired={"reason": "run concluded failure"}))
         with mock.patch("builtins.print") as pr:
             SL.refuse_identical_red(dict(H), BASE, dry=True)
-        self.assertIn("DRY-RUN: this build would be refused: build refused: stack s1", pr.call_args.args[0])
+        self.assertIn("DRY-RUN: would be refused: stack s1", pr.call_args.args[0])
 
-    def test_the_check_runs_right_after_planning_before_the_pre_check(self):                 # F5
-        self.put(stack("s1", retired={"reason": "run concluded failure"}))
-        with mock.patch.object(SL, "ensure_scratch") as scratch, mock.patch.object(SL, "origin_main_sha",
-                                                                                   return_value=BASE), \
-                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            SL.refuse_planned_identical(list(H.items()), None, False)
-        scratch.assert_not_called()                                    # pre-check unreachable refusals come first
-        with mock.patch.object(SL, "origin_main_sha", return_value=OTHER):      # a new base: finish_build decides
-            SL.refuse_planned_identical(list(H.items()), None, False)
-        with mock.patch.object(SL, "origin_main_sha", return_value=""):
-            SL.refuse_planned_identical(list(H.items()), None, False)
-        SL.refuse_planned_identical(list(H.items()), "other-stack", False)           # chained: finish_build decides
-        with mock.patch.object(SL, "plan_prs", return_value=(list(H.items()), None)), \
-                mock.patch.object(SL, "refuse_planned_identical", side_effect=SystemExit(1)), \
-                mock.patch.object(SL, "prebuild_prechecks") as pre, self.assertRaises(SystemExit):
+    def test_the_early_check_runs_after_the_pre_check_on_the_planned_heads_and_before_any_merge(self):   # N3
+        calls = []
+        with mock.patch.multiple(SL, plan_prs=mock.Mock(return_value=(list(H.items()), None)),
+                                 prebuild_prechecks=mock.Mock(side_effect=lambda ok, *a: calls.append("pre") or ok),
+                                 ensure_scratch=mock.DEFAULT, git=mock.Mock(return_value=(0, BASE, "")),
+                                 refuse_identical_red=mock.Mock(side_effect=lambda *a: calls.append(a) or
+                                                                (_ for _ in ()).throw(SystemExit(1))),
+                                 merge_admitted=mock.DEFAULT) as m, self.assertRaises(SystemExit):
             SL.cmd_build([62], 8, False)
-        pre.assert_not_called()
+        self.assertEqual(calls, ["pre", (H, BASE, False)])         # the planned (pre-sync) heads, the build's base
+        m["merge_admitted"].assert_not_called()
+
+    def test_the_identical_red_note_is_printed_once_and_has_no_doubled_prefix(self):          # N6
+        self.put(stack("s1", retired={"reason": "run concluded failure"}))
+        with mock.patch("builtins.print") as pr:
+            SL.refuse_identical_red(dict(H), BASE, dry=True)
+            SL.refuse_identical_red(dict(H), BASE, dry=True)
+        self.assertEqual(pr.call_count, 1)
+        self.assertEqual(pr.call_args.args[0][:46], "DRY-RUN: would be refused: stack s1 ran the sa")
+        self.assertNotIn("build refused", pr.call_args.args[0])
+
+    def test_rebuild_red_without_build_is_a_warning(self):                                    # N6
+        a = mock.Mock(rebuild_red=True, build=False, plan=True, on=None, prs=[1], max=8)
+        err = io.StringIO()
+        with mock.patch.multiple(SL, inflight_stacks=mock.Mock(return_value=[]), red_pending_stacks=mock.Mock(
+                return_value=[]), inflight_members=mock.Mock(return_value=[]), cmd_plan=mock.Mock(return_value=0)), \
+                contextlib.redirect_stderr(err):
+            SL.plan_build_pass(a)
+        self.assertIn("--rebuild-red only applies with --build", err.getvalue())
+
+    def test_an_inconclusive_newer_stack_does_not_clear_an_older_red_one(self):               # N2
+        self.put(stack("s1", retired={"reason": "run concluded failure"}))
+        self.put(stack("s2"))
+        for newer in (["completed", "cancelled", "x", "u"], ["in_progress", "", "x", "u"],
+                      ["completed", "timed_out", "x", "u"], SystemExit(1)):
+            self.run.update(s1=RED, s2=newer)
+            self.assertIn("stack s1", self.refused(), newer)
+        self.run["s2"] = ["completed", "success", "x", "u"]                                 # definitely green: clears
+        SL.refuse_identical_red(dict(H), BASE)
+
+    def test_a_scope_that_cannot_be_read_stays_refused_whatever_error_it_raises(self):       # N4
+        self.put(stack("s1", retired={"reason": "run concluded failure"}))
+        for err in (SystemExit(1), OSError("boom"), ValueError("x"), KeyError("k")):
+            with mock.patch.object(SL, "main_changed_files", return_value={"a.py"}), \
+                    mock.patch.object(SL, "member_files", side_effect=err):
+                self.assertIn("stack s1", self.refused(base=OTHER), err)
+            with mock.patch.object(SL, "main_changed_files", side_effect=err):
+                self.assertIn("stack s1", self.refused(base=OTHER), err)
 
     def test_an_unreadable_or_odd_state_file_is_skipped_with_one_warning_line(self):         # F10
         (self.d / "bad.json").write_text("not json", encoding="utf-8")
@@ -168,7 +202,7 @@ class MaskedRoot(unittest.TestCase):
         self.assertEqual(SL.sole_culprits(MASKED, [job([case([62])]), job([case([62])])]), [62])
         self.assertEqual(SL.sole_culprits(MASKED, [job([case([62]), case([262])])]), [62, 262])
 
-    def test_it_records_nothing_when_a_failing_job_is_not_a_root_gate_or_a_case_is_unowned(self):
+    def test_it_records_nothing_when_a_failing_job_is_not_a_failed_root_or_a_case_is_unowned(self):
         self.assertEqual(SL.sole_culprits(MASKED, [job([case([62])], root=False)]), [])
         self.assertEqual(SL.sole_culprits(MASKED, [job([case([62])]), job([case()])]), [])
         self.assertEqual(SL.sole_culprits(MASKED, []), [])
@@ -194,7 +228,17 @@ class MaskedRoot(unittest.TestCase):
                                  tip_files=mock.Mock(return_value=set()), attributed_jobs=mock.Mock(return_value=jobs),
                                  member_churn=mock.Mock(return_value=[])):
             out = SL.attribute_red_stack(stack("s1", {62: H[62]}))
-        self.assertEqual([j["root_gate"] for j in out[4]], [True, True, False, False])   # wildcard, unrelated
+        self.assertEqual([j["failed_root"] for j in out[4]], [True, True, False, False])   # wildcard, unrelated
+
+    def test_downstream_aggregate_failures_are_dropped_so_they_never_defeat_masked_root_ok(self):   # N5
+        graph = {"short-check": {"name": "short-check", "needs": []},
+                 "tests": {"name": "tests", "needs": ["short-check"]}}
+        rows = [("1", "short-check", "failure"), ("2", "tests", "failure")]
+        self.assertEqual(SL.downstream_failures(rows, graph), {"tests"})
+        with mock.patch.object(SL, "fetch_job_log", return_value=(1, "")) as fetch:
+            jobs = SL.attributed_jobs(rows, {62: {"f"}}, graph, set())
+        self.assertEqual([j["name"] for j in jobs], ["short-check"])
+        fetch.assert_called_once_with("1")
 
     def test_coverage_problem_emits_the_prefix_masked_root_ok_reads(self):                    # F6
         graph = {"short-check": {"name": "short-check", "needs": []},

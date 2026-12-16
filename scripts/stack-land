@@ -395,13 +395,13 @@ def masked_root_ok(why, jobs):
     need: `failed_roots`) and every one of its cases is owned. The masked jobs' results are unknown, so a second
     culprit may hide behind them; recording the root failures anyway is acceptable because the land stays refused
     and the next build re-tests every other member."""
-    return why.startswith(f"run coverage: {MASKED_COVERAGE}") and bool(jobs) and all(j.get("root_gate") for j in jobs) \
-        and not case_refusal(jobs)
+    return (why.startswith(f"run coverage: {MASKED_COVERAGE}") and bool(jobs)
+            and all(j.get("failed_root") for j in jobs) and not case_refusal(jobs))
 
 
 def sole_culprits(why, jobs):
     """The members that are the ONLY owner of a failing case, when every failure is a definite test failure: [] when the
-    plan refused (`why`, except a masked-coverage refusal whose root-gate failures are all owned: masked_root_ok) or
+    plan refused (`why`, except a masked-coverage refusal whose failed-root failures are all owned: masked_root_ok) or
     any job is not a plain `failure` (cancelled, timed out, ... is infrastructure). A case owned by several members
     (tsc/vitest blame every frontend-affecting member), by a guard id only, or a churn co-culprit is not a sole
     attribution: it names no one member."""
@@ -3493,6 +3493,18 @@ def report_not_considered(nums, seen, mx):
         print(f"(--max {mx}: {', '.join('#%d' % m for m in left)} not considered){bound}")
 
 
+def new_stack_state(steps, bases, on, flags):
+    """The state of a freshly built stack: `steps` merged, `bases` = (base, base_tree, diff_base), `flags` =
+    (precheck, short_check)."""
+    (base, base_tree, diff_base), (precheck, targeted) = bases, flags
+    sid = new_id()
+    return {"id": sid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "base": base, "prs": steps,
+            "tip": steps[-1]["merge_sha"], "tip_tree": steps[-1]["tree"], "branch": f"stack/{sid}", "run_id": None,
+            "landed": [], "ours": stack_ours([x["pr"] for x in steps]), "base_tree": base_tree, "parent": on,
+            "verifies_partial": untested_since(), "diff_base": diff_base, "precheck": precheck,
+            "short_check": targeted, "ejections": ejections_state()}
+
+
 def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=()):
     refused, seen = [], []
     ok, stop = plan_prs(nums, mx, refused, inflight, seen, report=False)
@@ -3501,7 +3513,6 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=(
         for n, why in refused:
             print(f"REFUSED #{n}: {why}")
         die(f"build refused: {stop or 'no eligible PR'}")
-    refuse_planned_identical(ok, on, dry)
     ok = prebuild_prechecks(ok, dry, precheck, targeted)
     ensure_scratch()
     base = git("rev-parse", "origin/main")[1]
@@ -3509,19 +3520,14 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=(
     diff_base = base   # ci.yml requires base_sha on main: a chained run diffs the parent's changes AND its own
     if on:
         base, base_tree = chained_base(on)
+    refuse_identical_red(dict(ok), base, dry)       # the planned heads, after the pre-check dropped its members
     steps, prs, synced = merge_admitted(ok, nums[len(seen):], seen, (mx, base, dry, targeted), refused, inflight)
     report_not_considered(nums, seen, mx)
     if not synced:
         die("build refused: no member left after syncing with main")
     if not steps:
         die("build refused: nothing merged")
-    tip, tree = steps[-1]["merge_sha"], steps[-1]["tree"]
-    sid = new_id()
-    state = {"id": sid, "created": datetime.datetime.now().isoformat(timespec="seconds"), "base": base, "prs": steps,
-             "tip": tip, "tip_tree": tree, "branch": f"stack/{sid}", "run_id": None, "landed": [],
-             "ours": stack_ours([x["pr"] for x in steps]), "base_tree": base_tree, "parent": on,
-             "verifies_partial": untested_since(), "diff_base": diff_base, "precheck": precheck,
-             "short_check": targeted, "ejections": ejections_state()}
+    state = new_stack_state(steps, (base, base_tree, diff_base), on, (precheck, targeted))
     return finish_build(state, dry)
 
 
@@ -3604,50 +3610,66 @@ def note_verification(st):
 
 
 REBUILD_RED = [False]    # --rebuild-red: an owner-approved retry of a red stack's exact members (#242)
+IDENTICAL_REPORTED = set()   # red stack ids whose identical-rebuild note was already printed by this process
 
 
-def red_stack_reason(st):
-    """Why the stack state `st` counts as RED (#242), "" when it does not. Decided from the run's FINAL conclusion
-    (`failure` only: timed_out, startup_failure and cancelled are infrastructure; a stack that was re-run and went green
-    is not red whatever its `rerun` flag says). A stack that never got a run is red when its pre-check failed. When
-    the run cannot be read, the recorded retire reason or partial verdict decides."""
+def stack_outcome(st):
+    """("red" | "green" | "unknown", why) of the stack state `st` (#242), from the run's FINAL conclusion: only a plain
+    `failure` is red (timed_out, startup_failure and cancelled are infrastructure, an unfinished run is unknown, and a
+    stack that was re-run and went green is green whatever its `rerun` flag says). A stack that never got a run is red
+    when its pre-check failed. When the run cannot be read, the recorded retire reason or partial verdict decides."""
     recorded = (st.get("retired") or {}).get("reason", "")
     if not st.get("run_id"):
-        return recorded if recorded == PRECHECK_RETIRE_REASON else ""
+        return ("red", recorded) if recorded == PRECHECK_RETIRE_REASON else ("unknown", "")
     try:
         status, concl = run_info(st)[:2]
     except SystemExit:
-        return recorded if recorded == "run concluded failure" else "partial verdict recorded" * bool(
-            st.get("partial_verdict"))
-    return f"run concluded {concl}" if status == "completed" and concl in CULPRIT_CONCLUSIONS else ""
+        if recorded == "run concluded failure" or st.get("partial_verdict"):
+            return "red", recorded or "partial verdict recorded"
+        return "unknown", ""
+    if status != "completed":
+        return "unknown", ""
+    if concl == "success":
+        return "green", ""
+    return ("red", f"run concluded {concl}") if concl in CULPRIT_CONCLUSIONS else ("unknown", "")
+
+
+def red_stack_reason(st):
+    """Why `st` counts as RED (stack_outcome), "" when it is green or inconclusive."""
+    outcome, why = stack_outcome(st)
+    return why if outcome == "red" else ""
 
 
 def main_moved_in_scope(st, base):
-    """True when origin/main changed a file of the red stack's members since the red stack's base (the #228 rule): the
-    same heads may then behave differently. Fail closed: an unreadable scope or diff is False (still refused)."""
+    """True when origin/main changed a MEMBER file of the red stack since the red stack's base: the same heads may
+    then behave differently. The scope is the members' own files only, narrower than #228's culprit_scope (which also
+    holds the files the failure named); `--rebuild-red` is the override for a main-side fix outside it. Any failure
+    to read the diff or the scope is False: the build stays refused (fail closed)."""
     if not st.get("base") or st["base"] == base:
         return False
-    changed = main_changed_files(st["prs"][0]["pr"], st["base"])
     try:
+        changed = main_changed_files(st["prs"][0]["pr"], st["base"])
         return bool(changed and changed & set().union(*member_files(st).values()))
-    except SystemExit:
+    except (OSError, ValueError, KeyError, SystemExit):
         return False
 
 
 def identical_red_stack(heads, base, scoped=True):
-    """(stack id, why red) of the NEWEST stack whose {pr: head} set equals `heads`, when it went red and nothing in its
-    scope changed on main since its base; None otherwise (the newest identical stack decides: a later green one clears
-    it). `scoped` False (the early check: no scratch work yet) leaves a different base to the finish_build check.
-    A state file that cannot be compared is skipped with a warning."""
+    """(stack id, why red) of the NEWEST stack with `heads` that has a verdict, when that verdict is red and nothing in
+    its scope changed on main since its base; None otherwise. A definitely green stack clears the heads; an
+    inconclusive one (running, cancelled, infrastructure) is skipped and older stacks are checked. `scoped` False
+    leaves a different base to the finish_build check. A state file that cannot be compared is skipped, with a
+    warning."""
     for f in sorted(STATE.glob("*.json"), reverse=True):
         try:
             st = json.loads(f.read_text(encoding="utf-8"))
             if {s["pr"]: s["head"] for s in st["prs"]} != heads:
                 continue
-            if not (why := red_stack_reason(st)):
-                return None
+            outcome, why = stack_outcome(st)
+            if outcome == "unknown":
+                continue
             moved = st.get("base") != base and (not scoped or main_moved_in_scope(st, base))
-            return None if moved else (st["id"], why)
+            return (st["id"], why) if outcome == "red" and not moved else None
         except (ValueError, KeyError, TypeError, AttributeError, OSError) as e:
             print(f"WARNING: {f.name}: skipped by the identical-red-stack check ({type(e).__name__}: {e})",
                   file=sys.stderr)
@@ -3657,31 +3679,35 @@ def identical_red_stack(heads, base, scoped=True):
 def refuse_identical_red(heads, base, dry=False, scoped=True):
     """A rebuild of the same members at the same heads as a red stack fails the same way and costs a full CI run on the
     shared pool (#242): refuse, naming the earlier stack. A changed head or member set, or a main change in the red
-    stack's scope, is a different build. `--rebuild-red` is the owner's explicit retry; `--dry-run` only reports it."""
+    stack's member files, is a different build. `--rebuild-red` is the owner's explicit retry; `--dry-run` only
+    reports it. The report is made ONCE per stack per process (the early and the finish_build checks both run)."""
     if not (dup := identical_red_stack(heads, base, scoped)):
         return
-    msg = (f"build refused: stack {dup[0]} ran the same members at the same heads and went red ({dup[1]}); a rebuild "
-           "fails the same way. Change a head (fix the culprit), drop the member that turned it red, or --rebuild-red")
-    if REBUILD_RED[0]:
-        print(f"--rebuild-red: rebuilding the members of red stack {dup[0]} ({dup[1]})")
-    elif dry:
-        print(f"DRY-RUN: this build would be refused: {msg}")
-    else:
-        die(msg)
-
-
-def refuse_planned_identical(ok, on, dry):
-    """The same check right after planning, before the pre-check and any merge work (`ok`: [(pr, head)]); a chained
-    build has its own base, so the finish_build check decides there."""
-    if not on and (base := origin_main_sha()):
-        refuse_identical_red(dict(ok), base, dry, scoped=False)
+    body = (f"stack {dup[0]} ran the same members at the same heads and went red ({dup[1]}); a rebuild fails the "
+            "same way. Change a head (fix the culprit), drop the member that turned it red, or --rebuild-red")
+    if not REBUILD_RED[0] and not dry:
+        die(f"build refused: {body}")
+    if dup[0] not in IDENTICAL_REPORTED:
+        IDENTICAL_REPORTED.add(dup[0])
+        print(f"--rebuild-red: rebuilding the members of red stack {dup[0]} ({dup[1]})" if REBUILD_RED[0]
+              else f"DRY-RUN: would be refused: {body}")
 
 
 def vet_new_stack(st, dry):
-    """What a freshly built stack must pass before anything is pushed: not a rebuild of a red stack (the backstop of
-    the check made right after planning), then its verification note."""
+    """What a freshly built stack must pass before anything is pushed: not a rebuild of a red stack, then its
+    verification note. This check compares the BUILT heads (after the members were synced with main); the early check
+    in cmd_build compares the planned heads (before the sync), so a sync that moved a head is decided here."""
     refuse_identical_red({s["pr"]: s["head"] for s in st["prs"]}, st["base"], dry)
     note_verification(st)
+
+
+def dry_run_report(st):
+    """--dry-run of a build: the metadata dispatch plan and what the real run would push and dispatch."""
+    dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], True)
+    print(f"DRY-RUN: would push {st['tip'][:9]} to origin refs/heads/{st['branch']} (plain push) and dispatch "
+          f"ci.yml ref={st['branch']} inputs pr_number='' head_sha={st['tip'][:9]} base_sha={st['base'][:9]}; "
+          f"state -> {STATE}/{st['id']}.json")
+    return 0
 
 
 def finish_build(st, dry):
@@ -3689,11 +3715,7 @@ def finish_build(st, dry):
     steps = [(s['pr'], s['head'][:9], s['merge_sha'][:9], s['tree'][:9]) for s in st["prs"]]
     print(json.dumps({k: v for k, v in st.items() if k != "prs"} | {"prs": steps}))
     if dry:
-        dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], True)
-        print(f"DRY-RUN: would push {st['tip'][:9]} to origin refs/heads/{st['branch']} (plain push) and dispatch "
-              f"ci.yml ref={st['branch']} inputs pr_number='' head_sha={st['tip'][:9]} base_sha={st['base'][:9]}; "
-              f"state -> {STATE}/{st['id']}.json")
-        return 0
+        return dry_run_report(st)
     STATE.mkdir(parents=True, exist_ok=True)
     git("push", "origin", f"{st['tip']}:refs/heads/{st['branch']}", check=True)
     save(st)
@@ -5088,7 +5110,7 @@ def attribute_red_stack(st):
     jobs = attributed_jobs(rows, files, graph, tip_files(st))
     roots = failed_roots(rows, graph) if graph is not None else set()
     for j in jobs:
-        j["root_gate"] = graph is not None and job_key(j["name"], graph) in roots
+        j["failed_root"] = graph is not None and job_key(j["name"], graph) in roots
     why, culprits, landable = partial_plan([s["pr"] for s in st["prs"]], files, jobs, st.get("landed", []),
                                            coverage_problem(rows, graph), member_churn(st))
     return why, culprits, landable, files, jobs
@@ -5800,6 +5822,8 @@ def dispatch_plan_build(a):
 def plan_build_pass(a):
     """The in-flight and the red-pending stacks beside which --plan / --build plans."""
     REBUILD_RED[0] = a.rebuild_red
+    if a.rebuild_red and not a.build:
+        print("WARNING: --rebuild-red only applies with --build; ignored", file=sys.stderr)
     running = inflight_stacks()
     if a.build and (why := slot_refusal([st["id"] for st in running])):
         die(why)
