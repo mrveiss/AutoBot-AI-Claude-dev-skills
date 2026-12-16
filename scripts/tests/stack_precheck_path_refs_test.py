@@ -22,6 +22,9 @@ FILES = {
     "repo_tests/conftest.py": "# names start_monitoring.py but is not a test file\n",
     "autobot-backend/tests/test_imports_script.py": "import gen_frontend_types\n",
     "autobot-backend/tests/helper_data.py": "start_monitoring.py gen_frontend_types.py\n",
+    "repo_tests/test_dotted_import.py": "from pkg.sub.gen_frontend_types import X\n",
+    "repo_tests/test_quoted_name.py": 'MODULE = "gen_frontend_types"\n',
+    "repo_tests/test_dict_key.py": 'CFG = {"settings": 1}\n',
     "repo_tests/test_docstring_only.py": '"""Mentions settings in prose; the settings are not imported here."""\n',
     "repo_tests/test_loads_settings.py": "from settings import LIMIT\n",
     "tools/helper.py": "start_monitoring.py\n",
@@ -83,12 +86,15 @@ class Search(Fixture):
 
     def test_a_test_that_only_imports_the_module_is_found_by_the_stem(self):
         refs, _ = self.refs([GEN])
-        self.assertEqual([t for t, _ in refs], ["autobot-backend/tests/test_imports_script.py"])
+        self.assertEqual([t for t, _ in refs], ["autobot-backend/tests/test_imports_script.py",
+                                                "repo_tests/test_dotted_import.py", "repo_tests/test_quoted_name.py"])
         self.assertIn("names import gen_frontend_types", refs[0][1])
+        self.assertIn("names .gen_frontend_types import", refs[1][1])      # from pkg.sub.gen_frontend_types import X
+        self.assertIn("names \"gen_frontend_types\"", refs[2][1])          # an underscore stem is safe quoted
 
     def test_a_stem_matches_import_shapes_only_never_prose(self):
         refs, _ = self.refs([SETTINGS])
-        self.assertEqual([t for t, _ in refs], ["repo_tests/test_loads_settings.py"])
+        self.assertEqual([t for t, _ in refs], ["repo_tests/test_loads_settings.py"])      # not the dict key "settings"
         self.assertEqual(refs[0][1], "repo_tests/test_loads_settings.py names from settings")
 
     def test_the_merge_ref_is_one_forced_ref_per_pr_that_never_accumulates(self):
@@ -126,7 +132,10 @@ class Needles(unittest.TestCase):
     def test_tiers_stem_parent_and_generic_names(self):
         self.assertEqual(SL.path_ref_needles([MON, "a/__init__.py", "x/a.py", "docs/CLAUDE.md", "README.md"])[0],
                          ["start_monitoring.py", "import start_monitoring", "from start_monitoring",
-                          '"start_monitoring"', "'start_monitoring'", "a/__init__.py", "x/a.py", "docs/CLAUDE.md"])
+                          ".start_monitoring import", ".start_monitoring as ", '"start_monitoring"',
+                          "'start_monitoring'", "a/__init__.py", "x/a.py", "docs/CLAUDE.md"])
+        self.assertEqual(SL.path_ref_needles([SETTINGS])[0],               # no underscore: no quoted forms
+                         ["settings.py", "import settings", "from settings", ".settings import", ".settings as "])
         for name in ("pyproject.toml", "requirements.txt", "tsconfig.json", "docker-compose.yml", "ci.yml",
                      ".gitignore", "package.json"):
             self.assertEqual(SL.path_ref_needles([f"d/{name}"])[0], [f"d/{name}"], name)

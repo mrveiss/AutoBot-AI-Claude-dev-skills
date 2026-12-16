@@ -2759,13 +2759,15 @@ TARGETED_REF_MAX = int(os.environ.get("STACK_LAND_TARGETED_REF_MAX", "20"))   # 
 
 def path_ref_names_of(f):
     """The needles for one changed non-test path: its basename and, for a long enough `.py`, its module stem in
-    import shape only (`import <stem>`, `from <stem>`, `"<stem>"`, `'<stem>'`: a bare stem is also an English word);
+    import shape only (`import <stem>`, `from <stem>`, `.<stem> import`, `.<stem> as `, and `"<stem>"` / `'<stem>'` when
+    the stem has an underscore: a bare stem is also an English word and a dict key);
     a generic or short basename is searched as `<parent>/<basename>` instead."""
     base, parent = f.rsplit("/", 1)[-1], f.rpartition("/")[0].rpartition("/")[2]
     if base in PATH_REF_GENERIC or len(base) < PATH_REF_MIN_NAME:
         return [f"{parent}/{base}"] if parent else []
     stem = base[:-3] if base.endswith(".py") and len(base) - 3 >= PATH_REF_MIN_NAME else ""
-    return [base] + ([f"import {stem}", f"from {stem}", f'"{stem}"', f"'{stem}'"] if stem else [])
+    quoted = [f'"{stem}"', f"'{stem}'"] if "_" in stem else []     # a bare word (`settings`) is a common dict key
+    return [base] + ([f"import {stem}", f"from {stem}", f".{stem} import", f".{stem} as "] + quoted if stem else [])
 
 
 def path_ref_needles(files):
