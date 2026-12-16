@@ -17,6 +17,8 @@ Usage:  ledger iam <name> [--takeover OLD]              register this session's 
         [--batch B] [--owner NAME] [--attention] | ledger ready
         (prs: one live line per open PR, schema + legend in docs/pr-state.md; --all is accepted and ignored)
         ledger hold <scope> <reason> [--ttl 2h] | ledger unhold <scope> | ledger holds
+        scope: pr <n> | pr:<n> | '#<n>' (quoted: an unquoted # starts a shell comment), stored as pr:<n>; ci-slot <n>;
+        merges, trainmaster; anything else is refused.  The words after the scope are joined with spaces into the reason
         ledger events [-n 20] [--for NAME] | ledger watch [--for NAME]   (watch blocks: run it under a Monitor)
         ledger poll [--loop]                               the single GitHub poller (cron runs it under flock)
 PR state schema, legend and sources of record: docs/pr-state.md (linked from `ledger prs --legend`).
@@ -532,7 +534,73 @@ def _hold_txn(r, key, mine, steal, write):
 QUEUE_STALE_S = 90
 
 
+HOLD_SCOPE_RE = re.compile(r"(pr|ci-slot)(?::|\s+)(\d+)")     # matched on lower-cased text
+HOLD_NAMES = ("merges", "trainmaster")      # the scopes without a number
+SCOPES_TEXT = ("`pr <n>`, `pr:<n>` or `'#<n>'` (quote it: an unquoted # starts a shell comment) (stored as pr:<n>), "
+               "`ci-slot <n>`, `merges` or `trainmaster`")
+HOLD_USAGE = (f"hold scope: {SCOPES_TEXT}; the words after the scope are joined with spaces into the reason; "
+              "a hold under any other scope blocks nothing, so it is refused")
+UNHOLD_USAGE = (f"unhold scope: {SCOPES_TEXT}; a hold stored under a legacy spelling (shown IGNORED by `holds`) "
+                "is released by that raw spelling")
+HOLD_ARGS = ((("words",), {"nargs": "+", "metavar": "SCOPE REASON", "variadic": True}), (("--ttl",), {"default": "2h"}),
+             (("--steal",), {"metavar": "REASON"}))
+UNHOLD_ARGS = ((("words",), {"nargs": "+", "metavar": "SCOPE [ID]"}), (("--force",), {"metavar": "REASON"}))
+
+
+SPEC_ONLY_KEYS = frozenset({"variadic"})      # spec keys for usage_line that argparse does not know
+
+
+def plain_kw(kw):
+    """The add_argument keywords of a spec entry: `variadic` only tells usage_line to print `...`."""
+    return {k: v for k, v in kw.items() if k not in SPEC_ONLY_KEYS}
+
+
+def usage_line(name, spec):
+    """`ledger <name> [-h] [--opt OPT]... WORDS...` built from the argparse spec, so the help cannot drift from it."""
+    opts = [f"[{a[0]} {kw.get('metavar', a[0][2:].upper())}]" for a, kw in spec if a[0].startswith("--")]
+    words = [kw["metavar"] + ("..." if kw.get("variadic") else "") for a, kw in spec if not a[0].startswith("-")]
+    return " ".join(["ledger", name, "[-h]", *opts, *words])
+
+
+EPILOGS = {"hold": HOLD_USAGE, "unhold": UNHOLD_USAGE}
+USAGES = {"hold": usage_line("hold", HOLD_ARGS), "unhold": usage_line("unhold", UNHOLD_ARGS)}
+
+
+def normalise_scope(text):
+    """The canonical hold scope (`pr:<n>`, `ci-slot:<n>`, `merges`, `trainmaster`) of an accepted spelling (`pr 123`,
+    `PR:123`, `#123`), None for anything else. stack-land and pr-coordinator read exactly `lg:hold:pr:<n>`."""
+    text = text.strip().lower()
+    if text in HOLD_NAMES:
+        return text
+    if m := re.fullmatch(r"#(\d+)", text):
+        return f"pr:{int(m.group(1))}"
+    m = HOLD_SCOPE_RE.fullmatch(text)
+    return f"{m.group(1)}:{int(m.group(2))}" if m else None
+
+
+def _split_scope(words):
+    """(scope or None, the words after it): `pr 123 reason` (kind and id as two words) or `<scope> reason`."""
+    if len(words) >= 2 and re.fullmatch(r"[0-9]+", words[1]) and (two := normalise_scope(f"{words[0]} {words[1]}")):
+        return two, words[2:]
+    return (normalise_scope(words[0]) if words else None), words[1:]
+
+
+def hold_words(words):
+    """(canonical scope, reason) of `hold`'s positional words, or (None, why): a scope that normalise_scope refuses,
+    a missing reason, or a pure id list after a PR scope (`pr 12 34`, `pr:12 #34`) is an error."""
+    scope, rest = _split_scope(words)
+    if not scope:
+        return None, f"unrecognised scope {words[0] if words else ''!r}: {HOLD_USAGE}"
+    if not rest:
+        return None, "a hold needs a reason: ledger hold <scope> <reason>"
+    if scope.startswith("pr:") and all(re.fullmatch(r"#?[0-9]+", w) for w in rest):
+        return None, (f"one scope id per hold: {scope} is followed only by ids ({' '.join(rest)}), which reads as a "
+                      "second PR; hold each PR in its own call, and word an id-only reason")
+    return scope, " ".join(rest)
+
+
 def _queue_keys(scope):
+    scope = normalise_scope(scope) or scope
     return f"lg:holdq:{scope}", f"lg:holdq_seen:{scope}"
 
 
@@ -583,6 +651,10 @@ def _hold_fifo(r, a, key, mine):
 
 
 def cmd_hold(r, a):
+    a.scope, a.reason = hold_words(a.words)
+    if not a.scope:
+        print(f"ledger hold: {a.reason}", file=sys.stderr)
+        return 2
     key, mine = f"lg:hold:{a.scope}", me(r)
     state, cur, pos = _hold_fifo(r, a, key, mine)
     if state == "held":
@@ -598,8 +670,31 @@ def cmd_hold(r, a):
     return 0
 
 
+def _unhold_legacy(r, a, legacy, mine):
+    """Remove a hold stored before scopes were validated (`pr 123`); 2 when somebody else holds it."""
+    key = f"lg:hold:{legacy}"
+    ok, cur = _hold_txn(r, key, mine, a.force, lambda p, cur: p.delete(key))
+    if not ok:
+        who = cur.get("by")
+        print(f"{legacy}: held by {who}, not {mine} — only the holder releases (--force REASON to override)")
+        return 2
+    if cur:
+        ev(r, "unhold", scope=legacy, prev=cur.get("by") if cur.get("by") != mine else None)
+    print(f"{legacy}: legacy hold removed (it blocked nothing)")
+    return 0
+
+
 def cmd_unhold(r, a):
-    key, mine = f"lg:hold:{a.scope}", me(r)
+    raw, mine = " ".join(a.words), me(r)
+    legacy = raw if raw != normalise_scope(raw) and r.exists(f"lg:hold:{raw}") else None   # written before validation
+    a.scope = normalise_scope(raw) or legacy
+    if not a.scope:
+        print(f"ledger unhold: unrecognised scope {raw!r}: {UNHOLD_USAGE}", file=sys.stderr)
+        return 2
+    if legacy:
+        if (rc := _unhold_legacy(r, a, legacy, mine)) or not r.exists(f"lg:hold:{a.scope}"):
+            return rc
+    key = f"lg:hold:{a.scope}"
     ok, cur = _hold_txn(r, key, mine, a.force, lambda p, cur: p.delete(key))
     if not ok:
         print(f"{a.scope}: held by {cur.get('by')}, not {mine} — only the holder releases (--force REASON to override)")
@@ -610,16 +705,23 @@ def cmd_unhold(r, a):
     return 0
 
 
+def hold_label(scope):
+    """A stored scope as `holds` shows it: canonical scopes as they are; a key written before scopes were validated
+    (`pr 123`) is marked, because nothing reads it: unhold it and hold again as pr:<n>."""
+    return scope if normalise_scope(scope) == scope else f"{scope} (IGNORED: not a canonical scope)"
+
+
 def cmd_holds(r, a):
-    rows = [f"{k.split(':', 2)[2]:<12} {d.get('reason', '')} — by {d.get('by')} since {when(d.get('since'))}, {r.ttl(k) // 60}m left"
-            for k in r.scan_iter("lg:hold:*") for d in [r.hgetall(k)] if d]
+    rows = [f"{hold_label(k.split(':', 2)[2]):<12} {d.get('reason', '')} — by {d.get('by')} "
+            f"since {when(d.get('since'))}, {r.ttl(k) // 60}m left" for k in r.scan_iter("lg:hold:*")
+            for d in [r.hgetall(k)] if d]
     cutoff = time.time() - QUEUE_STALE_S
     for qk in sorted(r.scan_iter("lg:holdq:*")):
         scope = qk.split(":", 2)[2]
-        seen = r.hgetall(_queue_keys(scope)[1])
+        seen = r.hgetall(f"lg:holdq_seen:{scope}")      # the raw scope: a legacy queue is stored under its own spelling
         live = [w for w in r.zrange(qk, 0, -1) if float(seen.get(w, 0)) >= cutoff]
         if live:
-            rows.append(f"{scope:<12} QUEUE: " + " → ".join(f"{i}. {w}" for i, w in enumerate(live, 1)))
+            rows.append(f"{hold_label(scope):<12} QUEUE: " + " → ".join(f"{i}. {w}" for i, w in enumerate(live, 1)))
     print("\n".join(sorted(rows)) or "no holds")
     return 0
 
@@ -842,9 +944,9 @@ def main() -> int:
     ap.add_argument("--as", dest="as_")
     sub = ap.add_subparsers(dest="cmd", required=True)
     def add(name, fn, *spec):
-        p = sub.add_parser(name)
+        p = sub.add_parser(name, epilog=EPILOGS.get(name), usage=USAGES.get(name))
         for args, kw in spec:
-            p.add_argument(*args, **kw)
+            p.add_argument(*args, **plain_kw(kw))
         p.set_defaults(fn=fn)
     add("iam", cmd_iam, (("name",), {}), (("--takeover",), {}))
     add("sessions", cmd_sessions)
@@ -863,8 +965,8 @@ def main() -> int:
     add("pr", cmd_pr, (("n",), {}))
     add("prs", cmd_prs, *PRS_ARGS)
     add("ready", cmd_ready)
-    add("hold", cmd_hold, (("scope",), {}), (("reason",), {}), (("--ttl",), {"default": "2h"}), (("--steal",), {}))
-    add("unhold", cmd_unhold, (("scope",), {}), (("--force",), {}))
+    add("hold", cmd_hold, *HOLD_ARGS)
+    add("unhold", cmd_unhold, *UNHOLD_ARGS)
     add("holds", cmd_holds)
     add("events", cmd_events, (("-n",), {"type": int, "default": 20}), (("--for",), {"dest": "for_"}))
     add("watch", cmd_watch, (("--for",), {"dest": "for_"}))
