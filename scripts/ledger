@@ -542,15 +542,20 @@ HOLD_USAGE = (f"hold scope: {SCOPES_TEXT}; the words after the scope are joined 
               "a hold under any other scope blocks nothing, so it is refused")
 UNHOLD_USAGE = (f"unhold scope: {SCOPES_TEXT}; a hold stored under a legacy spelling (shown IGNORED by `holds`) "
                 "is released by that raw spelling")
-HOLD_ARGS = ((("words",), {"nargs": "+", "metavar": "SCOPE REASON"}), (("--ttl",), {"default": "2h"}),
+HOLD_ARGS = ((("words",), {"nargs": "+", "metavar": "SCOPE REASON", "variadic": True}), (("--ttl",), {"default": "2h"}),
              (("--steal",), {"metavar": "REASON"}))
 UNHOLD_ARGS = ((("words",), {"nargs": "+", "metavar": "SCOPE [ID]"}), (("--force",), {"metavar": "REASON"}))
+
+
+def plain_kw(kw):
+    """The add_argument keywords of a spec entry: `variadic` only tells usage_line to print `...`."""
+    return {k: v for k, v in kw.items() if k != "variadic"}
 
 
 def usage_line(name, spec):
     """`ledger <name> [-h] [--opt OPT]... WORDS...` built from the argparse spec, so the help cannot drift from it."""
     opts = [f"[{a[0]} {kw.get('metavar', a[0][2:].upper())}]" for a, kw in spec if a[0].startswith("--")]
-    words = [kw["metavar"] + ("" if "[" in kw["metavar"] else "...") for a, kw in spec if not a[0].startswith("-")]
+    words = [kw["metavar"] + ("..." if kw.get("variadic") else "") for a, kw in spec if not a[0].startswith("-")]
     return " ".join(["ledger", name, "[-h]", *opts, *words])
 
 
@@ -938,7 +943,7 @@ def main() -> int:
     def add(name, fn, *spec):
         p = sub.add_parser(name, epilog=EPILOGS.get(name), usage=USAGES.get(name))
         for args, kw in spec:
-            p.add_argument(*args, **kw)
+            p.add_argument(*args, **plain_kw(kw))
         p.set_defaults(fn=fn)
     add("iam", cmd_iam, (("name",), {}), (("--takeover",), {}))
     add("sessions", cmd_sessions)
