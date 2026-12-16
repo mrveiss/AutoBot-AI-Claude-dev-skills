@@ -191,6 +191,7 @@ class Run(unittest.TestCase):
     def run_cmd(self, outs, files=("x_test.py",)):
         with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "pr_changed_files", return_value=list(files)), \
                 mock.patch.object(SL, "pr_merge_info", return_value=("m", "h", "")), \
+                mock.patch.object(SL, "path_ref_refs", return_value=([], "")), \
                 mock.patch.object(SL, "ssh_run", side_effect=[(0, o) for o in outs]) as ssh, \
                 mock.patch("builtins.print") as pr:
             rc = SL.cmd_precheck_targeted([1, 2])

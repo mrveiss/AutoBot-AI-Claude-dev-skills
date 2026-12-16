@@ -159,10 +159,11 @@ class Verdict(unittest.TestCase):
 
 
 class Wiring(unittest.TestCase):
-    def one(self, files, out):
+    def one(self, files, out, refs=([], "")):
         SL.EJECTIONS.clear()
         with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "pr_changed_files", return_value=files), \
                 mock.patch.object(SL, "pr_merge_info", return_value=("m" * 40, "h" * 40, "")), \
+                mock.patch.object(SL, "path_ref_refs", return_value=refs), \
                 mock.patch.object(SL, "ssh_run", return_value=(0, out)) as ssh, mock.patch("builtins.print"):
             return SL.targeted_one(5), ssh
 
@@ -177,11 +178,17 @@ class Wiring(unittest.TestCase):
         self.assertEqual(v, "skipped no-tests")
         ssh.assert_not_called()
 
-    def test_a_pr_with_only_a_doc_reaches_the_host_because_a_test_may_name_it(self):      # #238
-        v, ssh = self.one(["docs/a.md"], "@@SKIP no-tests\n")
+    def test_a_doc_only_pr_no_test_names_never_reaches_the_host(self):                    # #238
+        v, ssh = self.one(["docs/a.md"], "")
+        self.assertEqual(v, "skipped no-tests")
+        ssh.assert_not_called()
+
+    def test_a_doc_only_pr_a_test_names_reaches_the_host_with_that_test(self):
+        hit = [("repo_tests/x_test.py", "repo_tests/x_test.py names a.md")]
+        v, ssh = self.one(["docs/a.md"], "@@SKIP no-tests\n", refs=(hit, ""))
         self.assertEqual(v, "skipped no-tests")
         ssh.assert_called_once()
-        self.assertIn("git grep", ssh.call_args.args[0])
+        self.assertIn("REFT=(repo_tests/x_test.py)", ssh.call_args.args[0])
 
     def test_a_failing_vitest_file_is_ejected_with_its_failure_block_and_log(self):
         out = ("@@FSEL 1\n@@VITEST rc=1 n=1\n@@VFAIL src/a.test.ts > t\n@@FBLK FAIL  src/a.test.ts > t\n"
