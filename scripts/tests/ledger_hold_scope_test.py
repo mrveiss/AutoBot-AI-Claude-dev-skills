@@ -83,10 +83,16 @@ class HoldScopes(unittest.TestCase):
             self.assertIn("needs a reason", msg, words)
             self.assertNotIn("unrecognised", msg, words)
 
-    def test_one_pr_per_hold(self):
-        for words in (["pr", "12", "34", "reason"], ["pr:12", "34", "reason"], ["#12", "34"]):
-            self.assertIn("one PR per hold", self.refused(words), words)
-        self.assertEqual(self.hold(["pr", "12", "since", "34", "builds"]), (0, ["lg:hold:pr:12"]))
+    def test_one_scope_id_per_hold(self):
+        for words in (["pr", "12", "34"], ["pr:12", "34", "56"], ["#12", "34"], ["pr:12", "#34", "x"],
+                      ["pr", "12", "#34", "reason"]):
+            self.assertIn("one scope id per hold", self.refused(words), words)
+        for words, key in ((["pr:12", "3", "shards", "red"], "lg:hold:pr:12"),
+                           (["pr", "12", "since", "34", "builds"], "lg:hold:pr:12"),
+                           (["pr", "12", "34", "shards", "red"], "lg:hold:pr:12"),
+                           (["merges", "30", "min", "freeze"], "lg:hold:merges"),
+                           (["ci-slot:5", "30", "min"], "lg:hold:ci-slot:5")):
+            self.assertEqual(self.hold(words), (0, [key]), words)
 
     def test_the_separator_is_one_colon_or_whitespace_and_case_is_folded(self):
         for text in ("pr::12", "pr: 12", "pr :12", "pr:", "#12x", "Merges ", "MERGES"):
@@ -116,7 +122,10 @@ class HoldScopes(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("usage: ledger hold [-h] [--ttl TTL] [--steal STEAL] SCOPE REASON...", flat)
         self.assertNotIn("[SCOPE REASON ...]", flat)
-        self.assertIn("usage: ledger unhold [-h] SCOPE", " ".join(self.run_main(["unhold", "--help"])[2].split()))
+        unhold = " ".join(self.run_main(["unhold", "--help"])[2].split())
+        self.assertIn("usage: ledger unhold [-h] [--force FORCE] SCOPE...", unhold)
+        self.assertIn(" ".join(LG.UNHOLD_USAGE.split()), unhold)
+        self.assertNotIn("reason", unhold.lower())
         self.assertIn(" ".join(LG.HOLD_USAGE.split()), flat)
         self.assertIn("'#<n>'", LG.HOLD_USAGE)
         self.assertIn("joined with spaces", LG.HOLD_USAGE)
