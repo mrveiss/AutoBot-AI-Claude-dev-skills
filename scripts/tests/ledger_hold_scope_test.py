@@ -1,7 +1,7 @@
 """ledger hold scopes (#234): every accepted spelling is stored as the canonical `lg:hold:pr:<n>` that stack-land's
 admission reads, an unknown shape is refused with a usage error and never stored, unhold and the queue keys normalise
 the same way, and `holds` marks a legacy key nothing reads. No redis: the hold transaction is a recorder."""
-import contextlib, importlib.machinery, importlib.util, io, unittest
+import contextlib, importlib.machinery, importlib.util, io, sys, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -70,6 +70,55 @@ class HoldScopes(unittest.TestCase):
             self.assertEqual((rc, taken), (2, []), words)
             self.assertIn("ledger hold:", err.getvalue())
 
+    def refused(self, words):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc, taken = self.hold(words)
+        self.assertEqual((rc, taken), (2, []), words)
+        return err.getvalue()
+
+    def test_a_scope_without_a_reason_names_the_missing_reason(self):
+        for words in (["pr", "123"], ["pr 123"], ["pr:123"], ["#123"], ["PR", "0123"]):
+            msg = self.refused(words)
+            self.assertIn("needs a reason", msg, words)
+            self.assertNotIn("unrecognised", msg, words)
+
+    def test_one_pr_per_hold(self):
+        for words in (["pr", "12", "34", "reason"], ["pr:12", "34", "reason"], ["#12", "34"]):
+            self.assertIn("one PR per hold", self.refused(words), words)
+        self.assertEqual(self.hold(["pr", "12", "since", "34", "builds"]), (0, ["lg:hold:pr:12"]))
+
+    def test_the_separator_is_one_colon_or_whitespace_and_case_is_folded(self):
+        for text in ("pr::12", "pr: 12", "pr :12", "pr:", "#12x", "Merges ", "MERGES"):
+            want = "merges" if text.strip().lower() == "merges" else None
+            self.assertEqual(LG.normalise_scope(text), want, text)
+        for text in ("pr  12", "PR\t12", "CI-Slot:5"):
+            self.assertIn(LG.normalise_scope(text), ("pr:12", "ci-slot:5"), text)
+
+    def run_main(self, argv):
+        out, got = io.StringIO(), {}
+        with mock.patch.object(sys, "argv", ["ledger"] + argv), mock.patch.object(LG, "conn"), \
+                mock.patch.object(LG, "cmd_hold", side_effect=lambda r, a: got.update(words=a.words) or 0), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                rc = LG.main()
+            except SystemExit as e:
+                rc = e.code
+        return rc, got, out.getvalue()
+
+    def test_an_unquoted_hash_is_a_shell_comment_and_the_help_says_to_quote_it(self):
+        # `ledger hold #123 r` reaches the parser as `ledger hold`: refused, nothing stored
+        rc, got, _ = self.run_main(["hold"])
+        self.assertEqual((rc, got), (2, {}))
+        self.assertEqual(self.run_main(["hold", "#123", "r"])[:2], (0, {"words": ["#123", "r"]}))
+        rc, _, text = self.run_main(["hold", "--help"])
+        flat = " ".join(text.split())
+        self.assertEqual(rc, 0)
+        self.assertIn("SCOPE REASON", flat)
+        self.assertIn(" ".join(LG.HOLD_USAGE.split()), flat)
+        self.assertIn("'#<n>'", LG.HOLD_USAGE)
+        self.assertIn("joined with spaces", LG.HOLD_USAGE)
+
     def test_unhold_and_the_queue_keys_normalise_the_same_way(self):
         for words in (["pr 123"], ["pr:123"], ["#123"], ["pr", "123"]):
             deleted = []
@@ -86,12 +135,14 @@ class HoldScopes(unittest.TestCase):
         with contextlib.redirect_stderr(err), mock.patch.object(LG, "me", return_value="me"):
             self.assertEqual(LG.cmd_unhold(FakeR(), Args(["somewhere"])), 2)
         self.assertIn("unrecognised scope", err.getvalue())
-        deleted = []
+        deleted, events = [], []
         with mock.patch.object(LG, "_hold_txn", side_effect=lambda r, key, mine, steal, w: deleted.append(key)
                                or (True, {"by": "me"})), mock.patch.object(LG, "me", return_value="me"), \
-                mock.patch.object(LG, "ev"), contextlib.redirect_stdout(io.StringIO()):
-            LG.cmd_unhold(FakeR({"lg:hold:pr 123"}), Args(["pr 123"]))
-        self.assertEqual(deleted, ["lg:hold:pr 123", "lg:hold:pr:123"])
+                mock.patch.object(LG, "ev", side_effect=lambda r, t, **kw: events.append((t, kw["scope"]))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(LG.cmd_unhold(FakeR({"lg:hold:pr 123"}), Args(["pr 123"])), 0)
+        self.assertEqual(deleted, ["lg:hold:pr 123"])      # the canonical key is absent: no second "was not held"
+        self.assertEqual(events, [("unhold", "pr 123")])
 
     def test_holds_prints_the_canonical_row_and_marks_a_legacy_key(self):
         out = io.StringIO()
@@ -100,6 +151,19 @@ class HoldScopes(unittest.TestCase):
         rows = out.getvalue().splitlines()
         self.assertTrue(any(r.startswith("pr:123 ") for r in rows), rows)
         self.assertTrue(any(r.startswith("pr 7 (IGNORED") for r in rows), rows)
+
+    def test_holds_reads_a_legacy_queue_under_its_raw_scope(self):
+        class Queued(FakeR):
+            def hgetall(self, k):
+                return {"w1": str(__import__("time").time())} if k == "lg:holdq_seen:pr 7" else {}
+
+            def zrange(self, *a):
+                return ["w1"] if a[0] == "lg:holdq:pr 7" else []
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            LG.cmd_holds(Queued({"lg:holdq:pr 7"}), None)
+        self.assertIn("QUEUE: 1. w1", out.getvalue())
+        self.assertIn("pr 7 (IGNORED", out.getvalue())
 
     def test_stack_land_admission_refuses_a_pr_held_through_each_spelling(self):
         facts = {"state": "OPEN", "isDraft": False, "baseRefName": "main", "mergeable": "MERGEABLE",
