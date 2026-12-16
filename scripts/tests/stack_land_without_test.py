@@ -167,6 +167,14 @@ class Without(unittest.TestCase):
         self.assertIn("not a gate verdict", self.run_cmd(SL.cmd_land_without, "s1", [3])[2])
         self.assertEqual(self.st["landed"], [])
 
+    def test_a_pending_findings_gate_rc4_is_a_transient_refusal_never_an_eject(self):
+        """#240: rc 4 (run still in flight at the call budget) blocks the land but never ejects the member."""
+        self.findings["3"] = (4, "#3 findings gate: pending after 90s (run 9 queued)", "")
+        rc, _, err = self.run_cmd(SL.cmd_land_without, "s1", [3])
+        self.assertEqual(rc, 1)
+        self.assertIn("not a gate verdict", err)
+        self.assertEqual(self.st["landed"], [])
+
     def test_only_a_failure_conclusion_is_a_findings_verdict(self):
         for concl in ("cancelled", "startup_failure", "timed_out", "skipped", "stale", ""):
             self.findings["3"] = (1, f"#3 findings gate: {concl}", "")

@@ -1,5 +1,6 @@
 """CI dispatch by the coordinator (AutoBot-AI#20825, plan 2026-11-28 section 8.2) + dual mode, stop-parking, Q1/Q6, own-PR approval rule."""
 import importlib.machinery, importlib.util, json, os, time, unittest
+from unittest import mock
 from pathlib import Path
 
 PATH = str(Path(__file__).resolve().parents[1] / "pr-coordinator")
@@ -461,13 +462,19 @@ class FindingsGate(Base):
         """#240: a re-dispatch cancels the queued run (concurrency), so every retry lost its place in the queue."""
         self.runs = [self._inflight("queued")]
         clock = [time.time()]
-        orig = PC.time.time
-        self.addCleanup(setattr, PC.time, "time", orig)
-        PC.time.time = lambda: clock[0]
-        PC.time.sleep = lambda secs: clock.__setitem__(0, clock[0] + secs)
-        self.assertEqual(PC.findings_gate_cli(7), 4)               # budget ends, run still queued: not a pass
+        with mock.patch.object(PC.time, "time", lambda: clock[0]), \
+                mock.patch.object(PC.time, "sleep", lambda secs: clock.__setitem__(0, clock[0] + secs)):
+            self.assertEqual(PC.findings_gate_cli(7), 4)
         self.assertEqual(self.posts, [])
         self.assertEqual(self.dispatched(), [])
+
+    def test_an_adopted_run_gets_its_wait_from_its_own_start(self):
+        """#240: run_started_at, not the adopting call's clock, starts the in-progress deadline."""
+        run = self._inflight("in_progress")
+        ago = time.time() - PC.FINDINGS_WAIT_SECS - 60
+        run["run_started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ago))
+        self.runs = [run]
+        self.assertEqual(PC.findings_gate_cli(7), 1)
 
     def test_another_prs_inflight_run_is_not_adopted(self):
         self.runs = [self._inflight("queued", "PR #8 @ " + HEAD)]
