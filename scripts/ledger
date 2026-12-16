@@ -17,6 +17,7 @@ Usage:  ledger iam <name> [--takeover OLD]              register this session's 
         [--batch B] [--owner NAME] [--attention] | ledger ready
         (prs: one live line per open PR, schema + legend in docs/pr-state.md; --all is accepted and ignored)
         ledger hold <scope> <reason> [--ttl 2h] | ledger unhold <scope> | ledger holds
+        scope: pr <n> | pr:<n> | #<n> (stored as pr:<n>), ci-slot <n>, merges, trainmaster; anything else is refused
         ledger events [-n 20] [--for NAME] | ledger watch [--for NAME]   (watch blocks: run it under a Monitor)
         ledger poll [--loop]                               the single GitHub poller (cron runs it under flock)
 PR state schema, legend and sources of record: docs/pr-state.md (linked from `ledger prs --legend`).
@@ -532,7 +533,36 @@ def _hold_txn(r, key, mine, steal, write):
 QUEUE_STALE_S = 90
 
 
+HOLD_SCOPE_RE = re.compile(r"(pr|ci-slot)[\s:]+(\d+)", re.I)
+HOLD_NAMES = ("merges", "trainmaster")      # the scopes without a number
+HOLD_USAGE = ("hold scope: `pr <n>`, `pr:<n>` or `#<n>` (stored as pr:<n>), `ci-slot <n>`, `merges` or `trainmaster`; "
+              "a hold under any other scope blocks nothing, so it is refused")
+
+
+def normalise_scope(text):
+    """The canonical hold scope (`pr:<n>`, `ci-slot:<n>`, `merges`, `trainmaster`) of an accepted spelling (`pr 123`,
+    `PR:123`, `#123`), None for anything else. stack-land and pr-coordinator read exactly `lg:hold:pr:<n>`."""
+    text = text.strip()
+    if text in HOLD_NAMES:
+        return text
+    if m := re.fullmatch(r"#(\d+)", text):
+        return f"pr:{int(m.group(1))}"
+    m = HOLD_SCOPE_RE.fullmatch(text)
+    return f"{m.group(1).lower()}:{int(m.group(2))}" if m else None
+
+
+def hold_words(words):
+    """(canonical scope, reason) of `hold`'s positional words, or (None, why): `pr 123 reason` (kind and id as two
+    words, like claim) or `<scope> reason`; a scope that normalise_scope refuses is an error, never stored."""
+    two = len(words) >= 3 and re.fullmatch(r"\d+", words[1]) and normalise_scope(f"{words[0]} {words[1]}")
+    scope, rest = (two, words[2:]) if two else (normalise_scope(words[0]) if words else None, words[1:])
+    if not scope:
+        return None, f"unrecognised scope {words[0] if words else ''!r}: {HOLD_USAGE}"
+    return (scope, " ".join(rest)) if rest else (None, "a hold needs a reason: ledger hold <scope> <reason>")
+
+
 def _queue_keys(scope):
+    scope = normalise_scope(scope) or scope
     return f"lg:holdq:{scope}", f"lg:holdq_seen:{scope}"
 
 
@@ -583,6 +613,10 @@ def _hold_fifo(r, a, key, mine):
 
 
 def cmd_hold(r, a):
+    a.scope, a.reason = hold_words(a.words)
+    if not a.scope:
+        print(f"ledger hold: {a.reason}", file=sys.stderr)
+        return 2
     key, mine = f"lg:hold:{a.scope}", me(r)
     state, cur, pos = _hold_fifo(r, a, key, mine)
     if state == "held":
@@ -599,7 +633,20 @@ def cmd_hold(r, a):
 
 
 def cmd_unhold(r, a):
-    key, mine = f"lg:hold:{a.scope}", me(r)
+    raw, mine = " ".join(a.words), me(r)
+    legacy = raw if raw != normalise_scope(raw) and r.exists(f"lg:hold:{raw}") else None   # written before validation
+    a.scope = normalise_scope(raw) or legacy
+    if not a.scope:
+        print(f"ledger unhold: unrecognised scope {raw!r}: {HOLD_USAGE}", file=sys.stderr)
+        return 2
+    if legacy:
+        ok, cur = _hold_txn(r, f"lg:hold:{legacy}", mine, a.force, lambda p, cur: p.delete(f"lg:hold:{legacy}"))
+        if not ok:
+            who = cur.get("by")
+            print(f"{legacy}: held by {who}, not {mine} — only the holder releases (--force REASON to override)")
+            return 2
+        print(f"{legacy}: legacy hold removed (it blocked nothing)")
+    key = f"lg:hold:{a.scope}"
     ok, cur = _hold_txn(r, key, mine, a.force, lambda p, cur: p.delete(key))
     if not ok:
         print(f"{a.scope}: held by {cur.get('by')}, not {mine} — only the holder releases (--force REASON to override)")
@@ -610,9 +657,16 @@ def cmd_unhold(r, a):
     return 0
 
 
+def hold_label(scope):
+    """A stored scope as `holds` shows it: canonical scopes as they are; a key written before scopes were validated
+    (`pr 123`) is marked, because nothing reads it: unhold it and hold again as pr:<n>."""
+    return scope if normalise_scope(scope) == scope else f"{scope} (IGNORED: not a canonical scope)"
+
+
 def cmd_holds(r, a):
-    rows = [f"{k.split(':', 2)[2]:<12} {d.get('reason', '')} — by {d.get('by')} since {when(d.get('since'))}, {r.ttl(k) // 60}m left"
-            for k in r.scan_iter("lg:hold:*") for d in [r.hgetall(k)] if d]
+    rows = [f"{hold_label(k.split(':', 2)[2]):<12} {d.get('reason', '')} — by {d.get('by')} "
+            f"since {when(d.get('since'))}, {r.ttl(k) // 60}m left" for k in r.scan_iter("lg:hold:*")
+            for d in [r.hgetall(k)] if d]
     cutoff = time.time() - QUEUE_STALE_S
     for qk in sorted(r.scan_iter("lg:holdq:*")):
         scope = qk.split(":", 2)[2]
@@ -863,8 +917,8 @@ def main() -> int:
     add("pr", cmd_pr, (("n",), {}))
     add("prs", cmd_prs, *PRS_ARGS)
     add("ready", cmd_ready)
-    add("hold", cmd_hold, (("scope",), {}), (("reason",), {}), (("--ttl",), {"default": "2h"}), (("--steal",), {}))
-    add("unhold", cmd_unhold, (("scope",), {}), (("--force",), {}))
+    add("hold", cmd_hold, (("words",), {"nargs": "+"}), (("--ttl",), {"default": "2h"}), (("--steal",), {}))
+    add("unhold", cmd_unhold, (("words",), {"nargs": "+"}), (("--force",), {}))
     add("holds", cmd_holds)
     add("events", cmd_events, (("-n",), {"type": int, "default": 20}), (("--for",), {"dest": "for_"}))
     add("watch", cmd_watch, (("--for",), {"dest": "for_"}))
