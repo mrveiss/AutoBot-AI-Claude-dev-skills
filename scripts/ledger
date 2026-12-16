@@ -547,9 +547,12 @@ HOLD_ARGS = ((("words",), {"nargs": "+", "metavar": "SCOPE REASON", "variadic": 
 UNHOLD_ARGS = ((("words",), {"nargs": "+", "metavar": "SCOPE [ID]"}), (("--force",), {"metavar": "REASON"}))
 
 
+SPEC_ONLY_KEYS = frozenset({"variadic"})      # spec keys for usage_line that argparse does not know
+
+
 def plain_kw(kw):
     """The add_argument keywords of a spec entry: `variadic` only tells usage_line to print `...`."""
-    return {k: v for k, v in kw.items() if k != "variadic"}
+    return {k: v for k, v in kw.items() if k not in SPEC_ONLY_KEYS}
 
 
 def usage_line(name, spec):

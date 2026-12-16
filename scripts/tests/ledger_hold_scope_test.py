@@ -1,7 +1,7 @@
 """ledger hold scopes (#234): every accepted spelling is stored as the canonical `lg:hold:pr:<n>` that stack-land's
 admission reads, an unknown shape is refused with a usage error and never stored, unhold and the queue keys normalise
 the same way, and `holds` marks a legacy key nothing reads. No redis: the hold transaction is a recorder."""
-import contextlib, importlib.machinery, importlib.util, io, sys, unittest
+import contextlib, importlib.machinery, importlib.util, io, os, sys, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -105,7 +105,9 @@ class HoldScopes(unittest.TestCase):
 
     def run_main(self, argv):
         out, got = io.StringIO(), {}
+        # COLUMNS pinned wide: the epilog never wraps
         with mock.patch.object(sys, "argv", ["ledger"] + argv), mock.patch.object(LG, "conn"), \
+                mock.patch.dict(os.environ, {"COLUMNS": "10000"}), \
                 mock.patch.object(LG, "cmd_hold", side_effect=lambda r, a: got.update(words=a.words) or 0), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             try:
