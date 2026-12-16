@@ -748,7 +748,19 @@ def clear_untested(st):
     mark = untested_since()
     if mark and st.get("verifies_partial") == mark:
         (STATE / f".{UNTESTED}").unlink()
+        st["proves"] = proven_by_verifier(st, mark)
+        save(st)
         print(f"main verified: stack {st['id']} is green after the partial land of {mark}")
+
+
+def proven_by_verifier(st, mark):
+    """The commits a green verifying stack proves (#236): its own base and the commit the partial land of `mark` left
+    on main (that stack's `expected_main`), so a red stack built on either has a proven base (`main_ci_why`)."""
+    try:
+        landed_main = load(mark).get("expected_main")
+    except (ValueError, OSError, SystemExit):
+        landed_main = None
+    return sorted({x for x in (st.get("base"), landed_main) if x})
 
 
 def slot_refusal(inflight_ids, limit=None):
@@ -5336,29 +5348,41 @@ def split_finish(st):
     return rc
 
 
-def landed_stack_green(sha):
-    """Id of a fully LANDED stack whose resulting main (`expected_main`) is `sha` and whose ci.yml run concluded
-    success on the stack's own tip (run head_sha == `tip`, set once at build), else "".
-    CI runs only on landing stacks, so that green run IS the evidence for main at `sha`. A state file or run that
+def green_stack_where(match, run_green=True):
+    """Id of the newest stack whose state satisfies `match(st)` and, when `run_green`, whose ci.yml run concluded
+    success on the stack's own tip (run head_sha == `tip`, set once at build), else "". A state file or run that
     cannot be read is skipped, never an error."""
     for f in sorted(STATE.glob("*.json"), reverse=True):
         try:
             st = json.loads(f.read_text(encoding="utf-8"))
-            if st.get("expected_main") != sha or not st.get("run_id") or not st.get("landed") \
-                    or not all(x["pr"] in st["landed"] for x in st["prs"]):
+            if not match(st) or (run_green and (not st.get("run_id") or run_info(st)[:3] !=
+                                                ("completed", "success", st.get("tip")))):
                 continue
-            status, concl, head = run_info(st)[:3]
         except (ValueError, KeyError, SystemExit):
             continue
-        if (status, concl, head) == ("completed", "success", st.get("tip")):   # the run CI'd the stack's own tip
-            return st["id"]
+        return st["id"]
     return ""
+
+
+def landed_stack_green(sha):
+    """Id of a fully LANDED stack whose resulting main (`expected_main`) is `sha` and whose ci.yml run concluded
+    success on its own tip. CI runs only on landing stacks, so that green run IS the evidence for main at `sha`."""
+    return green_stack_where(lambda st: st.get("expected_main") == sha and bool(st.get("landed"))
+                             and all(x["pr"] in st["landed"] for x in st["prs"]))
+
+
+def base_proof(sha):
+    """Id of a stack that proves main green at `sha` without a ci.yml run there (#236): the green verifying stack of
+    a partial land that recorded `sha` in `proves` (`clear_untested`), or any LANDED stack built on `sha` whose own
+    run concluded success on its tip. A partial land comes from a RED stack, so `landed_stack_green` never holds."""
+    return green_stack_where(lambda st: sha in st.get("proves", []), run_green=False) \
+        or green_stack_where(lambda st: st.get("base") == sha and bool(st.get("landed")))
 
 
 def main_ci_why(sha):
     """"" when main at `sha` is proven green: the landed stack that produced it ran green, or main's LATEST ci.yml run
     at `sha` is completed+success. Else the reason a stack failure proves nothing."""
-    return "" if landed_stack_green(sha) else direct_main_ci_why(sha)
+    return "" if landed_stack_green(sha) or base_proof(sha) else direct_main_ci_why(sha)
 
 
 def direct_main_ci_why(sha):
@@ -5394,6 +5418,15 @@ def need_branch(st, why, refuse=None):
                     f"restore: git push origin {tip}:refs/heads/{st['branch']}")
 
 
+def refuse_unprovable_base(st, why, refuse):
+    """A base with no ci.yml run and no verifying or landed green stack can never be proven (CI runs only on landing
+    stacks, and no partial land is pending: `cmd_land_partial` refused that first): record ONE refusal naming it, so
+    the stack retires and its members rebuild, instead of every tick retrying (#236). Any other reason is transient."""
+    if why == f"no completed ci.yml run at base {st['base'][:9]}":
+        refuse(f"base {st['base'][:9]} can never be proven green: no ci.yml run at it and no green stack verifies "
+               "it; the members rebuild on current main")
+
+
 def split_gate(st, refuse=None):
     """Preconditions for bisecting, in order: run completed (else wait, rc 2), red conclusion (else refuse), red twice
     (re-run once), main green at the stack base. Returns an rc to stop with, or None to go on."""
@@ -5414,6 +5447,7 @@ def split_gate(st, refuse=None):
         return 2
     if "main_ok" not in st and (why := main_ci_why(st["base"])):
         if refuse:               # a partial land: a red main is transient (it may be fixed), so no verdict is recorded
+            refuse_unprovable_base(st, why, refuse)
             print(f"partial land pending: main CI is red: {why}")
         die(f"refused: {why}: fix main before bisecting")
     st["main_ok"] = True
