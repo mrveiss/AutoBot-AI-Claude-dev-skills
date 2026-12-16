@@ -452,6 +452,31 @@ class FindingsGate(Base):
         self.addCleanup(setattr, PC, "FINDINGS_WAIT_SECS", 300)
         self.assertEqual(self.run_gate(None, "in_progress"), 1)
 
+    def _inflight(self, status, title="PR #7 @ " + HEAD):
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 120))
+        return {"id": 9, "path": ".github/workflows/pr-blocking-findings.yml", "status": status,
+                "conclusion": None, "created_at": now, "display_title": title}
+
+    def test_an_inflight_run_is_adopted_not_redispatched(self):
+        """#240: a re-dispatch cancels the queued run (concurrency), so every retry lost its place in the queue."""
+        self.runs = [self._inflight("queued")]
+        clock = [time.time()]
+        orig = PC.time.time
+        self.addCleanup(setattr, PC.time, "time", orig)
+        PC.time.time = lambda: clock[0]
+        PC.time.sleep = lambda secs: clock.__setitem__(0, clock[0] + secs)
+        self.assertEqual(PC.findings_gate_cli(7), 4)               # budget ends, run still queued: not a pass
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.dispatched(), [])
+
+    def test_another_prs_inflight_run_is_not_adopted(self):
+        self.runs = [self._inflight("queued", "PR #8 @ " + HEAD)]
+        self.assertIsNone(PC._inflight_findings_run(7, HEAD))
+
+    def test_a_completed_run_is_never_adopted(self):
+        self.runs = [self._inflight("completed")]
+        self.assertIsNone(PC._inflight_findings_run(7, HEAD))
+
     def test_three_cutover_states(self):
         self.cut = None
         self.assertEqual(self.run_gate("success"), 1)          # unreadable: no merge

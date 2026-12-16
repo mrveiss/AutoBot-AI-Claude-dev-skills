@@ -30,7 +30,7 @@ No active trainmaster is assumed; when one is active (ledger hold `trainmaster`)
 Prints the queue + an ATTENTION block (JSON lines) the coordinator session relays to owners.
 State: ~/.claude/state/pr-coordinator/ (notified keys, queue.md). PR state is read through scripts/pr_state.py (L9.5).
 """
-import contextlib, datetime, fcntl, functools, hashlib, importlib.machinery, importlib.util, json, os, re
+import calendar, contextlib, datetime, fcntl, functools, hashlib, importlib.machinery, importlib.util, json, os, re
 import signal, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1004,6 +1004,9 @@ FINDINGS_WAIT_SECS = int(os.environ.get("PR_COORDINATOR_FINDINGS_WAIT_SECS", "30
 #: How long a dispatched findings run may sit QUEUED before the gate gives up (#176): a deep Actions queue is
 #: not a stall, so the queue gets its own generous bound and FINDINGS_WAIT_SECS bounds only a STARTED run.
 FINDINGS_QUEUE_SECS = int(os.environ.get("PR_COORDINATOR_FINDINGS_QUEUE_SECS", "7200"))
+#: One `--findings-gate` call's wall budget (#240). Below its caller's step timeout (stack-land: 120s), so the caller
+#: gets rc 4 + a loud "pending" line, never a kill. The run stays in flight; the next call adopts it.
+FINDINGS_CALL_SECS = int(os.environ.get("PR_COORDINATOR_FINDINGS_CALL_SECS", "100"))
 LOCK_RETRIES, LOCK_RETRY_SLEEP = 10, 2                              # dispatch_cli waits ~20s for the pass lock
 SEEN_MAX_AGE_SECS = 14 * 86400
 MIRROR_PREFIX = "ci/pr-"
@@ -1210,7 +1213,7 @@ def yield_queued_preflights(prs, seen, log):
 
 def _dispatched_runs(sha):
     rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/actions/runs?head_sha={sha}&event=workflow_dispatch&per_page=100", "--paginate", "--jq",
-                       ".workflow_runs[]|{id,path,status,conclusion,created_at,head_branch}|tojson")
+                       ".workflow_runs[]|{id,path,status,conclusion,created_at,head_branch,display_title}|tojson")
     try:
         return [json.loads(line) for line in out.splitlines() if line.strip()] if rc == 0 else None
     except ValueError:
@@ -1735,7 +1738,8 @@ def preflight_admit_cli(n):
 def findings_gate_cli(n):
     """`--findings-gate PR` (safe-merge, immediately before the merge): dispatch pr-blocking-findings.yml for the head
     and wait for its conclusion (bounded). 0 = success, 1 = failed / timed out / cannot run, 3 = not applicable
-    (dual mode before cutover, or the kill switch): the caller keeps today's behaviour."""
+    (dual mode before cutover, or the kill switch): the caller keeps today's behaviour. 4 = the run is still in flight
+    when this call's budget (FINDINGS_CALL_SECS) ends: NOT a pass, no verdict; a re-run adopts the same run (#240)."""
     if not dispatch_enabled():
         print("findings gate not applicable (dispatch disabled)")
         return 3
@@ -1750,18 +1754,45 @@ def findings_gate_cli(n):
     if not p:
         print(f"#{n} is not an open PR")
         return 1
-    seen, log, att = {}, [], []
-    ref = p["headRefName"] if not p.get("isCrossRepository") else (f"{MIRROR_PREFIX}{n}" if fork_approved(n, p["headRefOid"]) else "")
+    ref = p["headRefName"] if not p.get("isCrossRepository") else _mirror_ref(n, p)
     base = merge_base(p)
     if not ref or not base:
         print(f"#{n} findings gate cannot run (no dispatchable ref or merge base)")
         return 1
-    t0 = time.time()
-    res = dispatch_workflow(n, p, FINDINGS_WORKFLOW, ref, "k", base, "", seen, log, att)
+    return _findings_adopt_or_dispatch(n, p, ref, base)
+
+
+def _mirror_ref(n, p):
+    return f"{MIRROR_PREFIX}{n}" if fork_approved(n, p["headRefOid"]) else ""
+
+
+def _findings_adopt_or_dispatch(n, p, ref, base):
+    """Wait on this PR's in-flight findings run, else dispatch one. #240: the workflow cancels a PR's older dispatch
+    (concurrency), so a fresh dispatch would send a queued run to the back of the queue on every retry."""
+    start, seen, sha = time.time(), {}, p["headRefOid"]
+    live = _inflight_findings_run(n, sha)
+    if live:
+        print(f"#{n} findings gate: adopting in-flight run {live['id']} ({live.get('status')})")
+        made = _epoch(live["created_at"])
+        return _wait_findings(n, sha, made - 5, live["id"], budget=FINDINGS_CALL_SECS, queued_since=made)
+    res = dispatch_workflow(n, p, FINDINGS_WORKFLOW, ref, "k", base, "", seen, [], [])
     if res != "ok":
         print(f"#{n} findings dispatch {res}")
         return 1
-    return _wait_findings(n, p["headRefOid"], t0, (seen.get("k") or {}).get("run_id"))
+    return _wait_findings(n, sha, start, (seen.get("k") or {}).get("run_id"), budget=FINDINGS_CALL_SECS, started=start)
+
+
+def _epoch(iso):
+    return calendar.timegm(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+def _inflight_findings_run(n, sha):
+    """The newest not-yet-completed findings run THIS gate dispatched for PR n at `sha` (run-name `PR #n @ sha`), still
+    inside the queue bound, else None. Never adopts a completed run: its verdict may predate a changed finding."""
+    runs = [r for r in (_dispatched_runs(sha) or []) if (r.get("path") or "").endswith("/" + FINDINGS_WORKFLOW)
+            and r.get("status") != "completed" and (r.get("display_title") or "").startswith(f"PR #{n} @ ")
+            and r.get("created_at", "") >= _iso(time.time() - FINDINGS_QUEUE_SECS)]
+    return max(runs, key=lambda r: r["created_at"], default=None)
 
 
 def _newest_findings_run(sha, t0, run_id):
@@ -1774,12 +1805,14 @@ def _newest_findings_run(sha, t0, run_id):
     return max(runs, key=lambda r: r.get("created_at", ""), default=None)
 
 
-def _wait_findings(n, sha, t0, run_id=None):
+def _wait_findings(n, sha, t0, run_id=None, budget=None, queued_since=None, started=None):
     """Wait for the dispatched findings run's conclusion, bounded by its progress, not the wall clock (#176).
 
     A run not yet started (absent or queued) waits up to FINDINGS_QUEUE_SECS; once it is in progress it has
-    FINDINGS_WAIT_SECS to finish. A green stack is no longer refused because the hosted queue was deep."""
-    queue_deadline, run_deadline = time.time() + FINDINGS_QUEUE_SECS, None
+    FINDINGS_WAIT_SECS to finish. A green stack is no longer refused because the hosted queue was deep.
+    `budget` (#240) caps this CALL: when it ends with the run unfinished the result is 4 (pending), never a pass."""
+    call_deadline = (started or time.time()) + budget if budget else None
+    queue_deadline, run_deadline = (queued_since or time.time()) + FINDINGS_QUEUE_SECS, None
     while True:
         newest = _newest_findings_run(sha, t0, run_id)
         status = (newest or {}).get("status")
@@ -1796,6 +1829,10 @@ def _wait_findings(n, sha, t0, run_id=None):
         if run_deadline is None and now >= queue_deadline:
             print(f"#{n} findings gate: run not started within {FINDINGS_QUEUE_SECS}s")
             return 1
+        if call_deadline is not None and now >= call_deadline:
+            print(f"#{n} findings gate: pending after {budget}s (run {(newest or {}).get('id') or run_id} "
+                  f"{status or 'not listed'}); no verdict, re-run to keep waiting")
+            return 4
         time.sleep(10)
 
 
