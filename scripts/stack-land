@@ -3625,7 +3625,7 @@ def stack_outcome(st):
         status, concl = run_info(st)[:2]
     except SystemExit:
         if recorded == "run concluded failure" or st.get("partial_verdict"):
-            return "red", recorded or "partial verdict recorded"
+            return "red", recorded if recorded == "run concluded failure" else "partial verdict recorded"
         return "unknown", ""
     if status != "completed":
         return "unknown", ""
@@ -3650,7 +3650,7 @@ def main_moved_in_scope(st, base):
     try:
         changed = main_changed_files(st["prs"][0]["pr"], st["base"])
         return bool(changed and changed & set().union(*member_files(st).values()))
-    except (OSError, ValueError, KeyError, SystemExit):
+    except (Exception, SystemExit):      # TimeoutExpired, TypeError, ...: the build stays refused, never a traceback
         return False
 
 
@@ -5822,6 +5822,7 @@ def dispatch_plan_build(a):
 def plan_build_pass(a):
     """The in-flight and the red-pending stacks beside which --plan / --build plans."""
     REBUILD_RED[0] = a.rebuild_red
+    IDENTICAL_REPORTED.clear()
     if a.rebuild_red and not a.build:
         print("WARNING: --rebuild-red only applies with --build; ignored", file=sys.stderr)
     running = inflight_stacks()

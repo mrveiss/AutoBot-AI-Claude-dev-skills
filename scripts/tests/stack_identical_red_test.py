@@ -169,9 +169,25 @@ class IdenticalRed(unittest.TestCase):
         self.run["s2"] = ["completed", "success", "x", "u"]                                 # definitely green: clears
         SL.refuse_identical_red(dict(H), BASE)
 
+    def test_an_unreadable_run_names_the_recorded_reason_only_when_it_is_the_red_one(self):   # N11
+        self.run["s1"] = SystemExit(1)
+        both = stack("s1", retired={"reason": "superseded"}, partial_verdict={"verdict": "refused"})
+        self.assertEqual(SL.stack_outcome({**both, "run_id": 5}), ("red", "partial verdict recorded"))
+        failure = {**both, "retired": {"reason": "run concluded failure"}}
+        self.assertEqual(SL.stack_outcome({**failure, "run_id": 5}), ("red", "run concluded failure"))
+
+    def test_the_reported_set_is_cleared_for_each_planning_pass(self):                         # N12
+        SL.IDENTICAL_REPORTED.add("s1")
+        a = mock.Mock(rebuild_red=False, build=False, plan=True, on=None, prs=[1], max=8)
+        with mock.patch.multiple(SL, inflight_stacks=mock.Mock(return_value=[]), red_pending_stacks=mock.Mock(
+                return_value=[]), inflight_members=mock.Mock(return_value=[]), cmd_plan=mock.Mock(return_value=0)):
+            SL.plan_build_pass(a)
+        self.assertEqual(SL.IDENTICAL_REPORTED, set())
+
     def test_a_scope_that_cannot_be_read_stays_refused_whatever_error_it_raises(self):       # N4
         self.put(stack("s1", retired={"reason": "run concluded failure"}))
-        for err in (SystemExit(1), OSError("boom"), ValueError("x"), KeyError("k")):
+        for err in (SystemExit(1), OSError("boom"), ValueError("x"), KeyError("k"), TypeError("t"),
+                    SL.subprocess.TimeoutExpired("git", 1)):
             with mock.patch.object(SL, "main_changed_files", return_value={"a.py"}), \
                     mock.patch.object(SL, "member_files", side_effect=err):
                 self.assertIn("stack s1", self.refused(base=OTHER), err)
