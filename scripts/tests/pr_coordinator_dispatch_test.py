@@ -468,7 +468,7 @@ class FindingsGate(Base):
         self.assertEqual(self.posts, [])
         self.assertEqual(self.dispatched(), [])
 
-    def _adopted_in_progress(self, job_started_ago):
+    def _adopted_in_progress(self, job_started_ago, job_status="in_progress"):
         """A run created 600s ago (queued past FINDINGS_WAIT_SECS), now in_progress; first job started `ago` s back."""
         run = self._inflight("in_progress")
         run["created_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))
@@ -476,7 +476,8 @@ class FindingsGate(Base):
         self.runs = [run]
         started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - job_started_ago))
         real = PC.sh_rc
-        PC.sh_rc = lambda *a, **k: (0, started, "") if "/jobs" in " ".join(a) else real(*a, **k)
+        job = json.dumps({"status": job_status, "started_at": started})
+        PC.sh_rc = lambda *a, **k: (0, job, "") if "/jobs" in " ".join(a) else real(*a, **k)
         self.addCleanup(setattr, PC, "sh_rc", real)
         clock = [time.time()]
         with mock.patch.object(PC.time, "time", lambda: clock[0]), \
@@ -486,6 +487,16 @@ class FindingsGate(Base):
     def test_a_run_queued_600s_that_just_started_is_not_timed_out(self):
         """#176/#240: the in-progress clock is the job's started_at, never created_at / run_started_at."""
         self.assertEqual(self._adopted_in_progress(0), 4)           # still running at the call budget: pending, not 1
+
+    def test_a_waiting_job_is_not_a_started_job(self):
+        """A job in `waiting` has a started_at but has not run: no start time, so the now-based fallback applies."""
+        self.runs = []
+        real = PC.sh_rc
+        job = json.dumps({"status": "waiting", "started_at": "2026-01-01T00:00:00Z"})
+        PC.sh_rc = lambda *a, **k: (0, job, "") if "/jobs" in " ".join(a) else real(*a, **k)
+        self.addCleanup(setattr, PC, "sh_rc", real)
+        self.assertIsNone(PC._job_started(5))
+        self.assertEqual(self._adopted_in_progress(400, "waiting"), 4)   # fallback = now: not timed out
 
     def test_a_job_started_400s_ago_times_out(self):
         self.assertEqual(self._adopted_in_progress(400), 1)

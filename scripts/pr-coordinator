@@ -1825,7 +1825,7 @@ def _wait_findings(n, sha, t0, run_id=None, budget=None, queued_since=None, star
             return 0 if concl == "success" else 1
         now = time.time()
         if status == "in_progress" and run_deadline is None:
-            run_deadline = _in_progress_deadline(newest, now, queue_deadline + FINDINGS_WAIT_SECS)
+            run_deadline = _in_progress_deadline(newest, now, queue_deadline + FINDINGS_WAIT_SECS, n)
         if run_deadline is not None and now >= run_deadline:
             print(f"#{n} findings gate: no conclusion within {FINDINGS_WAIT_SECS}s of starting")
             return 1
@@ -1840,20 +1840,25 @@ def _wait_findings(n, sha, t0, run_id=None, budget=None, queued_since=None, star
 
 
 def _job_started(run_id):
-    """Epoch of the earliest job of run `run_id` that has left the queue (its real `started_at`), else None. The run's
-    own `run_started_at` equals `created_at`, so it says nothing about when a queued run began executing (#240)."""
-    rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/actions/runs/{run_id}/jobs", "--jq",
-                       '[.jobs[]|select(.status!="queued")|.started_at]|min')
+    """Epoch of the earliest job of run `run_id` that is really executing (status in_progress or completed: waiting,
+    pending, requested and queued jobs have not started), else None. The run's own `run_started_at` equals
+    `created_at`, so it says nothing about when a queued run began executing (#240)."""
+    rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100", "--jq",
+                       ".jobs[]|{status,started_at}|tojson")
     try:
-        return _epoch(out.strip().strip('"')) if rc == 0 else None
-    except (ValueError, TypeError):
+        jobs = [json.loads(x) for x in out.splitlines() if x.strip()] if rc == 0 else []
+        live = [j for j in jobs if j.get("status") in ("in_progress", "completed")]
+        return min((_epoch(j["started_at"]) for j in live), default=None)
+    except (ValueError, TypeError, KeyError):
         return None
 
 
-def _in_progress_deadline(run, now, hard):
-    """When an in_progress run must have concluded: FINDINGS_WAIT_SECS after its first job really started (now when
-    that cannot be read), never past `hard` (created + queue bound + wait bound)."""
+def _in_progress_deadline(run, now, hard, n=0):
+    """When an in_progress run must have concluded: FINDINGS_WAIT_SECS after its first job really started (now, with
+    one printed line, when that cannot be read), never past `hard` (created + queue bound + wait bound)."""
     started = _job_started(run.get("id")) if run and run.get("id") else None
+    if started is None:
+        print(f"#{n} findings gate: job start time unreadable; timing the run from now")
     return min((started or now) + FINDINGS_WAIT_SECS, hard)
 
 
