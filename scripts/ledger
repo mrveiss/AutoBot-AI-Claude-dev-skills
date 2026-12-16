@@ -540,16 +540,17 @@ SCOPES_TEXT = ("`pr <n>`, `pr:<n>` or `'#<n>'` (quote it: an unquoted # starts a
                "`ci-slot <n>`, `merges` or `trainmaster`")
 HOLD_USAGE = (f"hold scope: {SCOPES_TEXT}; the words after the scope are joined with spaces into the reason; "
               "a hold under any other scope blocks nothing, so it is refused")
-UNHOLD_USAGE = f"unhold scope: {SCOPES_TEXT}"
+UNHOLD_USAGE = (f"unhold scope: {SCOPES_TEXT}; a hold stored under a legacy spelling (shown IGNORED by `holds`) "
+                "is released by that raw spelling")
 HOLD_ARGS = ((("words",), {"nargs": "+", "metavar": "SCOPE REASON"}), (("--ttl",), {"default": "2h"}),
-             (("--steal",), {}))
-UNHOLD_ARGS = ((("words",), {"nargs": "+", "metavar": "SCOPE"}), (("--force",), {}))
+             (("--steal",), {"metavar": "REASON"}))
+UNHOLD_ARGS = ((("words",), {"nargs": "+", "metavar": "SCOPE [ID]"}), (("--force",), {"metavar": "REASON"}))
 
 
 def usage_line(name, spec):
     """`ledger <name> [-h] [--opt OPT]... WORDS...` built from the argparse spec, so the help cannot drift from it."""
-    opts = [f"[{a[0]} {a[0][2:].upper()}]" for a, kw in spec if a[0].startswith("--")]
-    words = [f"{kw['metavar']}..." for a, kw in spec if not a[0].startswith("-")]
+    opts = [f"[{a[0]} {kw.get('metavar', a[0][2:].upper())}]" for a, kw in spec if a[0].startswith("--")]
+    words = [kw["metavar"] + ("" if "[" in kw["metavar"] else "...") for a, kw in spec if not a[0].startswith("-")]
     return " ".join(["ledger", name, "[-h]", *opts, *words])
 
 
@@ -578,14 +579,15 @@ def _split_scope(words):
 
 def hold_words(words):
     """(canonical scope, reason) of `hold`'s positional words, or (None, why): a scope that normalise_scope refuses,
-    a missing reason, or a second PR id (`pr 12 34`, `pr:12 #34 x`: one scope id per hold) is an error, never stored."""
+    a missing reason, or a pure id list after a PR scope (`pr 12 34`, `pr:12 #34`) is an error."""
     scope, rest = _split_scope(words)
     if not scope:
         return None, f"unrecognised scope {words[0] if words else ''!r}: {HOLD_USAGE}"
     if not rest:
         return None, "a hold needs a reason: ledger hold <scope> <reason>"
-    if scope.startswith("pr:") and (all(re.fullmatch(r"[0-9]+", w) for w in rest) or rest[0].startswith("#")):
-        return None, f"one scope id per hold: {scope} is followed by {rest[0]!r}; hold each PR in its own call"
+    if scope.startswith("pr:") and all(re.fullmatch(r"#?[0-9]+", w) for w in rest):
+        return None, (f"one scope id per hold: {scope} is followed only by ids ({' '.join(rest)}), which reads as a "
+                      "second PR; hold each PR in its own call, and word an id-only reason")
     return scope, " ".join(rest)
 
 

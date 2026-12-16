@@ -84,10 +84,12 @@ class HoldScopes(unittest.TestCase):
             self.assertNotIn("unrecognised", msg, words)
 
     def test_one_scope_id_per_hold(self):
-        for words in (["pr", "12", "34"], ["pr:12", "34", "56"], ["#12", "34"], ["pr:12", "#34", "x"],
-                      ["pr", "12", "#34", "reason"]):
+        for words in (["pr", "12", "34"], ["pr:12", "34", "56"], ["#12", "34"], ["pr:12", "#34"], ["pr:12", "404"]):
             self.assertIn("one scope id per hold", self.refused(words), words)
         for words, key in ((["pr:12", "3", "shards", "red"], "lg:hold:pr:12"),
+                           (["pr:12", "#231 must land first"], "lg:hold:pr:12"),
+                           (["pr:12", "#34", "x"], "lg:hold:pr:12"),
+                           (["pr", "12", "#34", "reason"], "lg:hold:pr:12"),
                            (["pr", "12", "since", "34", "builds"], "lg:hold:pr:12"),
                            (["pr", "12", "34", "shards", "red"], "lg:hold:pr:12"),
                            (["merges", "30", "min", "freeze"], "lg:hold:merges"),
@@ -120,12 +122,12 @@ class HoldScopes(unittest.TestCase):
         rc, _, text = self.run_main(["hold", "--help"])
         flat = " ".join(text.split())
         self.assertEqual(rc, 0)
-        self.assertIn("usage: ledger hold [-h] [--ttl TTL] [--steal STEAL] SCOPE REASON...", flat)
+        self.assertIn("usage: ledger hold [-h] [--ttl TTL] [--steal REASON] SCOPE REASON...", flat)
         self.assertNotIn("[SCOPE REASON ...]", flat)
         unhold = " ".join(self.run_main(["unhold", "--help"])[2].split())
-        self.assertIn("usage: ledger unhold [-h] [--force FORCE] SCOPE...", unhold)
+        self.assertIn("usage: ledger unhold [-h] [--force REASON] SCOPE [ID]", unhold)
         self.assertIn(" ".join(LG.UNHOLD_USAGE.split()), unhold)
-        self.assertNotIn("reason", unhold.lower())
+        self.assertNotIn("reason", unhold.replace("REASON", "").lower())
         self.assertIn(" ".join(LG.HOLD_USAGE.split()), flat)
         self.assertIn("'#<n>'", LG.HOLD_USAGE)
         self.assertIn("joined with spaces", LG.HOLD_USAGE)
