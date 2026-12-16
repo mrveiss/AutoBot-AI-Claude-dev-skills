@@ -1,5 +1,6 @@
 """CI dispatch by the coordinator (AutoBot-AI#20825, plan 2026-11-28 section 8.2) + dual mode, stop-parking, Q1/Q6, own-PR approval rule."""
 import importlib.machinery, importlib.util, json, os, time, unittest
+from unittest import mock
 from pathlib import Path
 
 PATH = str(Path(__file__).resolve().parents[1] / "pr-coordinator")
@@ -451,6 +452,78 @@ class FindingsGate(Base):
         PC.FINDINGS_WAIT_SECS = 0
         self.addCleanup(setattr, PC, "FINDINGS_WAIT_SECS", 300)
         self.assertEqual(self.run_gate(None, "in_progress"), 1)
+
+    def _inflight(self, status, title="PR #7 @ " + HEAD):
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 120))
+        return {"id": 9, "path": ".github/workflows/pr-blocking-findings.yml", "status": status,
+                "conclusion": None, "created_at": now, "display_title": title}
+
+    def test_an_inflight_run_is_adopted_not_redispatched(self):
+        """#240: a re-dispatch cancels the queued run (concurrency), so every retry lost its place in the queue."""
+        self.runs = [self._inflight("queued")]
+        clock = [time.time()]
+        with mock.patch.object(PC.time, "time", lambda: clock[0]), \
+                mock.patch.object(PC.time, "sleep", lambda secs: clock.__setitem__(0, clock[0] + secs)):
+            self.assertEqual(PC.findings_gate_cli(7), 4)
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.dispatched(), [])
+
+    def _adopted_in_progress(self, job_started_ago, job_status="in_progress"):
+        """A run created 600s ago (queued past FINDINGS_WAIT_SECS), now in_progress; first job started `ago` s back."""
+        run = self._inflight("in_progress")
+        run["created_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))
+        run["run_started_at"] = run["created_at"]                  # GitHub: equal to created_at, not the real start
+        self.runs = [run]
+        started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - job_started_ago))
+        real = PC.sh_rc
+        job = json.dumps({"status": job_status, "started_at": started})
+        PC.sh_rc = lambda *a, **k: (0, job, "") if "/jobs" in " ".join(a) else real(*a, **k)
+        self.addCleanup(setattr, PC, "sh_rc", real)
+        clock = [time.time()]
+        with mock.patch.object(PC.time, "time", lambda: clock[0]), \
+                mock.patch.object(PC.time, "sleep", lambda secs: clock.__setitem__(0, clock[0] + secs)):
+            return PC.findings_gate_cli(7)
+
+    def test_a_run_queued_600s_that_just_started_is_not_timed_out(self):
+        """#176/#240: the in-progress clock is the job's started_at, never created_at / run_started_at."""
+        self.assertEqual(self._adopted_in_progress(0), 4)           # still running at the call budget: pending, not 1
+
+    def test_a_waiting_job_is_not_a_started_job(self):
+        """A job in `waiting` has a started_at but has not run: no start time, so the now-based fallback applies."""
+        self.runs = []
+        real = PC.sh_rc
+        job = json.dumps({"status": "waiting", "started_at": "2026-01-01T00:00:00Z"})
+        PC.sh_rc = lambda *a, **k: (0, job, "") if "/jobs" in " ".join(a) else real(*a, **k)
+        self.addCleanup(setattr, PC, "sh_rc", real)
+        self.assertIsNone(PC._job_started(5))
+        self.assertEqual(self._adopted_in_progress(400, "waiting"), 4)   # fallback = now: not timed out
+
+    def _jobs_out(self, *jobs):
+        real = PC.sh_rc
+        out = "\n".join(json.dumps(j) for j in jobs)
+        PC.sh_rc = lambda *a, **k: (0, out, "") if "/jobs" in " ".join(a) else real(*a, **k)
+        self.addCleanup(setattr, PC, "sh_rc", real)
+
+    def test_a_null_started_at_does_not_discard_the_valid_jobs(self):
+        self._jobs_out({"status": "in_progress", "conclusion": None, "started_at": None},
+                       {"status": "in_progress", "conclusion": None, "started_at": "2026-01-01T00:00:10Z"})
+        self.assertEqual(PC._job_started(5), PC._epoch("2026-01-01T00:00:10Z"))
+
+    def test_a_skipped_completed_job_is_not_a_started_job(self):
+        self._jobs_out({"status": "completed", "conclusion": "skipped", "started_at": "2026-01-01T00:00:00Z"},
+                       {"status": "completed", "conclusion": "success", "started_at": "2026-01-01T00:00:30Z"})
+        self.assertEqual(PC._job_started(5), PC._epoch("2026-01-01T00:00:30Z"))
+
+    def test_a_job_started_400s_ago_times_out(self):
+        self.assertEqual(self._adopted_in_progress(400), 1)
+
+    def test_another_prs_inflight_run_is_not_adopted(self):
+        self.runs = [self._inflight("queued", "PR #8 @ " + HEAD)]
+        self.assertIsNone(PC._inflight_findings_run(7, HEAD))
+
+    def test_a_completed_run_is_never_adopted(self):
+        self.runs = [self._inflight("completed")]
+        self.assertIsNone(PC._inflight_findings_run(7, HEAD))
 
     def test_three_cutover_states(self):
         self.cut = None

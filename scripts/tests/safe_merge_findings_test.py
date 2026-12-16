@@ -41,6 +41,13 @@ class SafeMerge(unittest.TestCase):
         self.assertIn("SKIP findings gate", out)
         self.assertFalse(self.merged(calls))
 
+    def test_a_pending_findings_gate_rc4_skips_the_merge_never_passes(self):
+        """#240: rc 4 = run still in flight when the call budget ended: no verdict, so no merge."""
+        out, calls = self.run_merge(4)
+        self.assertNotIn("MERGED", out)
+        self.assertIn("SKIP findings gate", out)
+        self.assertFalse(self.merged(calls))
+
     def test_the_scan_borrows_the_main_checkout_not_the_worktree_it_runs_from(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(subprocess.run, ["rm", "-rf", str(root)])
