@@ -12,8 +12,8 @@ SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("sl_infligh
 ld.exec_module(SL)
 
 TIP = "t" * 40
-GREEN = ("completed", "success", TIP, "")
-RED = ("completed", "failure", "", "")
+GREEN = ["completed", "success", TIP, ""]
+RED = ["completed", "failure", "", ""]
 
 
 def stack(sid="s1", prs=(1, 2), hours=1.0, **kw):
@@ -48,7 +48,7 @@ class InFlight(unittest.TestCase):
         old = stack(hours=48)
         err = io.StringIO()
         with mock.patch.object(SL, "pr_merged") as pm, \
-                mock.patch.object(SL, "run_info", return_value=("completed", "failure", "", "")), redirect_stderr(err):
+                mock.patch.object(SL, "run_info", return_value=["completed", "failure", "", ""]), redirect_stderr(err):
             self.assertFalse(SL.stack_in_flight(old))
             self.assertFalse(SL.stack_in_flight(old))
         pm.assert_not_called()
@@ -200,11 +200,11 @@ class MainGreenViaLandedStack(unittest.TestCase):
 
     def test_green_run_of_a_different_head_is_not_evidence(self):
         self.put()
-        self.assertNotEqual(self.why(run=("completed", "success", "f" * 40, ""))[0], "")
+        self.assertNotEqual(self.why(run=["completed", "success", "f" * 40, ""])[0], "")
 
     def test_red_or_partly_landed_stack_is_not_evidence(self):
         self.put()
-        self.assertNotEqual(self.why(run=("completed", "failure", "", ""))[0], "")
+        self.assertNotEqual(self.why(run=["completed", "failure", "", ""])[0], "")
         self.put(landed=[1])
         self.assertNotEqual(self.why()[0], "")
 
@@ -212,7 +212,7 @@ class MainGreenViaLandedStack(unittest.TestCase):
         self.put()
         st = {**stack("R1"), "base": self.BASE, "rerun": True}
         with mock.patch.object(SL, "STATE", self.d), mock.patch.object(SL, "save"), \
-                mock.patch.object(SL, "run_info", return_value=("completed", "failure", "", "")), \
+                mock.patch.object(SL, "run_info", return_value=["completed", "failure", "", ""]), \
                 mock.patch.object(SL, "direct_main_ci_why", return_value="no completed ci.yml run at base x"):
             # the landed stack's run is looked up with the same (stubbed) run_info, which is red here: refused
             with self.assertRaises(SystemExit):
