@@ -543,6 +543,7 @@ HOLD_ARGS = ((("words",), {"nargs": "+", "metavar": "SCOPE REASON"}), (("--ttl",
              (("--steal",), {}))
 UNHOLD_ARGS = ((("words",), {"nargs": "+", "metavar": "SCOPE"}), (("--force",), {}))
 EPILOGS = {"hold": HOLD_USAGE, "unhold": HOLD_USAGE}
+USAGES = {"hold": "ledger hold [-h] [--ttl TTL] [--steal STEAL] SCOPE REASON...", "unhold": "ledger unhold [-h] SCOPE"}
 
 
 def normalise_scope(text):
@@ -922,7 +923,7 @@ def main() -> int:
     ap.add_argument("--as", dest="as_")
     sub = ap.add_subparsers(dest="cmd", required=True)
     def add(name, fn, *spec):
-        p = sub.add_parser(name, epilog=EPILOGS.get(name))
+        p = sub.add_parser(name, epilog=EPILOGS.get(name), usage=USAGES.get(name))
         for args, kw in spec:
             p.add_argument(*args, **kw)
         p.set_defaults(fn=fn)
