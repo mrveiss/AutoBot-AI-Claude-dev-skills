@@ -208,8 +208,8 @@ class Run(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("#1: skipped no-venv", out)
 
-    def test_no_candidates_never_reaches_the_host(self):
-        rc, ssh, out = self.run_cmd([], files=("docs/a.md",))
+    def test_no_changed_file_never_reaches_the_host(self):
+        rc, ssh, out = self.run_cmd([], files=())
         self.assertEqual(rc, 0)
         ssh.assert_not_called()
         self.assertIn("#1: skipped no-tests", out)

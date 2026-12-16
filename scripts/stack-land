@@ -2744,6 +2744,46 @@ def targeted_candidates(files):
     return list(dict.fromkeys(out))
 
 
+# A test that NAMES a changed file (imports it, loads it by path, sweeps the repo for it) breaks with it, whatever its
+# own name (#238). The host greps these test trees for the changed files' names; only test files are ever selected.
+PATH_REF_SPECS = (":(glob)repo_tests/**/*_test.py", ":(glob)repo_tests/**/test_*.py",
+                  ":(glob)**/tests/**/*_test.py", ":(glob)**/tests/**/test_*.py")
+PATH_REF_GENERIC = frozenset({"__init__.py", "conftest.py", "setup.py", "main.py", "utils.py", "config.py", "index.ts",
+                              "index.js", "README.md", "package.json", "Makefile", "Dockerfile"})
+PATH_REF_MIN_NAME = 8        # a shorter basename (`a.py`) names nothing in particular: only the full path is searched
+TARGETED_REF_MAX = int(os.environ.get("STACK_LAND_TARGETED_REF_MAX", "20"))   # extras past this are named, not added
+
+
+def path_ref_needles(files):
+    """The fixed strings a test may use to name a changed file (#238), in order, de-duplicated: the basename, or the
+    repo-relative path when the basename is generic or short. A changed test file is selected already."""
+    out = []
+    for f in dict.fromkeys(files):
+        base = f.rsplit("/", 1)[-1]
+        if not is_test_file(f):
+            out.append(base if base not in PATH_REF_GENERIC and len(base) >= PATH_REF_MIN_NAME else f)
+    return list(dict.fromkeys(out))
+
+
+def path_ref_script(needles):
+    """Remote part: add to SEL every test file under PATH_REF_SPECS that contains one of `needles` (fixed-string grep
+    of the merged tree; a non-test file naming a changed file selects nothing), and name WHY (`@@WHY <test> names
+    <needle>`). More than TARGETED_REF_MAX extras are named in a warning and NOT added, so a broad name never pushes
+    the whole selection over TARGETED_MAX."""
+    if not needles:
+        return ""
+    q = shlex.quote
+    return (f'mkdir -p "$BT"; printf \'%s\\n\' {" ".join(q(n) for n in needles)} >"$BT/needles"\n'
+            f'git grep -I -F -o -f "$BT/needles" -- {" ".join(q(x) for x in PATH_REF_SPECS)} </dev/null 2>/dev/null '
+            f'| sort -u >"$BT/refs" || true\n'
+            'REF=(); while IFS= read -r l; do p=${l%%:*}; n=${l#*:}\n'
+            '  [[ " ${SEL[*]:-} " == *" $p "* ]] && continue; echo "@@WHY $p names $n"\n'
+            '  [[ " ${REF[*]:-} " == *" $p "* ]] || REF+=("$p"); done <"$BT/refs"\n'
+            f'if [ "${{#REF[@]}}" -gt {TARGETED_REF_MAX} ]; then echo "@@WARN path-ref: ${{#REF[@]}} tests name a '
+            f'changed file, over {TARGETED_REF_MAX}: none added (the selection may be incomplete)"\n'
+            'elif [ "${#REF[@]}" -gt 0 ]; then SEL+=("${REF[@]}"); fi\n')
+
+
 PR_GONE = {}   # {pr: removed paths and old names of renamed ones}, set by pr_changed_files, read by the FE selection
 
 
@@ -3142,7 +3182,7 @@ def targeted_select_script(fe_changed):
             f'  || {{ [ "$HS" = 1 ] || echo "@@SKIP no-tests"; exit 0; }}\n')
 
 
-def targeted_script(n, cands, tag, merge_sha, head_sha, fe_changed=()):
+def targeted_script(n, cands, tag, merge_sha, head_sha, fe_changed=(), needles=()):
     """Remote script: busy guard, fetch refs/pull/N/merge (the PR merged onto main) and main into the EXISTING
     mirror, verify parent1 == main tip, parent2 == PR head, ref == API merge_commit_sha, throwaway detached worktree,
     a venv keyed on, and built from, the merge ref's own requirements (#200), pytest on the existing candidates.
@@ -3160,6 +3200,7 @@ trap cleanup EXIT
 {targeted_merge_check(n, merge_sha, head_sha)}mkdir -p "$R/work"; git -C "$M" worktree add -q --detach "$W" "$MR" \\
   || {{ echo "@@SKIP worktree-failed"; exit 0; }}
 cd "$W"; SEL=(); for f in {" ".join(q(c) for c in cands)}; do [ -f "$f" ] && SEL+=("$f"); done
+{path_ref_script(needles)}\
 {targeted_select_script(fe_changed)}{venv_script(VENV_BUILD_TIMEOUT, TARGETED_SLM_COND, py_cond)}\
 {targeted_groups_script(bool(fe_changed))}'''
 
@@ -3225,14 +3266,16 @@ def targeted_one(n):
     check_targeted_budget()
     files = pr_changed_files(n)
     cands, fe = targeted_candidates(files), fe_changed_files(files, PR_GONE.get(n, ()))
-    if not cands and not fe:
+    needles = path_ref_needles(list(files) + list(PR_GONE.get(n, ())))   # a removed or renamed file breaks its namers
+    if not cands and not fe and not needles:
         return "skipped no-tests"
     merge, head, skip = pr_merge_info(n)
     if skip:
         return f"skipped {skip}"
     tag = f"{n}-{uuid.uuid4().hex[:8]}"
     try:
-        rc, out = ssh_run(targeted_script(n, cands, tag, merge, head, fe), TARGETED_TIMEOUT + TARGETED_SSH_SLACK)
+        script = targeted_script(n, cands, tag, merge, head, fe, needles)
+        rc, out = ssh_run(script, TARGETED_TIMEOUT + TARGETED_SSH_SLACK)
     except subprocess.TimeoutExpired:
         precheck_unreachable(f"the targeted pre-check of #{n} timed out")
     if rc == 255:
@@ -3263,6 +3306,8 @@ def report_targeted(n, out, verdict, dirty):
         EJECTIONS[n] = merge_ejection(EJECTIONS.get(n), ejection_record(res, verdict))
         print_ejection(f"#{n}", EJECTIONS[n])
     warn_remote(parse_precheck(out), f"#{n}: ")
+    for why in dict.fromkeys(re.findall(r"^@@WHY (.*)$", out, re.M)):
+        print(f"#{n} selected by name: {why}")
     for w in dirty:
         print(f"WARNING #{n}: throwaway worktree {w} is DIRTY and was NOT removed (no --force)", file=sys.stderr)
 

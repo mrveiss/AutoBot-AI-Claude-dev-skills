@@ -172,10 +172,16 @@ class Wiring(unittest.TestCase):
         ssh.assert_called_once()
         self.assertIn("FESCANPY", ssh.call_args.args[0])
 
-    def test_a_pr_with_no_python_and_no_frontend_file_never_reaches_the_host(self):
-        v, ssh = self.one(["docs/a.md"], "")
+    def test_a_pr_with_nothing_a_test_could_name_never_reaches_the_host(self):
+        v, ssh = self.one([], "")
         self.assertEqual(v, "skipped no-tests")
         ssh.assert_not_called()
+
+    def test_a_pr_with_only_a_doc_reaches_the_host_because_a_test_may_name_it(self):      # #238
+        v, ssh = self.one(["docs/a.md"], "@@SKIP no-tests\n")
+        self.assertEqual(v, "skipped no-tests")
+        ssh.assert_called_once()
+        self.assertIn("git grep", ssh.call_args.args[0])
 
     def test_a_failing_vitest_file_is_ejected_with_its_failure_block_and_log(self):
         out = ("@@FSEL 1\n@@VITEST rc=1 n=1\n@@VFAIL src/a.test.ts > t\n@@FBLK FAIL  src/a.test.ts > t\n"
