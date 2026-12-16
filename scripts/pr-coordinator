@@ -1864,7 +1864,7 @@ def _in_progress_deadline(run, now, hard, n=0):
     """When an in_progress run must have concluded: FINDINGS_WAIT_SECS after its first job really started (now, with
     one printed line, when that cannot be read), never past `hard` (created + queue bound + wait bound)."""
     started = _job_started(run.get("id")) if run and run.get("id") else None
-    if started is None:
+    if started is None:   # one message also covers a failed gh call: traded for the 30-line function limit
         print(f"#{n} findings gate: no job has started yet; timing the run from now")
     return min((started or now) + FINDINGS_WAIT_SECS, hard)
 
