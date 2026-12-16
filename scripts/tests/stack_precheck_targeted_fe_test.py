@@ -159,10 +159,11 @@ class Verdict(unittest.TestCase):
 
 
 class Wiring(unittest.TestCase):
-    def one(self, files, out):
+    def one(self, files, out, refs=([], "")):
         SL.EJECTIONS.clear()
         with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "pr_changed_files", return_value=files), \
                 mock.patch.object(SL, "pr_merge_info", return_value=("m" * 40, "h" * 40, "")), \
+                mock.patch.object(SL, "path_ref_refs", return_value=refs), \
                 mock.patch.object(SL, "ssh_run", return_value=(0, out)) as ssh, mock.patch("builtins.print"):
             return SL.targeted_one(5), ssh
 
@@ -172,10 +173,22 @@ class Wiring(unittest.TestCase):
         ssh.assert_called_once()
         self.assertIn("FESCANPY", ssh.call_args.args[0])
 
-    def test_a_pr_with_no_python_and_no_frontend_file_never_reaches_the_host(self):
+    def test_a_pr_with_nothing_a_test_could_name_never_reaches_the_host(self):
+        v, ssh = self.one([], "")
+        self.assertEqual(v, "skipped no-tests")
+        ssh.assert_not_called()
+
+    def test_a_doc_only_pr_no_test_names_never_reaches_the_host(self):                    # #238
         v, ssh = self.one(["docs/a.md"], "")
         self.assertEqual(v, "skipped no-tests")
         ssh.assert_not_called()
+
+    def test_a_doc_only_pr_a_test_names_reaches_the_host_with_that_test(self):
+        hit = [("repo_tests/x_test.py", "repo_tests/x_test.py names a.md")]
+        v, ssh = self.one(["docs/a.md"], "@@SKIP no-tests\n", refs=(hit, ""))
+        self.assertEqual(v, "skipped no-tests")
+        ssh.assert_called_once()
+        self.assertIn("REFT=(repo_tests/x_test.py)", ssh.call_args.args[0])
 
     def test_a_failing_vitest_file_is_ejected_with_its_failure_block_and_log(self):
         out = ("@@FSEL 1\n@@VITEST rc=1 n=1\n@@VFAIL src/a.test.ts > t\n@@FBLK FAIL  src/a.test.ts > t\n"
@@ -678,7 +691,7 @@ class SelectShell(unittest.TestCase):
         with contextlib.ExitStack() as st:
             for name, value in patch.items():
                 st.enter_context(mock.patch.object(SL, name, value))
-            prog = (f'set -u; W={self.d}/w; cd {self.d}; SEL=({" ".join(sel)})\n'
+            prog = (f'set -u; W={self.d}/w; cd {self.d}; SEL=({" ".join(sel)}); HS=0\n'
                     + SL.targeted_select_script(fe) + 'echo REACHED\n')
         r = subprocess.run([shutil.which("bash"), "-c", prog], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
