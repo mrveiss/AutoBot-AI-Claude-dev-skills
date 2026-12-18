@@ -1939,14 +1939,29 @@ def member_churn(st):
             if parse_churn(git("diff", "--name-status", f"{st['base']}...{s['head']}")[1])]
 
 
-def attribute(res, files_by_pr, with_blocks=False):
+def attribute(res, files_by_pr, with_blocks=False, tree=None):
     """Failing test files and every member-touched path named in the failure output -> {pr: sorted files}.
-    with_blocks also reads the failure blocks (the assertion text names the offending file, #194)."""
+    with_blocks also reads the failure blocks (the assertion text names the offending file, #194). `tree`: the stack
+    tip's file list a bare basename is checked against (unique_basename_match);
+    no tree gives no basename match (fail closed)."""
     named = {f.split("::")[0].split(" ")[0] for f in res["fails"]}
     text = res["fails"] + res["ptail"] + res["atail"] + (res["fblk"] if with_blocks else [])
     named |= set(PATH_RE.findall("\n".join(text)))
+    named |= {m for b in named if "/" not in b and (m := unique_basename_match(b, files_by_pr, tree))}
     hits = {pr: sorted(named & fs) for pr, fs in files_by_pr.items()}
     return {pr: fl for pr, fl in hits.items() if fl}
+
+
+def unique_basename_match(base, files_by_pr, tree=None):
+    """The ONE member changed file that is `base` or ends `/<base>`, else None: failure text printing `foo.py` for the
+    member's `dir/foo.py` names that file, but only when nothing else could be meant. None for a generic name
+    (PATH_REF_GENERIC), one shorter than PATH_REF_MIN_NAME, and when any OTHER file of `tree` (the stack tip's files;
+    without one: no tree, no match) has that basename, so 0 or 2+ candidates in the tree never attribute."""
+    if tree is None or base in PATH_REF_GENERIC or len(base) < PATH_REF_MIN_NAME:
+        return None
+    found = {f for f in tree if f == base or f.endswith("/" + base)}
+    mine = {f for fs in files_by_pr.values() for f in fs if f in found}
+    return next(iter(found)) if len(found) == 1 and mine == found else None
 
 
 def print_failures(res):
@@ -2140,7 +2155,7 @@ def run_precheck(ref, st=None, short=False):
         precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
     if res["setup"]:
         die("PRECHECK FAILED (sidepiece setup): " + "; ".join(res["setup"]), 3)
-    who = attribute(res, member_files(st), short) if st else {}
+    who = attribute(res, member_files(st), short, tip_files(st) if st.get("tip") else None) if st else {}
     ok = (short_check_report if short else precheck_report)(res, who)
     warn_remote(res)
     if not ok:
@@ -4891,7 +4906,7 @@ def fetch_job_log(jid):
     return gh_api(f"repos/{REPO}/actions/jobs/{jid}/logs", "--allow-escape-sequences")[:2]
 
 
-def attributed_jobs(rows, files_by_pr, graph, repo_files):
+def attributed_jobs(rows, files_by_pr, graph, repo_files, defines=None):
     """[{name, conclusion, who, gap}] per failing job in `rows` that is not downstream of another failure (see
     downstream_failures; a reusable-workflow gate whose only error is `upstream failed: X ended ...` is downstream
     too, while another job fails); a job whose log cannot be read is unattributed. `repo_files`: the stack tip's file
@@ -4906,9 +4921,9 @@ def attributed_jobs(rows, files_by_pr, graph, repo_files):
         if not lrc and len(failing) > 1 and upstream_only(text):
             continue
         res = parse_job_log(text if not lrc else "")
-        cases = attribute_cases(res, files_by_pr, repo_files) if not res["gap"] else []
+        cases = attribute_cases(res, files_by_pr, repo_files, defines) if not res["gap"] else []
         jobs.append({"name": name, "conclusion": concl, "gap": res["gap"], "cases": cases,
-                     "who": attribute_log(res, files_by_pr, repo_files) if cases else {}})
+                     "who": attribute_log(res, files_by_pr, repo_files, defines) if cases else {}})
     return jobs
 
 
@@ -4983,25 +4998,53 @@ def lint_co_culprit(kind, f, wd, path):
     return kind == "tsc" and bool(TS_AFFECTING_RE.search(f.rsplit("/", 1)[-1]))
 
 
-def attribute_cases(res, files_by_pr, repo_files=None):
+TEARDOWN_RE = re.compile(r"^ERROR at (?:setup|teardown) of ")
+
+
+def pathless_test_file(header, fails, members, defines=None):
+    """The ONE file a pathless failure header (`test_x`, `Class.test_x[a-b]`, `ERROR at teardown of test_x`) belongs to,
+    else None. File-level, not class-level: the class is not resolved. When the FAILED/ERROR summary lines
+    (`path::...::test_x`) name the function, they ARE the evidence: attribute only when exactly one of those paths is
+    a member file, never falling back. When none names it, `defines(func)` (every .py file of the stack tip defining
+    it) is used, and only when exactly ONE file in the whole tree defines it and that file is a member's."""
+    func = split_test_id(TEARDOWN_RE.sub("", header))[0]
+    if not func or "/" in header:
+        return None
+    paths = {l.split(" - ", 1)[0].strip().split("::")[0] for l in fails
+             if "::" in l and split_test_id(l.split(" - ", 1)[0].strip().partition("::")[2])[0] == func}
+    if paths:
+        paths &= members
+    elif defines is not None:
+        paths = set(defines(func))
+        paths = paths & members if len(paths) == 1 else set()
+    return next(iter(paths)) if len(paths) == 1 else None
+
+
+def attribute_cases(res, files_by_pr, repo_files=None, defines=None):
     """[{name, who, slug}] one per failed case, each attributed ON ITS OWN evidence: `who` = members whose changed
     files the case names (attribute(), lint_who for a lint line); `slug` = members owning the guard the case names
     (slug_hits), looked up only when `who` is empty. A case with neither is a case nobody owns. `repo_files`: the
     paths lint lines resolve against (default the members' changed files only; production passes the tip's tree,
-    an empty set resolves nothing)."""
+    an empty set resolves nothing). A block naming no file at all is resolved by pathless_test_file (`defines`: see
+    there) and attributed to the members changing that one file."""
     repo = set().union(*files_by_pr.values()) if repo_files is None else repo_files
+    members = set().union(*files_by_pr.values()) if files_by_pr else set()
     out = []
     for name, r in log_cases(res):
-        who = lint_who(r["lint"], files_by_pr, repo) if "lint" in r else attribute(r, files_by_pr, with_blocks=True)
+        who = lint_who(r["lint"], files_by_pr, repo) if "lint" in r else \
+            attribute(r, files_by_pr, with_blocks=True, tree=repo_files)
+        if not who and "lint" not in r and r["fblk"] and not r["fails"] and (
+                f := pathless_test_file(r["fblk"][0], res["fails"], members, defines)):
+            who = {pr: [f] for pr, fs in files_by_pr.items() if f in fs}
         slug = {} if who else slug_hits({**r, "cases": [name]}, files_by_pr)
         out.append({"name": name, "who": who, "slug": slug})
     return out
 
 
-def attribute_log(res, files_by_pr, repo_files=None):
+def attribute_log(res, files_by_pr, repo_files=None, defines=None):
     """{pr: files} over every case of the log (exact and guard-id hits together)."""
     who = {}
-    for c in attribute_cases(res, files_by_pr, repo_files):
+    for c in attribute_cases(res, files_by_pr, repo_files, defines):
         for pr, fl in {**c["slug"], **c["who"]}.items():
             who[pr] = sorted(set(who.get(pr, [])) | set(fl))
     return who
@@ -5012,6 +5055,34 @@ def tip_files(st):
     resolves nothing (every lint line then stays unattributed)."""
     rc, out, _ = git("ls-tree", "-r", "--name-only", st["tip"])
     return frozenset() if rc else frozenset(out.splitlines())
+
+
+def tip_defines(st, files_by_pr):
+    """defines(func) -> EVERY .py file of the stack tip with `def func` or `async def func` (git grep on the scratch
+    clone), memoised per func so N cases never cost N greps. A missing tip, an unreadable tree, a timeout or no hit
+    is the empty set: nothing is attributed."""
+    tip = st.get("tip")
+    if not tip or not any(f.endswith(".py") for fs in files_by_pr.values() for f in fs):
+        return lambda func: frozenset()
+
+    seen = {}
+
+    def defines(func):
+        if func not in seen:
+            seen[func] = frozenset(grep_defines(tip, func))
+        return seen[func]
+    return defines
+
+
+def grep_defines(tip, func):
+    """Every .py file of `tip` with `def func` or `async def func`; empty on any git failure."""
+    try:
+        rc, out, _ = git("grep", "-l", "-E", "-e", rf"^\s*(async\s+)?def\s+{re.escape(func)}\b", tip, "--",
+                         ":(glob)**/*.py")
+    except (KeyError, subprocess.TimeoutExpired, OSError):
+        return set()
+    pre = tip + ":"
+    return set() if rc else {l[len(pre):] for l in out.splitlines() if l.startswith(pre)}
 
 
 def stack_graph(st):
@@ -5107,7 +5178,7 @@ def attribute_red_stack(st):
         print("partial land pending: the run's jobs could not be read (transient: no verdict recorded)")
         die("partial land refused: the run's jobs could not be read")
     graph = stack_graph(st)
-    jobs = attributed_jobs(rows, files, graph, tip_files(st))
+    jobs = attributed_jobs(rows, files, graph, tip_files(st), tip_defines(st, files))
     roots = failed_roots(rows, graph) if graph is not None else set()
     for j in jobs:
         j["failed_root"] = graph is not None and job_key(j["name"], graph) in roots
