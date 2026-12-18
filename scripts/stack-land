@@ -1939,22 +1939,29 @@ def member_churn(st):
             if parse_churn(git("diff", "--name-status", f"{st['base']}...{s['head']}")[1])]
 
 
-def attribute(res, files_by_pr, with_blocks=False):
+def attribute(res, files_by_pr, with_blocks=False, tree=None):
     """Failing test files and every member-touched path named in the failure output -> {pr: sorted files}.
-    with_blocks also reads the failure blocks (the assertion text names the offending file, #194)."""
+    with_blocks also reads the failure blocks (the assertion text names the offending file, #194). `tree`: the stack
+    tip's file list a bare basename is checked against (unique_basename_match); default the members' files only."""
     named = {f.split("::")[0].split(" ")[0] for f in res["fails"]}
     text = res["fails"] + res["ptail"] + res["atail"] + (res["fblk"] if with_blocks else [])
     named |= set(PATH_RE.findall("\n".join(text)))
-    named |= {m for b in named if "/" not in b and (m := unique_basename_match(b, files_by_pr))}
+    named |= {m for b in named if "/" not in b and (m := unique_basename_match(b, files_by_pr, tree))}
     hits = {pr: sorted(named & fs) for pr, fs in files_by_pr.items()}
     return {pr: fl for pr, fl in hits.items() if fl}
 
 
-def unique_basename_match(base, files_by_pr):
+def unique_basename_match(base, files_by_pr, tree=None):
     """The ONE member changed file that is `base` or ends `/<base>`, else None: failure text printing `foo.py` for the
-    member's `dir/foo.py` names that file, but only when no other changed file could be meant (0 or 2+ -> None)."""
-    found = {f for fs in files_by_pr.values() for f in fs if f == base or f.endswith("/" + base)}
-    return next(iter(found)) if len(found) == 1 else None
+    member's `dir/foo.py` names that file, but only when nothing else could be meant. None for a generic name
+    (PATH_REF_GENERIC), one shorter than PATH_REF_MIN_NAME, and when any OTHER file of `tree` (the stack tip's files;
+    default the members' own) has that basename, so 0 or 2+ candidates in the tree never attribute."""
+    if base in PATH_REF_GENERIC or len(base) < PATH_REF_MIN_NAME:
+        return None
+    pool = set().union(*files_by_pr.values()) if tree is None and files_by_pr else (tree or set())
+    found = {f for f in pool if f == base or f.endswith("/" + base)}
+    mine = {f for fs in files_by_pr.values() for f in fs if f in found}
+    return next(iter(found)) if len(found) == 1 and mine == found else None
 
 
 def print_failures(res):
@@ -4995,17 +5002,21 @@ TEARDOWN_RE = re.compile(r"^ERROR at (?:setup|teardown) of ")
 
 
 def pathless_test_file(header, fails, members, defines=None):
-    """The ONE file a pathless failure header (`test_x`, `Class.test_x[p]`, `ERROR at teardown of test_x`) belongs to,
-    else None. First the FAILED/ERROR summary lines (`path::...::test_x`) naming that function; when they do not give
-    exactly one path, `defines(func)` (the member files defining it at the stack tip). Attributed only on exactly one
-    match; 0 or 2+ stay unattributed (never widened)."""
+    """The ONE file a pathless failure header (`test_x`, `Class.test_x[a-b]`, `ERROR at teardown of test_x`) belongs to,
+    else None. File-level, not class-level: the class is not resolved. When the FAILED/ERROR summary lines
+    (`path::...::test_x`) name the function, they ARE the evidence: attribute only when exactly one of those paths is
+    a member file, never falling back. When none names it, `defines(func)` (every .py file of the stack tip defining
+    it) is used, and only when exactly ONE file in the whole tree defines it and that file is a member's."""
     func = split_test_id(TEARDOWN_RE.sub("", header))[0]
     if not func or "/" in header:
         return None
     paths = {l.split(" - ", 1)[0].strip().split("::")[0] for l in fails
              if "::" in l and split_test_id(l.split(" - ", 1)[0].strip().partition("::")[2])[0] == func}
-    if len(paths) != 1 and defines is not None:
-        paths = {f for f in defines(func) if f in members}
+    if paths:
+        paths &= members
+    elif defines is not None:
+        paths = set(defines(func))
+        paths = paths & members if len(paths) == 1 else set()
     return next(iter(paths)) if len(paths) == 1 else None
 
 
@@ -5020,7 +5031,7 @@ def attribute_cases(res, files_by_pr, repo_files=None, defines=None):
     members = set().union(*files_by_pr.values()) if files_by_pr else set()
     out = []
     for name, r in log_cases(res):
-        who = lint_who(r["lint"], files_by_pr, repo) if "lint" in r else attribute(r, files_by_pr, with_blocks=True)
+        who = lint_who(r["lint"], files_by_pr, repo) if "lint" in r else attribute(r, files_by_pr, with_blocks=True, tree=repo)
         if not who and "lint" not in r and r["fblk"] and not r["fails"] and (
                 f := pathless_test_file(r["fblk"][0], res["fails"], members, defines)):
             who = {pr: [f] for pr, fs in files_by_pr.items() if f in fs}
@@ -5046,15 +5057,20 @@ def tip_files(st):
 
 
 def tip_defines(st, files_by_pr):
-    """defines(func) -> the members' changed .py files whose text at the stack tip has `def func` or `async def func`
-    (git grep on the scratch clone; an unreadable tree or no hit is the empty set, so nothing is attributed)."""
-    py = sorted({f for fs in files_by_pr.values() for f in fs if f.endswith(".py")})
+    """defines(func) -> EVERY .py file of the stack tip with `def func` or `async def func` (git grep on the scratch
+    clone). A missing tip, an unreadable tree, a timeout or no hit is the empty set: nothing is attributed."""
+    tip = st.get("tip")
+    if not tip or not any(f.endswith(".py") for fs in files_by_pr.values() for f in fs):
+        return lambda func: set()
 
     def defines(func):
-        if not py:
+        try:
+            rc, out, _ = git("grep", "-l", "-E", "-e", rf"^\s*(async\s+)?def\s+{re.escape(func)}\b", tip, "--",
+                             ":(glob)**/*.py")
+        except (KeyError, subprocess.TimeoutExpired, OSError):
             return set()
-        rc, out, _ = git("grep", "-l", "-E", "-e", rf"^\s*(async\s+)?def\s+{re.escape(func)}\b", st["tip"], "--", *py)
-        return set() if rc else {l.split(":", 1)[1] for l in out.splitlines() if ":" in l}
+        pre = tip + ":"
+        return set() if rc else {l[len(pre):] for l in out.splitlines() if l.startswith(pre)}
     return defines
 
 
