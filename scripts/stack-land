@@ -1942,7 +1942,8 @@ def member_churn(st):
 def attribute(res, files_by_pr, with_blocks=False, tree=None):
     """Failing test files and every member-touched path named in the failure output -> {pr: sorted files}.
     with_blocks also reads the failure blocks (the assertion text names the offending file, #194). `tree`: the stack
-    tip's file list a bare basename is checked against (unique_basename_match); default the members' files only."""
+    tip's file list a bare basename is checked against (unique_basename_match);
+    None gives no basename match (fail closed)."""
     named = {f.split("::")[0].split(" ")[0] for f in res["fails"]}
     text = res["fails"] + res["ptail"] + res["atail"] + (res["fblk"] if with_blocks else [])
     named |= set(PATH_RE.findall("\n".join(text)))
@@ -1955,11 +1956,10 @@ def unique_basename_match(base, files_by_pr, tree=None):
     """The ONE member changed file that is `base` or ends `/<base>`, else None: failure text printing `foo.py` for the
     member's `dir/foo.py` names that file, but only when nothing else could be meant. None for a generic name
     (PATH_REF_GENERIC), one shorter than PATH_REF_MIN_NAME, and when any OTHER file of `tree` (the stack tip's files;
-    default the members' own) has that basename, so 0 or 2+ candidates in the tree never attribute."""
-    if base in PATH_REF_GENERIC or len(base) < PATH_REF_MIN_NAME:
+    without one: no tree, no match) has that basename, so 0 or 2+ candidates in the tree never attribute."""
+    if tree is None or base in PATH_REF_GENERIC or len(base) < PATH_REF_MIN_NAME:
         return None
-    pool = set().union(*files_by_pr.values()) if tree is None and files_by_pr else (tree or set())
-    found = {f for f in pool if f == base or f.endswith("/" + base)}
+    found = {f for f in tree if f == base or f.endswith("/" + base)}
     mine = {f for fs in files_by_pr.values() for f in fs if f in found}
     return next(iter(found)) if len(found) == 1 and mine == found else None
 
@@ -2155,7 +2155,7 @@ def run_precheck(ref, st=None, short=False):
         precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
     if res["setup"]:
         die("PRECHECK FAILED (sidepiece setup): " + "; ".join(res["setup"]), 3)
-    who = attribute(res, member_files(st), short) if st else {}
+    who = attribute(res, member_files(st), short, tip_files(st) if st.get("tip") else None) if st else {}
     ok = (short_check_report if short else precheck_report)(res, who)
     warn_remote(res)
     if not ok:
@@ -5031,7 +5031,8 @@ def attribute_cases(res, files_by_pr, repo_files=None, defines=None):
     members = set().union(*files_by_pr.values()) if files_by_pr else set()
     out = []
     for name, r in log_cases(res):
-        who = lint_who(r["lint"], files_by_pr, repo) if "lint" in r else attribute(r, files_by_pr, with_blocks=True, tree=repo)
+        who = lint_who(r["lint"], files_by_pr, repo) if "lint" in r else \
+            attribute(r, files_by_pr, with_blocks=True, tree=repo_files)
         if not who and "lint" not in r and r["fblk"] and not r["fails"] and (
                 f := pathless_test_file(r["fblk"][0], res["fails"], members, defines)):
             who = {pr: [f] for pr, fs in files_by_pr.items() if f in fs}
@@ -5058,20 +5059,30 @@ def tip_files(st):
 
 def tip_defines(st, files_by_pr):
     """defines(func) -> EVERY .py file of the stack tip with `def func` or `async def func` (git grep on the scratch
-    clone). A missing tip, an unreadable tree, a timeout or no hit is the empty set: nothing is attributed."""
+    clone), memoised per func so N cases never cost N greps. A missing tip, an unreadable tree, a timeout or no hit
+    is the empty set: nothing is attributed."""
     tip = st.get("tip")
     if not tip or not any(f.endswith(".py") for fs in files_by_pr.values() for f in fs):
         return lambda func: set()
 
+    seen = {}
+
     def defines(func):
-        try:
-            rc, out, _ = git("grep", "-l", "-E", "-e", rf"^\s*(async\s+)?def\s+{re.escape(func)}\b", tip, "--",
-                             ":(glob)**/*.py")
-        except (KeyError, subprocess.TimeoutExpired, OSError):
-            return set()
-        pre = tip + ":"
-        return set() if rc else {l[len(pre):] for l in out.splitlines() if l.startswith(pre)}
+        if func not in seen:
+            seen[func] = grep_defines(tip, func)
+        return seen[func]
     return defines
+
+
+def grep_defines(tip, func):
+    """Every .py file of `tip` with `def func` or `async def func`; empty on any git failure."""
+    try:
+        rc, out, _ = git("grep", "-l", "-E", "-e", rf"^\s*(async\s+)?def\s+{re.escape(func)}\b", tip, "--",
+                         ":(glob)**/*.py")
+    except (KeyError, subprocess.TimeoutExpired, OSError):
+        return set()
+    pre = tip + ":"
+    return set() if rc else {l[len(pre):] for l in out.splitlines() if l.startswith(pre)}
 
 
 def stack_graph(st):

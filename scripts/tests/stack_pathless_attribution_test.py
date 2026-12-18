@@ -93,8 +93,20 @@ class Pathless(unittest.TestCase):
 
 
 class Basename(unittest.TestCase):
-    def attr(self, text, files):
-        return SL.attribute({"fails": [], "ptail": [], "atail": [], "fblk": [text]}, files, with_blocks=True)
+    def attr(self, text, files, tree=...):
+        tree = {f for fs in files.values() for f in fs} if tree is ... else tree
+        return SL.attribute({"fails": [], "ptail": [], "atail": [], "fblk": [text]}, files, with_blocks=True, tree=tree)
+
+    def test_no_tree_fails_closed(self):
+        files = {1: {"autobot_shared/env_registry.py"}}
+        self.assertEqual(self.attr("E env_registry.py", files, tree=None), {})
+
+    def test_precheck_path_with_the_tip_tree_attributes_and_blocks_by_it(self):
+        files = {1: {"autobot_shared/env_registry.py"}}
+        res = {"fails": [], "ptail": ["E env_registry.py"], "atail": [], "fblk": []}
+        self.assertEqual(SL.attribute(res, files, False, set(files[1])), {1: sorted(files[1])})
+        self.assertEqual(SL.attribute(res, files, False, {"outside/env_registry.py", *files[1]}), {})
+        self.assertEqual(SL.attribute(res, files, False, None), {})
 
     def test_unique_suffix_match_attributes(self):
         files = {1: {"autobot_shared/env_registry.py"}, 2: {"docs/x.md"}}
@@ -129,20 +141,29 @@ class Basename(unittest.TestCase):
         self.assertIn("test_y name no file a member changes", refusal(r, files=files))
 
 
+class Memo(unittest.TestCase):
+    def test_tip_defines_greps_once_per_function(self):
+        with mock.patch.object(SL, "git", return_value=(0, f"tip:{A}\n", "")) as g:
+            d = SL.tip_defines({"tip": "tip"}, FILES)
+            d("test_x"), d("test_x"), d("test_y")
+        self.assertEqual(g.call_count, 2)
+
+
 class EndToEnd(unittest.TestCase):
-    def test_attribute_red_stack_resolves_a_pathless_case_through_the_tip(self):
+    def test_attribute_red_stack_resolves_a_pathless_case_by_the_tip_def_search(self):
         st = {"id": "s1", "prs": [{"pr": 1}, {"pr": 2}], "tip": "tiprev", "landed": []}
         log = ("=== FAILURES ===\n___ ERROR at teardown of test_x ___\ntests/conftest.py:9: in fixture\nE   boom\n"
-               "=== short test summary info ===\nERROR pkg/test_a.py::test_x - boom\n1 failed in 1s\n")
+               "=== short test summary info ===\n1 failed in 1s\n")
         res = SL.parse_job_log(log + "Post job cleanup.\n")
         res["gap"] = ""
         patches = dict(ensure_scratch=None, member_files={1: {A}, 2: {B}}, run_jobs=[(5, "py", "failure")],
                        stack_graph=None, member_churn=[], tip_files={A, B}, fetch_job_log=(0, "x"),
                        upstream_only=False, parse_job_log=res, coverage_problem="")
         with mock.patch.multiple(SL, **{k: mock.Mock(return_value=v) for k, v in patches.items()}), \
-                mock.patch.object(SL, "git", return_value=(0, f"tiprev:{A}\n", "")):
+                mock.patch.object(SL, "git", return_value=(0, f"tiprev:{A}\n", "")) as git:
             why, culprits, landable, files, jobs = SL.attribute_red_stack(st)
         self.assertEqual(why, "", jobs)
+        git.assert_called()
         self.assertEqual(culprits, [1])
         self.assertEqual(jobs[0]["cases"][0]["who"], {1: [A]})
 
