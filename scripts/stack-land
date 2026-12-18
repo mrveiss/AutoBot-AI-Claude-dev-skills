@@ -1943,7 +1943,7 @@ def attribute(res, files_by_pr, with_blocks=False, tree=None):
     """Failing test files and every member-touched path named in the failure output -> {pr: sorted files}.
     with_blocks also reads the failure blocks (the assertion text names the offending file, #194). `tree`: the stack
     tip's file list a bare basename is checked against (unique_basename_match);
-    None gives no basename match (fail closed)."""
+    no tree gives no basename match (fail closed)."""
     named = {f.split("::")[0].split(" ")[0] for f in res["fails"]}
     text = res["fails"] + res["ptail"] + res["atail"] + (res["fblk"] if with_blocks else [])
     named |= set(PATH_RE.findall("\n".join(text)))
@@ -5063,13 +5063,13 @@ def tip_defines(st, files_by_pr):
     is the empty set: nothing is attributed."""
     tip = st.get("tip")
     if not tip or not any(f.endswith(".py") for fs in files_by_pr.values() for f in fs):
-        return lambda func: set()
+        return lambda func: frozenset()
 
     seen = {}
 
     def defines(func):
         if func not in seen:
-            seen[func] = grep_defines(tip, func)
+            seen[func] = frozenset(grep_defines(tip, func))
         return seen[func]
     return defines
 
