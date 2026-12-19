@@ -14,24 +14,30 @@ MINE, OTHER = f"{FE}/src/utils/escapes.ts", f"{SLM}/src/views/other.ts"
 FILES = {1: {MINE}, 2: {OTHER}}
 TREE = {MINE, OTHER, f"{FE}/src/utils/untouched.ts", f"{FE}/src/a/dup.ts", f"{SLM}/src/a/dup.ts",
         f"{FE}/src/index.ts", f"{FE}/src/x.ts"}
-HEAD = ("##[group]Run npx oxlint . -D correctness", "##[endgroup]")
+HEAD = ("##[group]Run npm run lint", "##[endgroup]", "", "> autobot-vue@0.0.1 lint", "> run-s lint:oxlint", "",
+        "> autobot-vue@0.0.1 lint:oxlint", "> oxlint . -D correctness --ignore-path .gitignore", "")
+TAIL = ("", "Found 0 warnings and 1 error.", "Finished in 164ms on 2231 files with 96 rules using 4 threads.",
+        'ERROR: "lint:oxlint" exited with 1.')
 EXIT = "##[error]Process completed with exit code 1."
 END = "2026-12-19T10:00:09Z Post job cleanup.\n"
 
 
-def log(*errs, head=HEAD):
-    lines = head + tuple(errs) + ("Found 0 warnings and 1 error.", EXIT)
-    return "".join(f"2026-12-19T10:00:0{i % 10}.1234567Z {l}\n" for i, l in enumerate(lines)) + END
+def stamp(lines):
+    return "".join(f"2026-12-19T10:00:{i % 60:02d}.1234567Z {l}\n" for i, l in enumerate(lines)) + END
 
 
-def read(*errs, files=FILES, tree=TREE):
-    res = SL.parse_job_log(log(*errs))
+def log(*errs, head=HEAD, tail=TAIL):
+    return stamp(head + tuple(errs) + tail + (EXIT,))
+
+
+def read(*errs, files=FILES, tree=TREE, text=None):
+    res = SL.parse_job_log(log(*errs) if text is None else text)
     cases = SL.attribute_cases(res, files, tree) if not res["gap"] else []
     return res, cases, (SL.attribute_log(res, files, tree) if cases else {})
 
 
-def refusal(*errs):
-    res, cases, who = read(*errs)
+def refusal(*errs, text=None):
+    res, cases, who = read(*errs, text=text)
     return SL.case_refusal([{"name": "lint", "conclusion": "failure", "gap": res["gap"], "cases": cases, "who": who}])
 
 
@@ -70,6 +76,41 @@ class LintAnnotations(unittest.TestCase):
         res, _, who = read("##[error]src/utils/escapes.ts:3:1: no-a", "##[error]oxlint crashed")
         self.assertNotEqual(res["gap"], "")
         self.assertEqual(who, {})
+
+    def test_two_exit_annotations_are_a_gap(self):
+        e = "##[error]src/utils/escapes.ts:3:1: no-a"
+        t = stamp(HEAD + (e,) + TAIL + (EXIT, "##[group]Run ./deploy.sh", "##[endgroup]", "deploy failed", EXIT))
+        res, _, who = read(text=t)
+        self.assertNotEqual(res["gap"], "")
+        self.assertEqual(who, {})
+
+    def test_annotations_of_a_passing_step_then_a_plain_failure_are_a_gap(self):
+        e = "##[error]src/utils/escapes.ts:3:1: no-a"
+        t = stamp(HEAD + (e,) + TAIL + ("##[group]Run npm run build", "##[endgroup]", "build exploded", EXIT))
+        res, _, who = read(text=t)
+        self.assertNotEqual(res["gap"], "")
+        self.assertEqual(who, {})
+
+    def test_a_plain_failure_beside_annotations_in_the_same_step_is_a_gap(self):
+        res, _, who = read("##[error]src/utils/escapes.ts:3:1: no-a", "Segmentation fault: oxlint died")
+        self.assertIn("does not read", res["gap"])
+        self.assertEqual(who, {})
+
+    def test_a_non_linter_step_with_annotations_is_a_gap(self):
+        head = ("##[group]Run ./deploy.sh", "##[endgroup]", "> deploy@1 run")
+        res, _, who = read(text=log("##[error]scripts/deploy.js:3: boom", head=head, tail=()))
+        self.assertIn("not a known linter", res["gap"])
+        self.assertEqual(who, {})
+
+    def test_a_working_directory_is_taken_from_the_failing_step(self):
+        head = ("##[group]Run npm run lint", "  working-directory: autobot-frontend", "##[endgroup]") + HEAD[2:]
+        res, _, who = read(text=log("##[error]src/utils/escapes.ts:3:1: no-a", head=head))
+        self.assertEqual((res["gap"], res["lint"][0][2], who), ("", FE, {1: [MINE]}))
+
+    def test_oxlint_raw_diagnostic_lines_are_read(self):
+        raw = ("##[error]src/utils/escapes.ts:3:1: no-a", "x eslint(no-useless-escape): Unnecessary escape",
+               "   ,-[src/utils/escapes.ts:3:1]", " 3 | const a = '\\['", "   `----", "  help: Remove the `\\`")
+        self.assertEqual(read(*raw)[0]["gap"], "")
 
 
 if __name__ == "__main__":

@@ -4631,6 +4631,30 @@ def step_lint(body):
     return items, ("" if items else "the failing step has no lint line")
 
 
+# oxlint / eslint output beside its `##[error]` annotations (#246): the `> oxlint ...` banner of the npm script, the
+# summary lines, run-s's exit line and the tool's own raw diagnostic shape; anything else in the step is a gap
+LINTER_CMD_RE = re.compile(r"^> (?:npx |pnpm exec |yarn )?(?:oxlint|eslint)\b")
+ANNOT_OK_RES = tuple(re.compile(r) for r in (
+    r"^> \S.*$", r"^Found \d+ warnings? and \d+ errors?\.$",
+    r"^Finished in \S+ on \d+ files? with \d+ rules? using \d+ threads?\.$",
+    r'^ERROR: "[\w:.-]+" exited with \d+\.$', r"^[x!] \S+\([\w/@-]+\): .*$", r"^,-\[\S+:\d+:\d+\]$",
+    r"^(?:\d+ )?[|:] ?.*$", r"^`----$", r"^help: .*$", r"^##\[endgroup\]$"))
+
+
+def annot_gap(step):
+    """(items, gap) of an oxlint/eslint failing step: the annotations of THAT step's body (never another step's), and
+    only when its command is a known linter (LINTER_CMD_RE) and every other non-blank line is that tool's own output
+    shape (ANNOT_OK_RES); a tool crash or any unread output is a gap."""
+    body, wd = step
+    if not any(LINTER_CMD_RE.match(l.strip()) for l in body):
+        return [], "the failing step's command is not a known linter (oxlint/eslint)"
+    items = [m for l in body if (m := lint_match(l.strip())) and m[0] == "annot"]
+    if odd := next((l.strip() for l in body if l.strip() and not lint_match(l.strip())
+                    and not any(r.match(l.strip()) for r in ANNOT_OK_RES)), None):
+        return [], f"the failing step prints output after oxlint/eslint that this parser does not read ({odd[:60]!r})"
+    return [(k, p, wd) for k, p in items], ("" if items else "the failing step has no lint annotation")
+
+
 def lint_gap(lines, lint_any):
     """(items, gap) of a job that failed with no pytest count: its lint lines are the whole failure only when the log
     has no unparsed `##[error]` and exactly one failing step whose output is nothing but lint lines."""
@@ -4639,8 +4663,9 @@ def lint_gap(lines, lint_any):
     if unparsed_errors(lines):
         return [], "the job failed but its log has no pytest failed/error count to check the cases against"
     step = failing_step(lines)
-    if (annots := [m for l in lines if (m := lint_match(l.strip()))]) and all(k == "annot" for k, _ in annots):
-        return [(k, p, step[1] if step else None) for k, p in annots], ""      # #246: the annotations ARE the failures
+    kinds = {k for l in lines if (m := lint_match(l.strip())) for k in m[:1]}
+    if "annot" in kinds and step is not None:
+        return annot_gap(step) if kinds == {"annot"} else ([], "its log mixes oxlint/eslint annotations and other lint")
     if step is None:
         return [], "the job failed but its log has no single failing step (one exit-code annotation) for its lint lines"
     items, gap = step_lint(step[0])
@@ -4959,10 +4984,10 @@ def resolve_lint_path(kind, rel, wd, repo_files):
     if kind == "flake8":
         return rel if rel in repo_files else None
     if kind == "annot":
-        if rel in repo_files:
-            return rel
         if "/" not in rel and (rel in PATH_REF_GENERIC or len(rel) < PATH_REF_MIN_NAME):
             return None      # #244's fail-closed rule: a generic or short bare name names nothing in particular
+        if rel in repo_files:
+            return rel
     cands = [f for f in repo_files if f == rel or f.endswith("/" + rel)] if wd is None else \
         [f for f in (f"{wd}/{rel}",) if f in repo_files]
     return cands[0] if len(cands) == 1 else None
