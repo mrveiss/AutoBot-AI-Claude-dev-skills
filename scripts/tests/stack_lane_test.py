@@ -12,17 +12,19 @@ loader.exec_module(SL)
 
 
 class Lanes(unittest.TestCase):
-    def plan(self, nums, not_ours, mx=8):
+    def plan(self, nums, not_ours, mx=8, flaky=()):
         def ours(prs):
+            if prs[0] in flaky:
+                return False, f"#{prs[0]}: pulls/{prs[0]} lookup failed or empty (rc 1)"
             if prs[0] in not_ours:
-                print("stack-land: self-hosted routing off: 08aa20658 is not a 2-parent merge", file=SL.sys.stderr)
-            return prs[0] not in not_ours
+                return False, "08aa20658 is not a 2-parent merge"
+            return True, ""
         SL.LANE.clear()
         SL.OURS_MEMO.clear()
         out = io.StringIO()
         patches = dict(pr_facts=mock.Mock(side_effect=lambda n: {"headRefOid": f"{n:040d}"}),
                        check_pr=mock.Mock(return_value=[]), behind_by=mock.Mock(return_value=0),
-                       stack_ours=mock.Mock(side_effect=ours))
+                       stack_ours_why=mock.Mock(side_effect=ours))
         with mock.patch.multiple(SL, **patches), contextlib.redirect_stdout(out):
             ok, _ = SL.plan_prs(nums, mx, lanes=True)
         return [n for n, _ in ok], out.getvalue()
@@ -39,6 +41,22 @@ class Lanes(unittest.TestCase):
 
     def test_only_not_ours_left_builds_hosted(self):
         self.assertEqual(self.plan([23435], {23435})[0], [23435])
+
+    def test_lookup_error_never_sets_the_lane(self):
+        ok, out = self.plan([5, 23289, 23418], set(), flaky={5})
+        self.assertEqual(ok, [23289, 23418])
+        self.assertIn("DEFERRED #5: ours lookup failed", out)
+        self.assertEqual(SL.LANE, [True])
+        self.assertNotIn((5, f"{5:040d}"), SL.OURS_MEMO)
+
+    def test_memo_is_keyed_on_the_head(self):
+        calls = mock.Mock(return_value=(True, ""))
+        with mock.patch.object(SL, "stack_ours_why", calls):
+            SL.OURS_MEMO.clear()
+            SL.lane_clash(7, "a" * 40)
+            SL.lane_clash(7, "a" * 40)
+            SL.lane_clash(7, "b" * 40)
+        self.assertEqual(calls.call_count, 2)
 
     def test_all_ours_unchanged(self):
         ok, out = self.plan([1, 2, 3], set())

@@ -145,7 +145,7 @@ class ForkClusterFailure(Harness, unittest.TestCase):
                 mock.patch.object(SL, "ensure_scratch"), mock.patch.object(SL, "git", return_value=(0, "b" * 40, "")), \
                 mock.patch.object(SL, "sync_members", side_effect=lambda p: p), mock.patch.object(SL, "fetch_heads"), \
                 mock.patch.object(SL, "merge_dropping_conflicts", return_value=([step], [(11, "h11")])), \
-                mock.patch.object(SL, "stack_ours", return_value=False), mock.patch.object(SL, "save"), \
+                mock.patch.object(SL, "stack_ours", return_value=False), mock.patch.object(SL, "stack_ours_why", return_value=(False, "")), mock.patch.object(SL, "save"), \
                 mock.patch.object(SL, "dispatch_metadata", return_value=[]), \
                 mock.patch.object(SL, "supersede_older", return_value=[]), \
                 mock.patch.object(SL, "dispatch_stack", return_value=1), mock.patch.object(SL, "STATE", Path("/tmp")), \

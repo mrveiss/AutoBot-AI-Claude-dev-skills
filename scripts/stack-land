@@ -45,8 +45,8 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 (STATE/_scratch/repo, objects borrowed from the main checkout read-only); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
-import argparse, contextlib, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, signal, stat
-import io, subprocess, sys, tempfile, time, uuid
+import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, signal, stat
+import subprocess, sys, tempfile, time, uuid
 import urllib.parse
 from pathlib import Path
 
@@ -1433,19 +1433,19 @@ def inflight_members(sts, red=False):
 
 
 LANE = []        # [True|False]: the lane (ours / not ours) of the stack being planned, set by its first eligible PR
-OURS_MEMO = {}   # pr -> (ours, why): stack_ours verdict per PR for the current plan/build
+OURS_MEMO = {}   # (pr, head sha) -> (ours, why): stack_ours_why verdict, valid for that head only
 
 
-def lane_clash(n):
-    """"" when PR n fits the lane of the stack being planned (the first eligible candidate sets it, so the oldest
-    candidate is never starved), else the DEFERRED reason. A not-ours PR rides an ours-free (hosted) stack; ours stacks
-    stay self-hosted. The trust test is stack_ours itself (fail closed), the reason is the note it printed."""
-    if n not in OURS_MEMO:
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            ours = stack_ours([n])
-        OURS_MEMO[n] = (ours, err.getvalue().strip().rpartition("routing off: ")[2])
-    ours, why = OURS_MEMO[n]
+def lane_clash(n, head):
+    """"" when PR n fits the lane of the stack being planned, else the DEFERRED reason. The first eligible candidate
+    sets the lane (so the oldest is never starved); a not-ours PR rides an ours-free (hosted) stack, ours stacks stay
+    self-hosted. A lookup error never sets the lane (nor is memoised): that PR waits for the next build."""
+    if (n, head) not in OURS_MEMO:
+        OURS_MEMO[n, head] = stack_ours_why([n])
+    ours, why = OURS_MEMO[n, head]
+    if any(k in why for k in LOOKUP_ERRORS):
+        OURS_MEMO.pop((n, head))
+        return f"ours lookup failed ({why}); retried next build"
     if not LANE:
         LANE.append(ours)
     if ours == LANE[0]:
@@ -1454,13 +1454,22 @@ def lane_clash(n):
             "ours, but this stack is hosted (first candidate is not ours); rides the next stack")
 
 
+def defer_reason(n, f, inflight, lanes):
+    """The DEFERRED line text of eligible candidate n (in-flight clash, then lane), or "" when it joins the stack."""
+    if clash := (inflight_overlap(n, pr_files(n), inflight, f["headRefOid"]) if inflight else ""):
+        return f"{clash}; next stack after it concludes"
+    return lane_clash(n, f["headRefOid"]) if lanes else ""
+
+
 def plan_prs(nums, mx, refused=None, inflight=(), seen=None, report=True, lanes=False):
     """(ok list of (n, head), stop reason or None). Owner 2026-12-15: an ineligible PR never ends the plan. A PR that
     fails check_pr is `SKIPPED #n: <reasons>` (also appended to `refused` as (n, reason)); one that is a member of, or
     shares a file with, an in-flight stack (`inflight`: [(stack id, {pr: files})]) is `DEFERRED #n: ...`. Planning goes
     on through the candidates until `mx` ELIGIBLE PRs are taken (--max counts eligible members, not input positions).
     `stop` is None unless nothing was eligible. `seen` (a list) collects the candidates examined, in order; `report`
-    False leaves the "not considered" line to the caller (a build prints it after its backfill)."""
+    False leaves the "not considered" line to the caller (a build prints it after its backfill). `lanes` (plan and
+    build): the stack is all-ours or all-not-ours, the lane set by the first eligible candidate (LANE), the others
+    DEFERRED (see lane_clash), so an ours stack always routes self-hosted."""
     ok = []
     _MAIN_SHA.clear()
     for i, n in enumerate(nums):
@@ -1476,10 +1485,8 @@ def plan_prs(nums, mx, refused=None, inflight=(), seen=None, report=True, lanes=
             print(f"SKIPPED #{n}: " + "; ".join(why))
             if refused is not None:
                 refused.append((n, "; ".join(why)))
-        elif clash := (inflight_overlap(n, pr_files(n), inflight, f["headRefOid"]) if inflight else ""):
-            print(f"DEFERRED #{n}: {clash}; next stack after it concludes")
-        elif lanes and (lane := lane_clash(n)):
-            print(f"DEFERRED #{n}: {lane}")
+        elif late := defer_reason(n, f, inflight, lanes):
+            print(f"DEFERRED #{n}: {late}")
         else:
             behind = behind_by(f["headRefOid"])
             sync = f" (behind main {behind}: synced at build)" if behind else ""
@@ -1784,29 +1791,36 @@ def commits_complete(n, listed):
     return True
 
 
-def bot_commits_pure(n):
-    """Every non-owner commit of PR n is a github-actions[bot] main-sync merge verified by pure_sync_merge. The bot
-    author is NOT signature-checked (its merges are unsigned); pure_sync_merge is the control. The owner path of
-    stack_ours trusts login attribution and only for PRs opened by the owner: an open owner decision (#150)."""
+def bot_commits_why(n):
+    """"" when every non-owner commit of PR n is a github-actions[bot] main-sync merge verified by pure_sync_merge,
+    else the reason. The bot author is NOT signature-checked (its merges are unsigned); the pure-merge check is the
+    control. The owner path of stack_ours trusts login attribution and only for PRs opened by the owner: an open owner
+    decision (#150)."""
     owner = REPO.split("/")[0].lower()
     rc, out, _ = gh_api(f"repos/{REPO}/pulls/{n}/commits", "--paginate", "--jq",
                         '.[]|[.sha,.author.login,.committer.login,(.parents|map(.sha)|join(","))]|@tsv')
     if rc:
-        note(f"#{n}: commit listing failed (rc {rc})")
-        return False
+        return f"#{n}: commit listing failed (rc {rc})"
     rows = out.splitlines()
     if not commits_complete(n, len(rows)):
-        return False
+        return f"#{n}: commit list incomplete"
     for line in rows:
         sha, a, c, ps = (line.split("\t") + ["", "", "", ""])[:4]
         if a.lower() == owner:
             continue
         if not (a == BOT and c == BOT):
-            note(f"#{n}: commit {sha[:9]} is by {a or 'an unknown author'}, not the owner or {BOT}")
-            return False
-        if not pure_sync_merge(sha, ps.split(",")):
-            return False
-    return True
+            return f"#{n}: commit {sha[:9]} is by {a or 'an unknown author'}, not the owner or {BOT}"
+        if not pure_sync_merge(sha, ps.split(",")):      # prints the precise reason
+            return f"#{n}: commit {sha[:9]} is not a pure main-sync merge"
+    return ""
+
+
+def bot_commits_pure(n):
+    """True when bot_commits_why(n) finds nothing; the reason is printed (stderr) otherwise."""
+    why = bot_commits_why(n)
+    if why:
+        note(why)
+    return not why
 
 
 def pr_logins(n, sub, jq):
@@ -1830,22 +1844,32 @@ def pr_logins_why(n, owner):
     return logins, why
 
 
-def stack_ours(nums):
-    """True only when EVERY PR and EVERY commit in it is the repo owner's (update-branch merges record the owner as
-    author) or a verified bot main-sync merge (pure_sync_merge). Any other author, a null login (unknown), an empty
-    answer or a lookup error is False: self-hosted runners must never run code we did not write (fail closed), and
-    the reason is printed. No signature is required on the bot path (bot merges are unsigned; the pure-merge check is
-    the control). The owner path trusts login attribution and is limited to PRs opened by the owner: an open owner
-    decision recorded in #150."""
+LOOKUP_ERRORS = ("lookup failed", "listing failed", "list incomplete")  # transient: never decides a lane
+
+
+def stack_ours_why(nums):
+    """(ours, why): True only when EVERY PR and EVERY commit in it is the repo owner's (update-branch merges record
+    the owner as author) or a verified bot main-sync merge (pure_sync_merge). Any other author, a null login
+    (unknown), an empty answer or a lookup error is False: self-hosted runners must never run code we did not write
+    (fail closed); `why` is the reason (a lookup error contains one of LOOKUP_ERRORS). No signature is required on the
+    bot path (bot merges are unsigned; the pure-merge check is the control). The owner path trusts login attribution
+    and is limited to PRs opened by the owner: an open owner decision recorded in #150."""
     owner = REPO.split("/")[0].lower()
     for n in nums:
         logins, why = pr_logins_why(n, owner)
         if why:
-            note(why)
-            return False
-        if any(x.lower() != owner for x in logins) and not bot_commits_pure(n):
-            return False
-    return True
+            return False, why
+        if any(x.lower() != owner for x in logins) and (why := bot_commits_why(n)):
+            return False, why
+    return True, ""
+
+
+def stack_ours(nums):
+    """stack_ours_why's verdict; the reason is printed (stderr) when it is False."""
+    ours, why = stack_ours_why(nums)
+    if why:
+        note(why)
+    return ours
 
 
 def post_dispatch(ref, tip, base, ours):
