@@ -4224,7 +4224,81 @@ def member_gates(st, only=None, reconcile=True):
                 e.refused = s["pr"] if only is None else None      # refusal_hint reads it (a plain --land only)
                 raise
         had[s["pr"]] = SLOT_LABEL in [l["name"] for l in f.get("labels") or []]
+    if (sat := satellite_problem(st))[0]:
+        die(f"refused by gate {sat[0]}: {sat[1]}")
     return [n for n, has in had.items() if has]
+
+
+SATELLITE_MAX_AGE_S = float(os.environ.get("STACK_LAND_SATELLITE_MAX_AGE_S", "3600"))   # an unfinished satellite older than this stops blocking (notice)
+SATELLITE_RED = ("failure", "timed_out")
+SATELLITE_RUN_JQ = ".workflow_runs[]|[.id,.workflow_id,.name,.path,.status,(.conclusion//\"\"),.html_url,.created_at]|@tsv"
+
+
+def tip_satellites(st):
+    """{workflow_id: latest run row} of the non-required workflows at the stack tip (the tracked ci.yml run excluded);
+    None when unreadable. Row: dict id, wf, name, status, conclusion, url, created."""
+    rc, out, _ = gh_api(f"repos/{REPO}/actions/runs?head_sha={st['tip']}&per_page=100", "--paginate", "--jq",
+                        SATELLITE_RUN_JQ)
+    if rc:
+        return None
+    latest = {}
+    for line in out.splitlines():
+        rid, wf, name, path, status, concl, url, created = (line.split("\t") + [""] * 8)[:8]
+        if path.split("@")[0].endswith("/ci.yml") or rid == str(st.get("run_id")):
+            continue
+        row = {"id": int(rid or 0), "wf": wf, "name": name, "status": status, "conclusion": concl,
+               "url": url, "created": created}
+        if wf not in latest or row["id"] > latest[wf]["id"]:
+            latest[wf] = row
+    return latest
+
+
+def base_conclusion(st, wf):
+    """Conclusion of workflow `wf`'s latest completed run at the stack BASE commit ("" = none); None when unreadable."""
+    rc, out, _ = gh_api(f"repos/{REPO}/actions/workflows/{wf}/runs?head_sha={st['base']}&status=completed&per_page=1",
+                        "--jq", '.workflow_runs[0].conclusion // ""')
+    return None if rc else out.strip()
+
+
+def satellite_age_s(row):
+    try:
+        then = datetime.datetime.fromisoformat(row["created"].replace("Z", "+00:00"))
+        return (datetime.datetime.now(datetime.timezone.utc) - then).total_seconds()
+    except ValueError:
+        return 0.0     # unparseable: treated as fresh, so it keeps waiting rather than passing
+
+
+def satellite_verdict(st, row):
+    """(kind, text) for one satellite run: "block" (red on tip, green on base), "notice" (red on both, no base run, or
+    an unfinished run past SATELLITE_MAX_AGE_S), "pending" (unfinished or a lookup error), "" (nothing to say)."""
+    if row["status"] != "completed":
+        if satellite_age_s(row) > SATELLITE_MAX_AGE_S:
+            return "notice", f"satellite {row['name']} still {row['status']} after {SATELLITE_MAX_AGE_S:g}s, not waited on: {row['url']}"
+        return "pending", f"satellite {row['name']} is {row['status']}"
+    if row["conclusion"] not in SATELLITE_RED:
+        return "", ""
+    base = base_conclusion(st, row["wf"])
+    if base is None:
+        return "pending", f"satellite {row['name']}: base run unreadable"
+    if base == "success":
+        return "block", f"satellite {row['name']} red on tip, green on base: {row['url']}"
+    return "notice", f"satellite {row['name']} red on tip, already red or absent on base (pre-existing): {row['url']}"
+
+
+def satellite_problem(st):
+    """(gate, why, transient) of the satellite gate (#253), gate None when it passes. A regression blocks (verdict); an
+    unfinished satellite or a lookup error is transient (re-run), never a pass. Pre-existing reds print a notice."""
+    rows = tip_satellites(st)
+    if rows is None:
+        return "satellites", "satellite runs at the stack tip unreadable; re-run", True
+    verdicts = [satellite_verdict(st, r) for r in rows.values()]
+    for kind, text in verdicts:
+        if kind == "notice":
+            print(f"notice: {text}", file=sys.stderr)
+    for kind, transient in (("block", False), ("pending", True)):
+        if why := "; ".join(t for k, t in verdicts if k == kind):
+            return "satellites", why + ("; re-run" if transient else ""), transient
+    return None, "", False
 
 
 FINDINGS_VERDICT_RE = re.compile(r"findings gate: failure\b")     # cancelled, timed_out, skipped, stale ...: transient
