@@ -4280,7 +4280,7 @@ def reference_stack(st):
     base is read from a stack run: the newest other stack whose tip_tree equals this stack's base_tree (exact), else
     the newest fully landed stack whose tip is an ancestor of the base (approximate, never blocks; at most
     SATELLITE_REF_SCAN candidates). ("", False): none exists. (None, False): an ancestry lookup failed (rc other than
-    0/1, timeout), so the reference is unknown: pending, never "no reference". Memoised per (stack id, base_tree)."""
+    0/1/128, timeout), so the reference is unknown: pending, never "no reference". Memoised per (stack id, base_tree)."""
     if (key := (st.get("id"), st.get("base_tree"))) in _REFERENCE_MEMO:
         return _REFERENCE_MEMO[key]
     others = [x for x in stack_states() if x.get("id") != st.get("id") and x.get("tip")]
@@ -4299,7 +4299,7 @@ def approximate_reference(st, others):
             return None, False
         if rc == 0:
             return x["tip"], True
-        if rc != 1:
+        if rc not in (1, 128):      # 128: this candidate's tip is not in the scratch repo (skipped); anything else is unknown
             return None, False
     return "", False
 

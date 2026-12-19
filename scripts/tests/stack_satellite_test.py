@@ -101,7 +101,7 @@ class Sat(unittest.TestCase):
 
     def test_an_ancestry_lookup_failure_is_pending_not_no_reference(self):
         self.stack("a", "anc1", "T1", "2026-12-17T10:00:00")
-        for rc in (128, 2):
+        for rc in (2, 3):
             SL._REFERENCE_MEMO.clear()
             self.git_rc = rc
             self.assertEqual(SL.reference_stack(self.st), (None, False))
@@ -111,6 +111,16 @@ class Sat(unittest.TestCase):
         with mock.patch.object(SL, "git", side_effect=SL.subprocess.TimeoutExpired("git", 1)):
             SL._REFERENCE_MEMO.clear()
             self.assertEqual(SL.reference_stack(self.st), (None, False))
+
+    def test_a_candidate_with_a_missing_object_is_skipped_and_the_scan_continues(self):
+        self.stack("a", "anc1", "T1", "2026-12-17T10:00:00")
+        self.stack("b", "missing", "T2", "2026-12-18T10:00:00")
+        rcs = {"missing": 128, "anc1": 0}
+        with mock.patch.object(SL, "git", lambda *a, **k: (rcs[a[-2]], "", "")):
+            self.assertEqual(SL.reference_stack(self.st), ("anc1", True))
+        SL._REFERENCE_MEMO.clear()
+        with mock.patch.object(SL, "git", lambda *a, **k: (128, "", "")):
+            self.assertEqual(SL.reference_stack(self.st), ("", False))
 
     def test_the_ancestry_scan_is_capped_and_timed(self):
         for i in range(SL.SATELLITE_REF_SCAN + 5):
