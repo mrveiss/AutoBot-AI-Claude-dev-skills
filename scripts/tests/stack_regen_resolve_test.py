@@ -128,14 +128,112 @@ class Build(Fixture):
         self.assertEqual([n for n, _ in prs], [1])
         self.assertEqual(out, [f"DEFERRED #2: shares generated {API} with #1; next stack after regen"])
 
-    def test_regen_touching_a_hand_written_file_defers(self):
-        def stray(recipe, sandbox):
-            (self.scratch / "schema/base.txt").write_text("tampered\n", encoding="utf-8")
+    def tamper_defers(self, action):
+        """A recipe that reaches the scratch repo itself (defence in depth) is refused and leaves nothing behind."""
+        def tamper(recipe, sandbox, work, tmp):
+            action()
             return ""
-        with mock.patch.object(SL, "regen_run", side_effect=stray):
+        with mock.patch.object(SL, "regen_run", side_effect=tamper):
             _, prs, _ = self.build()
         self.assertEqual([n for n, _ in prs], [1])
         self.assertEqual(run(self.scratch, "status", "--porcelain"), "")   # the aborted merge left nothing behind
+
+    def test_recipe_editing_a_hand_written_file_defers(self):
+        self.tamper_defers(lambda: (self.scratch / "schema/base.txt").write_text("tampered\n", encoding="utf-8"))
+
+    def test_recipe_staging_a_hand_written_file_defers(self):
+        def stage():
+            (self.scratch / "schema/base.txt").write_text("staged\n", encoding="utf-8")
+            run(self.scratch, "add", "schema/base.txt")
+        self.tamper_defers(stage)
+
+    def test_recipe_leaving_an_untracked_file_defers(self):
+        self.tamper_defers(lambda: (self.scratch / "evil.sh").write_text("x", encoding="utf-8"))
+
+    def test_recipe_moving_head_defers(self):
+        self.tamper_defers(lambda: run(self.scratch, "commit", "--allow-empty", "-qm", "sneaky"))
+
+    def test_hand_written_edit_in_the_export_is_never_copied_back(self):
+        real = SL.regen_run
+
+        def edit(recipe, sandbox, work, tmp):
+            Path(work, "schema/base.txt").write_text("tampered\n", encoding="utf-8")
+            return real(recipe, sandbox, work, tmp)
+        with mock.patch.object(SL, "regen_run", side_effect=edit):
+            steps, prs, _ = self.build()
+        self.assertEqual([n for n, _ in prs], [1, 2])
+        self.assertEqual(run(self.scratch, "show", f"{steps[1]['merge_sha']}:schema/base.txt"), "base")
+
+    def test_git_calls_disable_hooks_and_fsmonitor(self):
+        with mock.patch.object(SL.pc(), "sh_rc", return_value=(0, "", "")) as sh:
+            SL.git("status")
+        argv = sh.call_args.args
+        self.assertIn("core.fsmonitor=false", argv)
+        self.assertIn("core.hooksPath=/dev/null", argv)
+
+    def test_malformed_sandbox_quoting_is_inert(self):
+        with mock.patch.dict(os.environ, ENV | {"STACK_LAND_REGEN_SANDBOX": "env 'unclosed"}):
+            self.assertIsNone(SL.regen_config())
+
+    def test_plan_with_regen_configured_runs_the_recipe_and_keeps_both(self):
+        with mock.patch("builtins.print"), mock.patch.object(SL, "regen_run", wraps=SL.regen_run) as ran:
+            kept, conflict = SL.plan_chain(self.base, [(1, self.heads[1]), (2, self.heads[2])])
+        self.assertEqual([n for n, _ in kept], [1, 2])
+        self.assertIsNone(conflict)
+        ran.assert_called_once()
+
+
+class ModeOnly(Fixture):
+    recipe = f"#!/bin/sh\ncat schema/*.txt | sort > {API}\nchmod +x {API}\n"
+
+    def test_a_mode_change_is_not_copied_back(self):
+        steps, prs, _ = self.build()
+        self.assertEqual([n for n, _ in prs], [1, 2])
+        row = run(self.scratch, "ls-tree", steps[1]["merge_sha"], API)
+        self.assertTrue(row.startswith("100644 "), row)
+
+
+class Hangs(Fixture):
+    recipe = "#!/bin/sh\nsleep 300 &\nsleep 300\n"
+
+    def test_a_hanging_recipe_is_killed_with_its_children_and_defers(self):
+        with mock.patch.object(SL, "REGEN_TIMEOUT", 1.0):
+            _, prs, _ = self.build()
+        self.assertEqual([n for n, _ in prs], [1])
+
+
+class LeavesGrandchild(Fixture):
+    recipe = f"#!/bin/sh\ncat schema/*.txt | sort > {API}\n(sleep 300 >/dev/null 2>&1 &)\n"
+
+    def test_a_grandchild_holding_the_output_does_not_hang_the_build(self):
+        with mock.patch.object(SL, "REGEN_TIMEOUT", 30.0):
+            _, prs, _ = self.build()
+        self.assertEqual([n for n, _ in prs], [1, 2])
+
+
+class SymlinkRecipe(Fixture):
+    def relink(self, link_dir):
+        work = Path(self.tmp.name) / "work"
+        run(work, "checkout", "-q", "main")
+        if link_dir:
+            run(work, "mv", "tools", "real_tools")
+            os.symlink("real_tools", work / "tools")
+        else:
+            run(work, "rm", "-q", RECIPE)
+            (work / "tools").mkdir(exist_ok=True)
+            os.symlink("../schema/base.txt", work / RECIPE)
+        run(work, "add", "-A"), run(work, "commit", "-qm", "link"), run(work, "push", "-q", "origin", "main")
+        run(self.scratch, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main")
+
+    def test_symlink_recipe_path_defers(self):
+        self.relink(False)
+        _, prs, _ = self.build()
+        self.assertEqual([n for n, _ in prs], [1])
+
+    def test_symlinked_directory_component_defers(self):
+        self.relink(True)
+        _, prs, _ = self.build()
+        self.assertEqual([n for n, _ in prs], [1])
 
 
 class NotExecutable(Fixture):
@@ -186,9 +284,9 @@ class Land(Fixture):
         expected, s = self.staged()
         real = SL.regen_run
 
-        def off_by_one(recipe, sandbox):
-            why = real(recipe, sandbox)
-            with open(self.scratch / API, "a", encoding="utf-8") as fh:
+        def off_by_one(recipe, sandbox, work, tmp):
+            why = real(recipe, sandbox, work, tmp)
+            with open(Path(work) / API, "a", encoding="utf-8") as fh:
                 fh.write("x")
             return why
         with mock.patch.object(SL, "regen_run", side_effect=off_by_one):
