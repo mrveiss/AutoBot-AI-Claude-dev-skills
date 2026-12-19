@@ -4225,18 +4225,22 @@ def member_gates(st, only=None, reconcile=True):
                 raise
         had[s["pr"]] = SLOT_LABEL in [l["name"] for l in f.get("labels") or []]
     if (sat := satellite_problem(st))[0]:
-        die(f"refused by gate {sat[0]}: {sat[1]}")
+        die(f"{'pending' if sat[2] else 'refused'} by gate {sat[0]}: {sat[1]}", SATELLITE_PENDING_RC if sat[2] else 1)
     return [n for n, has in had.items() if has]
 
 
-SATELLITE_MAX_AGE_S = float(os.environ.get("STACK_LAND_SATELLITE_MAX_AGE_S", "3600"))   # an unfinished satellite older than this stops blocking (notice)
+# an unfinished satellite older than this (from run_started_at) stops blocking (notice); the observed maximum is 46 min
+SATELLITE_MAX_AGE_S = float(os.environ.get("STACK_LAND_SATELLITE_MAX_AGE_S", "3600"))
+SATELLITE_PENDING_RC = 75       # exit code of "satellites unfinished / unreadable: re-run" (EX_TEMPFAIL), not a refusal (1)
 SATELLITE_RED = ("failure", "timed_out")
-SATELLITE_RUN_JQ = ".workflow_runs[]|[.id,.workflow_id,.name,.path,.status,(.conclusion//\"\"),.html_url,.created_at]|@tsv"
+SATELLITE_RUN_JQ = (".workflow_runs[]|[.id,.workflow_id,.name,.path,.status,(.conclusion//\"\"),.html_url,"
+                    "(.run_started_at//.created_at)]|@tsv")
+_SATELLITE_MEMO = {}            # (tip, reference sha) -> result: the gate runs once per land attempt, notices print once
 
 
 def tip_satellites(st):
     """{workflow_id: latest run row} of the non-required workflows at the stack tip (the tracked ci.yml run excluded);
-    None when unreadable. Row: dict id, wf, name, status, conclusion, url, created."""
+    None when unreadable. Row: dict id, wf, name, status, conclusion, url, created (the run start)."""
     rc, out, _ = gh_api(f"repos/{REPO}/actions/runs?head_sha={st['tip']}&per_page=100", "--paginate", "--jq",
                         SATELLITE_RUN_JQ)
     if rc:
@@ -4246,18 +4250,52 @@ def tip_satellites(st):
         rid, wf, name, path, status, concl, url, created = (line.split("\t") + [""] * 8)[:8]
         if path.split("@")[0].endswith("/ci.yml") or rid == str(st.get("run_id")):
             continue
-        row = {"id": int(rid or 0), "wf": wf, "name": name, "status": status, "conclusion": concl,
-               "url": url, "created": created}
+        row = {"id": int(rid) if rid.isdigit() else 0, "wf": wf, "name": name, "status": status,
+               "conclusion": concl, "url": url, "created": created}
         if wf not in latest or row["id"] > latest[wf]["id"]:
             latest[wf] = row
     return latest
 
 
-def base_conclusion(st, wf):
-    """Conclusion of workflow `wf`'s latest completed run at the stack BASE commit ("" = none); None when unreadable."""
-    rc, out, _ = gh_api(f"repos/{REPO}/actions/workflows/{wf}/runs?head_sha={st['base']}&status=completed&per_page=1",
-                        "--jq", '.workflow_runs[0].conclusion // ""')
-    return None if rc else out.strip()
+def stack_states():
+    """Every readable stack state in STATE, newest `created` first."""
+    out = []
+    for f in STATE.glob("*.json"):
+        try:
+            out.append(json.loads(f.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    return sorted((x for x in out if isinstance(x, dict)), key=lambda x: str(x.get("created", "")), reverse=True)
+
+
+def fully_landed(x):
+    return bool(x.get("landed")) and {s["pr"] for s in x.get("prs", [])} <= set(x["landed"])
+
+
+def reference_stack(st):
+    """(ref_sha, approximate) of the stack whose run stands for the base. Satellites never run on main commits, so the
+    base is read from a stack run: the newest other stack whose tip_tree equals this stack's base_tree (exact), else
+    the newest fully landed stack whose tip is an ancestor of the base (approximate). ("", False) when neither exists."""
+    others = [x for x in stack_states() if x.get("id") != st.get("id") and x.get("tip")]
+    if st.get("base_tree"):
+        for x in others:
+            if x.get("tip_tree") == st["base_tree"]:
+                return x["tip"], False
+    for x in others:
+        if fully_landed(x) and git("merge-base", "--is-ancestor", x["tip"], st["base"])[0] == 0:
+            return x["tip"], True
+    return "", False
+
+
+def base_conclusion(wf, ref_sha):
+    """Latest success/failure conclusion of workflow `wf` at the reference sha ("cancelled" when only cancelled or
+    other non-verdict runs exist, "" = no run); None when unreadable. A newer cancelled run never hides a success."""
+    rc, out, _ = gh_api(f"repos/{REPO}/actions/workflows/{wf}/runs?head_sha={ref_sha}&status=completed&per_page=5",
+                        "--jq", '.workflow_runs[]|(.conclusion//"")')
+    if rc:
+        return None
+    seen = out.split()
+    return next((c for c in seen if c in ("success", "failure")), "cancelled" if seen else "")
 
 
 def satellite_age_s(row):
@@ -4268,37 +4306,53 @@ def satellite_age_s(row):
         return 0.0     # unparseable: treated as fresh, so it keeps waiting rather than passing
 
 
-def satellite_verdict(st, row):
-    """(kind, text) for one satellite run: "block" (red on tip, green on base), "notice" (red on both, no base run, or
-    an unfinished run past SATELLITE_MAX_AGE_S), "pending" (unfinished or a lookup error), "" (nothing to say)."""
+def red_verdict(row, ref):
+    """(kind, text) of a satellite red on the tip, judged against the reference stack run (ref = (sha, approximate))."""
+    name, (sha, approx) = row["name"], ref
+    if not sha:
+        return "notice", f"no reference run for {name}: red on tip, not compared ({row['url']})"
+    base = base_conclusion(row["wf"], sha)
+    if base is None:
+        return "pending", f"satellite {name}: reference run unreadable"
+    how = " (approximate reference)" * approx
+    if base == "success":
+        return "block", f"satellite {name} red on tip, green on base: {row['url']}{how}"
+    if base == "failure":
+        return "notice", f"satellite {name} red on tip and on base (pre-existing): {row['url']}{how}"
+    why = "only cancelled runs" if base else "no run"
+    return "notice", f"satellite {name} red on tip, {why} at the reference, not compared: {row['url']}{how}"
+
+
+def satellite_verdict(row, ref):
+    """(kind, text): "block", "notice", "pending" (unfinished or a lookup error) or "" (nothing to say)."""
     if row["status"] != "completed":
         if satellite_age_s(row) > SATELLITE_MAX_AGE_S:
             return "notice", f"satellite {row['name']} still {row['status']} after {SATELLITE_MAX_AGE_S:g}s, not waited on: {row['url']}"
         return "pending", f"satellite {row['name']} is {row['status']}"
-    if row["conclusion"] not in SATELLITE_RED:
-        return "", ""
-    base = base_conclusion(st, row["wf"])
-    if base is None:
-        return "pending", f"satellite {row['name']}: base run unreadable"
-    if base == "success":
-        return "block", f"satellite {row['name']} red on tip, green on base: {row['url']}"
-    return "notice", f"satellite {row['name']} red on tip, already red or absent on base (pre-existing): {row['url']}"
+    return red_verdict(row, ref) if row["conclusion"] in SATELLITE_RED else ("", "")
 
 
 def satellite_problem(st):
     """(gate, why, transient) of the satellite gate (#253), gate None when it passes. A regression blocks (verdict); an
-    unfinished satellite or a lookup error is transient (re-run), never a pass. Pre-existing reds print a notice."""
+    unfinished satellite or a lookup error is transient (re-run), never a pass. Notices print once per land attempt."""
+    ref = reference_stack(st)
+    if (key := (st.get("tip"), ref)) in _SATELLITE_MEMO:
+        return _SATELLITE_MEMO[key]
     rows = tip_satellites(st)
     if rows is None:
         return "satellites", "satellite runs at the stack tip unreadable; re-run", True
-    verdicts = [satellite_verdict(st, r) for r in rows.values()]
+    verdicts = [satellite_verdict(r, ref) for r in rows.values()]
     for kind, text in verdicts:
         if kind == "notice":
             print(f"notice: {text}", file=sys.stderr)
+    res = (None, "", False)
     for kind, transient in (("block", False), ("pending", True)):
         if why := "; ".join(t for k, t in verdicts if k == kind):
-            return "satellites", why + ("; re-run" if transient else ""), transient
-    return None, "", False
+            res = ("satellites", why + ("; re-run" if transient else ""), transient)
+            break
+    if not res[2]:
+        _SATELLITE_MEMO[key] = res      # a pending or unreadable result is never memoised: the next call re-reads
+    return res
 
 
 FINDINGS_VERDICT_RE = re.compile(r"findings gate: failure\b")     # cancelled, timed_out, skipped, stale ...: transient

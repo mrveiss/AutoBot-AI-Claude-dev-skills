@@ -1,7 +1,9 @@
-"""stack-land satellite gate (#253): a non-required workflow red on the stack tip but green on the base blocks the
-land; red on both (or no base run) is a notice; unfinished waits (bounded); a lookup error never passes."""
+"""stack-land satellite gate (#253). Satellites never run on main commits: the base is read from a REFERENCE stack run
+(newest other stack with tip_tree == this stack's base_tree, else the newest fully landed stack whose tip is an
+ancestor of the base). Red on tip + green at the reference blocks; red on both, cancelled-only or no reference is a
+notice; unfinished waits (bounded); a lookup error never passes."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
-import contextlib, importlib.machinery, importlib.util, io, unittest
+import contextlib, importlib.machinery, importlib.util, io, json, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -9,17 +11,39 @@ PATH = str(Path(__file__).resolve().parents[1] / "stack-land")
 loader = importlib.machinery.SourceFileLoader("stack_land_sat", PATH)
 SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_sat", loader))
 loader.exec_module(SL)
-ST = {"id": "s1", "run_id": 5, "tip": "tipsha", "base": "basesha"}
+NOW = SL.datetime.datetime.now(SL.datetime.timezone.utc)
 
 
-def row(rid, wf, name, path, status="completed", concl="failure", created=None):
-    created = created or SL.datetime.datetime.now(SL.datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return "\t".join([str(rid), wf, name, path, status, concl, f"https://x/runs/{rid}", created])
+def ts(age_s=0):
+    return (NOW - SL.datetime.timedelta(seconds=age_s)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def row(rid, wf, name, path=".github/workflows/x.yml", status="completed", concl="failure", started=None):
+    return "\t".join([str(rid), wf, name, path, status, concl, f"https://x/runs/{rid}", started or ts()])
 
 
 class Sat(unittest.TestCase):
-    def fake(self, tip_rows, base=None, tip_rc=0, base_rc=0):
-        """base: {workflow_id: conclusion}; paths are recorded in self.paths."""
+    def setUp(self):
+        self.st = {"id": "cur", "run_id": 5, "tip": "tipsha", "base": "basesha", "base_tree": "BT", "prs": []}
+        self.written = []
+        SL._SATELLITE_MEMO.clear()
+        self.addCleanup(SL._SATELLITE_MEMO.clear)
+        self.addCleanup(lambda: [f.unlink() for f in self.written])
+        self.ancestors = set()
+        p = mock.patch.object(SL, "git", lambda *a, **k: (0 if a[-2] in self.ancestors else 1, "", ""))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def stack(self, sid, tip, tree, created, landed=True):
+        """A stack state like production: members landed or not, tip tree, created time."""
+        st = {"id": sid, "tip": tip, "tip_tree": tree, "created": created, "prs": [{"pr": 1}],
+              "landed": [1] if landed else []}
+        f = SL.STATE / f"{sid}.json"
+        f.write_text(json.dumps(st), encoding="utf-8")
+        self.written.append(f)
+
+    def fake(self, tip_rows, at_ref=None, tip_rc=0, ref_rc=0):
+        """Production shape: NO runs at the main (base) sha; `at_ref` = {(workflow_id, sha): [conclusions newest first]}."""
         self.paths = []
 
         def gh(path, *extra):
@@ -27,70 +51,153 @@ class Sat(unittest.TestCase):
             if "/actions/runs?" in path:
                 return tip_rc, "\n".join(tip_rows), ""
             wf = path.split("/workflows/")[1].split("/")[0]
-            return base_rc, (base or {}).get(wf, ""), ""
+            sha = path.split("head_sha=")[1].split("&")[0]
+            return ref_rc, "\n".join((at_ref or {}).get((wf, sha), [])), ""
         p = mock.patch.object(SL, "gh_api", gh)
         p.start()
         self.addCleanup(p.stop)
 
-    def run_gate(self):
+    def gate(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            return SL.satellite_problem(ST), err.getvalue()
+            return SL.satellite_problem(self.st), err.getvalue()
 
-    def test_red_on_tip_green_on_base_blocks_with_the_run_url(self):
-        self.fake([row(9, "11", "SSOT Coverage", ".github/workflows/ssot.yml")], {"11": "success"})
-        (gate, why, transient), _ = self.run_gate()
+    # -- the reference
+    def test_red_on_tip_green_at_the_tree_matched_stack_blocks_and_never_reads_the_main_sha(self):
+        self.stack("r1", "reftip", "BT", "2026-12-19T10:00:00")
+        self.fake([row(9, "11", "SSOT Coverage")], {("11", "reftip"): ["success"]})
+        (gate, why, transient), _ = self.gate()
         self.assertEqual((gate, transient), ("satellites", False))
         self.assertEqual(why, "satellite SSOT Coverage red on tip, green on base: https://x/runs/9")
-        self.assertIn("workflows/11/runs?head_sha=basesha", self.paths[-1])     # matched by workflow id + base sha
+        self.assertIn("workflows/11/runs?head_sha=reftip", self.paths[-1])
+        self.assertFalse([p for p in self.paths if "basesha" in p])
 
-    def test_red_on_both_or_no_base_run_is_a_notice_not_a_block(self):
-        for base in ("failure", ""):
-            self.fake([row(9, "11", "actionlint", ".github/workflows/a.yml")], {"11": base})
-            (gate, _, _), err = self.run_gate()
-            self.assertIsNone(gate)
-            self.assertIn("notice: satellite actionlint red on tip", err)
+    def test_several_stacks_sharing_a_tip_tree_use_the_newest_created(self):
+        self.stack("old", "oldtip", "BT", "2026-12-18T10:00:00")
+        self.stack("new", "newtip", "BT", "2026-12-19T10:00:00")
+        self.stack("other", "othertip", "XX", "2026-12-20T10:00:00")
+        self.assertEqual(SL.reference_stack(self.st), ("newtip", False))
 
-    def test_the_tracked_ci_run_and_green_satellites_are_ignored(self):
+    def test_the_current_stack_is_never_its_own_reference(self):
+        self.stack("cur", "tipsha", "BT", "2026-12-20T10:00:00")
+        self.assertEqual(SL.reference_stack(self.st), ("", False))
+
+    def test_no_tree_match_falls_back_to_the_newest_landed_ancestor_and_says_approximate(self):
+        self.stack("a", "anc1", "T1", "2026-12-17T10:00:00")
+        self.stack("b", "anc2", "T2", "2026-12-18T10:00:00")
+        self.stack("c", "notanc", "T3", "2026-12-19T10:00:00")
+        self.stack("d", "unlanded", "T4", "2026-12-20T10:00:00", landed=False)
+        self.ancestors = {"anc1", "anc2", "unlanded"}
+        self.assertEqual(SL.reference_stack(self.st), ("anc2", True))
+        self.fake([row(9, "11", "actionlint")], {("11", "anc2"): ["success"]})
+        (_, why, _), _ = self.gate()
+        self.assertIn("(approximate reference)", why)
+
+    def test_a_missing_base_tree_skips_the_tree_match(self):
+        self.st.pop("base_tree")
+        self.stack("a", "reftip", None, "2026-12-19T10:00:00")
+        self.assertEqual(SL.reference_stack(self.st), ("", False))
+
+    def test_no_reference_is_a_notice_never_green_on_base(self):
+        self.fake([row(9, "11", "actionlint")])
+        (gate, _, _), err = self.gate()
+        self.assertIsNone(gate)
+        self.assertIn("notice: no reference run for actionlint", err)
+        self.assertNotIn("green", err)
+
+    # -- verdicts
+    def test_red_on_both_is_a_notice(self):
+        self.stack("r1", "reftip", "BT", "2026-12-19T10:00:00")
+        self.fake([row(9, "11", "actionlint")], {("11", "reftip"): ["failure"]})
+        (gate, _, _), err = self.gate()
+        self.assertIsNone(gate)
+        self.assertIn("red on tip and on base (pre-existing)", err)
+
+    def test_a_newer_cancelled_run_cannot_hide_a_success_and_cancelled_only_is_its_own_notice(self):
+        self.stack("r1", "reftip", "BT", "2026-12-19T10:00:00")
+        self.fake([row(9, "11", "lint")], {("11", "reftip"): ["cancelled", "success"]})
+        self.assertEqual(self.gate()[0][0], "satellites")
+        self.assertIn("per_page=5", self.paths[-1])
+        SL._SATELLITE_MEMO.clear()
+        self.fake([row(9, "11", "lint")], {("11", "reftip"): ["cancelled"]})
+        (gate, _, _), err = self.gate()
+        self.assertIsNone(gate)
+        self.assertIn("only cancelled runs at the reference", err)
+        SL._SATELLITE_MEMO.clear()
+        self.fake([row(9, "11", "lint")], {})
+        self.assertIn("no run at the reference", self.gate()[1])
+
+    def test_the_tracked_ci_run_green_satellites_and_older_runs_are_ignored(self):
+        self.stack("r1", "reftip", "BT", "2026-12-19T10:00:00")
         self.fake([row(5, "1", "CI", ".github/workflows/ci.yml"), row(6, "2", "CI", ".github/workflows/ci.yml@refs/heads/x"),
-                   row(7, "3", "smoke", ".github/workflows/s.yml", concl="success")])
-        self.assertEqual(self.run_gate()[0], (None, "", False))
-
-    def test_only_the_latest_run_per_workflow_counts(self):
-        self.fake([row(9, "11", "lint", "a.yml", concl="failure"), row(10, "11", "lint", "a.yml", concl="success")],
-                  {"11": "success"})
-        self.assertEqual(self.run_gate()[0], (None, "", False))
+                   row(7, "3", "smoke", concl="success"), row(9, "11", "lint", concl="failure"),
+                   row(10, "11", "lint", concl="success")], {("11", "reftip"): ["success"]})
+        self.assertEqual(self.gate()[0], (None, "", False))
 
     def test_an_unfinished_satellite_is_transient_pending(self):
-        self.fake([row(9, "11", "Co-located Smoke", "a.yml", status="in_progress", concl="")])
-        (gate, why, transient), _ = self.run_gate()
+        self.fake([row(9, "11", "Co-located Smoke", status="in_progress", concl="")])
+        (gate, why, transient), _ = self.gate()
         self.assertEqual((gate, transient), ("satellites", True))
         self.assertIn("is in_progress", why)
 
-    def test_the_wait_is_bounded_a_stale_unfinished_satellite_is_a_notice(self):
-        old = (SL.datetime.datetime.now(SL.datetime.timezone.utc)
-               - SL.datetime.timedelta(seconds=SL.SATELLITE_MAX_AGE_S + 60)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self.fake([row(9, "11", "import-hermeticity-sweep", "a.yml", status="queued", concl="", created=old)])
-        (gate, _, _), err = self.run_gate()
+    def test_the_wait_is_bounded_and_measured_from_run_started_at(self):
+        self.fake([row(9, "11", "import-hermeticity-sweep", status="queued", concl="",
+                       started=ts(SL.SATELLITE_MAX_AGE_S + 60))])
+        (gate, _, _), err = self.gate()
         self.assertIsNone(gate)
         self.assertIn("not waited on", err)
+        self.assertIn("run_started_at", SL.SATELLITE_RUN_JQ)
 
     def test_lookup_errors_never_pass(self):
         self.fake([], tip_rc=1)
-        (gate, _, transient), _ = self.run_gate()
+        (gate, _, transient), _ = self.gate()
         self.assertEqual((gate, transient), ("satellites", True))
-        self.fake([row(9, "11", "actionlint", "a.yml")], base_rc=1)
-        (gate, why, transient), _ = self.run_gate()
+        self.stack("r1", "reftip", "BT", "2026-12-19T10:00:00")
+        self.fake([row(9, "11", "actionlint")], ref_rc=1)
+        (gate, why, transient), _ = self.gate()
         self.assertEqual((gate, transient), ("satellites", True))
-        self.assertIn("base run unreadable", why)
+        self.assertIn("reference run unreadable", why)
 
-    def test_member_gates_dies_naming_the_satellite_gate(self):
-        st = {**ST, "prs": [], "landed": []}
+    def test_the_gate_is_memoised_so_notices_print_once_but_pending_is_re_read(self):
+        self.fake([row(9, "11", "actionlint")])
+        self.gate()
+        n = len(self.paths)
+        _, err = self.gate()
+        self.assertEqual((len(self.paths), err), (n, ""))
+        self.fake([row(9, "11", "lint", status="queued", concl="")])
+        SL._SATELLITE_MEMO.clear()
+        self.gate()
+        n = len(self.paths)
+        self.gate()
+        self.assertGreater(len(self.paths), n)
+
+    # -- through member_gates
+    def through_member_gates(self):
+        err = io.StringIO()
         with mock.patch.object(SL, "reconcile_merged"), mock.patch.object(SL, "live_main", return_value="basesha"), \
-             mock.patch.object(SL, "satellite_problem", return_value=("satellites", "boom", False)):
-            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as e:
-                SL.member_gates(st)
-        self.assertIn("refused by gate satellites: boom", e.getvalue())
+             contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as e:
+            SL.member_gates(self.st)
+        return e.exception.code, err.getvalue()
+
+    def test_member_gates_refuses_on_a_regression_with_exit_1(self):
+        self.stack("r1", "reftip", "BT", "2026-12-19T10:00:00")
+        self.fake([row(9, "11", "SSOT Coverage")], {("11", "reftip"): ["success"]})
+        rc, err = self.through_member_gates()
+        self.assertEqual(rc, 1)
+        self.assertIn("refused by gate satellites: satellite SSOT Coverage red on tip, green on base: https://x/runs/9", err)
+
+    def test_member_gates_pending_has_its_own_exit_code_and_wording(self):
+        self.fake([row(9, "11", "lint", status="in_progress", concl="")])
+        rc, err = self.through_member_gates()
+        self.assertEqual(rc, SL.SATELLITE_PENDING_RC)
+        self.assertIn("pending by gate satellites", err)
+
+    def test_member_gates_passes_with_a_pre_existing_red(self):
+        self.stack("r1", "reftip", "BT", "2026-12-19T10:00:00")
+        self.fake([row(9, "11", "lint")], {("11", "reftip"): ["failure"]})
+        with mock.patch.object(SL, "reconcile_merged"), mock.patch.object(SL, "live_main", return_value="basesha"), \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(SL.member_gates(self.st), [])
 
 
 if __name__ == "__main__":

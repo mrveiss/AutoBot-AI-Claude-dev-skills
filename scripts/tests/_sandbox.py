@@ -1,50 +1,40 @@
 """Imported FIRST by every stack-land test: points STACK_LAND_STATE at a temp dir before stack-land is loaded, so no
-test can write the live stack state directory. The real dir's listing is recorded for the guard test."""
-import os, re, tempfile
+test can write the live stack state directory. Leaks are detected by an audit hook that records every write-mode
+open, rename, remove or mkdir UNDER the real state dir made by this process: the live landing loop is another process
+and can never be flagged, and no file name is ever matched."""
+import os, sys, tempfile
 from pathlib import Path
 
 REAL_STATE = Path.home() / ".claude/state/autobot-ai-d0/stacks"
-
-
-def listing(d=REAL_STATE):
-    return sorted(p.name for p in d.iterdir()) if d.is_dir() else []
-
-
 SANDBOX = tempfile.mkdtemp(prefix="stack-land-test-state-")
 os.environ["STACK_LAND_STATE"] = SANDBOX
+LEAKS = []
+_REAL = str(REAL_STATE)
+_PATH_EVENTS = {"os.rename": (0, 1), "os.remove": (0,), "os.rmdir": (0,), "os.mkdir": (0,), "shutil.move": (0, 1)}
 
 
-def _fixture_ids():
-    """Stack ids the suite itself writes: every `"id": "X"` / `sid="X"` literal of the stack tests, plus the isolation
-    test's own `keep`. A positive list: the live loop's files (.done-*, .red-*, *.keeper-seen, archive-retired-*, real
-    stack ids) are never named here, so they can never be flagged."""
-    ids = {"keep"}
-    live_shape = re.compile(r"\d{8}-\d{4}")
-    for f in Path(__file__).resolve().parent.glob("stack*_test.py"):
-        ids |= set(re.findall(r"""(?:"id"\s*:\s*|\bsid\s*=\s*)["']([\w-]+)["']""", f.read_text(encoding="utf-8")))
-    return {i for i in ids if not live_shape.fullmatch(i)}     # a live stack id is never a fixture id
+def under_real(p):
+    try:
+        return os.path.abspath(os.fsdecode(p)).startswith(_REAL)
+    except (TypeError, ValueError):
+        return False
 
 
-FIXTURE_IDS = _fixture_ids()
-FIXTURE_NAME = re.compile(r"^(?:\d{8}-\d{4}-)?(?:%s)\.json$" % "|".join(map(re.escape, sorted(FIXTURE_IDS))))
+def write_open(mode, flags):
+    wr = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+    return (isinstance(flags, int) and bool(flags & wr)) or (isinstance(mode, str) and any(c in mode for c in "wax+"))
 
 
-def suite_can_create(name):
-    """True for a name a stack test creates in a state dir: `<fixture id>.json`, `<date>-<hhmm>-<fixture id>.json`
-    or `.untested-main`."""
-    return name == ".untested-main" or bool(FIXTURE_NAME.match(name))
+def _hook(event, args):
+    if event == "open" and under_real(args[0]) and write_open(args[1], args[2]):
+        LEAKS.append(("open", os.fsdecode(args[0])))
+    elif event in _PATH_EVENTS and any(under_real(args[i]) for i in _PATH_EVENTS[event] if i < len(args)):
+        LEAKS.append((event, os.fsdecode(args[0])))
 
 
-def snapshot(d=REAL_STATE):
-    return {p.name: p.stat().st_mtime_ns for p in d.iterdir()} if d.is_dir() else {}
-
-
-REAL_BEFORE = snapshot()
+sys.addaudithook(_hook)
 
 
 def test_written():
-    """Names added to, or REWRITTEN in, the real state dir since import that the suite can create (suite_can_create):
-    what a test fixture ("s1.json", ".untested-main", "20261215-1426-s1.json") leaves. Anything else there belongs to
-    the live loop and is not this suite's to judge."""
-    now = snapshot()
-    return [n for n, m in now.items() if REAL_BEFORE.get(n) != m and suite_can_create(n)]
+    """(event, path) of every write this process made under the real state dir since import."""
+    return list(LEAKS)

@@ -1,6 +1,7 @@
-"""Guard: no stack test may write the live stack state dir; stack-land honours STACK_LAND_STATE. Pure."""
+"""Guard: no stack test may write the live stack state dir; stack-land honours STACK_LAND_STATE. Leaks are caught by an
+audit hook on this process's own writes (_sandbox), not by file name. Pure."""
 import _sandbox
-import importlib.machinery, importlib.util, unittest
+import importlib.machinery, importlib.util, os, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -15,32 +16,37 @@ class StateIsolation(unittest.TestCase):
         self.assertEqual(str(mod.STATE), _sandbox.SANDBOX)
         self.assertNotEqual(mod.STATE, _sandbox.REAL_STATE)
 
-    def test_real_state_dir_listing_is_unchanged(self):
+    def test_no_write_under_the_real_state_dir_so_far(self):
         self.assertEqual(_sandbox.test_written(), [])
 
 
 class Detector(unittest.TestCase):
-    def test_a_leaked_fixture_name_is_flagged_and_the_live_loops_files_are_not(self):
-        live = {"20261215-1426.json": 1, ".lock": 1, "_scratch": 1, ".done-20261215-1426": 1, ".red-20261215-1426": 1,
-                "20261215-1426.keeper-seen": 1, "archive-retired-20261215-1426": 1, ".untested-main.bak": 1}
-        with mock.patch.object(_sandbox, "snapshot", return_value={
-                "s1.json": 1, ".untested-main": 1, "20261215-1426-s1.json": 1, **live}):
-            self.assertEqual(_sandbox.test_written(), ["s1.json", ".untested-main", "20261215-1426-s1.json"])
+    def setUp(self):
+        saved = list(_sandbox.LEAKS)
+        self.addCleanup(lambda: _sandbox.LEAKS.__setitem__(slice(None), saved))
 
-    def test_the_flag_list_is_derived_from_the_suite_fixtures(self):
-        self.assertTrue({"s1", "s2", "keep"} <= _sandbox.FIXTURE_IDS)
-        self.assertFalse(any(_sandbox.suite_can_create(n) for n in ("20261215-1426.json", ".red-s1", "x.keeper-seen")))
+    def test_a_write_open_under_the_real_dir_is_flagged_whatever_its_name(self):
+        for name in ("anything.txt", ".untested-main", "20261215-1426.json"):
+            _sandbox._hook("open", (str(_sandbox.REAL_STATE / name), "w", 0))
+        self.assertEqual(len(_sandbox.test_written()), len(_sandbox.LEAKS))
+        self.assertGreaterEqual(len(_sandbox.LEAKS), 3)
 
-    def test_a_rewrite_of_a_pre_existing_file_is_flagged(self):
-        before = dict(_sandbox.REAL_BEFORE)
-        with mock.patch.object(_sandbox, "REAL_BEFORE", {**before, "keep.json": 1}), \
-                mock.patch.object(_sandbox, "snapshot", return_value={**before, "keep.json": 2}):
-            self.assertEqual(_sandbox.test_written(), ["keep.json"])
+    def test_reads_and_writes_elsewhere_are_not_flagged(self):
+        before = len(_sandbox.LEAKS)
+        _sandbox._hook("open", (str(_sandbox.REAL_STATE / "a.json"), "r", os.O_RDONLY))
+        _sandbox._hook("open", (str(Path(_sandbox.SANDBOX) / "a.json"), "w", 0))
+        self.assertEqual(len(_sandbox.LEAKS), before)
+
+    def test_renames_and_removes_under_the_real_dir_are_flagged(self):
+        before = len(_sandbox.LEAKS)
+        _sandbox._hook("os.rename", ("/tmp/x", str(_sandbox.REAL_STATE / "y")))
+        _sandbox._hook("os.remove", (str(_sandbox.REAL_STATE / "z"),))
+        self.assertEqual(len(_sandbox.LEAKS), before + 2)
 
 
 class ZzRealStateUntouchedAfterSuite(unittest.TestCase):
     """Runs last in a full discover (alphabetical): every earlier test has finished writing by now."""
-    def test_real_state_dir_listing_is_unchanged_after_the_suite(self):
+    def test_no_write_under_the_real_state_dir_after_the_suite(self):
         self.assertEqual(_sandbox.test_written(), [])
 
 
