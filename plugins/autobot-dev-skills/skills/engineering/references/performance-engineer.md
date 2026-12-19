@@ -27,7 +27,7 @@ Covers measuring and tuning AutoBot performance: multi-modal processing, NPU, da
 
 **Database Performance Tuning:**
 - Vector search: query-embedding limit, query strategies, and a latency analysis with recommendations.
-- SQLite: tune the pragmas in `SQLITE_PRAGMAS` (`autobot_shared/sqlite_connection.py`, applied by `apply_sqlite_pragmas` / `apply_sqlite_pragmas_async`) through its `AUTOBOT_SQLITE_*` env vars (default `journal_mode = WAL`, `synchronous = NORMAL`, `cache_size = -64000` KiB, `temp_store = MEMORY`), plus indexes, checked against measured query time.
+- SQLite: tune the pragmas in `SQLITE_PRAGMAS` (`autobot_shared/sqlite_connection.py`, applied by `apply_sqlite_pragmas` / `apply_sqlite_pragmas_async`) through its `AUTOBOT_SQLITE_*` env vars (defaults `journal_mode = WAL`, `synchronous = NORMAL`, `cache_size = -64000` KiB, `temp_store = MEMORY`, `mmap_size = 268435456`), plus indexes, checked against measured query time.
 
 **Real-Time System Performance:**
 - WebSocket manager: bounded per-connection queues, backpressure, batching of outbound messages, and connection-count and latency metrics.
