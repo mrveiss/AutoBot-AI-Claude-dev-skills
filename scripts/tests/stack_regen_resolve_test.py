@@ -238,6 +238,37 @@ class Escapes(Fixture):
         with mock.patch.object(SL.os, "open", side_effect=swap), self.assertRaises(OSError):
             SL.regen_read(work, API)
 
+    def test_swapped_root_symlink_is_refused(self):
+        out = self.outside()
+        (out / "autobot-frontend").mkdir(exist_ok=True)
+        root = Path(self.tmp.name) / "rootlink"
+        os.symlink(out, root)
+        with self.assertRaises(OSError):
+            SL.regen_read(root, "secret")
+
+    def test_symlinked_err_file_is_not_followed(self):
+        out = self.outside()
+        tmp = Path(self.tmp.name) / "errdir"
+        tmp.mkdir()
+        os.symlink(out / "secret", tmp / "err")
+        self.assertEqual(SL.regen_err_tail(tmp), "")
+
+    def test_control_characters_and_ansi_are_stripped_from_the_stderr_tail(self):
+        tmp = Path(self.tmp.name) / "errdir2"
+        tmp.mkdir()
+        (tmp / "err").write_bytes(b"ok\x1b[31mred\x1b[0m\x00\x07\x7fend\tz\nline")
+        self.assertEqual(SL.regen_err_tail(tmp), "okredend\tz\nline")
+
+    def test_unrelated_tracked_symlink_does_not_refuse_but_a_symlinked_parent_does(self):
+        run(self.scratch, "checkout", "-q", "--detach", self.base)
+        os.symlink("elsewhere", self.scratch / "autobot-frontend/unrelated-link")
+        run(self.scratch, "add", "-A")
+        self.assertEqual(SL.regen_symlinked([API]), "")
+        run(self.scratch, "rm", "-rqf", "autobot-frontend/src")
+        os.symlink("elsewhere", self.scratch / "autobot-frontend/src")
+        run(self.scratch, "add", "-A")
+        self.assertEqual(SL.regen_symlinked([API]), "autobot-frontend/src")
+
     def test_index_only_write_gives_exactly_the_expected_blob_and_mode(self):
         steps, prs, _ = self.build()
         self.assertEqual([n for n, _ in prs], [1, 2])

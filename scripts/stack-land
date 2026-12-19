@@ -261,7 +261,20 @@ def regen_exec(argv, work, env, tmp):
         except OSError:
             pass
         code = proc.wait()
-    return (code if done else None), (Path(tmp) / "err").read_bytes()[-160:].decode("utf-8", "replace").strip()
+    return (code if done else None), regen_err_tail(tmp)
+
+
+CONTROL_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])|[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def regen_err_tail(tmp):
+    """The last 160 bytes of the recipe's stderr, read without following a symlink, ANSI escapes and control
+    characters (all but \\n and \\t) stripped: it goes into a refusal message."""
+    try:
+        raw = regen_read(tmp, "err") or b""
+    except OSError:
+        return ""
+    return CONTROL_RE.sub("", raw[-160:].decode("utf-8", "replace")).strip()
 
 
 def regen_run(recipe, sandbox, work, tmp):
@@ -288,7 +301,7 @@ def regen_read(work, rel):
     relative to its parent's fd and the file as a regular file, so a symlink swapped in at ANY component, at ANY
     moment, is an error (never followed). None when the file does not exist; OSError for anything unsafe."""
     *parents, leaf = Path(rel).parts
-    fds = [os.open(work, os.O_RDONLY | os.O_DIRECTORY)]
+    fds = [os.open(work, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)]
     try:
         for part in parents:
             fds.append(os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fds[-1]))
@@ -306,11 +319,13 @@ def regen_read(work, rel):
 
 
 def regen_symlinked(files):
-    """The first tracked symlink on a generated path or any of its parent directories in the merge index, else ""."""
-    paths = sorted({"/".join(Path(f).parts[:i]) for f in GENERATED_FILES for i in range(1, len(Path(f).parts) + 1)})
-    for line in git("ls-files", "-s", "--", *paths)[1].splitlines():
-        if line.startswith("120000 "):
-            return line.split("\t", 1)[1]
+    """The first tracked symlink that IS a generated path or one of its parent directories in the merge index (an
+    unrelated symlink beside them does not count), else ""."""
+    paths = {"/".join(Path(f).parts[:i]) for f in GENERATED_FILES for i in range(1, len(Path(f).parts) + 1)}
+    for line in sorted(git("ls-files", "-s", "--", *sorted(paths))[1].splitlines()):
+        meta, _, path = line.partition("\t")
+        if meta.startswith("120000 ") and path in paths:
+            return path
     return ""
 
 
