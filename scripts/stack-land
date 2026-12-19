@@ -45,8 +45,8 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 (STATE/_scratch/repo, objects borrowed from the main checkout read-only); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
-import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, signal, subprocess, sys
-import tempfile, time, uuid
+import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, signal, stat
+import subprocess, sys, tempfile, time, uuid
 import urllib.parse
 from pathlib import Path
 
@@ -205,7 +205,8 @@ def reset_scratch():
 # script the TARGET repo ships, named by STACK_LAND_REGEN_RECIPE (a repo-relative path), read from origin/main (never
 # from a PR tree) and only at mode 100755. It runs PR code, so it runs only behind STACK_LAND_REGEN_SANDBOX, an argv
 # prefix (the #181 sandbox); without one nothing runs. The recipe runs on a .git-less export of the merged tree; only
-# GENERATED_FILES are copied back. NOTE: --plan goes through merge_chain too, so it runs the recipe when configured.
+# GENERATED_FILES are read back (O_NOFOLLOW) and staged into the index.
+# NOTE: --plan goes through merge_chain too, so it runs the recipe when configured.
 REGEN_TIMEOUT = float(os.environ.get("STACK_LAND_REGEN_TIMEOUT", "600"))
 REGEN_ENV_KEEP = ("PATH", "LANG", "LC_ALL")
 
@@ -229,25 +230,38 @@ def regen_recipe_blob(recipe):
     if len(meta) != 3 or meta[0] != "100755" or meta[1] != "blob":
         return b"", f"recipe {recipe} is not an executable (100755) file on origin/main"
     scrub_git_env()
-    r = subprocess.run(["git", "-C", str(SCRATCH), "cat-file", "blob", meta[2]], capture_output=True)
+    try:
+        r = subprocess.run(["git", "-C", str(SCRATCH), "cat-file", "blob", meta[2]], capture_output=True,
+                           timeout=GIT_STEP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return b"", f"recipe {recipe} read timed out"
     return (r.stdout, "") if r.returncode == 0 else (b"", f"recipe {recipe} unreadable on origin/main")
 
 
+def regen_wait(proc):
+    """True when `proc` exited within REGEN_TIMEOUT. The leader is NOT reaped (WNOWAIT), so its pid, which is also the
+    process group id, cannot be reused before the caller kills the group."""
+    deadline = time.time() + REGEN_TIMEOUT
+    while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def regen_exec(argv, work, env, tmp):
-    """Run argv in `work` in its own session, output to files (a grandchild holding a pipe cannot hang us), the whole
-    process group killed on timeout and afterwards. (returncode or None on timeout, stderr tail)."""
+    """Run argv in `work` in its own session, output to files (a grandchild holding a pipe cannot hang us). The whole
+    process group is killed before the leader is reaped, on timeout and after a normal exit.
+    (returncode or None on timeout, stderr tail)."""
     with open(Path(tmp) / "out", "wb") as out, open(Path(tmp) / "err", "wb") as err:
         proc = subprocess.Popen(argv, cwd=work, env=env, stdout=out, stderr=err, start_new_session=True)
-        try:
-            code = proc.wait(timeout=REGEN_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            code = None
+        done = regen_wait(proc)
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             pass
-        proc.wait()
-    return code, (Path(tmp) / "err").read_bytes()[-160:].decode("utf-8", "replace").strip()
+        code = proc.wait()
+    return (code if done else None), (Path(tmp) / "err").read_bytes()[-160:].decode("utf-8", "replace").strip()
 
 
 def regen_run(recipe, sandbox, work, tmp):
@@ -269,28 +283,64 @@ def regen_run(recipe, sandbox, work, tmp):
     return "" if code == 0 else f"regen recipe exited {code}: {err}"
 
 
-def regen_safe_file(root, rel):
-    """True when root/rel is a regular file reached through no symlink (not on any path component)."""
-    p = Path(root)
-    for part in Path(rel).parts:
-        p = p / part
-        if p.is_symlink():
-            return False
-    return p.is_file()
+def regen_read(work, rel):
+    """The bytes of work/rel, read through O_NOFOLLOW file descriptors only: every parent is opened as a directory
+    relative to its parent's fd and the file as a regular file, so a symlink swapped in at ANY component, at ANY
+    moment, is an error (never followed). None when the file does not exist; OSError for anything unsafe."""
+    *parents, leaf = Path(rel).parts
+    fds = [os.open(work, os.O_RDONLY | os.O_DIRECTORY)]
+    try:
+        for part in parents:
+            fds.append(os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fds[-1]))
+        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fds[-1])
+        fds.append(fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{rel} is not a regular file")
+        with os.fdopen(os.dup(fd), "rb") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
-def regen_copy_back(work, files):
-    """Copy ONLY GENERATED_FILES (contents; modes stay as the index has them) from the export into the scratch tree.
-    "" or why: a conflicted file the recipe did not leave as a plain regular file refuses."""
+def regen_symlinked(files):
+    """The first tracked symlink on a generated path or any of its parent directories in the merge index, else ""."""
+    paths = sorted({"/".join(Path(f).parts[:i]) for f in GENERATED_FILES for i in range(1, len(Path(f).parts) + 1)})
+    for line in git("ls-files", "-s", "--", *paths)[1].splitlines():
+        if line.startswith("120000 "):
+            return line.split("\t", 1)[1]
+    return ""
+
+
+def regen_index_mode(path):
+    """The mode the index holds for `path` (100644 for a path new to it); other modes are refused by the caller."""
+    row = git("ls-files", "-s", "--", path)[1].split()
+    return row[0] if row else "100644"
+
+
+def regen_stage(work, files):
+    """Put the recipe's GENERATED_FILES into the INDEX only, via hash-object + update-index (no write to the scratch
+    worktree: a path component of it may be a symlink). The index mode is kept. "" or why."""
     for f in GENERATED_FILES:
-        if not regen_safe_file(work, f):
+        try:
+            data = regen_read(work, f)
+        except OSError as e:
+            return f"regen output {f} is unsafe ({type(e).__name__})"
+        if data is None:
             if f in files:
                 return f"regen did not leave {f} as a regular file"
             continue
-        if (SCRATCH / f).is_symlink():
-            return f"{f} is a symlink in the scratch tree"
-        (SCRATCH / f).parent.mkdir(parents=True, exist_ok=True)
-        (SCRATCH / f).write_bytes((Path(work) / f).read_bytes())
+        mode = regen_index_mode(f)
+        if mode not in ("100644", "100755"):
+            return f"{f} has index mode {mode}"
+        scrub_git_env()
+        r = subprocess.run(["git", "-C", str(SCRATCH), "hash-object", "-w", "--stdin"], input=data,
+                           capture_output=True, timeout=GIT_STEP_TIMEOUT)
+        sha = r.stdout.decode("ascii", "replace").strip()
+        if r.returncode or git("update-index", "--add", "--cacheinfo", f"{mode},{sha},{f}")[0]:
+            return f"could not stage {f}"
     return ""
 
 
@@ -309,11 +359,13 @@ def regen_deviation(head0, tree0):
 
 def regen_resolve(files):
     """Finish the merge in progress, whose conflict is confined to `files`: take our side, run the target's recipe on
-    a .git-less export of the merged tree, copy back only GENERATED_FILES, commit. "" on success, else why not (the
-    caller aborts the merge)."""
+    a .git-less export of the merged tree, stage only GENERATED_FILES into the index, commit. "" on success, else why
+    not (the caller aborts the merge). A tracked symlink on a generated path or parent refuses before anything runs."""
     cfg = regen_config()
     if not cfg:
         return "regen not configured"
+    if link := regen_symlinked(files):
+        return f"{link} is a tracked symlink on a generated path"
     if rc := git("checkout", "--ours", "--", *files)[0] or git("add", "--", *files)[0]:
         return f"could not take our side of {files[0]} (git rc {rc})"
     head0, tree0 = git("rev-parse", "HEAD")[1], git("write-tree")[1]
@@ -321,14 +373,12 @@ def regen_resolve(files):
         work = Path(tmp) / "tree"
         if git("checkout-index", "-a", "-f", f"--prefix={work}/")[0]:
             return "could not export the merge tree for the recipe"
-        why = regen_run(*cfg, work, tmp) or regen_copy_back(work, files)
-    why = why or regen_deviation(head0, tree0)
+        why = regen_run(*cfg, work, tmp) or regen_deviation(head0, tree0) or regen_stage(work, files)
     if why:
         return why
-    changed = [f for f in GENERATED_FILES if (SCRATCH / f).exists()]
-    if changed and git("add", "--", *changed)[0]:
-        return "could not stage the regenerated files"
-    return "" if git("commit", "--no-edit")[0] == 0 else "could not commit the regenerated merge"
+    if git("commit", "--no-edit")[0] or git("reset", "-q", "--hard")[0]:
+        return "could not commit the regenerated merge"
+    return ""
 
 
 def regen_ok(files):

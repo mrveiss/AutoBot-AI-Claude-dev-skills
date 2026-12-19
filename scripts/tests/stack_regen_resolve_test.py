@@ -183,6 +183,75 @@ class Build(Fixture):
         ran.assert_called_once()
 
 
+class Escapes(Fixture):
+    """A recipe (or tree) that tries to make stack-land touch the host through a symlink."""
+    def outside(self):
+        d = Path(self.tmp.name) / "outside"
+        d.mkdir(exist_ok=True)
+        (d / "types").mkdir(exist_ok=True)
+        (d / "secret").write_text("host-secret\n", encoding="utf-8")
+        return d
+
+    def snapshot(self, d):
+        return sorted((str(p.relative_to(d)), p.read_bytes() if p.is_file() else b"") for p in d.rglob("*"))
+
+    def build_with_recipe(self, body):
+        with mock.patch.object(SL, "regen_recipe_blob", return_value=(body.encode(), "")):
+            return self.build()
+
+    def test_symlinked_parent_in_the_stack_tree_is_refused_before_the_recipe(self):
+        run(self.scratch, "checkout", "-q", "--detach", self.base)
+        run(self.scratch, "rm", "-rq", "autobot-frontend")
+        os.symlink(self.outside(), self.scratch / "autobot-frontend")
+        run(self.scratch, "add", "-A")
+        with mock.patch.object(SL, "regen_run") as ran:
+            why = SL.regen_resolve([API])
+        ran.assert_not_called()
+        self.assertIn("tracked symlink", why)
+
+    def test_recipe_swapping_an_export_parent_for_a_symlink_is_refused_and_writes_nothing(self):
+        out = self.outside()
+        before = self.snapshot(out)
+        _, prs, _ = self.build_with_recipe(
+            f"#!/bin/sh\nrm -rf autobot-frontend/src\nln -s {out} autobot-frontend/src\n")
+        self.assertEqual([n for n, _ in prs], [1])
+        self.assertEqual(self.snapshot(out), before)
+
+    def test_file_swapped_for_a_symlink_to_a_host_file_is_refused(self):
+        out = self.outside()
+        _, prs, _ = self.build_with_recipe(f"#!/bin/sh\nrm -f {API}\nln -s {out}/secret {API}\n")
+        self.assertEqual([n for n, _ in prs], [1])
+
+    def test_symlink_swapped_in_between_check_and_open_is_never_followed(self):
+        out = self.outside()
+        work = Path(self.tmp.name) / "export"
+        (work / "autobot-frontend/src/types/generated").mkdir(parents=True)
+        (work / API).write_text("ok\n", encoding="utf-8")
+        real = os.open
+
+        def swap(path, flags, *a, **k):          # the hostile descendant wins the race right before the open
+            if path == "src" and not (work / "autobot-frontend/src").is_symlink():
+                import shutil
+                shutil.rmtree(work / "autobot-frontend/src")
+                os.symlink(out, work / "autobot-frontend/src")
+            return real(path, flags, *a, **k)
+        with mock.patch.object(SL.os, "open", side_effect=swap), self.assertRaises(OSError):
+            SL.regen_read(work, API)
+
+    def test_index_only_write_gives_exactly_the_expected_blob_and_mode(self):
+        steps, prs, _ = self.build()
+        self.assertEqual([n for n, _ in prs], [1, 2])
+        row = run(self.scratch, "ls-tree", steps[1]["merge_sha"], API)
+        mode, _, rest = row.partition(" ")
+        sha = rest.split()[1]
+        self.assertEqual(mode, "100644")
+        self.assertEqual(run(self.scratch, "rev-parse", f"{steps[1]['merge_sha']}:{API}"), sha)
+        want = subprocess.run(["git", "hash-object", "--stdin"], input=b"base\nline1\nline2\n",
+                              capture_output=True, check=True).stdout.decode().strip()
+        self.assertEqual(sha, want)
+        self.assertEqual(run(self.scratch, "status", "--porcelain"), "")    # worktree synced from HEAD after commit
+
+
 class ModeOnly(Fixture):
     recipe = f"#!/bin/sh\ncat schema/*.txt | sort > {API}\nchmod +x {API}\n"
 
