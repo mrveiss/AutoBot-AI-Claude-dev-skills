@@ -1268,16 +1268,41 @@ def stack_in_flight(st):
         return False
     if all(x["pr"] in st.get("landed", []) for x in st["prs"]):
         return False
+    if aged_out_recorded(st):
+        return False               # seen concluded red once, past the age cap: no run read (it can never land)
     try:
         status, concl = run_status(st)
     except SystemExit:
         return unreadable_in_flight(st)
     if status == "completed" and concl != "success":
+        record_aged_out(st, concl)
         return age_ignored(st, "run concluded " + (concl or "without a conclusion"))   # red: never in flight
     if not left_to_land(st):
         DRAINED.append(st.get("id"))
         return False
     return True    # an unconcluded run, or a green stack with unlanded unmerged PRs, is never aged out
+
+
+def aged_out_recorded(st):
+    """True for a stack whose run was already seen concluded non-green AFTER the age cap (`aged_out` in its state):
+    a red stack older than INFLIGHT_MAX_AGE_HOURS can never land (its base is stale), so re-reading its run is pure
+    cost. A `rerun` stack is read again (a re-run may have gone green); an unconcluded run is never recorded."""
+    return bool(st.get("aged_out")) and not st.get("rerun") and stack_age_hours(st) > INFLIGHT_MAX_AGE_HOURS
+
+
+def record_aged_out(st, concl):
+    """Persist (once) that stack `st`'s run concluded `concl` while past the age cap, so later passes skip the read.
+    Written onto the freshly re-read state file with write_atomic; a failed write only costs the next read."""
+    if stack_age_hours(st) <= INFLIGHT_MAX_AGE_HOURS or st.get("rerun") or st.get("aged_out") or not st.get("id"):
+        return
+    f = STATE / f"{st['id']}.json"
+    try:
+        cur = json.loads(f.read_text(encoding="utf-8"))
+        cur["aged_out"] = {"conclusion": concl or "", "at": datetime.datetime.now().isoformat()}
+        pc().write_atomic(f, json.dumps(cur, indent=1))
+        st["aged_out"] = cur["aged_out"]
+    except (OSError, ValueError) as e:
+        print(f"WARNING: stack {st['id']}: aged-out verdict not recorded: {e}", file=sys.stderr)
 
 
 def age_ignored(st, why):
