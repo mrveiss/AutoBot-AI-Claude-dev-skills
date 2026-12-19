@@ -1,0 +1,56 @@
+"""stack-land lanes: a stack is built from ours PRs only or not-ours PRs only, so an ours stack always routes to
+self-hosted runners. The first eligible candidate sets the lane; the other lane is DEFERRED, never dropped."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
+import contextlib, importlib.machinery, importlib.util, io, unittest
+from pathlib import Path
+from unittest import mock
+
+PATH = str(Path(__file__).resolve().parents[1] / "stack-land")
+loader = importlib.machinery.SourceFileLoader("stack_land_lane", PATH)
+SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_lane", loader))
+loader.exec_module(SL)
+
+
+class Lanes(unittest.TestCase):
+    def plan(self, nums, not_ours, mx=8):
+        def ours(prs):
+            if prs[0] in not_ours:
+                print("stack-land: self-hosted routing off: 08aa20658 is not a 2-parent merge", file=SL.sys.stderr)
+            return prs[0] not in not_ours
+        SL.LANE.clear()
+        SL.OURS_MEMO.clear()
+        out = io.StringIO()
+        patches = dict(pr_facts=mock.Mock(side_effect=lambda n: {"headRefOid": f"{n:040d}"}),
+                       check_pr=mock.Mock(return_value=[]), behind_by=mock.Mock(return_value=0),
+                       stack_ours=mock.Mock(side_effect=ours))
+        with mock.patch.multiple(SL, **patches), contextlib.redirect_stdout(out):
+            ok, _ = SL.plan_prs(nums, mx, lanes=True)
+        return [n for n, _ in ok], out.getvalue()
+
+    def test_mixed_builds_ours_only_and_defers_the_rest(self):
+        ok, out = self.plan([23289, 23418, 23435, 23457], {23435})
+        self.assertEqual(ok, [23289, 23418, 23457])
+        self.assertIn("DEFERRED #23435: not ours: 08aa20658 is not a 2-parent merge; rides an ours-free stack", out)
+
+    def test_not_ours_first_gets_its_own_stack_not_starved(self):
+        ok, out = self.plan([23435, 23289, 23418], {23435})
+        self.assertEqual(ok, [23435])
+        self.assertIn("DEFERRED #23289: ours, but this stack is hosted", out)
+
+    def test_only_not_ours_left_builds_hosted(self):
+        self.assertEqual(self.plan([23435], {23435})[0], [23435])
+
+    def test_all_ours_unchanged(self):
+        ok, out = self.plan([1, 2, 3], set())
+        self.assertEqual(ok, [1, 2, 3])
+        self.assertNotIn("DEFERRED", out)
+
+    def test_lanes_off_by_default(self):
+        with mock.patch.multiple(SL, pr_facts=mock.Mock(return_value={"headRefOid": "a" * 40}),
+                                 check_pr=mock.Mock(return_value=[]), behind_by=mock.Mock(return_value=0),
+                                 stack_ours=mock.Mock(side_effect=AssertionError)), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(len(SL.plan_prs([1, 2], 8)[0]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

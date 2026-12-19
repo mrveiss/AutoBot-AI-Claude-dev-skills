@@ -45,8 +45,8 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 (STATE/_scratch/repo, objects borrowed from the main checkout read-only); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
-import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, signal, stat
-import subprocess, sys, tempfile, time, uuid
+import argparse, contextlib, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, signal, stat
+import io, subprocess, sys, tempfile, time, uuid
 import urllib.parse
 from pathlib import Path
 
@@ -1432,7 +1432,29 @@ def inflight_members(sts, red=False):
     return [(st["id"], kind(member_files(st))) for st in sts]
 
 
-def plan_prs(nums, mx, refused=None, inflight=(), seen=None, report=True):
+LANE = []        # [True|False]: the lane (ours / not ours) of the stack being planned, set by its first eligible PR
+OURS_MEMO = {}   # pr -> (ours, why): stack_ours verdict per PR for the current plan/build
+
+
+def lane_clash(n):
+    """"" when PR n fits the lane of the stack being planned (the first eligible candidate sets it, so the oldest
+    candidate is never starved), else the DEFERRED reason. A not-ours PR rides an ours-free (hosted) stack; ours stacks
+    stay self-hosted. The trust test is stack_ours itself (fail closed), the reason is the note it printed."""
+    if n not in OURS_MEMO:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ours = stack_ours([n])
+        OURS_MEMO[n] = (ours, err.getvalue().strip().rpartition("routing off: ")[2])
+    ours, why = OURS_MEMO[n]
+    if not LANE:
+        LANE.append(ours)
+    if ours == LANE[0]:
+        return ""
+    return (f"not ours: {why or 'not owner-authored'}; rides an ours-free stack" if not ours else
+            "ours, but this stack is hosted (first candidate is not ours); rides the next stack")
+
+
+def plan_prs(nums, mx, refused=None, inflight=(), seen=None, report=True, lanes=False):
     """(ok list of (n, head), stop reason or None). Owner 2026-12-15: an ineligible PR never ends the plan. A PR that
     fails check_pr is `SKIPPED #n: <reasons>` (also appended to `refused` as (n, reason)); one that is a member of, or
     shares a file with, an in-flight stack (`inflight`: [(stack id, {pr: files})]) is `DEFERRED #n: ...`. Planning goes
@@ -1456,6 +1478,8 @@ def plan_prs(nums, mx, refused=None, inflight=(), seen=None, report=True):
                 refused.append((n, "; ".join(why)))
         elif clash := (inflight_overlap(n, pr_files(n), inflight, f["headRefOid"]) if inflight else ""):
             print(f"DEFERRED #{n}: {clash}; next stack after it concludes")
+        elif lanes and (lane := lane_clash(n)):
+            print(f"DEFERRED #{n}: {lane}")
         else:
             behind = behind_by(f["headRefOid"])
             sync = f" (behind main {behind}: synced at build)" if behind else ""
@@ -1501,7 +1525,8 @@ def plan_chain(base, ok):
 
 def cmd_plan(nums, mx, inflight=()):
     skipped = []
-    ok, stop = plan_prs(nums, mx, skipped, inflight)
+    LANE.clear()
+    ok, stop = plan_prs(nums, mx, skipped, inflight, lanes=True)
     if ok:
         ensure_scratch()
         base = git("rev-parse", "origin/main")[1]
@@ -3734,7 +3759,7 @@ def backfill_batch(pool, need, ctx, targeted):
     refused, inflight, seen = ctx
     while pool:
         got = []
-        more, _ = plan_prs(pool, need, refused, inflight, got, report=False)
+        more, _ = plan_prs(pool, need, refused, inflight, got, report=False, lanes=True)
         seen.extend(got)
         pool = pool[len(got):] if got else []
         if more and targeted:
@@ -3765,7 +3790,9 @@ def new_stack_state(steps, bases, on, flags):
 
 def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=()):
     refused, seen = [], []
-    ok, stop = plan_prs(nums, mx, refused, inflight, seen, report=False)
+    LANE.clear()
+    OURS_MEMO.clear()
+    ok, stop = plan_prs(nums, mx, refused, inflight, seen, report=False, lanes=True)
     if not ok:
         report_not_considered(nums, seen, mx)
         for n, why in refused:
