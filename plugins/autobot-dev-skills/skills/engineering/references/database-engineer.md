@@ -20,7 +20,8 @@ Covers AutoBot's data stores: SQLite, ChromaDB and Redis Stack.
 **Enhanced Memory System Management:**
 - Migrate the memory database by taking a backup first, reading `PRAGMA user_version`, applying only the migrations above that version, then setting the new version.
 - Verify after: integrity check passes and the new tables are readable.
-- SQLite pragmas the code applies (`autobot-backend/database/migrations/001_create_conversation_files.py`): `journal_mode = WAL`, `synchronous = NORMAL`, `cache_size = -64000` (64 MB), `temp_store = MEMORY`.
+- SQLite pragmas have one home: `SQLITE_PRAGMAS` in `autobot_shared/sqlite_connection.py`, applied by `apply_sqlite_pragmas` (sync) or `apply_sqlite_pragmas_async` (aiosqlite). Defaults: `foreign_keys = ON`, `journal_mode = WAL`, `synchronous = NORMAL`, `cache_size = -64000` (negative means KiB, so about 64 MB whatever the page size), `temp_store = MEMORY`, `mmap_size = 268435456`; all but `foreign_keys` are overridable via `AUTOBOT_SQLITE_*` env vars.
+- A connection to an AutoBot-owned SQLite database calls that helper and never sets its own `PRAGMA`. The pools, the transcriber and the conversation-files paths do today; the bare `connect` paths that still run on SQLite defaults are tracked in mrveiss/AutoBot-AI#23400.
 
 **ChromaDB Vector Database Optimization:**
 - One collection per modality, with cross-reference between the collections of a multi-modal document.
