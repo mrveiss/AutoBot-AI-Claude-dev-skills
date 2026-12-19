@@ -14,7 +14,7 @@ REAL_CLEANUP = SL.land_cleanup
 NAMES = ("load", "ensure_scratch", "run_info", "live_main", "pr_facts", "check_pr", "save", "mark_untested", "git",
          "untested_since", "clear_untested", "member_files", "merge_refusal", "merge_pr", "merged_checks",
          "land_cleanup", "reconcile_merged", "freeze_heads", "restore_labels", "chained_base_reached",
-         "retire_stack", "stack_tips", "warn_out")
+         "retire_stack", "stack_tips", "warn_out", "satellite_problem")
 
 
 class FakePC:
@@ -43,6 +43,7 @@ class Behind(unittest.TestCase):
         SL.load, SL.ensure_scratch, SL.live_main = lambda sid: self.st, lambda: None, lambda: "a2"
         SL.run_info = lambda st: ("completed", "success", "tip", "")
         SL.pr_facts = lambda n: {"headRefOid": f"h{n}", "labels": [], "mergeable": "MERGEABLE"}
+        SL.satellite_problem = lambda st: (None, "", False)      # the satellite gate (#253) has its own test file
         SL.check_pr = lambda n, f=None, metadata=False: []
         SL.save, SL.mark_untested, SL.git = lambda st: None, self.marked.append, self.git
         SL.untested_since, SL.clear_untested = lambda: self.mark, lambda st: None
