@@ -259,6 +259,12 @@ class Escapes(Fixture):
         (tmp / "err").write_bytes(b"ok\x1b[31mred\x1b[0m\x00\x07\x7fend\tz\nline")
         self.assertEqual(SL.regen_err_tail(tmp), "okredend\tz\nline")
 
+    def test_c1_control_characters_are_stripped_from_the_stderr_tail(self):
+        tmp = Path(self.tmp.name) / "errdir3"
+        tmp.mkdir()
+        (tmp / "err").write_bytes("a\u009b31mb\u0085c".encode("utf-8"))
+        self.assertEqual(SL.regen_err_tail(tmp), "a31mbc")
+
     def test_unrelated_tracked_symlink_does_not_refuse_but_a_symlinked_parent_does(self):
         run(self.scratch, "checkout", "-q", "--detach", self.base)
         os.symlink("elsewhere", self.scratch / "autobot-frontend/unrelated-link")

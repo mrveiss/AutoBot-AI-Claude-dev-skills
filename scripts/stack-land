@@ -264,7 +264,8 @@ def regen_exec(argv, work, env, tmp):
     return (code if done else None), regen_err_tail(tmp)
 
 
-CONTROL_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])|[\x00-\x08\x0b-\x1f\x7f]")
+CONTROL_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])"
+                        r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 def regen_err_tail(tmp):
