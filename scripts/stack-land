@@ -4631,28 +4631,46 @@ def step_lint(body):
     return items, ("" if items else "the failing step has no lint line")
 
 
-# oxlint / eslint output beside its `##[error]` annotations (#246): the `> oxlint ...` banner of the npm script, the
-# summary lines, run-s's exit line and the tool's own raw diagnostic shape; anything else in the step is a gap
-LINTER_CMD_RE = re.compile(r"^> (?:npx |pnpm exec |yarn )?(?:oxlint|eslint)\b")
-ANNOT_OK_RES = tuple(re.compile(r) for r in (
-    r"^> \S.*$", r"^Found \d+ warnings? and \d+ errors?\.$",
-    r"^Finished in \S+ on \d+ files? with \d+ rules? using \d+ threads?\.$",
-    r'^ERROR: "[\w:.-]+" exited with \d+\.$', r"^[x!] \S+\([\w/@-]+\): .*$", r"^,-\[\S+:\d+:\d+\]$",
-    r"^(?:\d+ )?[|:] ?.*$", r"^`----$", r"^help: .*$", r"^##\[endgroup\]$"))
+# the one failing-step shape of an oxlint/eslint job (#246), as an ordered state machine over its non-blank lines:
+# npm banners, ONE linter command line, >= 1 `##[error]` annotations, ONE `Found` line whose error count equals the
+# annotations, optionally `Finished in`, optionally run-s's `ERROR: "<script>" exited` line; anything else is a gap
+LINTER_CMD_RE = re.compile(r"^> (?:oxlint|eslint)\b")
+RUNNER_BANNER_RE = re.compile(r"^> (?:run-s|npm-run-all)\b")
+FOUND_RE = re.compile(r"^Found \d+ warnings? and (\d+) errors?\.$")
+FINISHED_RE = re.compile(r"^Finished in \S+ on \d+ files? with \d+ rules? using \d+ threads?\.$")
+RUNS_EXIT_RE = re.compile(r'^ERROR: "([\w:.-]+)" exited with \d+\.$')
 
 
 def annot_gap(step):
-    """(items, gap) of an oxlint/eslint failing step: the annotations of THAT step's body (never another step's), and
-    only when its command is a known linter (LINTER_CMD_RE) and every other non-blank line is that tool's own output
-    shape (ANNOT_OK_RES); a tool crash or any unread output is a gap."""
+    """(items, gap) of an oxlint/eslint failing step (see the shape above): its annotations as (kind, path, wd), only
+    when the step body is exactly that shape, so a second banner, build output or another tool's line is a gap."""
     body, wd = step
-    if not any(LINTER_CMD_RE.match(l.strip()) for l in body):
-        return [], "the failing step's command is not a known linter (oxlint/eslint)"
-    items = [m for l in body if (m := lint_match(l.strip())) and m[0] == "annot"]
-    if odd := next((l.strip() for l in body if l.strip() and not lint_match(l.strip())
-                    and not any(r.match(l.strip()) for r in ANNOT_OK_RES)), None):
-        return [], f"the failing step prints output after oxlint/eslint that this parser does not read ({odd[:60]!r})"
-    return [(k, p, wd) for k, p in items], ("" if items else "the failing step has no lint annotation")
+    lines = [l.strip() for l in body if l.strip()]
+    cmds = [i for i, l in enumerate(lines) if LINTER_CMD_RE.match(l)]
+    if len(cmds) != 1:
+        return [], "the failing step has not exactly one oxlint/eslint command line"
+    pre, after = lines[:cmds[0]], lines[cmds[0] + 1:]
+    if not all(NPM_BANNER_RE.match(l) or RUNNER_BANNER_RE.match(l) for l in pre):
+        return [], "the failing step prints output before its oxlint/eslint command that this parser does not read"
+    items = [m for l in after if (m := lint_match(l)) and m[0] == "annot"]
+    gap = annot_tail(after[len(items):], len(items), pre[-1].rsplit(" ", 1)[-1] if pre else "")
+    if not items or after[:len(items)] != [l for l in after if lint_match(l)]:
+        gap = "the failing step has no oxlint/eslint annotation block right after its command"
+    return ([(k, p, wd) for k, p in items], "") if not gap else ([], gap)
+
+
+def annot_tail(rest, n, script):
+    """"" when `rest` (the lines after the n annotations) is `Found .. N errors.` with N == n, optionally `Finished
+    in ...`, optionally run-s's `ERROR: "<script>" exited with N.` line for the script named in the banner before the
+    linter line; else why not."""
+    found = FOUND_RE.match(rest[0]) if rest else None
+    if not found or int(found.group(1)) != n:
+        return "the oxlint/eslint `Found N errors` line is missing or differs from the annotations parsed"
+    tail = rest[1:]
+    tail = tail[1:] if tail and FINISHED_RE.match(tail[0]) else tail
+    if tail and not (len(tail) == 1 and (m := RUNS_EXIT_RE.match(tail[0])) and m.group(1) == script):
+        return f"the failing step prints output after oxlint/eslint that this parser does not read ({tail[0][:60]!r})"
+    return ""
 
 
 def lint_gap(lines, lint_any):

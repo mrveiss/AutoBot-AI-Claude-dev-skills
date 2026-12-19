@@ -52,7 +52,9 @@ class LintAnnotations(unittest.TestCase):
         self.assertEqual(who, {1: [MINE]})
 
     def test_several_annotations_in_one_member_file_attribute(self):
-        _, _, who = read("##[error]src/utils/escapes.ts:3:1: no-a", "##[error]src/utils/escapes.ts:9:2: no-b")
+        tail = ("", "Found 0 warnings and 2 errors.") + TAIL[2:]
+        _, _, who = read(text=log("##[error]src/utils/escapes.ts:3:1: no-a",
+                                  "##[error]src/utils/escapes.ts:9:2: no-b", tail=tail))
         self.assertEqual(who, {1: [MINE]})
 
     def test_non_unique_path_stays_unattributed(self):
@@ -93,13 +95,13 @@ class LintAnnotations(unittest.TestCase):
 
     def test_a_plain_failure_beside_annotations_in_the_same_step_is_a_gap(self):
         res, _, who = read("##[error]src/utils/escapes.ts:3:1: no-a", "Segmentation fault: oxlint died")
-        self.assertIn("does not read", res["gap"])
+        self.assertNotEqual(res["gap"], "")
         self.assertEqual(who, {})
 
     def test_a_non_linter_step_with_annotations_is_a_gap(self):
         head = ("##[group]Run ./deploy.sh", "##[endgroup]", "> deploy@1 run")
         res, _, who = read(text=log("##[error]scripts/deploy.js:3: boom", head=head, tail=()))
-        self.assertIn("not a known linter", res["gap"])
+        self.assertIn("exactly one oxlint/eslint command", res["gap"])
         self.assertEqual(who, {})
 
     def test_a_working_directory_is_taken_from_the_failing_step(self):
@@ -107,10 +109,33 @@ class LintAnnotations(unittest.TestCase):
         res, _, who = read(text=log("##[error]src/utils/escapes.ts:3:1: no-a", head=head))
         self.assertEqual((res["gap"], res["lint"][0][2], who), ("", FE, {1: [MINE]}))
 
-    def test_oxlint_raw_diagnostic_lines_are_read(self):
-        raw = ("##[error]src/utils/escapes.ts:3:1: no-a", "x eslint(no-useless-escape): Unnecessary escape",
-               "   ,-[src/utils/escapes.ts:3:1]", " 3 | const a = '\\['", "   `----", "  help: Remove the `\\`")
-        self.assertEqual(read(*raw)[0]["gap"], "")
+    def test_a_second_banner_and_build_output_after_the_lint_is_a_gap(self):
+        tail = TAIL + ("", "> autobot-vue@0.0.1 build", "> vite build", "error during build: boom")
+        res = SL.parse_job_log(log("##[error]src/utils/escapes.ts:3:1: no-a", tail=tail))
+        self.assertIn("does not read", res["gap"])
+        self.assertEqual(res["lint"], [])
+
+    def test_a_table_line_after_the_annotations_is_a_gap(self):
+        res = SL.parse_job_log(log("##[error]src/utils/escapes.ts:3:1: no-a", tail=TAIL + ("| a | b |", "  12 | x")))
+        self.assertNotEqual(res["gap"], "")
+
+    def test_an_x_tsc_line_is_a_gap(self):
+        res = SL.parse_job_log(log("##[error]src/utils/escapes.ts:3:1: no-a", "x tsc(TS2304): Cannot find name"))
+        self.assertNotEqual(res["gap"], "")
+
+    def test_a_found_count_that_differs_from_the_annotations_is_a_gap(self):
+        tail = ("", "Found 0 warnings and 2 errors.") + TAIL[2:]
+        res = SL.parse_job_log(log("##[error]src/utils/escapes.ts:3:1: no-a", tail=tail))
+        self.assertIn("differs from the annotations", res["gap"])
+
+    def test_a_run_s_exit_line_for_another_script_is_a_gap(self):
+        tail = TAIL[:-1] + ('ERROR: "build" exited with 1.',)
+        res = SL.parse_job_log(log("##[error]src/utils/escapes.ts:3:1: no-a", tail=tail))
+        self.assertNotEqual(res["gap"], "")
+
+    def test_two_linter_command_lines_are_a_gap(self):
+        res = SL.parse_job_log(log("##[error]src/utils/escapes.ts:3:1: no-a", head=HEAD + ("> eslint .",)))
+        self.assertNotEqual(res["gap"], "")
 
 
 if __name__ == "__main__":
