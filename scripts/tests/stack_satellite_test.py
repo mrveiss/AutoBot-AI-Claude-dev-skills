@@ -27,10 +27,14 @@ class Sat(unittest.TestCase):
         self.st = {"id": "cur", "run_id": 5, "tip": "tipsha", "base": "basesha", "base_tree": "BT", "prs": []}
         self.written = []
         SL._SATELLITE_MEMO.clear()
+        SL._REFERENCE_MEMO.clear()
         self.addCleanup(SL._SATELLITE_MEMO.clear)
+        self.addCleanup(SL._REFERENCE_MEMO.clear)
         self.addCleanup(lambda: [f.unlink() for f in self.written])
         self.ancestors = set()
-        p = mock.patch.object(SL, "git", lambda *a, **k: (0 if a[-2] in self.ancestors else 1, "", ""))
+        self.git_rc = None
+        p = mock.patch.object(SL, "git", lambda *a, **k: (self.git_rc if self.git_rc is not None
+                                                          else 0 if a[-2] in self.ancestors else 1, "", ""))
         p.start()
         self.addCleanup(p.stop)
 
@@ -90,8 +94,38 @@ class Sat(unittest.TestCase):
         self.ancestors = {"anc1", "anc2", "unlanded"}
         self.assertEqual(SL.reference_stack(self.st), ("anc2", True))
         self.fake([row(9, "11", "actionlint")], {("11", "anc2"): ["success"]})
-        (_, why, _), _ = self.gate()
-        self.assertIn("(approximate reference)", why)
+        (gate, why, _), err = self.gate()
+        self.assertIsNone(gate)
+        self.assertIn("green on approximate reference anc2, not blocking", err)
+        self.assertEqual(why, "")
+
+    def test_an_ancestry_lookup_failure_is_pending_not_no_reference(self):
+        self.stack("a", "anc1", "T1", "2026-12-17T10:00:00")
+        for rc in (128, 2):
+            SL._REFERENCE_MEMO.clear()
+            self.git_rc = rc
+            self.assertEqual(SL.reference_stack(self.st), (None, False))
+        self.fake([row(9, "11", "lint")])
+        (gate, _, transient), _ = self.gate()
+        self.assertEqual((gate, transient), ("satellites", True))
+        with mock.patch.object(SL, "git", side_effect=SL.subprocess.TimeoutExpired("git", 1)):
+            SL._REFERENCE_MEMO.clear()
+            self.assertEqual(SL.reference_stack(self.st), (None, False))
+
+    def test_the_ancestry_scan_is_capped_and_timed(self):
+        for i in range(SL.SATELLITE_REF_SCAN + 5):
+            self.stack(f"s{i}", f"t{i}", f"T{i}", f"2026-12-{10 + i // 10:02d}T10:{i:02d}:00")
+        calls = []
+        with mock.patch.object(SL, "git", lambda *a, **k: (calls.append(k), (1, "", ""))[1]):
+            self.assertEqual(SL.reference_stack(self.st), ("", False))
+        self.assertEqual(len(calls), SL.SATELLITE_REF_SCAN)
+        self.assertTrue(all(k.get("timeout") == SL.GIT_STEP_TIMEOUT for k in calls))
+
+    def test_the_reference_is_memoised_per_stack_and_base_tree(self):
+        self.stack("r1", "reftip", "BT", "2026-12-19T10:00:00")
+        SL.reference_stack(self.st)
+        with mock.patch.object(SL, "stack_states", side_effect=AssertionError("re-read")):
+            self.assertEqual(SL.reference_stack(self.st), ("reftip", False))
 
     def test_a_missing_base_tree_skips_the_tree_match(self):
         self.st.pop("base_tree")
@@ -152,6 +186,7 @@ class Sat(unittest.TestCase):
         self.fake([], tip_rc=1)
         (gate, _, transient), _ = self.gate()
         self.assertEqual((gate, transient), ("satellites", True))
+        SL._REFERENCE_MEMO.clear()
         self.stack("r1", "reftip", "BT", "2026-12-19T10:00:00")
         self.fake([row(9, "11", "actionlint")], ref_rc=1)
         (gate, why, transient), _ = self.gate()

@@ -30,6 +30,7 @@
                                                pr-checks, findings-gate): land the others at their own heads,
                                                mark main untested; refused for a member that passes every gate
   --preflight                                  legacy per-PR gate (only meaningful with PR_COORDINATOR_PER_PR_CI=1)
+  stack-land --land ID                         (exit 75 = satellite workflows pending or unreadable: retry)
   stack-land --land ID                         re-verify everything live, then merge the PRs in order (--admin, see
                                                land_one); a refusal names its gate, `land-next` stays on unmerged PRs
 Owner 2026-12-09 "CI only for PRs landing on main": no per-PR CI. Admission = open, non-draft, mergeable, no hold,
@@ -4231,10 +4232,12 @@ def member_gates(st, only=None, reconcile=True):
 
 # an unfinished satellite older than this (from run_started_at) stops blocking (notice); the observed maximum is 46 min
 SATELLITE_MAX_AGE_S = float(os.environ.get("STACK_LAND_SATELLITE_MAX_AGE_S", "3600"))
-SATELLITE_PENDING_RC = 75       # exit code of "satellites unfinished / unreadable: re-run" (EX_TEMPFAIL), not a refusal (1)
+SATELLITE_PENDING_RC = 75       # exit code of "satellite pending, retry" (unfinished / unreadable; EX_TEMPFAIL), not a refusal (1)
 SATELLITE_RED = ("failure", "timed_out")
 SATELLITE_RUN_JQ = (".workflow_runs[]|[.id,.workflow_id,.name,.path,.status,(.conclusion//\"\"),.html_url,"
                     "(.run_started_at//.created_at)]|@tsv")
+_REFERENCE_MEMO = {}            # (stack id, base_tree) -> reference_stack result (definite results only)
+SATELLITE_REF_SCAN = int(os.environ.get("STACK_LAND_SATELLITE_REF_SCAN", "20"))   # landed candidates ancestry-checked
 _SATELLITE_MEMO = {}            # (tip, reference sha) -> result: the gate runs once per land attempt, notices print once
 
 
@@ -4275,15 +4278,29 @@ def fully_landed(x):
 def reference_stack(st):
     """(ref_sha, approximate) of the stack whose run stands for the base. Satellites never run on main commits, so the
     base is read from a stack run: the newest other stack whose tip_tree equals this stack's base_tree (exact), else
-    the newest fully landed stack whose tip is an ancestor of the base (approximate). ("", False) when neither exists."""
+    the newest fully landed stack whose tip is an ancestor of the base (approximate, never blocks; at most
+    SATELLITE_REF_SCAN candidates). ("", False): none exists. (None, False): an ancestry lookup failed (rc other than
+    0/1, timeout), so the reference is unknown: pending, never "no reference". Memoised per (stack id, base_tree)."""
+    if (key := (st.get("id"), st.get("base_tree"))) in _REFERENCE_MEMO:
+        return _REFERENCE_MEMO[key]
     others = [x for x in stack_states() if x.get("id") != st.get("id") and x.get("tip")]
-    if st.get("base_tree"):
-        for x in others:
-            if x.get("tip_tree") == st["base_tree"]:
-                return x["tip"], False
-    for x in others:
-        if fully_landed(x) and git("merge-base", "--is-ancestor", x["tip"], st["base"])[0] == 0:
+    res = next(((x["tip"], False) for x in others if st.get("base_tree") and x.get("tip_tree") == st["base_tree"]), None)
+    res = res or approximate_reference(st, others)
+    if res[0] is not None:
+        _REFERENCE_MEMO[key] = res
+    return res
+
+
+def approximate_reference(st, others):
+    for x in [x for x in others if fully_landed(x)][:SATELLITE_REF_SCAN]:
+        try:
+            rc = git("merge-base", "--is-ancestor", x["tip"], st["base"], timeout=GIT_STEP_TIMEOUT)[0]
+        except subprocess.TimeoutExpired:
+            return None, False
+        if rc == 0:
             return x["tip"], True
+        if rc != 1:
+            return None, False
     return "", False
 
 
@@ -4315,6 +4332,8 @@ def red_verdict(row, ref):
     if base is None:
         return "pending", f"satellite {name}: reference run unreadable"
     how = " (approximate reference)" * approx
+    if base == "success" and approx:
+        return "notice", f"satellite {name} red on tip, green on approximate reference {sha[:9]}, not blocking: {row['url']}"
     if base == "success":
         return "block", f"satellite {name} red on tip, green on base: {row['url']}{how}"
     if base == "failure":
@@ -4336,6 +4355,8 @@ def satellite_problem(st):
     """(gate, why, transient) of the satellite gate (#253), gate None when it passes. A regression blocks (verdict); an
     unfinished satellite or a lookup error is transient (re-run), never a pass. Notices print once per land attempt."""
     ref = reference_stack(st)
+    if ref[0] is None:
+        return "satellites", "reference stack ancestry unreadable; re-run", True
     if (key := (st.get("tip"), ref)) in _SATELLITE_MEMO:
         return _SATELLITE_MEMO[key]
     rows = tip_satellites(st)

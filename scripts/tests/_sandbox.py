@@ -15,7 +15,8 @@ _PATH_EVENTS = {"os.rename": (0, 1), "os.remove": (0,), "os.rmdir": (0,), "os.mk
 
 def under_real(p):
     try:
-        return os.path.abspath(os.fsdecode(p)).startswith(_REAL)
+        q = os.path.abspath(os.fsdecode(p))
+        return q == _REAL or q.startswith(_REAL + os.sep)
     except (TypeError, ValueError):
         return False
 
