@@ -4641,6 +4641,17 @@ FINISHED_RE = re.compile(r"^Finished in \S+ on \d+ files? with \d+ rules? using 
 RUNS_EXIT_RE = re.compile(r'^ERROR: "([\w:.-]+)" exited with \d+\.$')
 
 
+def annot_pre_ok(pre):
+    """True when the lines before the linter command are EXACTLY `[pkg banner]` or `[pkg banner, run-s/npm-run-all
+    line, pkg banner]` whose last banner's script is one the runner line lists (any other banner is another command)."""
+    if len(pre) == 1:
+        return bool(NPM_BANNER_RE.match(pre[0]))
+    if len(pre) != 3 or not (NPM_BANNER_RE.match(pre[0]) and RUNNER_BANNER_RE.match(pre[1])
+                             and NPM_BANNER_RE.match(pre[2])):
+        return False
+    return pre[2].rsplit(" ", 1)[-1] in pre[1].split()[2:]
+
+
 def annot_gap(step):
     """(items, gap) of an oxlint/eslint failing step (see the shape above): its annotations as (kind, path, wd), only
     when the step body is exactly that shape, so a second banner, build output or another tool's line is a gap."""
@@ -4650,7 +4661,7 @@ def annot_gap(step):
     if len(cmds) != 1:
         return [], "the failing step has not exactly one oxlint/eslint command line"
     pre, after = lines[:cmds[0]], lines[cmds[0] + 1:]
-    if not all(NPM_BANNER_RE.match(l) or RUNNER_BANNER_RE.match(l) for l in pre):
+    if not annot_pre_ok(pre):
         return [], "the failing step prints output before its oxlint/eslint command that this parser does not read"
     items = [m for l in after if (m := lint_match(l)) and m[0] == "annot"]
     gap = annot_tail(after[len(items):], len(items), pre[-1].rsplit(" ", 1)[-1] if pre else "")

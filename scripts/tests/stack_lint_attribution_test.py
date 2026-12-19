@@ -138,5 +138,30 @@ class LintAnnotations(unittest.TestCase):
         self.assertNotEqual(res["gap"], "")
 
 
+    def test_a_single_package_banner_before_the_linter_is_covered(self):
+        head = ("##[group]Run npm run lint:oxlint", "##[endgroup]", "> autobot-vue@0.0.1 lint:oxlint",
+                "> oxlint . -D correctness")
+        tail = ("", "Found 0 warnings and 1 error.", "Finished in 1ms on 2 files with 96 rules using 4 threads.")
+        res = SL.parse_job_log(log("##[error]src/utils/escapes.ts:3:1: no-a", head=head, tail=tail))
+        self.assertEqual(res["gap"], "")
+
+    def test_the_run_s_shape_of_the_real_log_is_covered(self):
+        self.assertEqual(SL.parse_job_log(log("##[error]src/utils/escapes.ts:3:1: no-a"))["gap"], "")
+
+    def test_an_extra_package_banner_in_front_is_a_gap(self):
+        head = HEAD[:2] + ("> autobot-vue@0.0.1 build", "> vite build") + HEAD[2:]
+        res = SL.parse_job_log(log("##[error]src/utils/escapes.ts:3:1: no-a", head=head))
+        self.assertIn("does not read", res["gap"])
+
+    def test_a_bare_banner_before_the_linters_banner_is_a_gap(self):
+        head = HEAD[:2] + ("> autobot@1 build",) + HEAD[2:]
+        self.assertNotEqual(SL.parse_job_log(log("##[error]src/utils/escapes.ts:3:1: no-a", head=head))["gap"], "")
+
+    def test_a_run_s_line_not_listing_the_linters_script_is_a_gap(self):
+        head = tuple(l.replace("run-s lint:oxlint", "run-s lint:eslint") for l in HEAD)
+        res = SL.parse_job_log(log("##[error]src/utils/escapes.ts:3:1: no-a", head=head))
+        self.assertIn("does not read", res["gap"])
+
+
 if __name__ == "__main__":
     unittest.main()
