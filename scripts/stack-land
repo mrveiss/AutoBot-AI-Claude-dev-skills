@@ -4457,7 +4457,9 @@ ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|
 # path), flake8 `pkg/a.py:323:121: E501 ...` (a repo-root-relative path; any plugin code `[A-Z]+\d+`, `.py` or `.pyi`)
 TSC_EXT = r"\.(?:ts|tsx|mts|cts|vue|js|jsx|mjs|cjs)"
 LINT_RES = (("tsc", re.compile(r"^(?:##\[error\])?(\S+?" + TSC_EXT + r")\(\d+,\d+\): error TS\d+")),
-            ("flake8", re.compile(r"^(\S+?\.pyi?):\d+:\d+: [A-Z]+\d+ ")))
+            ("flake8", re.compile(r"^(\S+?\.pyi?):\d+:\d+: [A-Z]+\d+ ")),
+            # oxlint / eslint problem-matcher annotation `##[error]src/a.ts:53:35: msg` (#246): the prefix is required
+            ("annot", re.compile(r"^##\[error\](\S+?" + TSC_EXT + r"):\d+(?::\d+)?: \S")))
 EXIT_RE = re.compile(r"^##\[error\]Process completed with exit code \d+\.?$")
 UPSTREAM_RE = re.compile(r"^##\[error\]upstream failed: \S+ ended '[^']*'(?:, not success)?$")
 # `##[error]` annotations that are not a failure of their own (the step's exit-code summary)
@@ -4629,6 +4631,59 @@ def step_lint(body):
     return items, ("" if items else "the failing step has no lint line")
 
 
+# the one failing-step shape of an oxlint/eslint job (#246), as an ordered state machine over its non-blank lines:
+# npm banners, ONE linter command line, >= 1 `##[error]` annotations, ONE `Found` line whose error count equals the
+# annotations, optionally `Finished in`, optionally run-s's `ERROR: "<script>" exited` line; anything else is a gap
+LINTER_CMD_RE = re.compile(r"^> (?:oxlint|eslint)\b")
+RUNNER_BANNER_RE = re.compile(r"^> (?:run-s|npm-run-all)\b")
+FOUND_RE = re.compile(r"^Found \d+ warnings? and (\d+) errors?\.$")
+FINISHED_RE = re.compile(r"^Finished in \S+ on \d+ files? with \d+ rules? using \d+ threads?\.$")
+RUNS_EXIT_RE = re.compile(r'^ERROR: "([\w:.-]+)" exited with \d+\.$')
+
+
+def annot_pre_ok(pre):
+    """True when the lines before the linter command are EXACTLY `[pkg banner]` or `[pkg banner, run-s/npm-run-all
+    line, pkg banner]` whose last banner's script is one the runner line lists (any other banner is another command)."""
+    if len(pre) == 1:
+        return bool(NPM_BANNER_RE.match(pre[0]))
+    if len(pre) != 3 or not (NPM_BANNER_RE.match(pre[0]) and RUNNER_BANNER_RE.match(pre[1])
+                             and NPM_BANNER_RE.match(pre[2])):
+        return False
+    return pre[2].rsplit(" ", 1)[-1] in pre[1].split()[2:]
+
+
+def annot_gap(step):
+    """(items, gap) of an oxlint/eslint failing step (see the shape above): its annotations as (kind, path, wd), only
+    when the step body is exactly that shape, so a second banner, build output or another tool's line is a gap."""
+    body, wd = step
+    lines = [l.strip() for l in body if l.strip()]
+    cmds = [i for i, l in enumerate(lines) if LINTER_CMD_RE.match(l)]
+    if len(cmds) != 1:
+        return [], "the failing step has not exactly one oxlint/eslint command line"
+    pre, after = lines[:cmds[0]], lines[cmds[0] + 1:]
+    if not annot_pre_ok(pre):
+        return [], "the failing step prints output before its oxlint/eslint command that this parser does not read"
+    items = [m for l in after if (m := lint_match(l)) and m[0] == "annot"]
+    gap = annot_tail(after[len(items):], len(items), pre[-1].rsplit(" ", 1)[-1] if pre else "")
+    if not items or after[:len(items)] != [l for l in after if lint_match(l)]:
+        gap = "the failing step has no oxlint/eslint annotation block right after its command"
+    return ([(k, p, wd) for k, p in items], "") if not gap else ([], gap)
+
+
+def annot_tail(rest, n, script):
+    """"" when `rest` (the lines after the n annotations) is `Found .. N errors.` with N == n, optionally `Finished
+    in ...`, optionally run-s's `ERROR: "<script>" exited with N.` line for the script named in the banner before the
+    linter line; else why not."""
+    found = FOUND_RE.match(rest[0]) if rest else None
+    if not found or int(found.group(1)) != n:
+        return "the oxlint/eslint `Found N errors` line is missing or differs from the annotations parsed"
+    tail = rest[1:]
+    tail = tail[1:] if tail and FINISHED_RE.match(tail[0]) else tail
+    if tail and not (len(tail) == 1 and (m := RUNS_EXIT_RE.match(tail[0])) and m.group(1) == script):
+        return f"the failing step prints output after oxlint/eslint that this parser does not read ({tail[0][:60]!r})"
+    return ""
+
+
 def lint_gap(lines, lint_any):
     """(items, gap) of a job that failed with no pytest count: its lint lines are the whole failure only when the log
     has no unparsed `##[error]` and exactly one failing step whose output is nothing but lint lines."""
@@ -4637,6 +4692,9 @@ def lint_gap(lines, lint_any):
     if unparsed_errors(lines):
         return [], "the job failed but its log has no pytest failed/error count to check the cases against"
     step = failing_step(lines)
+    kinds = {k for l in lines if (m := lint_match(l.strip())) for k in m[:1]}
+    if "annot" in kinds and step is not None:
+        return annot_gap(step) if kinds == {"annot"} else ([], "its log mixes oxlint/eslint annotations and other lint")
     if step is None:
         return [], "the job failed but its log has no single failing step (one exit-code annotation) for its lint lines"
     items, gap = step_lint(step[0])
@@ -4954,6 +5012,11 @@ def resolve_lint_path(kind, rel, wd, repo_files):
         return None
     if kind == "flake8":
         return rel if rel in repo_files else None
+    if kind == "annot":
+        if "/" not in rel and (rel in PATH_REF_GENERIC or len(rel) < PATH_REF_MIN_NAME):
+            return None      # #244's fail-closed rule: a generic or short bare name names nothing in particular
+        if rel in repo_files:
+            return rel
     cands = [f for f in repo_files if f == rel or f.endswith("/" + rel)] if wd is None else \
         [f for f in (f"{wd}/{rel}",) if f in repo_files]
     return cands[0] if len(cands) == 1 else None
