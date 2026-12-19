@@ -4457,7 +4457,9 @@ ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|
 # path), flake8 `pkg/a.py:323:121: E501 ...` (a repo-root-relative path; any plugin code `[A-Z]+\d+`, `.py` or `.pyi`)
 TSC_EXT = r"\.(?:ts|tsx|mts|cts|vue|js|jsx|mjs|cjs)"
 LINT_RES = (("tsc", re.compile(r"^(?:##\[error\])?(\S+?" + TSC_EXT + r")\(\d+,\d+\): error TS\d+")),
-            ("flake8", re.compile(r"^(\S+?\.pyi?):\d+:\d+: [A-Z]+\d+ ")))
+            ("flake8", re.compile(r"^(\S+?\.pyi?):\d+:\d+: [A-Z]+\d+ ")),
+            # oxlint / eslint problem-matcher annotation `##[error]src/a.ts:53:35: msg` (#246): the prefix is required
+            ("annot", re.compile(r"^##\[error\](\S+?" + TSC_EXT + r"):\d+(?::\d+)?: \S")))
 EXIT_RE = re.compile(r"^##\[error\]Process completed with exit code \d+\.?$")
 UPSTREAM_RE = re.compile(r"^##\[error\]upstream failed: \S+ ended '[^']*'(?:, not success)?$")
 # `##[error]` annotations that are not a failure of their own (the step's exit-code summary)
@@ -4637,6 +4639,8 @@ def lint_gap(lines, lint_any):
     if unparsed_errors(lines):
         return [], "the job failed but its log has no pytest failed/error count to check the cases against"
     step = failing_step(lines)
+    if (annots := [m for l in lines if (m := lint_match(l.strip()))]) and all(k == "annot" for k, _ in annots):
+        return [(k, p, step[1] if step else None) for k, p in annots], ""      # #246: the annotations ARE the failures
     if step is None:
         return [], "the job failed but its log has no single failing step (one exit-code annotation) for its lint lines"
     items, gap = step_lint(step[0])
@@ -4954,6 +4958,11 @@ def resolve_lint_path(kind, rel, wd, repo_files):
         return None
     if kind == "flake8":
         return rel if rel in repo_files else None
+    if kind == "annot":
+        if rel in repo_files:
+            return rel
+        if "/" not in rel and (rel in PATH_REF_GENERIC or len(rel) < PATH_REF_MIN_NAME):
+            return None      # #244's fail-closed rule: a generic or short bare name names nothing in particular
     cands = [f for f in repo_files if f == rel or f.endswith("/" + rel)] if wd is None else \
         [f for f in (f"{wd}/{rel}",) if f in repo_files]
     return cands[0] if len(cands) == 1 else None
