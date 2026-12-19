@@ -1433,7 +1433,7 @@ def inflight_members(sts, red=False):
 
 
 LANE = []        # [True|False]: the lane (ours / not ours) of the stack being planned, set by its first eligible PR
-OURS_MEMO = {}   # (pr, head sha) -> (ours, why): stack_ours_why verdict, valid for that head only
+OURS_MEMO = {}   # (pr, head sha) -> (ours, why, transient): stack_ours_why verdict, valid for that head only
 
 
 def lane_clash(n, head):
@@ -1442,8 +1442,8 @@ def lane_clash(n, head):
     self-hosted. A lookup error never sets the lane (nor is memoised): that PR waits for the next build."""
     if (n, head) not in OURS_MEMO:
         OURS_MEMO[n, head] = stack_ours_why([n])
-    ours, why = OURS_MEMO[n, head]
-    if any(k in why for k in LOOKUP_ERRORS):
+    ours, why, transient = OURS_MEMO[n, head]
+    if transient:
         OURS_MEMO.pop((n, head))
         return f"ours lookup failed ({why}); retried next build"
     if not LANE:
@@ -1782,91 +1782,97 @@ def commit_count(n):
     return int(out) if not rc and out.strip().isdigit() else None
 
 
-def commits_complete(n, listed):
-    """pulls/{n}/commits is capped at 250: a list shorter than the PR's own count hides commits (fail closed)."""
+def commits_gap(n, listed):
+    """(why, transient): why is "" when pulls/{n}/commits lists every commit of the PR; it is capped at 250, so a
+    shorter list hides commits (fail closed). transient only when the PR's own count could not be read (a gh error)."""
     want = commit_count(n)
     if want is None or want != listed:
-        note(f"#{n} lists {listed} commits but the PR has {want} (the commits API is capped at 250)")
-        return False
-    return True
+        return f"#{n} lists {listed} commits but the PR has {want} (the commits API is capped at 250)", want is None
+    return "", False
+
+
+def commits_complete(n, listed):
+    why, _ = commits_gap(n, listed)
+    if why:
+        note(why)
+    return not why
 
 
 def bot_commits_why(n):
-    """"" when every non-owner commit of PR n is a github-actions[bot] main-sync merge verified by pure_sync_merge,
-    else the reason. The bot author is NOT signature-checked (its merges are unsigned); the pure-merge check is the
-    control. The owner path of stack_ours trusts login attribution and only for PRs opened by the owner: an open owner
+    """("", False) when every non-owner commit of PR n is a github-actions[bot] main-sync merge verified by
+    pure_sync_merge, else (reason, transient): transient only when a gh call failed. The bot author is NOT
+    signature-checked (its merges are unsigned); the pure-merge check is the control. The owner path of stack_ours trusts login attribution and only for PRs opened by the owner: an open owner
     decision (#150)."""
     owner = REPO.split("/")[0].lower()
     rc, out, _ = gh_api(f"repos/{REPO}/pulls/{n}/commits", "--paginate", "--jq",
                         '.[]|[.sha,.author.login,.committer.login,(.parents|map(.sha)|join(","))]|@tsv')
     if rc:
-        return f"#{n}: commit listing failed (rc {rc})"
+        return f"#{n}: commit listing failed (rc {rc})", True
     rows = out.splitlines()
-    if not commits_complete(n, len(rows)):
-        return f"#{n}: commit list incomplete"
+    if (gap := commits_gap(n, len(rows)))[0]:
+        return gap
     for line in rows:
         sha, a, c, ps = (line.split("\t") + ["", "", "", ""])[:4]
         if a.lower() == owner:
             continue
         if not (a == BOT and c == BOT):
-            return f"#{n}: commit {sha[:9]} is by {a or 'an unknown author'}, not the owner or {BOT}"
+            return f"#{n}: commit {sha[:9]} is by {a or 'an unknown author'}, not the owner or {BOT}", False
         if not pure_sync_merge(sha, ps.split(",")):      # prints the precise reason
-            return f"#{n}: commit {sha[:9]} is not a pure main-sync merge"
-    return ""
+            return f"#{n}: commit {sha[:9]} is not a pure main-sync merge", False
+    return "", False
 
 
 def bot_commits_pure(n):
     """True when bot_commits_why(n) finds nothing; the reason is printed (stderr) otherwise."""
-    why = bot_commits_why(n)
+    why = bot_commits_why(n)[0]
     if why:
         note(why)
     return not why
 
 
 def pr_logins(n, sub, jq):
-    """(logins, reason): reason is set when the lookup failed or answered nothing."""
+    """(logins, reason, transient): reason is set when the lookup failed or answered nothing; transient only when
+    the gh call itself failed (an empty or null login is permanent)."""
     rc, out, _ = gh_api(f"repos/{REPO}/{sub}", "--paginate", "--jq", jq)
     logins = out.split()
     if rc or not logins:
-        return [], f"#{n}: {sub} lookup failed or empty (rc {rc})"
-    return logins, ""
+        return [], f"#{n}: {sub} lookup failed or empty (rc {rc})", bool(rc)
+    return logins, "", False
 
 
 def pr_logins_why(n, owner):
-    """(commit author logins, reason): reason is set unless PR n is opened by the owner and its commit list is
-    readable and complete."""
-    opener, why = pr_logins(n, f"pulls/{n}", ".user.login")
+    """(commit author logins, reason, transient): reason is set unless PR n is opened by the owner and its commit
+    list is readable and complete."""
+    opener, why, transient = pr_logins(n, f"pulls/{n}", ".user.login")
     if why or opener[0].lower() != owner:
-        return [], why or f"#{n} is opened by {opener[0]}, not the owner"
-    logins, why = pr_logins(n, f"pulls/{n}/commits", ".[].author.login")
-    if not why and not commits_complete(n, len(logins)):
-        why = f"#{n}: commit list incomplete"
-    return logins, why
-
-
-LOOKUP_ERRORS = ("lookup failed", "listing failed", "list incomplete")  # transient: never decides a lane
+        return [], why or f"#{n} is opened by {opener[0]}, not the owner", transient
+    logins, why, transient = pr_logins(n, f"pulls/{n}/commits", ".[].author.login")
+    if not why:
+        why, transient = commits_gap(n, len(logins))
+    return logins, why, transient
 
 
 def stack_ours_why(nums):
-    """(ours, why): True only when EVERY PR and EVERY commit in it is the repo owner's (update-branch merges record
-    the owner as author) or a verified bot main-sync merge (pure_sync_merge). Any other author, a null login
-    (unknown), an empty answer or a lookup error is False: self-hosted runners must never run code we did not write
-    (fail closed); `why` is the reason (a lookup error contains one of LOOKUP_ERRORS). No signature is required on the
-    bot path (bot merges are unsigned; the pure-merge check is the control). The owner path trusts login attribution
-    and is limited to PRs opened by the owner: an open owner decision recorded in #150."""
+    """(ours, why, transient): ours is True only when EVERY PR and EVERY commit in it is the repo owner's
+    (update-branch merges record the owner as author) or a verified bot main-sync merge (pure_sync_merge). Any other
+    author, a null login (unknown), an empty answer or a lookup error is False: self-hosted runners must never run
+    code we did not write (fail closed); `why` is the reason, `transient` is True only when a gh call failed (retry
+    later; every other False is permanent). No signature is required on the bot path (bot merges are unsigned; the
+    pure-merge check is the control). The owner path trusts login attribution and is limited to PRs opened by the
+    owner: an open owner decision recorded in #150."""
     owner = REPO.split("/")[0].lower()
     for n in nums:
-        logins, why = pr_logins_why(n, owner)
+        logins, why, transient = pr_logins_why(n, owner)
         if why:
-            return False, why
-        if any(x.lower() != owner for x in logins) and (why := bot_commits_why(n)):
-            return False, why
-    return True, ""
+            return False, why, transient
+        if any(x.lower() != owner for x in logins) and (bot := bot_commits_why(n))[0]:
+            return False, *bot
+    return True, "", False
 
 
 def stack_ours(nums):
     """stack_ours_why's verdict; the reason is printed (stderr) when it is False."""
-    ours, why = stack_ours_why(nums)
+    ours, why, _ = stack_ours_why(nums)
     if why:
         note(why)
     return ours

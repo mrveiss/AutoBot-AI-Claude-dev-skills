@@ -34,7 +34,7 @@ class Backfill(unittest.TestCase):
                        prebuild_prechecks=mock.Mock(side_effect=lambda ok, *a: ok),
                        git=mock.Mock(return_value=(0, "base", "")), sync_members=mock.Mock(side_effect=list),
                        fetch_heads=mock.Mock(), merge_dropping_conflicts=merge, new_id=mock.Mock(return_value="s9"),
-                       stack_ours=mock.Mock(return_value=False), stack_ours_why=mock.Mock(return_value=(False, "")), ejections_state=mock.Mock(return_value={}),
+                       stack_ours=mock.Mock(return_value=False), stack_ours_why=mock.Mock(return_value=(False, "", False)), ejections_state=mock.Mock(return_value={}),
                        finish_build=finish, untested_since=mock.Mock(return_value=""))
         with mock.patch.multiple(SL, **patches), contextlib.redirect_stdout(out):
             try:

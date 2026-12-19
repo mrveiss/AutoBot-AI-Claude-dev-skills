@@ -15,10 +15,10 @@ class Lanes(unittest.TestCase):
     def plan(self, nums, not_ours, mx=8, flaky=()):
         def ours(prs):
             if prs[0] in flaky:
-                return False, f"#{prs[0]}: pulls/{prs[0]} lookup failed or empty (rc 1)"
+                return False, f"#{prs[0]}: pulls/{prs[0]} lookup failed or empty (rc 1)", True
             if prs[0] in not_ours:
-                return False, "08aa20658 is not a 2-parent merge"
-            return True, ""
+                return False, "08aa20658 is not a 2-parent merge", False
+            return True, "", False
         SL.LANE.clear()
         SL.OURS_MEMO.clear()
         out = io.StringIO()
@@ -49,8 +49,33 @@ class Lanes(unittest.TestCase):
         self.assertEqual(SL.LANE, [True])
         self.assertNotIn((5, f"{5:040d}"), SL.OURS_MEMO)
 
+    def test_permanent_empty_login_builds_hosted_and_is_never_deferred_twice(self):
+        why = "#9: pulls/9 lookup failed or empty (rc 0)"
+        with mock.patch.object(SL, "stack_ours_why", return_value=(False, why, False)):
+            first = self.plan_with([9])
+            second = self.plan_with([9], clear=False)
+        self.assertEqual(first, [9])
+        self.assertEqual(second, [9])
+
+    def test_transient_only_when_gh_fails(self):
+        for rc, out, transient in ((0, "", False), (1, "", True)):
+            with mock.patch.object(SL, "gh_api", return_value=(rc, out, "")):
+                ours, why, flag = SL.stack_ours_why([9])
+            self.assertEqual((ours, bool(why), flag), (False, True, transient))
+
+    def plan_with(self, nums, clear=True):
+        if clear:
+            SL.LANE.clear()
+            SL.OURS_MEMO.clear()
+        else:
+            SL.LANE.clear()          # a later build: the lane is re-chosen, the memo (same head) is kept
+        patches = dict(pr_facts=mock.Mock(side_effect=lambda n: {"headRefOid": f"{n:040d}"}),
+                       check_pr=mock.Mock(return_value=[]), behind_by=mock.Mock(return_value=0))
+        with mock.patch.multiple(SL, **patches), contextlib.redirect_stdout(io.StringIO()):
+            return [n for n, _ in SL.plan_prs(nums, 8, lanes=True)[0]]
+
     def test_memo_is_keyed_on_the_head(self):
-        calls = mock.Mock(return_value=(True, ""))
+        calls = mock.Mock(return_value=(True, "", False))
         with mock.patch.object(SL, "stack_ours_why", calls):
             SL.OURS_MEMO.clear()
             SL.lane_clash(7, "a" * 40)
