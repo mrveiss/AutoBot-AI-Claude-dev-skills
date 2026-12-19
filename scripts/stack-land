@@ -45,8 +45,8 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 (STATE/_scratch/repo, objects borrowed from the main checkout read-only); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
-import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, subprocess, sys
-import tempfile, time, uuid
+import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, signal, stat
+import subprocess, sys, tempfile, time, uuid
 import urllib.parse
 from pathlib import Path
 
@@ -74,8 +74,8 @@ RED_LABEL = os.environ.get("STACK_LAND_RED_LABEL", "ci-red")
 STACK_MAX = int(os.environ.get("STACK_LAND_MAX", "8"))   # stack size, separate from the pre-flight slot width
 LANDING_RULES_POINTER = "Rules for landing, CI and PRs: docs/landing-rules.md (dev-skills repo; the rulebook)."
 # Regenerated shared files (#158): two members that both change one conflict by construction, and a hand merge of a
-# generated file is wrong anyway. A conflict confined to these defers the LATER member to the next stack (regen
-# execution is off until #181). ONE home: stack_regen.py.
+# generated file is wrong anyway. A conflict confined to these defers the LATER member to the next stack unless regen
+# is configured (STACK_LAND_REGEN_RECIPE + STACK_LAND_REGEN_SANDBOX, #180, see regen_config). ONE home: stack_regen.py.
 _PC = []
 _MODS = {}
 
@@ -150,7 +150,7 @@ def scrub_git_env():
 def git(*a, check=False, timeout=None):
     scrub_git_env()
     ident = ["-c", "user.name=mrveiss", "-c", "user.email=mrveiss@users.noreply.github.com",
-             "-c", "core.hooksPath=/dev/null"]
+             "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
     cmd, limit = ["git", "-C", str(SCRATCH), *ident, *a], git_timeout(timeout)
     if limit is not None and limit <= 0:
         raise subprocess.TimeoutExpired(cmd, 0)
@@ -199,6 +199,230 @@ def reset_scratch():
     git("clean", "-fdxq")
 
 
+# ---------------------------------------------------------------- regen of generated-file conflicts (#180)
+# A conflict confined to GENERATED_FILES is resolved by regenerating, not deferred, ONLY when BOTH are configured; unset
+# keeps the #158 defer (no default: nothing runs until an operator opts in). The recipe is NOT in stack-land: it is a
+# script the TARGET repo ships, named by STACK_LAND_REGEN_RECIPE (a repo-relative path), read from origin/main (never
+# from a PR tree) and only at mode 100755. It runs PR code, so it runs only behind STACK_LAND_REGEN_SANDBOX, an argv
+# prefix (the #181 sandbox); without one nothing runs. The recipe runs on a .git-less export of the merged tree; only
+# GENERATED_FILES are read back (O_NOFOLLOW) and staged into the index.
+# NOTE: --plan goes through merge_chain too, so it runs the recipe when configured.
+REGEN_TIMEOUT = float(os.environ.get("STACK_LAND_REGEN_TIMEOUT", "600"))
+REGEN_ENV_KEEP = ("PATH", "LANG", "LC_ALL")
+
+
+def regen_config():
+    """(recipe path in the target repo, sandbox argv prefix) when both are set and well formed, else None (= defer)."""
+    recipe = os.environ.get("STACK_LAND_REGEN_RECIPE", "").strip()
+    try:
+        sandbox = shlex.split(os.environ.get("STACK_LAND_REGEN_SANDBOX", ""))
+    except ValueError:
+        return None
+    return (recipe, sandbox) if recipe and sandbox and not recipe.startswith("/") and ".." not in recipe.split("/") \
+        else None
+
+
+def regen_recipe_blob(recipe):
+    """(blob bytes, "") of the recipe exactly as origin/main holds it, mode 100755 only (a symlink, or a path through a
+    symlinked directory, is no such blob); else (b"", why)."""
+    rc, out, _ = git("ls-tree", "origin/main", "--", recipe)
+    meta = out.split("\t", 1)[0].split() if rc == 0 and out else []
+    if len(meta) != 3 or meta[0] != "100755" or meta[1] != "blob":
+        return b"", f"recipe {recipe} is not an executable (100755) file on origin/main"
+    scrub_git_env()
+    try:
+        r = subprocess.run(["git", "-C", str(SCRATCH), "cat-file", "blob", meta[2]], capture_output=True,
+                           timeout=GIT_STEP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return b"", f"recipe {recipe} read timed out"
+    return (r.stdout, "") if r.returncode == 0 else (b"", f"recipe {recipe} unreadable on origin/main")
+
+
+def regen_wait(proc):
+    """True when `proc` exited within REGEN_TIMEOUT. The leader is NOT reaped (WNOWAIT), so its pid, which is also the
+    process group id, cannot be reused before the caller kills the group."""
+    deadline = time.time() + REGEN_TIMEOUT
+    while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def regen_exec(argv, work, env, tmp):
+    """Run argv in `work` in its own session, output to files (a grandchild holding a pipe cannot hang us). The whole
+    process group is killed before the leader is reaped, on timeout and after a normal exit.
+    (returncode or None on timeout, stderr tail)."""
+    with open(Path(tmp) / "out", "wb") as out, open(Path(tmp) / "err", "wb") as err:
+        proc = subprocess.Popen(argv, cwd=work, env=env, stdout=out, stderr=err, start_new_session=True)
+        done = regen_wait(proc)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        code = proc.wait()
+    return (code if done else None), regen_err_tail(tmp)
+
+
+CONTROL_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])"
+                        r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def regen_err_tail(tmp):
+    """The last 160 bytes of the recipe's stderr, read without following a symlink, ANSI escapes and control
+    characters (all but \\n and \\t) stripped: it goes into a refusal message."""
+    try:
+        raw = regen_read(tmp, "err") or b""
+    except OSError:
+        return ""
+    return CONTROL_RE.sub("", raw[-160:].decode("utf-8", "replace")).strip()
+
+
+def regen_run(recipe, sandbox, work, tmp):
+    """Run the base-tree recipe in `work` (a .git-less export) under the sandbox prefix with a scrubbed env, bounded.
+    "" or why."""
+    blob, why = regen_recipe_blob(recipe)
+    if why:
+        return why
+    script = Path(tmp) / "recipe"
+    script.write_bytes(blob)
+    script.chmod(0o700)
+    env = {k: os.environ[k] for k in REGEN_ENV_KEEP if k in os.environ} | {"HOME": tmp}
+    try:
+        code, err = regen_exec([*sandbox, str(script)], work, env, tmp)
+    except OSError as e:
+        return f"regen recipe did not run: {type(e).__name__}"
+    if code is None:
+        return f"regen recipe timed out after {REGEN_TIMEOUT:g}s"
+    return "" if code == 0 else f"regen recipe exited {code}: {err}"
+
+
+def regen_read(work, rel):
+    """The bytes of work/rel, read through O_NOFOLLOW file descriptors only: every parent is opened as a directory
+    relative to its parent's fd and the file as a regular file, so a symlink swapped in at ANY component, at ANY
+    moment, is an error (never followed). None when the file does not exist; OSError for anything unsafe."""
+    *parents, leaf = Path(rel).parts
+    fds = [os.open(work, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)]
+    try:
+        for part in parents:
+            fds.append(os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fds[-1]))
+        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fds[-1])
+        fds.append(fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{rel} is not a regular file")
+        with os.fdopen(os.dup(fd), "rb") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def regen_symlinked(files):
+    """The first tracked symlink that IS a generated path or one of its parent directories in the merge index (an
+    unrelated symlink beside them does not count), else ""."""
+    paths = {"/".join(Path(f).parts[:i]) for f in GENERATED_FILES for i in range(1, len(Path(f).parts) + 1)}
+    for line in sorted(git("ls-files", "-s", "--", *sorted(paths))[1].splitlines()):
+        meta, _, path = line.partition("\t")
+        if meta.startswith("120000 ") and path in paths:
+            return path
+    return ""
+
+
+def regen_index_mode(path):
+    """The mode the index holds for `path` (100644 for a path new to it); other modes are refused by the caller."""
+    row = git("ls-files", "-s", "--", path)[1].split()
+    return row[0] if row else "100644"
+
+
+def regen_stage(work, files):
+    """Put the recipe's GENERATED_FILES into the INDEX only, via hash-object + update-index (no write to the scratch
+    worktree: a path component of it may be a symlink). The index mode is kept. "" or why."""
+    for f in GENERATED_FILES:
+        try:
+            data = regen_read(work, f)
+        except OSError as e:
+            return f"regen output {f} is unsafe ({type(e).__name__})"
+        if data is None:
+            if f in files:
+                return f"regen did not leave {f} as a regular file"
+            continue
+        mode = regen_index_mode(f)
+        if mode not in ("100644", "100755"):
+            return f"{f} has index mode {mode}"
+        scrub_git_env()
+        r = subprocess.run(["git", "-C", str(SCRATCH), "hash-object", "-w", "--stdin"], input=data,
+                           capture_output=True, timeout=GIT_STEP_TIMEOUT)
+        sha = r.stdout.decode("ascii", "replace").strip()
+        if r.returncode or git("update-index", "--add", "--cacheinfo", f"{mode},{sha},{f}")[0]:
+            return f"could not stage {f}"
+    return ""
+
+
+def regen_deviation(head0, tree0):
+    """"" when HEAD and the index tree are exactly as before the recipe and only GENERATED_FILES differ in the
+    worktree (tracked or untracked); else why. Defence in depth: the recipe never sees .git."""
+    if git("rev-parse", "HEAD")[1] != head0 or git("write-tree")[1] != tree0:
+        return "regen moved HEAD or the index"
+    rc, out, _ = git("status", "--porcelain=v1", "--untracked-files=all")
+    if rc:
+        return "could not read the scratch status after regen"
+    stray = [l[3:] for l in out.splitlines() if l.startswith("??") or l[1:2] != " "]
+    bad = next((p for p in stray if p not in GENERATED_FILES), None)
+    return f"regen changed non-generated file {bad}" if bad else ""
+
+
+def regen_resolve(files):
+    """Finish the merge in progress, whose conflict is confined to `files`: take our side, run the target's recipe on
+    a .git-less export of the merged tree, stage only GENERATED_FILES into the index, commit. "" on success, else why
+    not (the caller aborts the merge). A tracked symlink on a generated path or parent refuses before anything runs."""
+    cfg = regen_config()
+    if not cfg:
+        return "regen not configured"
+    if link := regen_symlinked(files):
+        return f"{link} is a tracked symlink on a generated path"
+    if rc := git("checkout", "--ours", "--", *files)[0] or git("add", "--", *files)[0]:
+        return f"could not take our side of {files[0]} (git rc {rc})"
+    head0, tree0 = git("rev-parse", "HEAD")[1], git("write-tree")[1]
+    with tempfile.TemporaryDirectory(prefix="stack-regen-") as tmp:
+        work = Path(tmp) / "tree"
+        if git("checkout-index", "-a", "-f", f"--prefix={work}/")[0]:
+            return "could not export the merge tree for the recipe"
+        why = regen_run(*cfg, work, tmp) or regen_deviation(head0, tree0) or regen_stage(work, files)
+    if why:
+        return why
+    if git("commit", "--no-edit")[0] or git("reset", "-q", "--hard")[0]:
+        return "could not commit the regenerated merge"
+    return ""
+
+
+def regen_ok(files):
+    """True when a merge conflict on `files` was resolved by regeneration (False: not configured / not generated-only
+    / the regen failed, so today's defer, DROPPED or REFUSED applies)."""
+    return bool(regen_config() and files and all(f in GENERATED_FILES for f in files)
+                and not regen_resolve(files))
+
+
+def merge_member(n, head, msg, regen_allowed, conflict_files=None):
+    """No-ff merge PR head into the scratch tip. (generated files regenerated, "") on success (the list is empty for a
+    clean merge); (None, why) on a conflict, the merge aborted. A conflict confined to GENERATED_FILES after an earlier
+    member regenerates (#180) when configured."""
+    rc, out, err = git("merge", "--no-ff", "-m", msg, head)
+    if not rc:
+        return [], ""
+    if DIRTY_SCRATCH_RE.search(out + err):
+        die(f"SETUP INFRA: the scratch repo is dirty after reset+clean, this is not a PR conflict (#{n}): "
+            f"{(out + err).strip()[:200]}", 4)
+    files = git("diff", "--name-only", "--diff-filter=U")[1].split()
+    if conflict_files is not None:
+        conflict_files.extend(files)
+    if regen_allowed and regen_ok(files):
+        return files, ""
+    git("merge", "--abort")
+    return None, (out + " " + err).strip()[:300]
+
+
 def merge_chain(base, prs, conflict_files=None):
     """No-ff merge of each PR head into the running tip, as GitHub's 'Create a merge commit' does.
     Returns (steps, conflict) where conflict is None or (pr, reason); steps cover the PRs that merged cleanly.
@@ -214,19 +438,13 @@ def merge_chain(base, prs, conflict_files=None):
         f = pr_facts(n)
         msg = f"Merge pull request #{n} from {f['headRepositoryOwner']['login']}/{f['headRefName']}\n\n{f['title']}"
         before = git("rev-parse", "HEAD")[1]
-        rc, out, err = git("merge", "--no-ff", "-m", msg, head)
-        if rc:
-            if DIRTY_SCRATCH_RE.search(out + err):
-                die(f"SETUP INFRA: the scratch repo is dirty after reset+clean, this is not a PR conflict (#{n}): "
-                    f"{(out + err).strip()[:200]}", 4)
-            if conflict_files is not None:
-                conflict_files.extend(git("diff", "--name-only", "--diff-filter=U")[1].split())
-            git("merge", "--abort")
-            return steps, (n, (out + " " + err).strip()[:300])
+        regen, stop = merge_member(n, head, msg, bool(steps), conflict_files)
+        if regen is None:
+            return steps, (n, stop)
         if git("rev-parse", "HEAD")[1] == before:
             return steps, (n, "head is already contained in the running tip (nothing to merge)")
         steps.append({"pr": n, "head": head, "merge_sha": git("rev-parse", "HEAD")[1],
-                      "tree": git("rev-parse", "HEAD^{tree}")[1]})
+                      "tree": git("rev-parse", "HEAD^{tree}")[1], **({"regen": regen} if regen else {})})
     return steps, None
 
 
@@ -4157,6 +4375,63 @@ def merged_after_timeout(n, head):
     return False
 
 
+def regen_sync_head(s, expected):
+    """Land time, for a member the build regenerated (#180): its head would conflict on main in a generated file, so
+    build the sync commit (main merged in + the target's regen) in scratch and require its tree to EQUAL the tree this
+    stack tested at the position. Only then push it to the member's branch and carry the approve; a regen that
+    differs by one byte pushes nothing. Returns (new head, "") or ("", refusal reason)."""
+    n, head = s["pr"], s["head"]
+    f = pr_facts(n)
+    if f.get("isCrossRepository"):
+        return "", "fork head has no push access for the regen sync"
+    ensure_scratch()
+    fetch_heads([(n, head)])
+    reset_scratch()
+    if git("checkout", "-q", "-f", "--detach", head)[0]:
+        return "", "could not check out the member head in scratch"
+    rc, _, _ = git("merge", "--no-ff", "-m", f"Merge branch 'main' into {f['headRefName']}", expected)
+    if rc:
+        files = git("diff", "--name-only", "--diff-filter=U")[1].split()
+        if not regen_ok(files):
+            git("merge", "--abort")
+            return "", "main merges into the head with a non-generated conflict or the regen failed"
+    tree = git("rev-parse", "HEAD^{tree}")[1]
+    if tree != s["tree"]:
+        return "", f"regenerated tree {tree[:9]} != tested tree {s['tree'][:9]} at this position"
+    return regen_push(n, head, f["headRefName"])
+
+
+def regen_push(n, head, ref):
+    """Push scratch HEAD (the verified sync commit) to the member branch, wait for GitHub to report it, carry the
+    approve. ("new head", "") or ("", why)."""
+    sha = git("rev-parse", "HEAD")[1]
+    if git("push", "origin", f"HEAD:refs/heads/{ref}", timeout=PUSH_STEP_TIMEOUT)[0]:
+        return "", "push of the regen sync commit failed"
+    new = wait_for_synced_head(n, head)
+    if new != sha:
+        return "", f"head did not move to the pushed sync commit {sha[:9]} within {SYNC_WAIT}s"
+    pc()._carry_after_sync(n, head)
+    if not pc().review_ok(n, {"headRefOid": new}):
+        return "", f"approve did not carry across the regen sync to {new[:9]}"
+    return new, ""
+
+
+def regen_land_sync(st, s, expected):
+    """"" when member `s` needs no regen sync or got it, else the refusal (the member does not merge)."""
+    if not s.get("regen") or s.get("regen_synced"):
+        return ""
+    try:
+        new, why = regen_sync_head(s, expected)
+    except (SystemExit, OSError) as e:  # die() in a scratch step: refuse, never escape
+        new, why = "", f"scratch step failed ({type(e).__name__})"
+    if why:
+        return f"#{s['pr']} refused by gate regen-sync: {why}"
+    s["head"], s["regen_synced"] = new, True
+    save(st)
+    say(f"regen-synced #{s['pr']}: head -> {new[:9]} (tree equals the tested tree, approve carried)")
+    return ""
+
+
 def merge_pr(n, head):
     """None when PR n is merged at `head`, else why not. A merge call that timed out is re-read: it may have landed."""
     reread = merged_despite_error
@@ -4251,7 +4526,7 @@ def land_one(st, s, tree_check=True):
     n = s["pr"]
     expected = st.get("expected_main") or st["base"]
     try:
-        why = merge_refusal(s, expected) or merge_pr(n, s["head"])
+        why = merge_refusal(s, expected) or regen_land_sync(st, s, expected) or merge_pr(n, s["head"])
     except subprocess.TimeoutExpired as e:
         return f"#{n} refused by gate step-timeout: {step_timeout_msg(e)}; check #{n} on GitHub before re-running"
     if why:
