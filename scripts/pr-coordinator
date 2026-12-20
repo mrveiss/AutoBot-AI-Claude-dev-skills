@@ -2481,7 +2481,9 @@ INFRA_PATTERNS = [re.compile(x) for x in (
     r"No space left on device", r"Failed to download action", r"Unable to resolve action",
     r"Failed to connect to \S+ port \d+.*(timed out|Connection refused|Could not connect to server)",
     r"unable to access '[^']*':.*Could not connect to server", r"RPC failed; curl \d+",
-    r"protocol error: bad pack header", r"fatal: .*Connection reset by peer")]
+    r"protocol error: bad pack header", r"fatal: .*Connection reset by peer",
+    r"##\[error\](Internal )?Server Error", r"##\[error\].*\bHTTP (50[0-4])\b",    # a GitHub 5xx on any job (#61)
+    r"failed to set up container networking", r"Cannot connect to the Docker daemon")]
 # Test-failure evidence anywhere in the tail vetoes an infra verdict.
 CODE_FAILURE = re.compile(r"^FAILED \S+::|\b\d+ failed\b|AssertionError|No export is defined on the .* mock|error TS\d+|"
                           r"Test Files +\d+ failed|Tests +\d+ failed|^E {3}", re.M)
@@ -3509,10 +3511,12 @@ def _tree_why(p, deps, open_now):
 
 
 def _red_why(p, red, parked, seen):
+    """'red' while a required check fails at this head. The page memory `<n>:red:<head>` only keeps the owner from being
+    paged twice: once no required check fails (re-run green, cancelled, advisory only) it is dropped and the PR is
+    eligible again, so an infra or already-cleared red never parks it until a new push (#61)."""
     if red and not parked:
         return "red"
-    if not parked and f"{p['number']}:red:{p['headRefOid']}" in seen:   # paged red at THIS head: keep it visible
-        return "red at this head (owner paged); waits for a new head"
+    seen.pop(f"{p['number']}:red:{p['headRefOid']}", None)
     return ""
 
 
@@ -3619,7 +3623,7 @@ def _has_red(p):
                and (c.get("name") or c.get("context")) not in PARKING_ARTIFACTS for c in ctx)
 
 
-def _would_gate(p, r, rv, deps, open_now, seen):
+def _would_gate(p, r, rv, deps, open_now):
     """Cheap, side-effect-free test: would admission_why reach the review and proof gates for p (so their reads
     are worth prefetching)? A wrong "no" only leaves those reads to the serial pass; it never adds a call."""
     n, head, parked = p["number"], p["headRefOid"], is_parked(p)
@@ -3630,7 +3634,7 @@ def _would_gate(p, r, rv, deps, open_now, seen):
         return False
     if any(d in open_now for d in deps.get(str(n), [])):
         return False
-    return parked or not (_has_red(p) or f"{n}:red:{head}" in seen)
+    return parked or not _has_red(p)
 
 
 def _prefetch_review(p, rv):
@@ -3683,7 +3687,7 @@ def prefetch_reads(prs, r, deps, open_now, seen, log):
     jobs = []
     for p in prs:
         rv = r.hgetall(f"lg:pr:{p['number']}")
-        jobs.append((p, rv, _would_gate(p, r, rv, deps, open_now, seen), seen))
+        jobs.append((p, rv, _would_gate(p, r, rv, deps, open_now), seen))
     live = [j for j in jobs if not j[0].get("unreadable")]
     print(f"read phase: {len(live)} PRs, {READ_WORKERS} workers, budget {READ_BUDGET_SECS}s", flush=True)
     t0, calls0 = time.monotonic(), API_CALLS["n"]

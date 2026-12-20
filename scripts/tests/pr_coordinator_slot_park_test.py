@@ -351,7 +351,8 @@ class AdmissionOrder(unittest.TestCase):
 
     def test_non_parked_red_still_excluded(self):
         self.assertEqual(self.why(self.mk(10)), "red")
-        self.assertIn("red at this head", self.why(self.mk(11), red=(), seen=[f"11:red:{HEAD}"]))
+        # #61: a cleared red is not sticky
+        self.assertEqual(self.why(self.mk(11), red=(), seen=[f"11:red:{HEAD}"]), "")
 
     def test_plain_draft_still_excluded(self):
         p = self.mk(10); p["isDraft"] = True
