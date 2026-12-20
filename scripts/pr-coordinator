@@ -3124,12 +3124,16 @@ def kept_slots(held, open_nums, r, release=()):
     keep = [n for n, h in held.items() if h.get("by") == ME and n in open_nums and n not in release
             and not r.exists(f"lg:hold:pr:{n}")]
     for n in keep:
+        # re-arm keeps the hold's own reason; the coordinator holds it (#112)
         if not DRY and r.ttl(f"lg:hold:ci-slot:{n}") < 3600:
-            sh(str(S / "ledger"), "--as", ME, "hold", f"ci-slot:{n}", "FIFO slot (pr-coordinator)", "--ttl", "6h")
+            sh(str(S / "ledger"), "--as", ME, "hold", f"ci-slot:{n}",
+               held[n].get("reason") or SLOT_REASON, "--ttl", "6h")
     return keep
 
 
 CI_PROCESS_LABELS = {"ci", "infrastructure"}
+CI_REASON_MARKER = "[ci]"    # a hold reason starting with this marks a CI-process slot; a bare "CI" substring does not
+SLOT_REASON = "FIFO slot (pr-coordinator)"
 
 
 def slot_trim_key(p, hold, seen):
@@ -3137,7 +3141,7 @@ def slot_trim_key(p, hold, seen):
     priority), then a PR whose pre-flight run is in progress, then arrival order (admission_key)."""
     reason = (hold or {}).get("reason") or ""
     labels = {l["name"] for l in (p.get("labels") or {}).get("nodes", [])}
-    ci = bool(labels & CI_PROCESS_LABELS) or "CI" in reason
+    ci = bool(labels & CI_PROCESS_LABELS) or reason.lower().startswith(CI_REASON_MARKER)
     owner = bool(reason) and "FIFO slot" not in reason
     return (not ci, not owner, not preflight_on(p, seen), admission_key(p))
 
@@ -3817,7 +3821,7 @@ def main():
         if n not in held:
             log.append(f"hold ci-slot:{n}")
             if not DRY:
-                sh(str(S / "ledger"), "--as", ME, "hold", f"ci-slot:{n}", "FIFO slot (pr-coordinator)", "--ttl", "6h")
+                sh(str(S / "ledger"), "--as", ME, "hold", f"ci-slot:{n}", SLOT_REASON, "--ttl", "6h")
     held_prs = {p["number"] for p in prs if r.exists(f"lg:hold:pr:{p['number']}")}
     sync_land_next_labels(prs, order, unpark_failed, log, held_prs, running_stack_members())
 

@@ -539,7 +539,8 @@ HOLD_NAMES = ("merges", "trainmaster")      # the scopes without a number
 SCOPES_TEXT = ("`pr <n>`, `pr:<n>` or `'#<n>'` (quote it: an unquoted # starts a shell comment) (stored as pr:<n>), "
                "`ci-slot <n>`, `merges` or `trainmaster`")
 HOLD_USAGE = (f"hold scope: {SCOPES_TEXT}; the words after the scope are joined with spaces into the reason; "
-              "a hold under any other scope blocks nothing, so it is refused")
+              "a hold under any other scope blocks nothing, so it is refused; "
+              "start a `ci-slot` reason with `[ci]` to rank it as CI-process")
 UNHOLD_USAGE = (f"unhold scope: {SCOPES_TEXT}; a hold stored under a legacy spelling (shown IGNORED by `holds`) "
                 "is released by that raw spelling")
 HOLD_ARGS = ((("words",), {"nargs": "+", "metavar": "SCOPE REASON", "variadic": True}), (("--ttl",), {"default": "2h"}),
