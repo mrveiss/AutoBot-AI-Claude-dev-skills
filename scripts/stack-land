@@ -3780,6 +3780,39 @@ def report_targeted(n, out, verdict, dirty):
         print(f"WARNING #{n}: throwaway worktree {w} is DIRTY and was NOT removed (no --force)", file=sys.stderr)
 
 
+PRECHECK_RED_FILE = STATE / "precheck-red.json"       # {head sha: {pr, verdict, at}} of heads the pre-check failed
+PRECHECK_RED_TTL_H = env_float("STACK_LAND_PRECHECK_RED_TTL_H", 72)      # a record older than this is ignored (#267)
+
+
+def precheck_red_read():
+    """The recorded failing heads still inside the TTL; an unreadable file reads as none (a rerun is merely slower)."""
+    try:
+        rec = json.loads(PRECHECK_RED_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    cut = (datetime.datetime.now() - datetime.timedelta(hours=PRECHECK_RED_TTL_H)).isoformat(timespec="seconds")
+    return {h: r for h, r in rec.items() if isinstance(r, dict) and str(r.get("at", "")) >= cut}
+
+
+def precheck_red_record(head, n, verdict):
+    """Remember that PR n at `head` failed its targeted pre-check, so the same head is not run again (#267)."""
+    rec = precheck_red_read()
+    rec[head] = {"pr": n, "verdict": verdict[:300], "at": datetime.datetime.now().isoformat(timespec="seconds")}
+    STATE.mkdir(parents=True, exist_ok=True)
+    pc().write_atomic(PRECHECK_RED_FILE, json.dumps(rec))
+
+
+def known_red_verdict(n):
+    """`fail known-red ...` (and the SKIPPED line) when PR n's current head already failed the pre-check, else ""."""
+    head = pr_facts(n)["headRefOid"]
+    rec = precheck_red_read().get(head)
+    if not rec:
+        return ""
+    print(f"SKIPPED #{n}: head {head[:9]} already failed the targeted pre-check ({rec['verdict']}); "
+          f"record {PRECHECK_RED_FILE.name}, no re-run until a new head")
+    return f"fail known-red {head[:9]}: {rec['verdict']}"
+
+
 def targeted_run(nums):
     """One PR at a time (CI gets the host first: a busy host stops the run). {pr: verdict}."""
     _, miss = precheck_env()
@@ -3787,7 +3820,11 @@ def targeted_run(nums):
         precheck_unreachable("missing environment " + ", ".join(miss))
     res = {}
     for n in nums:
-        res[n] = targeted_one(n)
+        res[n] = known_red_verdict(n)
+        if not res[n]:
+            res[n] = targeted_one(n)
+            if res[n].startswith("fail"):
+                precheck_red_record(pr_facts(n)["headRefOid"], n, res[n])
         print(f"#{n}: {res[n]}")
     return res
 
