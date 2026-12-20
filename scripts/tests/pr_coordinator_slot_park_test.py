@@ -58,6 +58,12 @@ class KeptSlots(Base):
         PC.kept_slots(self.HELD, {1}, FakeR(ttl=7200))
         self.assertEqual(self.calls, [])
 
+    def test_rearm_keeps_original_reason(self):   # #112
+        held = {1: {"by": PC.ME, "reason": "owner priority"}, 2: {"by": PC.ME}}
+        PC.kept_slots(held, {1, 2}, FakeR(ttl=100))
+        self.assertIn("owner priority", next(c for c in self.calls if "ci-slot:1" in c))
+        self.assertIn(PC.SLOT_REASON, next(c for c in self.calls if "ci-slot:2" in c))
+
 
 class KeptSlotReleases(Base):
     HELD = {1: {"by": PC.ME}, 2: {"by": PC.ME}}

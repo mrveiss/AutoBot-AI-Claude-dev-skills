@@ -31,13 +31,17 @@ class SlotTrim(unittest.TestCase):
 
     def test_ci_process_first(self):
         held = {10: FIFO, 20: FIFO, 30: FIFO, 40: FIFO}
-        held[40] = {"reason": "FIFO slot, CI fix"}
+        held[40] = {"reason": "[ci] FIFO slot, fix"}
         prs = [pr(10), pr(20), pr(30, "infrastructure"), pr(40)]
         self.assertEqual(self.trim(prs, held, 2), [30, 40])
 
     def test_explicit_reason_above_fifo(self):
         held = {10: FIFO, 20: {"reason": "owner priority"}, 30: FIFO}
         self.assertEqual(self.trim([pr(n) for n in held], held, 2), [20, 10])
+
+    def test_bare_ci_substring_is_not_ci_tier(self):   # #112
+        held = {10: FIFO, 20: {"reason": "FIFO slot, CI fix"}}
+        self.assertEqual(self.trim([pr(10), pr(20)], held, 1), [10])
 
     def test_inprogress_preflight_kept_over_lower_priority(self):
         held = {10: FIFO, 20: FIFO, 30: FIFO}
