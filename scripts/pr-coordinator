@@ -3124,7 +3124,8 @@ def kept_slots(held, open_nums, r, release=()):
     keep = [n for n, h in held.items() if h.get("by") == ME and n in open_nums and n not in release
             and not r.exists(f"lg:hold:pr:{n}")]
     for n in keep:
-        if not DRY and r.ttl(f"lg:hold:ci-slot:{n}") < 3600:   # re-arm keeps the hold's own reason and holder (#112)
+        # re-arm keeps the hold's own reason; the coordinator holds it (#112)
+        if not DRY and r.ttl(f"lg:hold:ci-slot:{n}") < 3600:
             sh(str(S / "ledger"), "--as", ME, "hold", f"ci-slot:{n}",
                held[n].get("reason") or SLOT_REASON, "--ttl", "6h")
     return keep
