@@ -114,10 +114,11 @@ LOW_QUOTA = False   # set per tick by rate_snapshot(); True skips the non-essent
 # Every live pass takes this lock itself (#57). It must NOT be the loop's `flock -n /tmp/pr-coordinator.lock` file:
 # flock(1) holds that one on its own open file description, so a second flock() on the same path would always block.
 LOCK_PATH = os.environ.get("PR_COORDINATOR_PASS_LOCK", "/tmp/pr-coordinator.pass.lock")
-USAGE = """usage: pr-coordinator [--dry | --proof-check PR | --dispatch PR | --findings-gate PR |
+USAGE = """usage: pr-coordinator [--dry | --sweep-pr-events | --proof-check PR | --dispatch PR | --findings-gate PR |
                       --carried-preflight PR | --preflight-admit PR | -h | --help]
   (no args)           one live coordinator pass (takes the pass lock)
   --dry               read-only pass, no lock
+  --sweep-pr-events   cancel every active pull_request-event run after the cutover (CI is dispatch-only), no lock
   --proof-check PR    validate PR's requirement-proof table, no lock
   --dispatch PR       legacy per-PR CI (L4.1: stack runs only): dispatch CI for one slot PR's head;
                       3 = PR holds no slot
@@ -817,6 +818,29 @@ def cancel(run_id, branch, n, reason, log, event=""):
     if not DRY:
         time.sleep(1)
         sh(str(S / "ci-cancel"), run_id, ME, reason, branch, str(n), event)
+
+
+#: Event names whose runs are never slot runs once ci.yml is dispatch-only (slot runs are workflow_dispatch) (#85).
+PR_EVENTS = frozenset(os.environ.get("PR_COORDINATOR_PR_EVENTS", "pull_request").split(","))
+#: At most this many `ci-parked` PRs are unparked per pass after the cutover; each fires ready_for_review (#85).
+UNPARK_PER_PASS = int(os.environ.get("PR_COORDINATOR_UNPARK_PER_PASS", "10"))
+
+
+def pr_event_sweep(runs, prs, log):
+    """After the cutover every active pull_request-event run is non-slot, on a slot branch too: a pre-cutover branch
+    still carries its own pull_request workflows and each PR event floods CI. Cancelled through ci-cancel (#85)."""
+    for rid, branch, sha, event, repo in runs:
+        if event in PR_EVENTS and not is_protected(branch, repo):
+            cands = attribute_run(branch, sha, repo, prs)
+            cancel(rid, branch, cands[0]["number"] if len(cands) == 1 else "-",
+                   f"cutover: {event} run on a dispatch-only CI", log, event)
+
+
+def load_recent():
+    """Fill RECENT from the last pass's recent-cancels.json (entries younger than 10 minutes)."""
+    path = STATE / "recent-cancels.json"
+    if path.exists():
+        RECENT.update({k: v for k, v in json.loads(path.read_text(encoding="utf-8")).items() if time.time() - v < 600})
 
 
 def preboard_failures(res):
@@ -3289,12 +3313,17 @@ def unpark_phase(prs, slots, log, seen=None, attention=None):
     `ci-parked` PR is unparked once. A release promotion is never parked (a draft cannot merge) and is unparked whenever parked. Unreadable cutover: do nothing. A draft without the label is the author's own and
     is never touched. Returns the admitted PRs whose unpark failed."""
     attention = [] if attention is None else attention
-    failed, cut, state = set(), cutover_state(), {"label_made": False}
+    failed, cut, state, paced = set(), cutover_state(), {"label_made": False}, 0
     if cut is None:
         return failed
     for p in prs:
         n = p["number"]
         if is_parked(p) and (n in slots or cut or is_release_promotion(p)):
+            bulk = n not in slots and not is_release_promotion(p)       # slot and promotion unparks are never paced
+            if bulk and paced >= UNPARK_PER_PASS:
+                log.append(f"unpark #{n} deferred: {UNPARK_PER_PASS} unparked this pass, the rest next pass (#85)")
+                continue
+            paced += bulk
             log.append(f"unpark #{n} ({'admitted to a slot' if n in slots else 'cutover: parking is over'}): gh pr ready, drop {PARK_LABEL}")
             if not DRY and not _unpark(n, p, log, attention):
                 failed.add(n)
@@ -3816,9 +3845,7 @@ def main():
     seen_path = STATE / "notified.json"
     seen = json.loads(seen_path.read_text(encoding="utf-8")) if seen_path.exists() else {}
     recent_path = STATE / "recent-cancels.json"
-    if recent_path.exists():
-        RECENT.update({k: v for k, v in json.loads(recent_path.read_text(encoding="utf-8")).items()
-                       if time.time() - v < 600})
+    load_recent()
     if r.exists("lg:hold:trainmaster"):
         print("trainmaster active — train rules apply; pr-coordinator reports only")
         globals()["DRY"] = True
@@ -3829,6 +3856,8 @@ def main():
     open_nums = {p["number"] for p in prs}
     log, attention, rows, eligible = [], [], [], []
     tick_open(prs, seen, log)                      # TICK memos start empty, then landing priority
+    if cutover_done():
+        pr_event_sweep(runs, prs, log)             # before the slow work: a pull_request burst holds the runners (#85)
     deps_path = STATE / "deps.json"                # {"<pr>": [<pr it must land after>, ...]}, set by the coordinator
     deps = json.loads(deps_path.read_text(encoding="utf-8")) if deps_path.exists() else {}
     open_now = {p["number"] for p in prs}
@@ -3913,21 +3942,40 @@ def main():
         print("ATTENTION", json.dumps(a))
 
 
+def rest_open_prs():
+    """Open PRs from REST alone (number, head ref and sha, head repo): enough to attribute runs when GraphQL is out."""
+    raw = sh("gh", "api", "--paginate", f"repos/{REPO}/pulls?state=open&per_page=100",
+             "--jq", ".[]|[.number,.head.ref,.head.sha,(.head.repo.full_name // \"\")]|@tsv")
+    return [{"number": int(f[0]), "headRefName": f[1], "headRefOid": f[2], "headRepository": {"nameWithOwner": f[3]}}
+            for f in tsv_rows(raw, 4)]
+
+
+def sweep_pr_events_cli():
+    """`--sweep-pr-events`: cancel every active pull_request-event run once CI is dispatch-only. No pass lock and REST
+    reads only, so a Monitor or timer can run it every few minutes beside a long pass (#85). 0 always: a run that
+    cannot be cancelled is ci-cancel's report, not this sweep's failure."""
+    if not cutover_done():
+        print("pr-event sweep not applicable (before the cutover, or main ci.yml unreadable)")
+        return 0
+    load_recent()
+    log = []
+    pr_event_sweep(actions_runs(), rest_open_prs(), log)
+    if not DRY:
+        write_atomic(STATE / "recent-cancels.json", json.dumps(RECENT))
+    for line in log or ["no pull_request-event run active"]:
+        print("ACTION", line)
+    return 0
+
+
 def degraded_tick(err):
     """GraphQL refused (secondary rate limit): keep rule 2 alive on REST alone. Slots stay as held;
     every other open PR's runs are cancelled. No pages, no slot moves, no merges until GraphQL returns."""
     r = ledger_client()
     STATE.mkdir(parents=True, exist_ok=True)
     recent_path = STATE / "recent-cancels.json"
-    if recent_path.exists():
-        RECENT.update({k: v for k, v in json.loads(recent_path.read_text(encoding="utf-8")).items()
-                       if time.time() - v < 600})
+    load_recent()
     held = {int(k.rsplit(":", 1)[1]) for k in r.scan_iter("lg:hold:ci-slot:*")}
-    raw = sh("gh", "api", "--paginate", f"repos/{REPO}/pulls?state=open&per_page=100",
-             "--jq", ".[]|[.number,.head.ref,.head.sha,(.head.repo.full_name // \"\")]|@tsv")
-    prs = [{"number": int(f[0]), "headRefName": f[1], "headRefOid": f[2], "headRepository": {"nameWithOwner": f[3]}}
-           for f in tsv_rows(raw, 4)]
-    log = []
+    prs, log = rest_open_prs(), []
     sweep_runs(actions_runs(), prs, lambda p: "" if p["number"] in held else "rule2: no CI slot (FIFO, degraded tick)",
                set(), "rule2: no CI slot (FIFO, degraded tick)", log)
     if not DRY:
@@ -3965,6 +4013,8 @@ def run_cli(argv):
     if argv in (["-h"], ["--help"]):
         print(USAGE)
         return 0
+    if argv == ["--sweep-pr-events"]:
+        return sweep_pr_events_cli()
     if len(argv) == 2 and argv[0] == "--proof-check":
         return proof_check_cli(argv[1])
     if len(argv) == 2 and argv[0] == "--dispatch" and argv[1].isdigit():
@@ -3976,8 +4026,13 @@ def run_cli(argv):
     if argv not in ([], ["--dry"]):
         print(f"pr-coordinator: unknown arguments {argv}\n{USAGE}", file=sys.stdout)
         return 2
-    lock = None if argv == ["--dry"] else take_pass_lock()
-    if argv != ["--dry"] and lock is None:
+    return locked_pass(argv == ["--dry"])
+
+
+def locked_pass(dry):
+    """One live pass under the pass lock (none for --dry); a rate-limit exit becomes a degraded tick. None = ran."""
+    lock = None if dry else take_pass_lock()
+    if not dry and lock is None:
         print("another coordinator pass is running")
         return 0
     try:
