@@ -22,7 +22,8 @@ class KnownRed(unittest.TestCase):
         self.head, self.ran = "dd2ec950e" + "0" * 31, []
         patches = {"PRECHECK_RED_FILE": Path(self.tmp.name) / "precheck-red.json", "STATE": Path(self.tmp.name),
                    "_PC": [PC()], "pr_facts": lambda n: {"headRefOid": self.head},
-                   "precheck_env": lambda: ([], []), "targeted_one": self.targeted_one}
+                   "precheck_env": lambda: ([], []), "precheck_hosts": lambda: [("u", "h", "k")],
+                   "targeted_one": self.targeted_one}
         for k, v in patches.items():
             p = mock.patch.object(SL, k, v)
             p.start()

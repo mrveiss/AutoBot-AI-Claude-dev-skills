@@ -47,7 +47,7 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
 import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, signal, stat
-import subprocess, sys, tempfile, time, uuid
+import subprocess, sys, tempfile, threading, time, uuid
 import urllib.parse
 from pathlib import Path
 
@@ -2015,13 +2015,39 @@ fi
 '''
 
 
+_HOST = threading.local()      # the pre-check host this thread talks to; unset = the first configured one (#268)
+
+
+def precheck_hosts():
+    """[(user, host, key)] of the pre-check hosts, from SIDE_TEST_HOSTS (whitespace separated `user@host=keypath`
+    entries) or, unset, the one-entry list made of SIDE_TEST_USER / SIDE_TEST_HOST / SIDE_TEST_KEY: one code path. A
+    malformed entry is a named refusal that does not echo the entry. [] when nothing is configured."""
+    raw = os.environ.get("SIDE_TEST_HOSTS", "").split()
+    if not raw:
+        e = os.environ
+        one = (e.get("SIDE_TEST_USER", ""), e.get("SIDE_TEST_HOST", ""), e.get("SIDE_TEST_KEY", ""))
+        return [one] if all(one) else []
+    out = []
+    for i, entry in enumerate(raw, 1):
+        target, _, key = entry.partition("=")
+        user, _, host = target.partition("@")
+        if not (user and host and key):
+            die(f"SIDE_TEST_HOSTS entry {i} is malformed: expected user@host=keypath", 2)
+        out.append((user, host, key))
+    return out
+
+
 def precheck_env():
-    """(ssh argv prefix, missing names): host, user, key come from SIDE_TEST_* (no host is named in this repo)."""
-    miss = [n for n in ("SIDE_TEST_HOST", "SIDE_TEST_USER", "SIDE_TEST_KEY") if not os.environ.get(n)]
-    e = os.environ
-    argv = ["ssh", "-i", e.get("SIDE_TEST_KEY", ""), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-            "-o", f"ConnectTimeout={PRECHECK_SSH_CONNECT_TIMEOUT}",
-            f"{e.get('SIDE_TEST_USER', '')}@{e.get('SIDE_TEST_HOST', '')}"]
+    """(ssh argv prefix, missing names) for this thread's host (SIDE_TEST_HOSTS or SIDE_TEST_*; no host is named in
+    this repo)."""
+    hosts = precheck_hosts()
+    if os.environ.get("SIDE_TEST_HOSTS", "").split():
+        miss = [] if hosts else ["SIDE_TEST_HOSTS"]
+    else:
+        miss = [n for n in ("SIDE_TEST_HOST", "SIDE_TEST_USER", "SIDE_TEST_KEY") if not os.environ.get(n)]
+    user, host, key = getattr(_HOST, "entry", None) or (hosts[0] if hosts else ("", "", ""))
+    argv = ["ssh", "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", f"ConnectTimeout={PRECHECK_SSH_CONNECT_TIMEOUT}", f"{user}@{host}"]
     return argv, miss
 
 
@@ -2042,7 +2068,8 @@ def guard_script():
 L=$(cut -d" " -f1 /proc/loadavg); C=$(nproc); MEM=$(awk '/MemAvailable/{{print int($2/1024)}}' /proc/meminfo)
 awk -v l="$L" -v c="$C" -v m={PRECHECK_MAX_LOAD} 'BEGIN{{exit !(l>c*m)}}' && B="$B load $L on $C cpus;"
 [ "$MEM" -lt {PRECHECK_MIN_MEM_MB} ] && B="$B available memory ${{MEM}}MB;"
-{runner}[ -z "$B" ] || {{ echo "@@BUSY $B"; exit 5; }}
+{runner}echo "@@LOAD $L $C"
+[ -z "$B" ] || {{ echo "@@BUSY $B"; exit 5; }}
 '''
 
 
@@ -2879,8 +2906,24 @@ def scrub_ipv6(m):
 def scrub_target(text):
     """`text` without the configured sidepiece target: user@ form, the user, the host and (for a name, not an IP) its
     short name of at least SCRUB_MIN_LABEL characters; each only as a whole word."""
-    host, user = os.environ.get("SIDE_TEST_HOST", ""), os.environ.get("SIDE_TEST_USER", "")
     word = lambda n: rf"(?<![\w-]){re.escape(n)}(?![\w-])"
+    for user, host in scrub_pairs():
+        text = scrub_one_target(text, user, host, word)
+    return text
+
+
+def scrub_pairs():
+    """Every configured (user, host), leniently read (a malformed entry never stops a scrub): the single-host trio
+    and each SIDE_TEST_HOSTS entry."""
+    pairs = [(os.environ.get("SIDE_TEST_USER", ""), os.environ.get("SIDE_TEST_HOST", ""))]
+    for entry in os.environ.get("SIDE_TEST_HOSTS", "").split():
+        user, _, host = entry.partition("=")[0].partition("@")
+        pairs.append((user, host))
+    return pairs
+
+
+def scrub_one_target(text, user, host, word):
+    """scrub_target for one configured (user, host)."""
     if user:
         text = re.sub(rf"{re.escape(user)}@", "<user>@", text)
         text = re.sub(word(user), "<user>", text) if len(user) >= SCRUB_MIN_LABEL else text
@@ -3813,20 +3856,66 @@ def known_red_verdict(n):
     return f"fail known-red {head[:9]}: {rec['verdict']}"
 
 
+def probe_hosts():
+    """([passing hosts, least loaded first], [reason per refused host]) of every configured pre-check host, each asked
+    the same guard (#268). One configured host is not probed: the guard inside its own script is the check. A host
+    that cannot be reached counts as refused, named by its ordinal only."""
+    hosts = precheck_hosts()
+    if len(hosts) == 1:
+        return hosts, []
+    ok, why = [], []
+    for i, h in enumerate(hosts, 1):
+        _HOST.entry = h
+        try:
+            rc, out = ssh_run(guard_script(), PRECHECK_GUARD_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            rc, out = 255, "timed out"
+        load = re.search(r"^@@LOAD (\S+) (\d+)", out, re.M)
+        busy = parse_precheck(out)["busy"]
+        if rc == 0 and not busy:
+            ok.append((float(load.group(1)) / max(1, int(load.group(2))) if load else 0.0, h))
+        else:
+            why.append(f"host {i}: " + (busy[0].strip() if busy else f"unreachable (rc={rc})"))
+    _HOST.entry = None
+    return [h for _, h in sorted(ok, key=lambda x: x[0])], why
+
+
+def run_on_hosts(hosts, nums):
+    """{pr: verdict}: the members dealt round-robin over `hosts` (least loaded first), one worker thread per host, each
+    host working its members one at a time. A verdict line names the host's ordinal when there are several."""
+    res, lock = {}, threading.Lock()
+
+    def work(k, mine):
+        _HOST.entry = hosts[k]
+        for n in mine:
+            v = known_red_verdict(n)
+            if not v:
+                v = targeted_one(n)
+                if v.startswith("fail"):
+                    precheck_red_record(pr_facts(n)["headRefOid"], n, v)
+            with lock:
+                res[n] = v
+                print(f"#{n}: {v}" + (f" [host {k + 1} of {len(hosts)}]" if len(hosts) > 1 else ""))
+    threads = [threading.Thread(target=work, args=(k, nums[k::len(hosts)])) for k in range(len(hosts))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return {n: res[n] for n in nums}
+
+
 def targeted_run(nums):
-    """One PR at a time (CI gets the host first: a busy host stops the run). {pr: verdict}."""
+    """{pr: verdict}. The members are spread over the pre-check hosts that pass the guard; the run is refused only when
+    every host is busy or unreachable (#268). A single host is one code path: one host, one worker."""
     _, miss = precheck_env()
     if miss:
         precheck_unreachable("missing environment " + ", ".join(miss))
-    res = {}
-    for n in nums:
-        res[n] = known_red_verdict(n)
-        if not res[n]:
-            res[n] = targeted_one(n)
-            if res[n].startswith("fail"):
-                precheck_red_record(pr_facts(n)["headRefOid"], n, res[n])
-        print(f"#{n}: {res[n]}")
-    return res
+    hosts, why = probe_hosts()
+    if not hosts:
+        refuse_busy(scrub("; ".join(why)))
+    for w in why:
+        print(f"note: pre-check {scrub(w)}; the members go to the other host(s)")
+    return run_on_hosts(hosts, list(nums))
 
 
 def cmd_precheck_targeted(nums):
