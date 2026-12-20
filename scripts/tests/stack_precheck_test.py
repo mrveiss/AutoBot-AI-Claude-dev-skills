@@ -138,10 +138,30 @@ class Unreachable(unittest.TestCase):
 class Busy(unittest.TestCase):
     def test_guard_checks_load_memory_and_runner_jobs(self):
         g = SL.guard_script()
-        for needle in ("/proc/loadavg", "MemAvailable", "Runner[.]Worker", "@@BUSY", "exit 5"):
+        for needle in ("/proc/loadavg", "MemAvailable", "@@BUSY", "exit 5"):
             self.assertIn(needle, g)
+        self.assertNotIn("Runner[.]Worker", g)      # #257: a CI job alone never refuses
+        with mock.patch.object(SL, "PRECHECK_REFUSE_ON_RUNNER", True):
+            self.assertIn("Runner[.]Worker", SL.guard_script())
         setup = SL.precheck_setup_script("main", "t")
         self.assertLess(setup.index("@@BUSY"), setup.index("clone"))
+
+    def test_guard_defaults_are_hardware_only(self):
+        self.assertEqual(SL.PRECHECK_MAX_LOAD, "1.0")
+        self.assertEqual(SL.PRECHECK_MIN_MEM_MB, 6144)
+        self.assertFalse(SL.PRECHECK_REFUSE_ON_RUNNER)
+
+    def test_precheck_root_is_validated_before_it_reaches_rm(self):
+        self.assertEqual(SL.checked_precheck_root("side-test/precheck"), "side-test/precheck")
+        for bad in ("", "  ", "/", "/etc", "a/../b", "..", "~/x"):
+            with self.assertRaises(SystemExit, msg=bad):
+                SL.checked_precheck_root(bad)
+
+    def test_refusal_names_no_host(self):
+        with mock.patch.dict(os.environ, {"SIDE_TEST_HOST": "box1"}), mock.patch("builtins.print") as pr:
+            with self.assertRaises(SystemExit):
+                SL.refuse_busy("load 20 on 12 cpus;")
+        self.assertNotIn("sidepiece", str(pr.call_args_list))
 
     def test_pytest_is_niced_and_xdist_capped(self):
         s = SL.precheck_setup_script("main", "t") + SL.precheck_run_script()

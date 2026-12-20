@@ -1916,7 +1916,18 @@ def dispatch_stack(sid, tip, base, branch=None, ours=False):
 
 # ------------------------------------------------ sidepiece pre-check (dev-skills #152)
 # Owner: sidepiece can check, CI only on stacks, get ALL failures of the whole stack in one go (no `-x`).
-PRECHECK_ROOT = "side-test/precheck"
+PRECHECK_ROOT = os.environ.get("PRECHECK_ROOT", "side-test/precheck")   # under $HOME on the pre-check host
+
+
+def checked_precheck_root(root):
+    """PRECHECK_ROOT feeds `rm -rf` on the host: it must be non-empty, relative and free of `..` components."""
+    parts = root.split("/")
+    if not root.strip() or root.startswith("/") or ".." in parts or "~" in root:
+        sys.exit(f"stack-land: PRECHECK_ROOT={root!r} must be a non-empty relative path under $HOME without '..'")
+    return root
+
+
+PRECHECK_ROOT = checked_precheck_root(PRECHECK_ROOT)
 PRECHECK_TIMEOUT = int(os.environ.get("STACK_LAND_PRECHECK_TIMEOUT", "1500"))   # seconds, per step
 PRECHECK_TAIL = 60
 # #188: the failure block of each failing test (pytest section header, `>` assertion, `E` lines, file:line) is kept on
@@ -1938,9 +1949,14 @@ sec && /^[^ ]+:[0-9]+: / { emit($0); next }
 sec && m < per && (/^E( |$)/ || /^>/) { m++; emit($0) }
 END { if (cut) print "@@FBLK [failure block cut at " cap " lines]" }'''
 EJECTIONS = {}   # targeted ejections of this process, {pr: record}; copied into the stack state by cmd_build
-# CI gets the compute first (owner 2026-12-09): the pre-check refuses to start on a busy sidepiece.
-PRECHECK_MAX_LOAD = os.environ.get("PRECHECK_MAX_LOAD_PER_CPU", "0.5")   # 1-minute load average per cpu
+# Hardware-only busy guard (owner 2026-12-20, supersedes 2026-12-09 "CI gets the compute first" for the pre-check):
+# "no limitations on usage - just what hardware can handle". A CI runner job alone never refuses the pre-check; CI
+# keeps priority through nice/ionice (PRECHECK_NICE), not refusal.
+PRECHECK_MAX_LOAD = os.environ.get("PRECHECK_MAX_LOAD_PER_CPU", "1.0")   # 1-minute load average per cpu
 PRECHECK_MIN_MEM_MB = int(os.environ.get("PRECHECK_MIN_MEM_MB", "6144"))   # MemAvailable
+PRECHECK_REFUSE_ON_RUNNER = os.environ.get("PRECHECK_REFUSE_ON_RUNNER", "0") == "1"   # opt-in: refuse on a CI job
+PRECHECK_SSH_CONNECT_TIMEOUT = int(os.environ.get("PRECHECK_SSH_CONNECT_TIMEOUT", "15"))   # seconds
+PRECHECK_GUARD_TIMEOUT = int(os.environ.get("PRECHECK_GUARD_TIMEOUT", "60"))   # seconds for the remote guard call
 PATH_RE = re.compile(r"[\w./@-]+\.(?:py|ts|vue|txt|json|ya?ml|md|sh)\b")
 
 # The audit step is the body of .github/workflows/_gate-api-wiring.yml "Run API wiring audit", with `python` = the venv.
@@ -1967,12 +1983,13 @@ def precheck_env():
     miss = [n for n in ("SIDE_TEST_HOST", "SIDE_TEST_USER", "SIDE_TEST_KEY") if not os.environ.get(n)]
     e = os.environ
     argv = ["ssh", "-i", e.get("SIDE_TEST_KEY", ""), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=15", f"{e.get('SIDE_TEST_USER', '')}@{e.get('SIDE_TEST_HOST', '')}"]
+            "-o", f"ConnectTimeout={PRECHECK_SSH_CONNECT_TIMEOUT}",
+            f"{e.get('SIDE_TEST_USER', '')}@{e.get('SIDE_TEST_HOST', '')}"]
     return argv, miss
 
 
 def ssh_run(script, timeout=None):
-    """Run a bash script on sidepiece; (rc, output). rc 255 = ssh itself failed (unreachable)."""
+    """Run a bash script on the pre-check host; (rc, output). rc 255 = ssh itself failed (unreachable)."""
     argv, _ = precheck_env()
     r = subprocess.run([*argv, "bash -s"], input=script, capture_output=True, text=True, encoding="utf-8",
                        timeout=timeout)
@@ -1980,13 +1997,15 @@ def ssh_run(script, timeout=None):
 
 
 def guard_script():
-    """Remote guard: exit 5 with `@@BUSY <why>` when load, memory or a CI runner job say CI needs the host."""
+    """Remote guard: exit 5 with `@@BUSY <why>` when load or memory exceed what the hardware can handle (a CI runner
+    job refuses only when PRECHECK_REFUSE_ON_RUNNER=1)."""
+    runner = ("""pgrep -f 'Runner[.]Worker' >/dev/null && B="$B CI runner job active;"\n"""
+              if PRECHECK_REFUSE_ON_RUNNER else "")
     return f'''B=""
 L=$(cut -d" " -f1 /proc/loadavg); C=$(nproc); MEM=$(awk '/MemAvailable/{{print int($2/1024)}}' /proc/meminfo)
 awk -v l="$L" -v c="$C" -v m={PRECHECK_MAX_LOAD} 'BEGIN{{exit !(l>c*m)}}' && B="$B load $L on $C cpus;"
 [ "$MEM" -lt {PRECHECK_MIN_MEM_MB} ] && B="$B available memory ${{MEM}}MB;"
-pgrep -f 'Runner[.]Worker' >/dev/null && B="$B CI runner job active;"
-[ -z "$B" ] || {{ echo "@@BUSY $B"; exit 5; }}
+{runner}[ -z "$B" ] || {{ echo "@@BUSY $B"; exit 5; }}
 '''
 
 
@@ -2464,7 +2483,7 @@ def run_precheck(ref, st=None, short=False):
 
 
 def refuse_busy(why):
-    die("PRECHECK REFUSED: sidepiece is BUSY (" + why.strip() + ") - CI gets the compute first. Nothing dispatched. "
+    die("PRECHECK REFUSED: the pre-check host is at its hardware limit (" + why.strip() + "). Nothing dispatched. "
         "Retry later, or drop --precheck to dispatch WITHOUT the pre-check.", 5)
 
 
@@ -2474,7 +2493,7 @@ def precheck_reachable():
     if miss:
         precheck_unreachable("missing environment " + ", ".join(miss))
     try:
-        rc, out = ssh_run(guard_script(), 60)
+        rc, out = ssh_run(guard_script(), PRECHECK_GUARD_TIMEOUT)
     except subprocess.TimeoutExpired:
         rc, out = 255, "timed out"
     if parse_precheck(out)["busy"]:
@@ -4040,7 +4059,8 @@ def finish_build(st, dry):
         die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (PRECHECK FAILED): fix every failure listed "
             "above, then rebuild", 3)
     # After the pre-check, never before (#204): the metadata workflows run on the sidepiece pool, and the pre-check's
-    # busy guard refuses on a Runner.Worker, so dispatching them first made the build refuse on its own jobs.
+    # busy guard counted a Runner.Worker (now opt-in, #257), so dispatching them first made the build refuse on its
+    # own jobs.
     done = []
     bad = dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], False, done)
     if bad:
@@ -4186,7 +4206,7 @@ def land_preconditions(st):
     if (status, concl, sha) != ("completed", "success", st["tip"]):
         die(f"refused by gate stack-run: run is {status}/{concl} at {sha[:9]}, "
             f"need completed/success at tip {st['tip'][:9]}")
-    return member_gates(st)
+    return member_gates(st, green=True)
 
 
 def require_main_at_base(st, live, resumed):
@@ -4202,10 +4222,11 @@ def require_main_at_base(st, live, resumed):
         st["chain_start"], st["behind_landed"], st["untested_landing"] = live, True, True
 
 
-def member_gates(st, only=None, reconcile=True):
+def member_gates(st, only=None, reconcile=True, green=False):
     """The live gates every landing shares: main where the stack expects it, and per member (`only` limits them to those
     PRs) the head unmoved, check_pr(metadata) clean and the findings gate. Returns the PRs that hold `land-next`.
-    `reconcile=False` for a partial land, whose merged trees differ from the recorded step trees by design."""
+    `reconcile=False` for a partial land, whose merged trees differ from the recorded step trees by design. `green`: the
+    stack's run is green at its tip (#259), so a `ci-red` label on a member is stale and no refusal."""
     if reconcile:
         reconcile_merged(st)
     live = live_main()
@@ -4217,7 +4238,7 @@ def member_gates(st, only=None, reconcile=True):
     for s in st["prs"]:
         if s["pr"] in st.get("landed", []) or (only is not None and s["pr"] not in only):
             continue   # resume after a partial landing: this one is already on main (or not part of this landing)
-        gate, why, f, _ = member_refusal(s)
+        gate, why, f, _ = member_refusal(s, green=True) if green else member_refusal(s)
         if gate:
             try:
                 die(f"refused by gate {gate}: {why}")
@@ -4389,20 +4410,30 @@ def reason_is_verdict(why):
     return why.startswith("metadata checks at head:") and ":failure" in why
 
 
-def member_refusal(s):
+def member_refusal(s, green=False):
     """(gate, why, facts, transient) of the first per-member land gate PR `s` fails right now (head-moved, pr-checks,
     findings-gate), gate None when it passes them all. `transient`: the failure is no gate verdict (the findings gate
     errored, timed out or could not run; mergeability still UNKNOWN), so it must never justify an eject. The ONE
-    per-member gate, shared by --land and --without."""
+    per-member gate, shared by --land and --without. `green` (#259): the stack run is green at this member's head, so
+    its `ci-red` label is stale and is not a refusal."""
     n, f = s["pr"], pr_facts(s["pr"])
     if f["headRefOid"] != s["head"]:
         return "head-moved", f"#{n} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}", f, False
-    if why := check_pr(n, f, metadata=True):
+    why = check_pr(n, f, metadata=True)
+    if green:
+        why = [w for w in why if not w.startswith(RED_LABEL)]
+    if why:
         return "pr-checks", f"#{n}: " + "; ".join(why), f, not any(reason_is_verdict(w) for w in why)
     rc, out, _ = pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n), timeout=GH_STEP_TIMEOUT)
     if rc not in (0, 3):
         return "findings-gate", f"#{n}: {out[:200]}", f, rc != 1 or not FINDINGS_VERDICT_RE.search(out)
     return None, "", f, False
+
+
+def mark_verifier_in_flight(mark, st):
+    """True when another in-flight (un-retired, not concluded) stack records `mark` as the one it verifies (#260)."""
+    return any(x.get("id") != st.get("id") and x.get("verifies_partial") == mark and stack_in_flight(x)
+               for x in stack_states())
 
 
 def untested_blocks(st):
@@ -4472,14 +4503,19 @@ def main_behind_refusal(st, live):
     """("", False) when main is ahead of the stack base ONLY by landed stacks (#224): every first-parent commit since
     the base is a merge of a member head another stack's state records as landed, and the files main changed since the
     base are disjoint from every member's (fixed `member_files`). Else (why, definite): `definite` is True only for a
-    verdict about main itself (a foreign commit, overlapping files, a base that is no ancestor) that no re-run changes;
-    a failed read, a race on main, or another stack's pending untested mark is transient. Fail-closed on every read. A
-    stack built `--on` a parent has the parent's tip as its base, which never becomes main's SHA: it waits
+    verdict about main itself (a foreign commit, overlapping files, a base that is no ancestor) that no re-run changes,
+    or another stack's pending untested mark that no in-flight stack verifies (#260: it can never land as built, so it
+    is retired and rebuilt); a failed read, a race on main or a mark whose verifier is in flight is transient.
+    Fail-closed on every read. A stack built `--on` a parent has the parent's tip as its base, which never
+    becomes main's SHA: it waits
     (non-definite) and is never judged here."""
     if st.get("parent") and not parent_finished(st["parent"]):
         return "a stack built --on a parent waits for the parent's landing (chained_base_reached)", False
     if untested_blocks(st):
-        return f"another stack's untested-main mark ({untested_since()}) is pending", False
+        mark = untested_since()
+        # #260: definite only when no in-flight stack verifies the mark; a verifier that lands green clears it and this
+        # stack may then land through the #224 behind_landed path, so it waits
+        return f"another stack's untested-main mark ({mark}) is pending", not mark_verifier_in_flight(mark, st)
     if why := main_read_problem(live):
         return why, False
     anc = git("merge-base", "--is-ancestor", st["base"], live, timeout=GIT_STEP_TIMEOUT)[0]
@@ -4753,6 +4789,19 @@ def mark_landing_untested(st):
     return False
 
 
+def drop_red_label(n):
+    """Remove a stale `ci-red` label from a merged PR (#259); a failure is a named warning, never a land failure."""
+    try:
+        rc, _, err = pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--remove-label", RED_LABEL,
+                                timeout=GH_STEP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        rc, err = 1, "timed out"
+    except Exception as e:      # the merge is recorded: the mark and post-merge steps must still run
+        rc, err = 1, f"{type(e).__name__}: {e}"
+    if rc:
+        print(f"WARNING: could not remove `{RED_LABEL}` from #{n}: {err[:120]}", file=sys.stderr)
+
+
 def land_one(st, s, tree_check=True):
     n = s["pr"]
     expected = st.get("expected_main") or st["base"]
@@ -4764,6 +4813,7 @@ def land_one(st, s, tree_check=True):
         return why
     st["landed"].append(n)                  # merged on GitHub NOW: nothing after this may re-label it as unmerged
     save(st)                                # recorded BEFORE the mark write, which can fail
+    drop_red_label(n)                       # #259: a merged PR's red label is stale
     if mark_landing_untested(st):           # first thing after the merge: main's tree is no tested tree
         save(st)
     try:

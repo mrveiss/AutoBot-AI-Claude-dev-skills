@@ -153,6 +153,28 @@ class LandOne(unittest.TestCase):
         self.assertIn("merged, then refused by gate tree-check", why)
         self.assertEqual(self.st["landed"], [5])
 
+    def test_a_landed_member_loses_its_stale_red_label(self):
+        self.assertIsNone(SL.land_one(self.st, self.step))
+        self.assertIn(("gh", "pr", "edit", "5", "--repo", SL.REPO, "--remove-label", "ci-red"), self.calls)
+
+    def test_any_exception_from_the_label_call_is_a_warning_and_the_land_goes_on(self):
+        def boom(_, *a, **kw):
+            if "--remove-label" in a:
+                raise OSError("gh vanished")
+            return (0, "", "")
+        SL._PC[:] = [type("PC", (), {"sh_rc": boom})()]
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertIsNone(SL.land_one(self.st, self.step))
+        self.assertIn("OSError: gh vanished", err.getvalue())
+
+    def test_a_failing_label_removal_is_a_warning_not_a_land_failure(self):
+        SL._PC[:] = [type("PC", (), {"sh_rc": lambda _, *a, **kw: (1, "", "boom") if "--remove-label" in a
+                                     else (0, "", "")})()]
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertIsNone(SL.land_one(self.st, self.step))
+        self.assertIn("could not remove `ci-red` from #5", err.getvalue())
+        self.assertEqual(self.st["landed"], [5])
+
     def test_landed_before_a_failing_fetch(self):
         def boom(*a, **k):
             raise SystemExit("fetch failed")
@@ -366,6 +388,18 @@ class RedLabel(unittest.TestCase):
         SL.ci_run_ok, SL.context_problems = lambda h: True, lambda h: []
         SL.thread_problems = lambda n: []
         self.assertTrue(any("ci-red" in w for w in SL.check_pr(5, f)))
+
+    def test_a_stale_label_does_not_refuse_a_member_of_a_green_stack(self):
+        f = {**self.facts(), "headRefOid": "h5"}
+        names = ("pr_facts", "check_pr")
+        saved = {k: getattr(SL, k) for k in names}
+        self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
+        SL.pr_facts = lambda n: f
+        SL.check_pr = lambda n, facts, metadata=False: SL.red_label_problems(n, facts)
+        SL._PC[0] = type("PC", (), {"ci_red_read": lambda s: {}, "sh_rc": lambda s, *a, **kw: (0, "", "")})()
+        step = {"pr": 5, "head": "h5"}
+        self.assertEqual(SL.member_refusal(step)[0], "pr-checks")
+        self.assertEqual(SL.member_refusal(step, green=True)[0], None)
 
     def test_record_red_head_uses_the_shared_writer(self):
         calls = []

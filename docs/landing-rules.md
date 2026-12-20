@@ -170,7 +170,7 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L8.7 | Spend the hosted 10 GB cache on content-keyed entries only. | Eviction re-downloads | WF |
 | L8.8 | Run targeted tests on the runner host only. (C6, 12-09; OWNER_RULES row 32 follows) | Shared host | M |
 | L8.9 | Run them only in an existing venv; never pip install, clone, bundle there. | Load took the host down | M |
-| L8.10 | Let CI take priority on the runner host; clean your own scratch. | Shared capacity | M |
+| L8.10 | CI wins by nice, not refusal; pre-check guard is hardware-only. Clean scratch. (12-20) | Shared capacity | M |
 | L8.11 | Keep runner /tmp on disk; install there any dependency hosted images carry. | OOM and false reds | M |
 
 ## 9 Coordination and ownership
