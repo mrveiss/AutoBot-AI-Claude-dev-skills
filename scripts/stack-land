@@ -2275,7 +2275,7 @@ def parse_precheck(out):
             "seconds": {n: int(m.group(1)) for n, m in secs.items() if m}, "fails": tag("FAIL"),
             "ptail": tag("PTAIL"), "atail": tag("ATAIL"), "busy": tag("BUSY"),
             "fblk": tag("FBLK"), "evid": tag("EVID"), "warn": tag("WARN"),
-            "vitest_rc": rc("VITEST"), "vfails": tag("VFAIL"), "halfskip": tag("HALFSKIP"),
+            "vitest_rc": rc("VITEST"), "vfails": tag("VFAIL"), "halfskip": tag("HALFSKIP"), "partial": tag("PARTIAL"),
             "npmfail": tag("NPMFAIL")}
 
 
@@ -3237,6 +3237,7 @@ def path_ref_script(refs, failed=""):
                   '  if [ "$ADDED" -lt "$ROOM" ]; then SEL+=("$t"); ADDED=$((ADDED+1)); echo "@@WHY ${REFW[$i]}"\n'
                   '  else DROP+=("$t"); fi; done\n'
                   'if [ "${#DROP[@]}" -gt 0 ]; then echo "@@HALFSKIP path-ref-too-many"; HS=1\n'
+                  '  echo "@@PARTIAL ${#SEL[@]} $(( ${#SEL[@]} + ${#DROP[@]} ))"\n'
                   '  echo "@@WARN path-ref: no room for ${#DROP[@]} test(s) naming a changed file: ${DROP[*]}"; fi\n')
 
 
@@ -3681,6 +3682,9 @@ def targeted_verdict(out):
     py, vt = res["pytest_rc"], res["vitest_rc"]
     if py or vt or res["npmfail"]:
         return "fail " + failure_ids(res, out), dirty
+    if res["partial"] and {h.split()[0] for h in res["halfskip"]} == {"path-ref-too-many"} and py == 0:
+        ran, total = res["partial"][0].split()[:2]       # #265: the selected tests ran and passed, the rest did not fit
+        return f"partial: {ran} of {total} selected", dirty
     if res["halfskip"]:   # a half that could not run, or was over its cap, is never a pass
         return f"skipped {res['halfskip'][0].split()[0]}", dirty
     return ("skipped no-result" if py is None and vt is None else "pass"), dirty

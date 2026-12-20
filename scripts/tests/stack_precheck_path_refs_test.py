@@ -198,6 +198,19 @@ class Remote(Fixture):
         for tag in ("path-ref-too-many", "path-ref-failed"):
             self.assertEqual(SL.targeted_verdict(f"@@PYTEST rc=0 seconds=1\n@@HALFSKIP {tag}\n")[0], f"skipped {tag}")
 
+    def test_an_overflowing_selection_that_ran_green_is_partial_not_skipped(self):        # #265
+        out = "@@PYTEST rc=0 seconds=1\n@@HALFSKIP path-ref-too-many\n@@PARTIAL 12 31\n"
+        self.assertEqual(SL.targeted_verdict(out)[0], "partial: 12 of 31 selected")
+
+    def test_an_overflowing_selection_with_a_failing_test_is_still_a_fail(self):          # #265
+        out = ("@@PYTEST rc=1 seconds=1\n@@FAIL FAILED repo_tests/x_test.py::t - boom\n"
+               "@@HALFSKIP path-ref-too-many\n@@PARTIAL 12 31\n")
+        self.assertTrue(SL.targeted_verdict(out)[0].startswith("fail "))
+
+    def test_the_remote_script_reports_how_many_of_the_selection_fit(self):               # #265
+        script = SL.targeted_script(7, ["a_test.py"], "t", "m" * 40, "h" * 40, refs=([(MONTEST, "w")], ""))
+        self.assertIn('@@PARTIAL ${#SEL[@]}', script)
+
     def test_the_report_prints_each_why_once(self):
         out = "@@WHY repo_tests/x_test.py names old_name.py\n@@WHY repo_tests/x_test.py names old_name.py\n"
         with mock.patch("builtins.print") as pr:
