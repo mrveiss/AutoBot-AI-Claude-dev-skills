@@ -1917,6 +1917,7 @@ def dispatch_stack(sid, tip, base, branch=None, ours=False):
 # ------------------------------------------------ sidepiece pre-check (dev-skills #152)
 # Owner: sidepiece can check, CI only on stacks, get ALL failures of the whole stack in one go (no `-x`).
 PRECHECK_ROOT = os.environ.get("PRECHECK_ROOT", "side-test/precheck")   # under $HOME on the pre-check host
+
 PRECHECK_TIMEOUT = int(os.environ.get("STACK_LAND_PRECHECK_TIMEOUT", "1500"))   # seconds, per step
 PRECHECK_TAIL = 60
 # #188: the failure block of each failing test (pytest section header, `>` assertion, `E` lines, file:line) is kept on
@@ -4419,6 +4420,12 @@ def member_refusal(s, green=False):
     return None, "", f, False
 
 
+def mark_verifier_in_flight(mark, st):
+    """True when another in-flight (un-retired, not concluded) stack records `mark` as the one it verifies (#260)."""
+    return any(x.get("id") != st.get("id") and x.get("verifies_partial") == mark and stack_in_flight(x)
+               for x in stack_states())
+
+
 def untested_blocks(st):
     """True when an `.untested-main` mark belongs to ANOTHER stack (the verifying stack's own mark is cleared)."""
     return bool((mark := untested_since()) and st.get("verifies_partial") != mark)
@@ -4487,14 +4494,18 @@ def main_behind_refusal(st, live):
     the base is a merge of a member head another stack's state records as landed, and the files main changed since the
     base are disjoint from every member's (fixed `member_files`). Else (why, definite): `definite` is True only for a
     verdict about main itself (a foreign commit, overlapping files, a base that is no ancestor) that no re-run changes,
-    or another stack's pending untested mark (#260: this stack can never land as built, so it is retired and rebuilt);
-    a failed read or a race on main is transient. Fail-closed on every read. A
-    stack built `--on` a parent has the parent's tip as its base, which never becomes main's SHA: it waits
+    or another stack's pending untested mark that no in-flight stack verifies (#260: it can never land as built, so it
+    is retired and rebuilt); a failed read, a race on main or a mark whose verifier is in flight is transient.
+    Fail-closed on every read. A stack built `--on` a parent has the parent's tip as its base, which never
+    becomes main's SHA: it waits
     (non-definite) and is never judged here."""
     if st.get("parent") and not parent_finished(st["parent"]):
         return "a stack built --on a parent waits for the parent's landing (chained_base_reached)", False
     if untested_blocks(st):
-        return f"another stack's untested-main mark ({untested_since()}) is pending", True
+        mark = untested_since()
+        # #260: definite only when no in-flight stack verifies the mark; a verifier that lands green clears it and this
+        # stack may then land through the #224 behind_landed path, so it waits
+        return f"another stack's untested-main mark ({mark}) is pending", not mark_verifier_in_flight(mark, st)
     if why := main_read_problem(live):
         return why, False
     anc = git("merge-base", "--is-ancestor", st["base"], live, timeout=GIT_STEP_TIMEOUT)[0]

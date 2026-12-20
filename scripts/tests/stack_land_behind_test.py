@@ -11,8 +11,9 @@ loader = importlib.machinery.SourceFileLoader("stack_land_bh", PATH)
 SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_bh", loader))
 loader.exec_module(SL)
 REAL_CLEANUP = SL.land_cleanup
-NAMES = ("load", "ensure_scratch", "run_info", "live_main", "pr_facts", "check_pr", "save", "mark_untested", "git",
-         "untested_since", "clear_untested", "member_files", "merge_refusal", "merge_pr", "merged_checks",
+NAMES = ("stack_in_flight", "load", "ensure_scratch", "run_info", "live_main", "pr_facts", "check_pr", "save",
+         "mark_untested", "git", "untested_since", "clear_untested", "member_files", "merge_refusal",
+         "merge_pr", "merged_checks",
          "land_cleanup", "reconcile_merged", "freeze_heads", "restore_labels", "chained_base_reached",
          "retire_stack", "stack_tips", "warn_out", "satellite_problem")
 
@@ -33,6 +34,7 @@ class Behind(unittest.TestCase):
         self.addCleanup(SL._PC.__setitem__, slice(None), list(SL._PC))
         SL._PC[:] = [FakePC()]
         self.addCleanup(lambda: [f.unlink() for f in SL.STATE.glob("s?.json")])
+        SL.stack_in_flight = lambda x: False
         (SL.STATE / "s1.json").write_text(json.dumps(self.other), encoding="utf-8")
         self.log = [("a1", "base", "h1"), ("a2", "a1", "h2")]      # first-parent commits, oldest first: (sha, p1, p2)
         self.main_files, self.fetch_rc, self.ancestor_rc = "x.py\n", 0, 0
@@ -177,6 +179,34 @@ class Behind(unittest.TestCase):
         self.st["verifies_partial"] = "s0"
         rc, _, _ = self.land()
         self.assertEqual((rc, self.st["landed"], self.marked), (0, [11, 12], ["s2"]))
+
+    def verifier(self, in_flight):
+        v = {"id": "s3", "verifies_partial": "s0", "landed": [], "prs": [{"pr": 99, "head": "h99"}]}
+        (SL.STATE / "s3.json").write_text(json.dumps(v), encoding="utf-8")
+        SL.stack_in_flight = lambda x: in_flight and x.get("id") == "s3"
+
+    def test_a_mark_whose_verifier_is_in_flight_waits_and_is_not_retired(self):       # #260 (a)
+        self.mark = "s0"
+        self.verifier(True)
+        rc, out, err = self.land()
+        self.assertEqual((rc, self.retired), (1, []))
+        self.assertIn("untested-main mark (s0) is pending", err)
+
+    def test_a_mark_no_stack_verifies_retires_the_waiting_stack(self):                # #260 (b)
+        self.mark = "s0"
+        self.verifier(False)
+        rc, out, _ = self.land()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(self.retired), 1)
+        self.assertIn("stack s2 retired", out)
+
+    def test_the_waiting_stack_lands_once_the_verifier_cleared_the_mark(self):        # #260 (c)
+        self.mark = "s0"
+        self.verifier(True)
+        self.assertEqual((self.land()[0], self.retired), (1, []))
+        self.mark = ""                                    # the verifying stack landed green and cleared the mark
+        rc, _, _ = self.land()
+        self.assertEqual((rc, self.st["landed"], self.retired), (0, [11, 12], []))
 
     def cleanup(self, behind=True, landed=(11, 12)):
         st = {"id": "s2", "landed": list(landed), "tip_tree": "tt", "behind_landed": behind, "chain_start": "a2",
