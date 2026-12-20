@@ -303,11 +303,11 @@ class Without(unittest.TestCase):
         calls = []
         real = SL.member_refusal
 
-        def slow(s):
+        def slow(s, **kw):
             calls.append(s["pr"])
             if len(calls) > 3:                          # the first refusal (members 1..3) was fine; the hint pass dies
                 raise subprocess.TimeoutExpired(["gh", "api"], 60)
-            return real(s)
+            return real(s, **kw)
         with mock.patch.object(SL, "member_refusal", slow):
             rc, _, err = self.run_cmd(SL.cmd_land, "s1")
         self.assertEqual(rc, 1)

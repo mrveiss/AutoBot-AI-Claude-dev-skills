@@ -4195,7 +4195,7 @@ def land_preconditions(st):
     if (status, concl, sha) != ("completed", "success", st["tip"]):
         die(f"refused by gate stack-run: run is {status}/{concl} at {sha[:9]}, "
             f"need completed/success at tip {st['tip'][:9]}")
-    return member_gates(st)
+    return member_gates(st, green=True)
 
 
 def require_main_at_base(st, live, resumed):
@@ -4211,10 +4211,11 @@ def require_main_at_base(st, live, resumed):
         st["chain_start"], st["behind_landed"], st["untested_landing"] = live, True, True
 
 
-def member_gates(st, only=None, reconcile=True):
+def member_gates(st, only=None, reconcile=True, green=False):
     """The live gates every landing shares: main where the stack expects it, and per member (`only` limits them to those
     PRs) the head unmoved, check_pr(metadata) clean and the findings gate. Returns the PRs that hold `land-next`.
-    `reconcile=False` for a partial land, whose merged trees differ from the recorded step trees by design."""
+    `reconcile=False` for a partial land, whose merged trees differ from the recorded step trees by design. `green`: the
+    stack's run is green at its tip (#259), so a `ci-red` label on a member is stale and no refusal."""
     if reconcile:
         reconcile_merged(st)
     live = live_main()
@@ -4226,7 +4227,7 @@ def member_gates(st, only=None, reconcile=True):
     for s in st["prs"]:
         if s["pr"] in st.get("landed", []) or (only is not None and s["pr"] not in only):
             continue   # resume after a partial landing: this one is already on main (or not part of this landing)
-        gate, why, f, _ = member_refusal(s)
+        gate, why, f, _ = member_refusal(s, green=True) if green else member_refusal(s)
         if gate:
             try:
                 die(f"refused by gate {gate}: {why}")
@@ -4398,15 +4399,19 @@ def reason_is_verdict(why):
     return why.startswith("metadata checks at head:") and ":failure" in why
 
 
-def member_refusal(s):
+def member_refusal(s, green=False):
     """(gate, why, facts, transient) of the first per-member land gate PR `s` fails right now (head-moved, pr-checks,
     findings-gate), gate None when it passes them all. `transient`: the failure is no gate verdict (the findings gate
     errored, timed out or could not run; mergeability still UNKNOWN), so it must never justify an eject. The ONE
-    per-member gate, shared by --land and --without."""
+    per-member gate, shared by --land and --without. `green` (#259): the stack run is green at this member's head, so
+    its `ci-red` label is stale and is not a refusal."""
     n, f = s["pr"], pr_facts(s["pr"])
     if f["headRefOid"] != s["head"]:
         return "head-moved", f"#{n} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}", f, False
-    if why := check_pr(n, f, metadata=True):
+    why = check_pr(n, f, metadata=True)
+    if green:
+        why = [w for w in why if not w.startswith(RED_LABEL)]
+    if why:
         return "pr-checks", f"#{n}: " + "; ".join(why), f, not any(reason_is_verdict(w) for w in why)
     rc, out, _ = pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n), timeout=GH_STEP_TIMEOUT)
     if rc not in (0, 3):
@@ -4762,6 +4767,17 @@ def mark_landing_untested(st):
     return False
 
 
+def drop_red_label(n):
+    """Remove a stale `ci-red` label from a merged PR (#259); a failure is a named warning, never a land failure."""
+    try:
+        rc, _, err = pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--remove-label", RED_LABEL,
+                                timeout=GH_STEP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        rc, err = 1, "timed out"
+    if rc:
+        print(f"WARNING: could not remove `{RED_LABEL}` from #{n}: {err[:120]}", file=sys.stderr)
+
+
 def land_one(st, s, tree_check=True):
     n = s["pr"]
     expected = st.get("expected_main") or st["base"]
@@ -4773,6 +4789,7 @@ def land_one(st, s, tree_check=True):
         return why
     st["landed"].append(n)                  # merged on GitHub NOW: nothing after this may re-label it as unmerged
     save(st)                                # recorded BEFORE the mark write, which can fail
+    drop_red_label(n)                       # #259: a merged PR's red label is stale
     if mark_landing_untested(st):           # first thing after the merge: main's tree is no tested tree
         save(st)
     try:
