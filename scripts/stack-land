@@ -2051,6 +2051,14 @@ VENV_BUILD_TIMEOUT = env_int("STACK_LAND_VENV_BUILD_TIMEOUT", 400)   # seconds: 
 VENV_FAILED_TTL_MIN = env_int("STACK_LAND_VENV_FAILED_TTL_MIN", 15)  # no retry of a failed build sooner
 VENV_TIMEOUT_TTL_MIN = env_int("STACK_LAND_VENV_TIMEOUT_TTL_MIN", 5)   # a timed-out build waits this long
 VENV_STEPS, VENV_KILL_GRACE = 8, 10     # backend + SLM: venv, pip upgrade, 2 installs each; `timeout -k` grace per step
+# #207: the venv bootstrap, exact versions and sha256 of the py3-none-any wheels (bumped deliberately; wheel needs
+# packaging). `pip install --require-hashes --no-deps`, never an unpinned `--upgrade`.
+VENV_BOOTSTRAP = (
+    ("pip==26.3.1", "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb"),
+    ("setuptools==84.2.1", "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2"),
+    ("wheel==0.48.0", "3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab"),
+    ("packaging==26.4", "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"),
+)
 VENV_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"     # the index setup-python-suite installs from
 # The shell side of the venv cache. Placeholders (@BUDGET@ ...) are filled by venv_script(). One venv per key, built IN
 # PLACE under an exclusive flock on <venv>.lock; every run then holds a SHARED flock on it for the script's whole life
@@ -2074,7 +2082,8 @@ mkvenv() { local x="$1" d="$2" f fd; shift 2; exec {fd}>>"$d.lock"
     || { echo "@@SETUP venv build failed (the same build failed under @FAILMIN@ min ago)"; exit 3; }
   flock -x -w "$(bleft)" "$fd" || vtimeout
   if ! vok "$d"; then rm -rf "$d"; timeout -k @GRACE@ "$(bleft)" python3 -m venv "$d" || vfail "$d" $?
-    timeout -k @GRACE@ "$(bleft)" "$d/bin/pip" install -q --upgrade pip setuptools wheel >/dev/null || vfail "$d" $?
+    timeout -k @GRACE@ "$(bleft)" "$d/bin/pip" install -q --require-hashes --no-deps -r /dev/stdin \
+      < <(printf '%s\n' @BOOT@) >/dev/null || vfail "$d" $?
     for f in "$@"; do timeout -k @GRACE@ "$(bleft)" "$d/bin/pip" install -q --prefer-binary $x -r "$f" >/dev/null \
       || vfail "$d" $?; done
     : > "$d/.complete"; rm -f "$d.failed" "$d.timedout"; fi
@@ -2172,6 +2181,7 @@ def venv_script(budget, slm_cond="true", py_cond="true"):
             "@INDEX@": VENV_TORCH_INDEX, "@GRACE@": str(VENV_KILL_GRACE),
             "@TOMIN@": str(VENV_TIMEOUT_TTL_MIN), "@SWEEPMIN@": str(4 * VENV_FAILED_TTL_MIN),
             "@SLMCOND@": slm_cond, "@PYCOND@": py_cond}
+    subs["@BOOT@"] = " ".join(shlex.quote(f"{r} --hash=sha256:{h}") for r, h in VENV_BOOTSTRAP)
     out = VENV_SH
     for k, v in subs.items():
         out = out.replace(k, v)
