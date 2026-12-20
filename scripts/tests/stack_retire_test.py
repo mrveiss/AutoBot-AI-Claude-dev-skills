@@ -241,7 +241,7 @@ class Retire(FakeRemote):
 
     def test_grace_hours_come_from_the_environment(self):
         src = (SCRIPTS / "stack-land").read_text(encoding="utf-8")
-        self.assertIn('RETIRE_GRACE_HOURS = float(os.environ.get("STACK_RETIRE_GRACE_HOURS", "24"))', src)
+        self.assertIn('RETIRE_GRACE_HOURS = env_float("STACK_RETIRE_GRACE_HOURS", 24)', src)
 
     def test_warnings_go_to_stderr(self):
         with mock.patch("builtins.print") as pr:

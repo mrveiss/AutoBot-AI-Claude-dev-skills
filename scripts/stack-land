@@ -51,6 +51,29 @@ import subprocess, sys, tempfile, time, uuid
 import urllib.parse
 from pathlib import Path
 
+def _env_number(kind, name, default, fallback=None):
+    """The number in env var `name` (or, when unset, `fallback`'s); empty, unset or not a `kind` gives `default`. A bad
+    value is named on stderr, never a traceback at import (#212)."""
+    for n in (name, fallback):
+        raw = (os.environ.get(n) or "").strip() if n else ""
+        if not raw:
+            continue
+        try:
+            return kind(raw)
+        except ValueError:
+            print(f"WARNING: {n}={raw!r} is not a valid {kind.__name__}; using the default {default}", file=sys.stderr)
+            return default
+    return default
+
+
+def env_int(name, default, *, fallback=None):
+    return _env_number(int, name, default, fallback)
+
+
+def env_float(name, default, *, fallback=None):
+    return _env_number(float, name, default, fallback)
+
+
 REPO = "mrveiss/AutoBot-AI"
 # its own checkout (the live scripts dir is a symlink to it), so a test or a branch copy uses its own pr-coordinator
 S = Path(os.environ.get("STACK_LAND_SCRIPTS") or Path(__file__).resolve().parent)
@@ -61,18 +84,18 @@ MAIN_CHECKOUT = Path(os.environ.get("STACK_LAND_MAIN_CHECKOUT", str(Path.home() 
 MUST_RUN = {"smoke-test", "python-suite"}   # all-skipped is RED for these (same rule as ci-gate)
 SLOT_LABEL = "land-next"
 # Per-step deadlines (seconds) for every subprocess of --land (#185). Env-backed: a slow network is tuned, not edited.
-GIT_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_GIT_TIMEOUT", "60"))        # fetch, rev-parse
-PUSH_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_PUSH_TIMEOUT", "60"))      # push --delete
-UNHOLD_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_UNHOLD_TIMEOUT", "30"))  # ledger unhold
-GH_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_GH_TIMEOUT", "120"))         # each gh call
-TIP_READ_PAUSE = float(os.environ.get("STACK_LAND_TIP_READ_PAUSE", "1"))   # seconds between the two main-tip reads
-CLONE_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_CLONE_TIMEOUT", "600"))    # first scratch clone
-MERGE_REREAD_TRIES = int(os.environ.get("STACK_LAND_MERGE_REREAD_TRIES", "3"))   # re-reads after a merge timeout
-MERGE_REREAD_BACKOFF = float(os.environ.get("STACK_LAND_MERGE_REREAD_BACKOFF", "2"))   # seconds, grows per try
+GIT_STEP_TIMEOUT = env_float("STACK_LAND_GIT_TIMEOUT", 60)        # fetch, rev-parse
+PUSH_STEP_TIMEOUT = env_float("STACK_LAND_PUSH_TIMEOUT", 60)      # push --delete
+UNHOLD_STEP_TIMEOUT = env_float("STACK_LAND_UNHOLD_TIMEOUT", 30)  # ledger unhold
+GH_STEP_TIMEOUT = env_float("STACK_LAND_GH_TIMEOUT", 120)         # each gh call
+TIP_READ_PAUSE = env_float("STACK_LAND_TIP_READ_PAUSE", 1)   # seconds between the two main-tip reads
+CLONE_STEP_TIMEOUT = env_float("STACK_LAND_CLONE_TIMEOUT", 600)    # first scratch clone
+MERGE_REREAD_TRIES = env_int("STACK_LAND_MERGE_REREAD_TRIES", 3)   # re-reads after a merge timeout
+MERGE_REREAD_BACKOFF = env_float("STACK_LAND_MERGE_REREAD_BACKOFF", 2)   # seconds, grows per try
 SCAN_SCRATCH = STATE / "_scratch" / "scan"      # conflict-scan's own repo: never the caller's checkout
 SCAN_LOGS = STATE / "conflict-scan"
 RED_LABEL = os.environ.get("STACK_LAND_RED_LABEL", "ci-red")
-STACK_MAX = int(os.environ.get("STACK_LAND_MAX", "8"))   # stack size, separate from the pre-flight slot width
+STACK_MAX = env_int("STACK_LAND_MAX", 8)   # stack size, separate from the pre-flight slot width
 LANDING_RULES_POINTER = "Rules for landing, CI and PRs: docs/landing-rules.md (dev-skills repo; the rulebook)."
 # Regenerated shared files (#158): two members that both change one conflict by construction, and a hand merge of a
 # generated file is wrong anyway. A conflict confined to these defers the LATER member to the next stack unless regen
@@ -208,7 +231,7 @@ def reset_scratch():
 # prefix (the #181 sandbox); without one nothing runs. The recipe runs on a .git-less export of the merged tree; only
 # GENERATED_FILES are read back (O_NOFOLLOW) and staged into the index.
 # NOTE: --plan goes through merge_chain too, so it runs the recipe when configured.
-REGEN_TIMEOUT = float(os.environ.get("STACK_LAND_REGEN_TIMEOUT", "600"))
+REGEN_TIMEOUT = env_float("STACK_LAND_REGEN_TIMEOUT", 600)
 REGEN_ENV_KEEP = ("PATH", "LANG", "LC_ALL")
 
 
@@ -582,7 +605,7 @@ def per_pr_ci_problems(n, head):
 
 CULPRIT_FILE = ".culprit-{}"   # STATE/.culprit-<pr>: {head, stack, main}, ONE file per PR (no read-modify-write, no
 #                                lock) and no .json suffix (not a stack state file); written only for a SOLE attribution
-STACK_CULPRIT_TTL_H = float(os.environ.get("STACK_CULPRIT_TTL_H", "24"))   # a record older than this is ignored, pruned
+STACK_CULPRIT_TTL_H = env_float("STACK_CULPRIT_TTL_H", 24)   # a record older than this is ignored, pruned
 CULPRIT_CONCLUSIONS = ("failure",)    # a cancelled, timed-out or never-started run/job is infrastructure, not a verdict
 
 
@@ -925,7 +948,7 @@ def preflight_problems(head):
     return pc().preflight_failures(rows, pc().PREFLIGHT_ALLOW) + gentypes_failures(rows)
 
 
-CARRY_MAX = int(os.environ.get("STACK_LAND_CARRY_MAX", "5"))   # first-parent steps searched for a carried pre-flight
+CARRY_MAX = env_int("STACK_LAND_CARRY_MAX", 5)   # first-parent steps searched for a carried pre-flight
 
 
 def first_parent(sha):
@@ -952,7 +975,7 @@ def behind_by(head):
 # Owner decision 2026-12-15: TWO concurrent stacks. A build may coexist with at most MAX_CONCURRENT_STACKS-1 other
 # in-flight (dispatched, run not concluded) stacks. The stack lock is held only while a build/land/split step runs,
 # never across the CI run, so it does not serialise the runs themselves.
-MAX_CONCURRENT_STACKS = int(os.environ.get("STACK_LAND_MAX_CONCURRENT", "2"))
+MAX_CONCURRENT_STACKS = env_int("STACK_LAND_MAX_CONCURRENT", 2)
 
 
 UNTESTED = "untested-main"   # STATE/.untested-main: set by a partial land, cleared by a green verifying stack
@@ -1218,7 +1241,7 @@ def stack_state(sid):
         return None
 
 
-UNREADABLE_RUN_HOURS = float(os.environ.get("STACK_LAND_UNREADABLE_RUN_HOURS", "6"))
+UNREADABLE_RUN_HOURS = env_float("STACK_LAND_UNREADABLE_RUN_HOURS", 6)
 
 
 def created_age_hours(st):
@@ -1238,7 +1261,7 @@ def stack_age_hours(st):
 
 
 # A stack older than this never counts as in flight, so a forgotten one cannot block builds forever.
-INFLIGHT_MAX_AGE_HOURS = float(os.environ.get("STACK_LAND_INFLIGHT_MAX_AGE_HOURS", "24"))
+INFLIGHT_MAX_AGE_HOURS = env_float("STACK_LAND_INFLIGHT_MAX_AGE_HOURS", 24)
 _AGED_WARNED = set()
 _LOCK_HELD = []     # non-empty while this process holds the stack lock (dispatch), so a retire must not retake it
 DRAINED = []        # ids found with nothing left to land by stack_in_flight, retired by inflight_stacks
@@ -1575,8 +1598,8 @@ def merge_dropping_conflicts(base, prs):
             return [], prs
 
 
-SYNC_WAIT = int(os.environ.get("STACK_LAND_SYNC_WAIT", "60"))   # seconds to wait for GitHub to report the synced head
-SYNC_POLL = float(os.environ.get("STACK_LAND_SYNC_POLL", "3"))
+SYNC_WAIT = env_int("STACK_LAND_SYNC_WAIT", 60)   # seconds to wait for GitHub to report the synced head
+SYNC_POLL = env_float("STACK_LAND_SYNC_POLL", 3)
 
 
 def update_branch_refusal(rc, out, err):
@@ -1922,23 +1945,23 @@ PRECHECK_ROOT = os.environ.get("PRECHECK_ROOT", "side-test/precheck")   # under 
 def checked_precheck_root(root):
     """PRECHECK_ROOT feeds `rm -rf` on the host: it must be non-empty, relative and free of `..` components."""
     parts = root.split("/")
-    if not root.strip() or root.startswith("/") or ".." in parts or "~" in root:
-        sys.exit(f"stack-land: PRECHECK_ROOT={root!r} must be a non-empty relative path under $HOME without '..'")
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", root) or root.startswith("/") or ".." in parts:
+        sys.exit(f"stack-land: PRECHECK_ROOT={root!r} must be a relative path of [A-Za-z0-9._/-] under $HOME, no '..'")
     return root
 
 
 PRECHECK_ROOT = checked_precheck_root(PRECHECK_ROOT)
-PRECHECK_TIMEOUT = int(os.environ.get("STACK_LAND_PRECHECK_TIMEOUT", "1500"))   # seconds, per step
+PRECHECK_TIMEOUT = env_int("STACK_LAND_PRECHECK_TIMEOUT", 1500)   # seconds, per step
 PRECHECK_TAIL = 60
 # #188: the failure block of each failing test (pytest section header, `>` assertion, `E` lines, file:line) is kept on
 # an ejection, at most this many lines per PR (a full run is extracted at this cap x members, then split per
 # attributed PR); the pytest log of a failing run is kept under <root>/evidence/<tag>.
-FAILURE_LINES = int(os.environ.get("STACK_PRECHECK_FAILURE_LINES", "60"))
-EVIDENCE_RM_TIMEOUT = int(os.environ.get("STACK_EVIDENCE_RM_TIMEOUT", "120"))   # seconds, one remote removal
+FAILURE_LINES = env_int("STACK_PRECHECK_FAILURE_LINES", 60)
+EVIDENCE_RM_TIMEOUT = env_int("STACK_EVIDENCE_RM_TIMEOUT", 120)   # seconds, one remote removal
 EVIDENCE_TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
-FAILURE_TEST_LINES = int(os.environ.get("STACK_PRECHECK_TEST_LINES", "15"))   # assertion/E lines per failing test
-FAILURE_LINE_WIDTH = int(os.environ.get("STACK_PRECHECK_LINE_WIDTH", "400"))   # chars per stored line
-EVIDENCE_TTL_DAYS = int(os.environ.get("STACK_EVIDENCE_TTL_DAYS", "14"))   # backstop: older evidence dirs are swept
+FAILURE_TEST_LINES = env_int("STACK_PRECHECK_TEST_LINES", 15)   # assertion/E lines per failing test
+FAILURE_LINE_WIDTH = env_int("STACK_PRECHECK_LINE_WIDTH", 400)   # chars per stored line
+EVIDENCE_TTL_DAYS = env_int("STACK_EVIDENCE_TTL_DAYS", 14)   # backstop: older evidence dirs are swept
 FBLK_AWK = r'''function emit(l) { if (n >= cap) { cut = 1; exit } print "@@FBLK " substr(l, 1, w); n++ }
 /^=+ (FAILURES|ERRORS) =+$/ { inf = 1; sec = 0; next }
 /^=+ / { inf = 0; sec = 0; next }
@@ -1953,10 +1976,10 @@ EJECTIONS = {}   # targeted ejections of this process, {pr: record}; copied into
 # "no limitations on usage - just what hardware can handle". A CI runner job alone never refuses the pre-check; CI
 # keeps priority through nice/ionice (PRECHECK_NICE), not refusal.
 PRECHECK_MAX_LOAD = os.environ.get("PRECHECK_MAX_LOAD_PER_CPU", "1.0")   # 1-minute load average per cpu
-PRECHECK_MIN_MEM_MB = int(os.environ.get("PRECHECK_MIN_MEM_MB", "6144"))   # MemAvailable
+PRECHECK_MIN_MEM_MB = env_int("PRECHECK_MIN_MEM_MB", 6144)   # MemAvailable
 PRECHECK_REFUSE_ON_RUNNER = os.environ.get("PRECHECK_REFUSE_ON_RUNNER", "0") == "1"   # opt-in: refuse on a CI job
-PRECHECK_SSH_CONNECT_TIMEOUT = int(os.environ.get("PRECHECK_SSH_CONNECT_TIMEOUT", "15"))   # seconds
-PRECHECK_GUARD_TIMEOUT = int(os.environ.get("PRECHECK_GUARD_TIMEOUT", "60"))   # seconds for the remote guard call
+PRECHECK_SSH_CONNECT_TIMEOUT = env_int("PRECHECK_SSH_CONNECT_TIMEOUT", 15)   # seconds
+PRECHECK_GUARD_TIMEOUT = env_int("PRECHECK_GUARD_TIMEOUT", 60)   # seconds for the remote guard call
 PATH_RE = re.compile(r"[\w./@-]+\.(?:py|ts|vue|txt|json|ya?ml|md|sh)\b")
 
 # The audit step is the body of .github/workflows/_gate-api-wiring.yml "Run API wiring audit", with `python` = the venv.
@@ -2009,10 +2032,10 @@ awk -v l="$L" -v c="$C" -v m={PRECHECK_MAX_LOAD} 'BEGIN{{exit !(l>c*m)}}' && B="
 '''
 
 
-VENV_KEEP = int(os.environ.get("STACK_LAND_VENV_KEEP", "8"))      # most recently used venvs/<key> kept by the GC
-VENV_BUILD_TIMEOUT = int(os.environ.get("STACK_LAND_VENV_BUILD_TIMEOUT", "400"))   # seconds: lock wait + builds
-VENV_FAILED_TTL_MIN = int(os.environ.get("STACK_LAND_VENV_FAILED_TTL_MIN", "15"))  # no retry of a failed build sooner
-VENV_TIMEOUT_TTL_MIN = int(os.environ.get("STACK_LAND_VENV_TIMEOUT_TTL_MIN", "5"))   # a timed-out build waits this long
+VENV_KEEP = env_int("STACK_LAND_VENV_KEEP", 8)      # most recently used venvs/<key> kept by the GC
+VENV_BUILD_TIMEOUT = env_int("STACK_LAND_VENV_BUILD_TIMEOUT", 400)   # seconds: lock wait + builds
+VENV_FAILED_TTL_MIN = env_int("STACK_LAND_VENV_FAILED_TTL_MIN", 15)  # no retry of a failed build sooner
+VENV_TIMEOUT_TTL_MIN = env_int("STACK_LAND_VENV_TIMEOUT_TTL_MIN", 5)   # a timed-out build waits this long
 VENV_STEPS, VENV_KILL_GRACE = 8, 10     # backend + SLM: venv, pip upgrade, 2 installs each; `timeout -k` grace per step
 VENV_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"     # the index setup-python-suite installs from
 # The shell side of the venv cache. Placeholders (@BUDGET@ ...) are filled by venv_script(). One venv per key, built IN
@@ -2080,7 +2103,7 @@ NODE_MAJOR = "22"
 NODE_WHEEL_VERSION = "22.20.0"
 NODE_WHEEL_BIN = "nodejs_wheel"          # the package whose bin/ directory holds node and npm
 NODE_WHEEL_TOOLS = ("node", "npm")       # linked into the PATH dir; npx and corepack are not needed by the tests
-NODE_BUILD_TIMEOUT = int(os.environ.get("STACK_LAND_NODE_BUILD_TIMEOUT", "300"))   # seconds: its OWN budget
+NODE_BUILD_TIMEOUT = env_int("STACK_LAND_NODE_BUILD_TIMEOUT", 300)   # seconds: its OWN budget
 NODE_VENV_STEPS = 3   # `timeout -k` steps of the node build: venv, pip upgrade, the one install
 PRECHECK_SSH_SLACK = 1800 + NODE_BUILD_TIMEOUT   # seconds an ssh call may exceed its test budgets: setup + a cold node
 NODE_WHEEL_HASHES = (   # manylinux + musllinux, x86_64 + aarch64 (PyPI, nodejs-wheel-binaries 22.20.0)
@@ -2574,10 +2597,10 @@ def short_check_report(res, who):
 # warns loudly and files / updates one dev-skills issue. Guards run on EVERY stack: repo_tests also guards docs.
 GUARD_DIR = "repo_tests"
 GUARD_MARKERS = "not integration and not slow and not distributed and not performance"   # CI python-suite's filter
-GUARD_WORKERS = int(os.environ.get("STACK_LAND_GUARD_WORKERS", "4"))        # xdist workers
-GUARD_TIMEOUT = int(os.environ.get("STACK_LAND_GUARD_TIMEOUT", "1500"))     # seconds: guard session + collect scopes
-GUARD_SCAN_TIMEOUT = int(os.environ.get("STACK_LAND_GUARD_SCAN_TIMEOUT", "600"))   # seconds: all attribution re-runs
-GUARD_MAX_IDS = int(os.environ.get("STACK_LAND_GUARD_MAX_IDS", "200"))      # more failing ids than this: infra
+GUARD_WORKERS = env_int("STACK_LAND_GUARD_WORKERS", 4)        # xdist workers
+GUARD_TIMEOUT = env_int("STACK_LAND_GUARD_TIMEOUT", 1500)     # seconds: guard session + collect scopes
+GUARD_SCAN_TIMEOUT = env_int("STACK_LAND_GUARD_SCAN_TIMEOUT", 600)   # seconds: all attribution re-runs
+GUARD_MAX_IDS = env_int("STACK_LAND_GUARD_MAX_IDS", 200)      # more failing ids than this: infra
 GUARD_STREAK = STATE / "guard-infra.streak"      # consecutive INFRA verdicts (not *.json: those are stacks)
 GUARD_STREAK_WARN = 2                            # the infra streak at which the warning and the issue start
 GUARD_ISSUE_REPO = os.environ.get("STACK_LAND_ISSUE_REPO", "mrveiss/AutoBot-AI-Claude-dev-skills")
@@ -2991,28 +3014,28 @@ def guard_report(st, res, who, combo, whole, base_red, notes=None):
 # `git worktree add --detach` a throwaway, run only the tests the PR touches in a venv keyed on that merge
 # ref's requirements (built once per key, #200).
 # Never a clone: a missing mirror is `skipped <reason>`.
-TARGETED_MAX = int(os.environ.get("STACK_LAND_TARGETED_MAX", "40"))   # test files per PR, else skipped too-many
-TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   # seconds, per PR (all groups)
-TARGETED_FETCH_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FETCH_TIMEOUT", "45"))   # seconds, each of 2 fetches
+TARGETED_MAX = env_int("STACK_LAND_TARGETED_MAX", 40)   # test files per PR, else skipped too-many
+TARGETED_TIMEOUT = env_int("STACK_LAND_TARGETED_TIMEOUT", 600)   # seconds, per PR (all groups)
+TARGETED_FETCH_TIMEOUT = env_int("STACK_LAND_TARGETED_FETCH_TIMEOUT", 45)   # seconds, each of 2 fetches
 # fetches + every venv step's kill grace (backend/SLM venvs and the node build) + worktree add, GC, ssh setup
 # `npm ci` of the frontend pre-check (#208) is one more `timeout -k` step, with its OWN budget counted in the ssh slack
-TARGETED_FE_INSTALL_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_INSTALL_TIMEOUT", "600"))   # s, cold npm ci
-TARGETED_FE_MAX = int(os.environ.get("STACK_LAND_TARGETED_FE_MAX", "40"))   # vitest files per PR, else skipped too-many
-TARGETED_FE_WORKERS = int(os.environ.get("STACK_LAND_TARGETED_FE_WORKERS", "2"))   # vitest --maxWorkers (the lease's)
-TARGETED_FE_SCAN_FILES = int(os.environ.get("STACK_LAND_TARGETED_FE_SCAN_FILES", "20000"))   # spec files the scan reads
-TARGETED_FE_SCAN_BYTES = int(os.environ.get("STACK_LAND_TARGETED_FE_SCAN_BYTES", "524288"))   # bytes read per spec
-TARGETED_FE_KEEP = int(os.environ.get("STACK_LAND_TARGETED_FE_KEEP", "3"))   # node_modules caches kept by the GC
-TARGETED_FE_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_TIMEOUT", "600"))   # s, vitest's own clock
-TARGETED_FE_HEAP_MB = int(os.environ.get("STACK_LAND_TARGETED_FE_HEAP_MB", "4096"))   # ci.yml NODE_OPTIONS heap
-TARGETED_FE_MAX_IDS = int(os.environ.get("STACK_LAND_TARGETED_FE_MAX_IDS", "20"))   # failing ids named, then `+N more`
-TARGETED_FE_NODE_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_NODE_TIMEOUT", "300"))   # s, node tarball
-TARGETED_FE_EXTRACT_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_EXTRACT_TIMEOUT", "120"))   # s, tar -x
-PRECHECK_NICE = int(os.environ.get("STACK_LAND_PRECHECK_NICE", os.environ.get("STACK_LAND_TARGETED_NICE", "19")))
+TARGETED_FE_INSTALL_TIMEOUT = env_int("STACK_LAND_TARGETED_FE_INSTALL_TIMEOUT", 600)   # s, cold npm ci
+TARGETED_FE_MAX = env_int("STACK_LAND_TARGETED_FE_MAX", 40)   # vitest files per PR, else skipped too-many
+TARGETED_FE_WORKERS = env_int("STACK_LAND_TARGETED_FE_WORKERS", 2)   # vitest --maxWorkers (the lease's)
+TARGETED_FE_SCAN_FILES = env_int("STACK_LAND_TARGETED_FE_SCAN_FILES", 20000)   # spec files the scan reads
+TARGETED_FE_SCAN_BYTES = env_int("STACK_LAND_TARGETED_FE_SCAN_BYTES", 524288)   # bytes read per spec
+TARGETED_FE_KEEP = env_int("STACK_LAND_TARGETED_FE_KEEP", 3)   # node_modules caches kept by the GC
+TARGETED_FE_TIMEOUT = env_int("STACK_LAND_TARGETED_FE_TIMEOUT", 600)   # s, vitest's own clock
+TARGETED_FE_HEAP_MB = env_int("STACK_LAND_TARGETED_FE_HEAP_MB", 4096)   # ci.yml NODE_OPTIONS heap
+TARGETED_FE_MAX_IDS = env_int("STACK_LAND_TARGETED_FE_MAX_IDS", 20)   # failing ids named, then `+N more`
+TARGETED_FE_NODE_TIMEOUT = env_int("STACK_LAND_TARGETED_FE_NODE_TIMEOUT", 300)   # s, node tarball
+TARGETED_FE_EXTRACT_TIMEOUT = env_int("STACK_LAND_TARGETED_FE_EXTRACT_TIMEOUT", 120)   # s, tar -x
+PRECHECK_NICE = env_int("STACK_LAND_PRECHECK_NICE", 19, fallback="STACK_LAND_TARGETED_NICE")
 # ^ niceness of every remote pre-check process (STACK_LAND_TARGETED_NICE is the older name, still accepted)
 TARGETED_FE_STEPS = 4   # `timeout -k` steps of the frontend half: node download, extraction, npm ci, vitest
 TARGETED_OVERHEAD = (2 * TARGETED_FETCH_TIMEOUT
                      + (VENV_STEPS + NODE_VENV_STEPS + TARGETED_FE_STEPS) * VENV_KILL_GRACE + 30)
-TARGETED_SSH_MARGIN = int(os.environ.get("STACK_LAND_TARGETED_SSH_MARGIN", "60"))   # seconds that must remain unused
+TARGETED_SSH_MARGIN = env_int("STACK_LAND_TARGETED_SSH_MARGIN", 60)   # seconds that must remain unused
 # seconds over TARGETED_TIMEOUT before the node build: venv build + overhead + margin, rounded up to 100s
 TARGETED_SSH_BASE = -(-(VENV_BUILD_TIMEOUT + TARGETED_OVERHEAD + TARGETED_SSH_MARGIN) // 100) * 100
 # seconds the ssh call may exceed TARGETED_TIMEOUT: the setup, a cold node build, a cold npm ci, vitest's own clock
@@ -3098,7 +3121,7 @@ PATH_REF_GENERIC = frozenset({"__init__.py", "conftest.py", "setup.py", "main.py
                               "requirements.txt", "tsconfig.json", "docker-compose.yml", "ci.yml", "CLAUDE.md",
                               ".gitignore"})
 PATH_REF_MIN_NAME = 8        # a shorter name (`a.py`) names nothing in particular: it is searched as <parent>/<name>
-TARGETED_REF_MAX = int(os.environ.get("STACK_LAND_TARGETED_REF_MAX", "20"))   # extras past this are named, not added
+TARGETED_REF_MAX = env_int("STACK_LAND_TARGETED_REF_MAX", 20)   # extras past this are named, not added
 
 
 def path_ref_names_of(f):
@@ -4252,13 +4275,13 @@ def member_gates(st, only=None, reconcile=True, green=False):
 
 
 # an unfinished satellite older than this (from run_started_at) stops blocking (notice); the observed maximum is 46 min
-SATELLITE_MAX_AGE_S = float(os.environ.get("STACK_LAND_SATELLITE_MAX_AGE_S", "3600"))
+SATELLITE_MAX_AGE_S = env_float("STACK_LAND_SATELLITE_MAX_AGE_S", 3600)
 SATELLITE_PENDING_RC = 75       # exit code of "satellite pending, retry" (unfinished / unreadable; EX_TEMPFAIL), not a refusal (1)
 SATELLITE_RED = ("failure", "timed_out")
 SATELLITE_RUN_JQ = (".workflow_runs[]|[.id,.workflow_id,.name,.path,.status,(.conclusion//\"\"),.html_url,"
                     "(.run_started_at//.created_at)]|@tsv")
 _REFERENCE_MEMO = {}            # (stack id, base_tree) -> reference_stack result (definite results only)
-SATELLITE_REF_SCAN = int(os.environ.get("STACK_LAND_SATELLITE_REF_SCAN", "20"))   # landed candidates ancestry-checked
+SATELLITE_REF_SCAN = env_int("STACK_LAND_SATELLITE_REF_SCAN", 20)   # landed candidates ancestry-checked
 _SATELLITE_MEMO = {}            # (tip, reference sha) -> result: the gate runs once per land attempt, notices print once
 
 
@@ -5754,7 +5777,7 @@ def problem_is_transient(problem):
     return bool(TRANSIENT_PROBLEM_RE.search(problem or "")) and not reason_is_verdict(problem)
 
 
-PARTIAL_MAX_TRIES = int(os.environ.get("STACK_LAND_PARTIAL_MAX_TRIES", "3"))   # failed attempts before `refused`
+PARTIAL_MAX_TRIES = env_int("STACK_LAND_PARTIAL_MAX_TRIES", 3)   # failed attempts before `refused`
 
 
 def finish_partial(st, culprits, problem, bad=()):
@@ -6138,7 +6161,7 @@ def warn_out(warns):
 
 
 # A red run nobody re-runs, splits or supersedes would keep its stack/* branch forever: after this long it retires.
-RETIRE_GRACE_HOURS = float(os.environ.get("STACK_RETIRE_GRACE_HOURS", "24"))
+RETIRE_GRACE_HOURS = env_float("STACK_RETIRE_GRACE_HOURS", 24)
 
 
 def run_ended_at(st):

@@ -153,7 +153,7 @@ class Busy(unittest.TestCase):
 
     def test_precheck_root_is_validated_before_it_reaches_rm(self):
         self.assertEqual(SL.checked_precheck_root("side-test/precheck"), "side-test/precheck")
-        for bad in ("", "  ", "/", "/etc", "a/../b", "..", "~/x"):
+        for bad in ("", "  ", "/", "/etc", "a/../b", "..", "~/x", "a b", "a;rm", "a$(x)", "a\nb"):
             with self.assertRaises(SystemExit, msg=bad):
                 SL.checked_precheck_root(bad)
 
