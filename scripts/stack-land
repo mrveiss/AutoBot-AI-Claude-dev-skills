@@ -5549,6 +5549,36 @@ def partial_plan(order, files_by_pr, jobs, landed=(), coverage="", churn=()):
     return "", culprits, landable
 
 
+def partial_blockers(order, files_by_pr, jobs, culprits, landed=()):
+    """{pr: [(file, source)]} for every non-culprit member `partial_plan` holds back (#263): the exact files it shares
+    with a failure (`named by <job>`) or with a culprit's own changes (`culprit #N`), so a refusal always says why."""
+    named = {}
+    for j in jobs:
+        for fl in j["who"].values():
+            for f in fl:
+                named.setdefault(f, j["name"])
+    out = {}
+    for n in order:
+        if n in culprits or n in landed:
+            continue
+        mine = set(files_by_pr.get(n, ()))
+        hits = [(f, f"named by {named[f]}") for f in sorted(mine & set(named))]
+        hits += [(f, f"culprit #{c}") for c in culprits for f in sorted(mine & set(files_by_pr.get(c, ())))]
+        if hits:
+            out[n] = hits
+    return out
+
+
+def print_partial_blockers(st, culprits, jobs, files):
+    """One line per held-back member: its overlapping files and where each overlap comes from (#263)."""
+    for n, hits in partial_blockers([s["pr"] for s in st["prs"]], files, jobs, culprits, st.get("landed", [])).items():
+        print(f"  HELD #{n}: " + "; ".join(f"{f} ({src})" for f, src in hits[:PARTIAL_BLOCKER_LINES]) +
+              (f"; +{len(hits) - PARTIAL_BLOCKER_LINES} more" if len(hits) > PARTIAL_BLOCKER_LINES else ""))
+
+
+PARTIAL_BLOCKER_LINES = env_int("STACK_LAND_PARTIAL_BLOCKER_LINES", 10)   # overlapping files named per held member
+
+
 def run_jobs(st):
     """[(id, name, conclusion)] of ALL jobs of the stack run; None when unreadable."""
     rc, out, _ = gh_api(f"repos/{REPO}/actions/runs/{st['run_id']}/jobs?per_page=100", "--paginate", "--jq",
@@ -5895,7 +5925,8 @@ def cmd_land_partial(sid):
         print(f"  {j['name']} [{j['conclusion']}]: " + ("; ".join(f"#{n}: {', '.join(fl)}" for n, fl in
                                                          sorted(j["who"].items())) or "UNATTRIBUTED"))
     if why or not landable:
-        refuse_partial(st, why or "every member is a culprit or touches a failing file")
+        print_partial_blockers(st, culprits, jobs, files)
+        refuse_partial(st, why or "every member is a culprit or touches a failing file (see the HELD lines)")
     return land_partial(st, culprits, landable, jobs)
 
 
