@@ -17,10 +17,12 @@ class ForceCancel(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         (self.tmp / "bin").mkdir()
 
-    def cancel(self, status, updated, cancel_ok=False, force_ok=True, env=None):
+    def cancel(self, status, updated, cancel_ok=False, force_ok=True, env=None, cancel_err=None, force_err=None):
         gh = self.tmp / "bin" / "gh"
-        cancel = "exit 0" if cancel_ok else 'echo "HTTP 409 Cannot cancel a workflow run that is completed" >&2; exit 1'
-        force = "exit 0" if force_ok else 'echo "HTTP 409 Cannot force cancel: has not been queued yet" >&2; exit 1'
+        cancel = "exit 0" if cancel_ok else \
+            f'echo "{cancel_err or "HTTP 409 Cannot cancel a workflow run that is completed"}" >&2; exit 1'
+        force = "exit 0" if force_ok else \
+            f'echo "{force_err or "HTTP 409 Cannot force cancel: has not been queued yet"}" >&2; exit 1'
         gh.write_text(f'''#!/usr/bin/env bash
 echo "$*" >> {self.tmp}/calls
 case "$*" in
@@ -68,6 +70,28 @@ esac
         before = calls.count("-X POST")
         r2, calls2, _ = self.cancel("queued", ago(1), force_ok=False)
         self.assertEqual((r2.returncode, calls2.count("-X POST")), (4, before))   # second call: no POST at all
+
+    def test_non_definitive_answers_stay_retryable(self):
+        for cerr, ferr in (("HTTP 403 Forbidden", "HTTP 500 Server Error"),
+                           ("HTTP 409 completed", "HTTP 502 Bad Gateway"), ("HTTP 500 boom", "HTTP 409 not queued")):
+            r, calls, log = self.cancel("queued", ago(1), force_ok=False, cancel_err=cerr, force_err=ferr)
+            self.assertEqual((r.returncode, r.stdout.strip()), (1, "fail"), (cerr, ferr))
+            self.assertNotIn("UNCANCELLABLE", log)
+            before = calls.count("-X POST")
+            _, calls2, _ = self.cancel("queued", ago(1), force_ok=False, cancel_err=cerr, force_err=ferr)
+            self.assertEqual(calls2.count("-X POST"), before + 2, (cerr, ferr))   # the second call POSTs both again
+            (self.tmp / "log").unlink(missing_ok=True)
+            (self.tmp / "calls").unlink()
+
+    def test_uncancellable_verdict_expires_after_the_window(self):
+        row = f"{ago(2)}\t9\tissue-5\t7\thand\tUNCANCELLABLE cancel=[x] force-cancel=[y]: why\tpull_request\n"
+        (self.tmp / "log").write_text(row, encoding="utf-8")
+        r, calls, _ = self.cancel("queued", ago(1))
+        self.assertEqual((r.returncode, calls.count("-X POST")), (0, 2))
+        (self.tmp / "log").unlink()
+        (self.tmp / "log").write_text(row, encoding="utf-8")
+        r, _, _ = self.cancel("queued", ago(1), env={"CI_CANCEL_UNCANCELLABLE_SECS": "86400"})
+        self.assertEqual(r.returncode, 4)   # inside a widened window the old verdict still stops the call
 
 
 if __name__ == "__main__":

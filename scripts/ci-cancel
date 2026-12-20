@@ -14,9 +14,12 @@
 # in_progress with no update for CI_CANCEL_STALE_SECS (default 86400), it is retried once via /force-cancel; logged
 # method=force-cancel
 # with GitHub's cancel answer. A run GitHub refuses both ways is logged UNCANCELLABLE with both answers, prints
-# "uncancellable", exits 4, and later calls for that run are refused without any POST (never retried in a loop).
+# "uncancellable", exits 4, and later calls for that run are refused without any POST for CI_CANCEL_UNCANCELLABLE_SECS
+# (default 3600). Only HTTP 409/422 answers to both calls are definitive; 403, 5xx and network errors print fail, exit 1
+# and stay retryable.
 set -u
 REPO=mrveiss/AutoBot-AI
+UNCANCELLABLE_SECS=${CI_CANCEL_UNCANCELLABLE_SECS:-3600}   # how long an UNCANCELLABLE verdict stops attempts (#89)
 STALE_SECS=${CI_CANCEL_STALE_SECS:-86400}   # in_progress with no update this long = orphaned (owner 2026-12-06)
 LOG="${CI_CANCEL_LOG:-$HOME/.claude/logs/ci-cancels.log}"
 [ $# -ge 3 ] || { echo "usage: ci-cancel RUN_ID SOURCE REASON [BRANCH] [PR] [EVENT]" >&2; exit 2; }
@@ -45,20 +48,28 @@ force_eligible() {
   case $st in queued|waiting|pending) return 0 ;; esac
   [ "$st" = in_progress ] && [ "$ut" -gt 0 ] && [ $(( $(date -u +%s) - ut )) -gt "$STALE_SECS" ]
 }
-# GitHub refused both ways: log both answers once; a later call for the run is refused up front, never retried (#89)
+# a definitive refusal is GitHub saying "not in a state I can cancel" (409/422); 403, 5xx and network errors are not
+definitive() { case $1 in *"HTTP 409"*|*"HTTP 422"*) return 0 ;; esac; return 1; }
+# GitHub refused both ways: log both answers once; within UNCANCELLABLE_SECS a later call is refused up front (#89)
 uncancellable() {
   local why="UNCANCELLABLE cancel=[$1] force-cancel=[$2]: $reason"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$run" "${branch:--}" "${pr:--}" "$source" \
     "$why" "$event" >>"$LOG"
   echo "uncancellable: run $run: cancel: $1; force-cancel: $2" >&2; echo uncancellable; exit 4
 }
-if awk -F'\t' -v r="$run" '$2==r && $6 ~ /^UNCANCELLABLE/ {f=1} END {exit !f}' "$LOG" 2>/dev/null; then
-  echo "uncancellable: run $run was refused both ways earlier (see $LOG)" >&2; echo uncancellable; exit 4
+since=$(date -u -d "-$UNCANCELLABLE_SECS seconds" +%FT%TZ)
+awk_recent='$2==r && $1>=since && $6 ~ /^UNCANCELLABLE/ {f=1} END {exit !f}'
+if awk -F'\t' -v r="$run" -v since="$since" "$awk_recent" "$LOG" 2>/dev/null; then
+  echo "uncancellable: run $run was refused both ways within ${UNCANCELLABLE_SECS}s (see $LOG)" >&2
+  echo uncancellable; exit 4
 fi
 if ! out=$(gh api -X POST "repos/$REPO/actions/runs/$run/cancel" 2>&1); then
   cerr=$(last_line "$out")
   force_eligible || { echo "fail: $cerr" >&2; echo fail; exit 1; }
-  fo=$(gh api -X POST "repos/$REPO/actions/runs/$run/force-cancel" 2>&1) || uncancellable "$cerr" "$(last_line "$fo")"
+  fo=$(gh api -X POST "repos/$REPO/actions/runs/$run/force-cancel" 2>&1) || {
+    ferr=$(last_line "$fo")
+    if definitive "$cerr" && definitive "$ferr"; then uncancellable "$cerr" "$ferr"; fi
+    echo "fail: force-cancel: $ferr" >&2; echo fail; exit 1; }
   reason="$reason method=force-cancel cancel=[$cerr]"
 fi
 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$run" "${branch:--}" "${pr:--}" "$source" "$reason" "$event" >>"$LOG"
