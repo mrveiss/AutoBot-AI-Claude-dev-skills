@@ -1338,11 +1338,37 @@ def base_is_ancestor(sha, base, seen=None):
     return memo_seen(seen, f"{sha}:anc:{base}", raw) in ("ahead", "identical")
 
 
+#: ci.yml holds a dependabot PR (its gates fail on purpose) unless it is a train-* head or carries this label (#86).
+CI_FULL_LABEL = os.environ.get("PR_COORDINATOR_CI_FULL_LABEL", "ci:full")
+#: GraphQL names a dependabot author `dependabot`, the REST/CLI listings `app/dependabot` or `dependabot[bot]`.
+DEPENDABOT_LOGINS = frozenset(os.environ.get("PR_COORDINATOR_DEPENDABOT_LOGINS",
+                                             "dependabot,app/dependabot,dependabot[bot]").split(","))
+
+
+def ensure_ci_full(n, p, log, attention):
+    """A dependabot PR gets CI_FULL_LABEL before any dispatch: without it ci.yml holds the suite and the slot run can
+    only go red (#86). '' = go (not dependabot, or labelled); 'ci-full-label' = the label could not be added, so no
+    dispatch (a held suite is never run)."""
+    login = (p.get("author") or {}).get("login") or ""
+    nodes = (p.get("labels") or {}).get("nodes", [])
+    if login not in DEPENDABOT_LOGINS or any(l["name"] == CI_FULL_LABEL for l in nodes):
+        return ""
+    log.append(f"#{n} dependabot PR: add {CI_FULL_LABEL} before its suite is dispatched")
+    if DRY:
+        return ""
+    if not _gh(n, p, "add ci:full", attention, log, "gh", "pr", "edit", str(n), "--repo", REPO,
+               "--add-label", CI_FULL_LABEL):
+        return "ci-full-label"
+    p.setdefault("labels", {}).setdefault("nodes", []).append({"name": CI_FULL_LABEL})
+    return ""
+
+
 def dispatch_gate(n, p, base, seen, log, attention, sync=True):
     """The ONE gate every PR-head CI dispatch passes (owner 2026-12-09: a sync from main needs no CI and a behind head
     is never refused or synced for CI's sake; CI is required only to update main, and the stack run is that gate).
     '' = go. 'conflict' (mergeable CONFLICTING: one attention item per head) / 'unknown' (wait): no CI of any kind
     until the conflicts are resolved. 'bad-base' = base_sha is not an ancestor of the head: refused (pr-context fails).
+    'ci-full-label' = a dependabot PR whose ci:full label could not be added (#86).
     `sync=False` skips the mergeability checks: a release promotion head is a main commit that stays exactly that."""
     sha = p["headRefOid"]
     if sync and p.get("mergeable") == "CONFLICTING":
@@ -1352,6 +1378,8 @@ def dispatch_gate(n, p, base, seen, log, attention, sync=True):
     if sync and p.get("mergeable") == "UNKNOWN":
         log.append(f"#{n} dispatch waits: mergeability UNKNOWN, next tick")
         return "unknown"
+    if label := ensure_ci_full(n, p, log, attention):
+        return label
     if not base_is_ancestor(sha, base, seen):
         log.append(f"ATTENTION #{n} dispatch refused: base_sha {str(base)[:9]} is not an ancestor of head {sha[:9]}")
         return "bad-base"
