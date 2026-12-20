@@ -4227,12 +4227,49 @@ def retry_unfinished_retire(sid, st):
     retire_under_lock(go)
 
 
+GHOST_AFTER = env_int("STACK_LAND_GHOST_AFTER", 600)   # seconds a dispatched run may sit queued with zero jobs (#266)
+
+
+def run_is_ghost(st, status):
+    """True when the stack's run is `queued`, has no job at all, and is older than GHOST_AFTER (#266: GitHub never
+    created its jobs, so it can never conclude). An unreadable age or job count is never a ghost."""
+    if status != "queued":
+        return False
+    rid = st["run_id"]
+    rc, made, _ = gh_api(f"repos/{REPO}/actions/runs/{rid}", "--jq", ".created_at")
+    rc2, jobs, _ = gh_api(f"repos/{REPO}/actions/runs/{rid}/jobs?per_page=1", "--jq", ".total_count")
+    try:
+        born = datetime.datetime.fromisoformat(made.strip().replace("Z", "+00:00"))
+        age = (datetime.datetime.now(datetime.timezone.utc) - born).total_seconds()
+        return not rc and not rc2 and int(jobs.strip()) == 0 and age > GHOST_AFTER
+    except ValueError:
+        return False
+
+
+def retire_ghost(sid):
+    """Cancel, then force-cancel, a ghost run (both answers logged), record `ghost_run` and retire the stack with the
+    reason `ghost run <id>` so its members are buildable again (#266). Under the stack lock."""
+    def go():
+        st = load(sid)
+        rid = st["run_id"]
+        for verb in ("cancel", "force-cancel"):
+            rc, out, err = gh_api(f"repos/{REPO}/actions/runs/{rid}/{verb}", "-X", "POST")
+            print(f"  ghost run {rid}: {verb} -> rc={rc} {(out or err).strip()[:160]}")
+        st["ghost_run"] = rid
+        save(st)
+        warn_out(retire_stack(st, stack_tips(st), f"ghost run {rid}"))
+        print(f"stack {sid} retired: ghost run {rid} (queued with no jobs for over {GHOST_AFTER}s)")
+    retire_under_lock(go)
+
+
 def cmd_status(sid):
     st = load(sid)
     if not st.get("run_id"):
         retry_unfinished_retire(sid, st)
         die("stack has no recorded run id")
     status, concl, sha, url = run_info(st)
+    if run_is_ghost(st, status):
+        retire_ghost(sid)
     tip = "tip" if sha == st["tip"] else "NOT the recorded tip " + st["tip"][:9]
     print(f"stack {sid}: run {st['run_id']} {status}/{concl or '-'} at {sha[:9]} ({tip}) "
           f"PRs {[s['pr'] for s in st['prs']]}")
