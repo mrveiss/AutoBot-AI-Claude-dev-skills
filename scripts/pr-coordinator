@@ -3282,7 +3282,8 @@ def unblocker_first(eligible, unblock):
 
 def load_order(path):
     """order.json: a JSON array of PR numbers = the explicit landing order ([] / absent = arrival FIFO).
-    Raises ValueError (json.JSONDecodeError is one) on a bad file; order_phase() turns that into a page."""
+    Raises ValueError (json.JSONDecodeError is one) on a bad file, OSError on an unreadable one; order_phase() turns
+    either into a page."""
     if not path.exists():
         return []
     order = json.loads(path.read_text(encoding="utf-8"))
@@ -3339,19 +3340,34 @@ def ledger_order(prs, r):
     return out
 
 
+ORDER_INVALID_WHY = "waits: order.json invalid"
+
+
+def _order_invalid(e, prs, eligible, log, attention, seen):
+    """An unreadable or invalid order.json: log it, page once per distinct error, and give each eligible PR the
+    reason (#95)."""
+    log.append(f"order.json invalid: {e}: no new PR admitted")
+    if f"order-invalid:{e}" not in seen:
+        seen[f"order-invalid:{e}"] = int(time.time())
+        attention.append({"pr": None, "kind": "order-invalid", "owner": None, "detail": str(e)[:200]})
+    for p in prs:
+        if p["number"] in eligible:
+            p["why"] = ORDER_INVALID_WHY
+
+
 def order_phase(prs, eligible, path, deps, unblock, log, attention, seen, ledger=()):
     """Apply order.json plus the ledger-derived PRs (`ledger`, appended after the file's) to `eligible`; returns
-    (eligible, order). An invalid file pages and admits NO new PR this tick (no FIFO fallback); kept slots,
-    landing, paging and release still run."""
+    (eligible, order). An invalid or unreadable file pages and admits NO new PR this tick (no FIFO fallback, and no
+    unblocker-lane PR either); kept slots, landing, paging and release still run. A valid file clears the page memory,
+    so the same breakage after a repair pages again (#95)."""
     try:
         order = load_order(path)
         order += [n for n in ledger if n not in order]
-    except ValueError as e:
-        log.append(f"order.json invalid: {e}: no new PR admitted")
-        if f"order-invalid:{e}" not in seen:
-            seen[f"order-invalid:{e}"] = int(time.time())
-            attention.append({"pr": None, "kind": "order-invalid", "owner": None, "detail": str(e)[:200]})
+    except (ValueError, OSError) as e:
+        _order_invalid(e, prs, eligible, log, attention, seen)
         return [], []
+    for k in [k for k in seen if k.startswith("order-invalid:")]:
+        del seen[k]
     open_now = [p["number"] for p in prs]
     pending = [p["number"] for p in prs if p["why"].startswith("waits for #")]
     ordered = apply_order(eligible, order, pending, deps, open_now, unblock)
