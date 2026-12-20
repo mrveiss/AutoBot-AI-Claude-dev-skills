@@ -3884,7 +3884,8 @@ def new_stack_state(steps, bases, on, flags):
             "tip": steps[-1]["merge_sha"], "tip_tree": steps[-1]["tree"], "branch": f"stack/{sid}", "run_id": None,
             "landed": [], "ours": stack_ours([x["pr"] for x in steps]), "base_tree": base_tree, "parent": on,
             "verifies_partial": untested_since(), "diff_base": diff_base, "precheck": precheck,
-            "short_check": targeted, "ejections": ejections_state()}
+            "short_check": targeted, "ejections": ejections_state(),
+            **({"targeted_skipped": TARGETED_SKIP[0]} if TARGETED_SKIP[0] else {})}
 
 
 def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=()):
@@ -6513,6 +6514,8 @@ def build_parser():
     ap.add_argument("--precheck-targeted", action="store_true", help="targeted pre-check of the PRs' own tests on "
                     "sidepiece (fetch into the existing mirror, no clone or venv build): alone, or with --build to "
                     "drop failing members (#157)")
+    ap.add_argument("--no-precheck-targeted", metavar="REASON", help="with --build: skip the targeted pre-check, which "
+                    "is on by default (#264); loud line, REASON recorded in the stack state")
     ap.add_argument("--cleanup", action="store_true", help="with --split: delete the stack and probe branches")
     ap.add_argument("--preflight", action="store_true", help="per-PR gate = pre-flight tier only (the default, "
                     "a no-op; PR_COORDINATOR_PREFLIGHT=0 restores the legacy gate)")
@@ -6567,7 +6570,24 @@ def plan_build_pass(a):
     beside = inflight_members([st for st in running if st["id"] != a.on]) + inflight_members(pending, red=True)
     if a.plan:
         return cmd_plan(a.prs, a.max, beside)
-    return cmd_build(a.prs, a.max, a.dry_run, a.precheck and not a.no_precheck, a.precheck_targeted, a.on, beside)
+    return cmd_build(a.prs, a.max, a.dry_run, a.precheck and not a.no_precheck, targeted_wanted(a), a.on, beside)
+
+
+TARGETED_SKIP = [""]      # the reason --no-precheck-targeted was given, recorded in the stack state (#264)
+
+
+def targeted_wanted(a):
+    """#264: --build runs the targeted pre-check unless `--no-precheck-targeted REASON` opts out (loudly, recorded);
+    `--precheck-targeted` stays accepted and is then a no-op."""
+    why = a.no_precheck_targeted
+    if why is None:
+        return True
+    if not why.strip():
+        die("--no-precheck-targeted needs a reason: the skip is recorded in the stack state")
+    TARGETED_SKIP[0] = why.strip()
+    print(f"!!! TARGETED PRE-CHECK SKIPPED by --no-precheck-targeted: {TARGETED_SKIP[0]!r} (recorded in the stack "
+          "state); a failing member test will cost a full stack run", file=sys.stderr)
+    return False
 
 
 def check_land_flags(a):
@@ -6592,6 +6612,8 @@ def dispatch(ap, a):
     if not (a.plan or a.build or a.status or a.land or a.split or a.precheck_only or a.precheck_targeted):
         ap.error("one of --plan --build --status --land --split --precheck-only --precheck-targeted is required")
     check_land_flags(a)
+    if a.no_precheck_targeted is not None and not a.build:
+        die("--no-precheck-targeted goes with --build")
     if a.precheck_targeted and not a.build:
         if not a.prs:
             die("give PR numbers")
