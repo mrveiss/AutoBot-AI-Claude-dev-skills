@@ -4486,14 +4486,15 @@ def main_behind_refusal(st, live):
     """("", False) when main is ahead of the stack base ONLY by landed stacks (#224): every first-parent commit since
     the base is a merge of a member head another stack's state records as landed, and the files main changed since the
     base are disjoint from every member's (fixed `member_files`). Else (why, definite): `definite` is True only for a
-    verdict about main itself (a foreign commit, overlapping files, a base that is no ancestor) that no re-run changes;
-    a failed read, a race on main, or another stack's pending untested mark is transient. Fail-closed on every read. A
+    verdict about main itself (a foreign commit, overlapping files, a base that is no ancestor) that no re-run changes,
+    or another stack's pending untested mark (#260: this stack can never land as built, so it is retired and rebuilt);
+    a failed read or a race on main is transient. Fail-closed on every read. A
     stack built `--on` a parent has the parent's tip as its base, which never becomes main's SHA: it waits
     (non-definite) and is never judged here."""
     if st.get("parent") and not parent_finished(st["parent"]):
         return "a stack built --on a parent waits for the parent's landing (chained_base_reached)", False
     if untested_blocks(st):
-        return f"another stack's untested-main mark ({untested_since()}) is pending", False
+        return f"another stack's untested-main mark ({untested_since()}) is pending", True
     if why := main_read_problem(live):
         return why, False
     anc = git("merge-base", "--is-ancestor", st["base"], live, timeout=GIT_STEP_TIMEOUT)[0]

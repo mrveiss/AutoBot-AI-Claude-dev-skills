@@ -127,13 +127,12 @@ class Behind(unittest.TestCase):
         self.land()
         self.assertIn("not an ancestor", self.retired[0])
 
-    def test_a_transient_read_failure_or_a_pending_foreign_mark_never_retires(self):
+    def test_a_transient_read_failure_never_retires(self):
         self.fetch_rc = 1
         self.assertEqual(self.land()[0], 1)
         self.fetch_rc, self.ancestor_rc = 0, 2
         self.assertEqual(self.land()[0], 1)
-        self.ancestor_rc, self.mark = 0, "s0"
-        self.assertEqual(self.land()[0], 1)
+        self.ancestor_rc = 0
         SL.live_main = lambda: "a3"                                     # main moved while it was read
         self.mark = ""
         self.assertEqual(self.land()[0], 1)
@@ -171,9 +170,10 @@ class Behind(unittest.TestCase):
 
     def test_a_foreign_untested_mark_refuses_the_verifying_stacks_does_not(self):
         self.mark = "s0"
-        rc, _, err = self.land()
+        rc, out, err = self.land()
         self.assertEqual(rc, 1)
         self.assertIn("another stack's untested-main mark (s0) is pending", err)
+        self.assertIn("stack s2 retired", out)     # #260: a rebuild-only refusal retires the stack in the same call
         self.st["verifies_partial"] = "s0"
         rc, _, _ = self.land()
         self.assertEqual((rc, self.st["landed"], self.marked), (0, [11, 12], ["s2"]))
