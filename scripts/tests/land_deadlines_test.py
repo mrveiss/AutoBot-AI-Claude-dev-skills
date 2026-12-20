@@ -171,6 +171,7 @@ class LandBase(unittest.TestCase):
                    "run_info": lambda st: ("completed", "success", "tiptip", ""), "save": lambda st: None,
                    "pr_facts": lambda n: {"headRefOid": f"h{n}", "labels": [{"name": "land-next"}]},
                    "check_pr": lambda n, f=None, metadata=False: [], "git": self.fake_git,
+                   "satellite_problem": lambda st: (None, "", False),   # the satellite gate (#253) has its own tests
                    "_PC": [FakePC(self)], "STATE": self.root, "S": self.root / "scripts",
                    "SCAN_LOGS": self.root / "conflict-scan", "SCAN_SCRATCH": self.root / "scan",
                    "MAIN_CHECKOUT": self.root / "main"}
