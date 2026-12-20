@@ -1916,7 +1916,7 @@ def dispatch_stack(sid, tip, base, branch=None, ours=False):
 
 # ------------------------------------------------ sidepiece pre-check (dev-skills #152)
 # Owner: sidepiece can check, CI only on stacks, get ALL failures of the whole stack in one go (no `-x`).
-PRECHECK_ROOT = "side-test/precheck"
+PRECHECK_ROOT = os.environ.get("PRECHECK_ROOT", "side-test/precheck")   # under $HOME on the pre-check host
 PRECHECK_TIMEOUT = int(os.environ.get("STACK_LAND_PRECHECK_TIMEOUT", "1500"))   # seconds, per step
 PRECHECK_TAIL = 60
 # #188: the failure block of each failing test (pytest section header, `>` assertion, `E` lines, file:line) is kept on
@@ -1938,9 +1938,14 @@ sec && /^[^ ]+:[0-9]+: / { emit($0); next }
 sec && m < per && (/^E( |$)/ || /^>/) { m++; emit($0) }
 END { if (cut) print "@@FBLK [failure block cut at " cap " lines]" }'''
 EJECTIONS = {}   # targeted ejections of this process, {pr: record}; copied into the stack state by cmd_build
-# CI gets the compute first (owner 2026-12-09): the pre-check refuses to start on a busy sidepiece.
-PRECHECK_MAX_LOAD = os.environ.get("PRECHECK_MAX_LOAD_PER_CPU", "0.5")   # 1-minute load average per cpu
+# Hardware-only busy guard (owner 2026-12-20, supersedes 2026-12-09 "CI gets the compute first" for the pre-check):
+# "no limitations on usage - just what hardware can handle". A CI runner job alone never refuses the pre-check; CI
+# keeps priority through nice/ionice (PRECHECK_NICE), not refusal.
+PRECHECK_MAX_LOAD = os.environ.get("PRECHECK_MAX_LOAD_PER_CPU", "1.0")   # 1-minute load average per cpu
 PRECHECK_MIN_MEM_MB = int(os.environ.get("PRECHECK_MIN_MEM_MB", "6144"))   # MemAvailable
+PRECHECK_REFUSE_ON_RUNNER = os.environ.get("PRECHECK_REFUSE_ON_RUNNER", "0") == "1"   # opt-in: refuse on a CI job
+PRECHECK_SSH_CONNECT_TIMEOUT = int(os.environ.get("PRECHECK_SSH_CONNECT_TIMEOUT", "15"))   # seconds
+PRECHECK_GUARD_TIMEOUT = int(os.environ.get("PRECHECK_GUARD_TIMEOUT", "60"))   # seconds for the remote guard call
 PATH_RE = re.compile(r"[\w./@-]+\.(?:py|ts|vue|txt|json|ya?ml|md|sh)\b")
 
 # The audit step is the body of .github/workflows/_gate-api-wiring.yml "Run API wiring audit", with `python` = the venv.
@@ -1967,12 +1972,13 @@ def precheck_env():
     miss = [n for n in ("SIDE_TEST_HOST", "SIDE_TEST_USER", "SIDE_TEST_KEY") if not os.environ.get(n)]
     e = os.environ
     argv = ["ssh", "-i", e.get("SIDE_TEST_KEY", ""), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=15", f"{e.get('SIDE_TEST_USER', '')}@{e.get('SIDE_TEST_HOST', '')}"]
+            "-o", f"ConnectTimeout={PRECHECK_SSH_CONNECT_TIMEOUT}",
+            f"{e.get('SIDE_TEST_USER', '')}@{e.get('SIDE_TEST_HOST', '')}"]
     return argv, miss
 
 
 def ssh_run(script, timeout=None):
-    """Run a bash script on sidepiece; (rc, output). rc 255 = ssh itself failed (unreachable)."""
+    """Run a bash script on the pre-check host; (rc, output). rc 255 = ssh itself failed (unreachable)."""
     argv, _ = precheck_env()
     r = subprocess.run([*argv, "bash -s"], input=script, capture_output=True, text=True, encoding="utf-8",
                        timeout=timeout)
@@ -1980,13 +1986,15 @@ def ssh_run(script, timeout=None):
 
 
 def guard_script():
-    """Remote guard: exit 5 with `@@BUSY <why>` when load, memory or a CI runner job say CI needs the host."""
+    """Remote guard: exit 5 with `@@BUSY <why>` when load or memory exceed what the hardware can handle (a CI runner
+    job refuses only when PRECHECK_REFUSE_ON_RUNNER=1)."""
+    runner = ("""pgrep -f 'Runner[.]Worker' >/dev/null && B="$B CI runner job active;"\n"""
+              if PRECHECK_REFUSE_ON_RUNNER else "")
     return f'''B=""
 L=$(cut -d" " -f1 /proc/loadavg); C=$(nproc); MEM=$(awk '/MemAvailable/{{print int($2/1024)}}' /proc/meminfo)
 awk -v l="$L" -v c="$C" -v m={PRECHECK_MAX_LOAD} 'BEGIN{{exit !(l>c*m)}}' && B="$B load $L on $C cpus;"
 [ "$MEM" -lt {PRECHECK_MIN_MEM_MB} ] && B="$B available memory ${{MEM}}MB;"
-pgrep -f 'Runner[.]Worker' >/dev/null && B="$B CI runner job active;"
-[ -z "$B" ] || {{ echo "@@BUSY $B"; exit 5; }}
+{runner}[ -z "$B" ] || {{ echo "@@BUSY $B"; exit 5; }}
 '''
 
 
@@ -2464,7 +2472,7 @@ def run_precheck(ref, st=None, short=False):
 
 
 def refuse_busy(why):
-    die("PRECHECK REFUSED: sidepiece is BUSY (" + why.strip() + ") - CI gets the compute first. Nothing dispatched. "
+    die("PRECHECK REFUSED: the pre-check host is at its hardware limit (" + why.strip() + "). Nothing dispatched. "
         "Retry later, or drop --precheck to dispatch WITHOUT the pre-check.", 5)
 
 
@@ -2474,7 +2482,7 @@ def precheck_reachable():
     if miss:
         precheck_unreachable("missing environment " + ", ".join(miss))
     try:
-        rc, out = ssh_run(guard_script(), 60)
+        rc, out = ssh_run(guard_script(), PRECHECK_GUARD_TIMEOUT)
     except subprocess.TimeoutExpired:
         rc, out = 255, "timed out"
     if parse_precheck(out)["busy"]:
@@ -4040,7 +4048,8 @@ def finish_build(st, dry):
         die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (PRECHECK FAILED): fix every failure listed "
             "above, then rebuild", 3)
     # After the pre-check, never before (#204): the metadata workflows run on the sidepiece pool, and the pre-check's
-    # busy guard refuses on a Runner.Worker, so dispatching them first made the build refuse on its own jobs.
+    # busy guard counted a Runner.Worker (now opt-in, #257), so dispatching them first made the build refuse on its
+    # own jobs.
     done = []
     bad = dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], False, done)
     if bad:
