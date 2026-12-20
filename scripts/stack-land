@@ -4796,6 +4796,8 @@ def drop_red_label(n):
                                 timeout=GH_STEP_TIMEOUT)
     except subprocess.TimeoutExpired:
         rc, err = 1, "timed out"
+    except Exception as e:      # the merge is recorded: the mark and post-merge steps must still run
+        rc, err = 1, f"{type(e).__name__}: {e}"
     if rc:
         print(f"WARNING: could not remove `{RED_LABEL}` from #{n}: {err[:120]}", file=sys.stderr)
 

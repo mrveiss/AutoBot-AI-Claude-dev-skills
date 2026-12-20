@@ -157,6 +157,16 @@ class LandOne(unittest.TestCase):
         self.assertIsNone(SL.land_one(self.st, self.step))
         self.assertIn(("gh", "pr", "edit", "5", "--repo", SL.REPO, "--remove-label", "ci-red"), self.calls)
 
+    def test_any_exception_from_the_label_call_is_a_warning_and_the_land_goes_on(self):
+        def boom(_, *a, **kw):
+            if "--remove-label" in a:
+                raise OSError("gh vanished")
+            return (0, "", "")
+        SL._PC[:] = [type("PC", (), {"sh_rc": boom})()]
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertIsNone(SL.land_one(self.st, self.step))
+        self.assertIn("OSError: gh vanished", err.getvalue())
+
     def test_a_failing_label_removal_is_a_warning_not_a_land_failure(self):
         SL._PC[:] = [type("PC", (), {"sh_rc": lambda _, *a, **kw: (1, "", "boom") if "--remove-label" in a
                                      else (0, "", "")})()]
