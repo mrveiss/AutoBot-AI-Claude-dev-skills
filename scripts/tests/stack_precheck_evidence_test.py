@@ -405,6 +405,25 @@ class UnnamedPrStillGetsItsOwnRecord(unittest.TestCase):
         self.assertEqual(got["9"], [SL.NO_SECTION_POINTER] + res["fblk"][:3] + ["[failure block cut at 3 lines]"])
 
 
+class EmptyExtractFallback(unittest.TestCase):          # #190
+    WHO = {7: ["a/x_test.py"], 9: ["c/z_test.py"]}
+
+    def own(self, res):
+        return SL.own_records({}, self.WHO, res)
+
+    def test_the_pointer_describes_the_shared_block_that_follows(self):
+        self.assertIn("below", SL.NO_SECTION_POINTER)
+        self.assertNotIn("filed under the stack record", SL.NO_SECTION_POINTER)
+
+    def test_an_empty_extract_falls_back_to_the_capped_pytest_tail(self):
+        got = self.own({"fblk": [], "ptail": ["FAILED a - boom", "1 failed"]})
+        self.assertEqual(got["9"], [SL.NO_SECTION_POINTER, "FAILED a - boom", "1 failed"])
+
+    def test_no_extract_and_no_tail_names_the_evidence_log(self):
+        got = self.own({"fblk": [], "ptail": []})
+        self.assertEqual(got["9"], [SL.NO_SECTION_POINTER, SL.NO_EXTRACT_POINTER])
+
+
 class FailedPrecheckSplitCleanup(unittest.TestCase):
     def test_split_cleanup_of_a_failed_precheck_stack_keeps_its_evidence_and_says_so(self):
         st = stack(retired={"reason": SL.PRECHECK_RETIRE_REASON, "tips": {}, "gone": [], "done": False, "at": "t"})

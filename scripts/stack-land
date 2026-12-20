@@ -2393,14 +2393,16 @@ def split_block(block, who):
     return {k: cap_block(v) for k, v in out.items()}
 
 
-NO_SECTION_POINTER = "failure detail filed under the stack record (no section named this PR's files)"
+NO_SECTION_POINTER = "failure detail below is the run's shared block (no section named this PR's files)"
+NO_EXTRACT_POINTER = "no failure block captured; see the evidence log (tag in this record)"
 
 
 def own_records(parts, who, res):
     """Every attributed PR without a part of its own gets one: the pointer, then the shared `stack` block (or, when
     every section was claimed by other PRs, the whole run's block), capped at FAILURE_LINES. The owner of an ejected
-    PR always finds the evidence under their own PR."""
-    shared = parts.get("stack") or cap_block(res["fblk"])
+    PR always finds the evidence under their own PR. An empty extract (#190) falls back to the capped pytest tail,
+    else to an explicit no-extract line pointing at the evidence log."""
+    shared = parts.get("stack") or cap_block(res["fblk"]) or cap_block(res["ptail"]) or [NO_EXTRACT_POINTER]
     return {**{str(pr): [NO_SECTION_POINTER] + shared for pr in who if str(pr) not in parts}, **parts}
 
 
