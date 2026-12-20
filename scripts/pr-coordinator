@@ -3820,7 +3820,7 @@ def main():
         if n not in held:
             log.append(f"hold ci-slot:{n}")
             if not DRY:
-                sh(str(S / "ledger"), "--as", ME, "hold", f"ci-slot:{n}", "FIFO slot (pr-coordinator)", "--ttl", "6h")
+                sh(str(S / "ledger"), "--as", ME, "hold", f"ci-slot:{n}", SLOT_REASON, "--ttl", "6h")
     held_prs = {p["number"] for p in prs if r.exists(f"lg:hold:pr:{p['number']}")}
     sync_land_next_labels(prs, order, unpark_failed, log, held_prs, running_stack_members())
 
