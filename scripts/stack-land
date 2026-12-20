@@ -43,7 +43,7 @@ Reuses from ~/.claude/scripts/pr-coordinator (loaded as a module, nothing copied
 safe-merge / pr-coordinator do. Not reused from safe-merge (a bash script): its --admin merge and 0-behind rule are
 what this replaces.
 git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a private scratch clone
-(STATE/_scratch/repo, objects borrowed from the main checkout read-only); the main checkout is never touched.
+(STATE/_scratch/repo, objects copied from the main checkout at clone time, #193); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
 import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, signal, stat
@@ -184,14 +184,28 @@ def git(*a, check=False, timeout=None):
     return rc, out, err
 
 
+def dissociate_scratch():
+    """#193: a scratch repo that still borrows the main checkout's objects (objects/info/alternates) loses them to a
+    `git prune` there, because its own refs are invisible to that repo's reachability. Copy the borrowed objects in
+    (repack without -l), then drop the alternates file: the scratch repo is self-contained from then on."""
+    alt = SCRATCH / ".git" / "objects" / "info" / "alternates"
+    if not alt.exists():
+        return
+    rc, _, err = pc().sh_rc("git", "-C", str(SCRATCH), "repack", "-a", "-d", "-q", timeout=CLONE_STEP_TIMEOUT)
+    if rc:
+        die(f"scratch repack failed (alternates kept): {err[:300]}")
+    alt.unlink()
+
+
 def ensure_scratch(fetch=True):
     if not (SCRATCH / ".git").exists():
         SCRATCH.parent.mkdir(parents=True, exist_ok=True)
         url = pc().sh("git", "-C", str(MAIN_CHECKOUT), "remote", "get-url", "origin", timeout=GIT_STEP_TIMEOUT)
-        rc, _, err = pc().sh_rc("git", "clone", "-q", "--no-checkout", "--reference", str(MAIN_CHECKOUT), url,
-                                str(SCRATCH), timeout=CLONE_STEP_TIMEOUT)
+        rc, _, err = pc().sh_rc("git", "clone", "-q", "--no-checkout", "--reference", str(MAIN_CHECKOUT),
+                                "--dissociate", url, str(SCRATCH), timeout=CLONE_STEP_TIMEOUT)
         if rc:
             die(f"scratch clone failed: {err[:300]}")
+    dissociate_scratch()
     if fetch:
         git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True,
             timeout=GIT_STEP_TIMEOUT)
