@@ -1918,6 +1918,16 @@ def dispatch_stack(sid, tip, base, branch=None, ours=False):
 # Owner: sidepiece can check, CI only on stacks, get ALL failures of the whole stack in one go (no `-x`).
 PRECHECK_ROOT = os.environ.get("PRECHECK_ROOT", "side-test/precheck")   # under $HOME on the pre-check host
 
+
+def checked_precheck_root(root):
+    """PRECHECK_ROOT feeds `rm -rf` on the host: it must be non-empty, relative and free of `..` components."""
+    parts = root.split("/")
+    if not root.strip() or root.startswith("/") or ".." in parts or "~" in root:
+        sys.exit(f"stack-land: PRECHECK_ROOT={root!r} must be a non-empty relative path under $HOME without '..'")
+    return root
+
+
+PRECHECK_ROOT = checked_precheck_root(PRECHECK_ROOT)
 PRECHECK_TIMEOUT = int(os.environ.get("STACK_LAND_PRECHECK_TIMEOUT", "1500"))   # seconds, per step
 PRECHECK_TAIL = 60
 # #188: the failure block of each failing test (pytest section header, `>` assertion, `E` lines, file:line) is kept on

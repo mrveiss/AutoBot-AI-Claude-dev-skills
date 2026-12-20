@@ -151,6 +151,12 @@ class Busy(unittest.TestCase):
         self.assertEqual(SL.PRECHECK_MIN_MEM_MB, 6144)
         self.assertFalse(SL.PRECHECK_REFUSE_ON_RUNNER)
 
+    def test_precheck_root_is_validated_before_it_reaches_rm(self):
+        self.assertEqual(SL.checked_precheck_root("side-test/precheck"), "side-test/precheck")
+        for bad in ("", "  ", "/", "/etc", "a/../b", "..", "~/x"):
+            with self.assertRaises(SystemExit, msg=bad):
+                SL.checked_precheck_root(bad)
+
     def test_refusal_names_no_host(self):
         with mock.patch.dict(os.environ, {"SIDE_TEST_HOST": "box1"}), mock.patch("builtins.print") as pr:
             with self.assertRaises(SystemExit):
