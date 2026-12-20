@@ -6386,10 +6386,6 @@ def direct_main_ci_why(sha):
         f"main red at {sha[:9]} (latest ci.yml run: {concl})"
 
 
-def main_ci_ok(sha):
-    return not main_ci_why(sha)
-
-
 def need_branch(st, why, refuse=None):
     """What needs a stack's own branch (`why`) dies with a named message when a retire already deleted it, naming the
     recorded tip and the restore command. An unreadable remote is left to the caller's own git call."""
