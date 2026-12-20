@@ -230,7 +230,7 @@ one home: `scripts/stack_regen.py`. In-stack regeneration is tracked in #181.
 | trusted run | A run of code we authored (own branches, stacks, main); never forks |
 | unblocker lane | `ledger set --batch unblocker`: PRs that go ahead of arrival order |
 | order.json, deps.json | Coordinator state: explicit landing order and per-PR pins it must wait for |
-| hold, slot | A ledger hold `ci-slot:N`; the old 2-slot model that stacks replaced |
+| hold, slot | Hold `ci-slot:N` (old 2-slot model); a `[ci]` reason prefix ranks it CI-process in the trim |
 | ci-red | Label plus record that ejects a culprit PR from stacking until its head changes |
 | carry | Re-using an approve at a later head that only adds main merges |
 | tick | One pass of `pr-coordinator` |
