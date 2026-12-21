@@ -15,16 +15,23 @@ class Stop(Exception):
 
 class FakeR:
     def __init__(self):
-        self.h, self.entries, self.added, self.n = {}, [], 0, 0
+        self.h, self.entries, self.added, self.n, self.old_server = {}, [], 0, 0, False
     def add(self, **body):
         self.n += 1; self.added += 1
         self.entries.append((f"{self.n}-0", dict(body, ts="1")))
     def trim(self, keep):
         self.entries = self.entries[-keep:]
+    def recreate(self):
+        self.entries, self.added, self.n = [], 0, 0
     def hgetall(self, k): return dict(self.h.get(k, {}))
     def hset(self, k, mapping): self.h.setdefault(k, {}).update({a: str(b) for a, b in mapping.items()})
     def scan_iter(self, pat): return []
-    def xinfo_stream(self, s): return {"entries-added": self.added, "length": len(self.entries)}
+    def pipeline(self): return Pipe(self)
+    def xinfo_stream(self, s):
+        if not self.n:
+            raise KeyError("no such key")
+        info = {"length": len(self.entries), "last-generated-id": f"{self.n}-0"}
+        return info if self.old_server else dict(info, **{"entries-added": self.added})
     def xrange(self, s, min="-", max="+", count=None):
         out = self.entries
         if min.startswith("("):
@@ -34,12 +41,18 @@ class FakeR:
     def _k(i): return int(i.split("-")[0])
     def xread(self, streams, block=0, count=None):
         last = streams[LG.STREAM]
-        if last == "$":
-            raise Stop()
+        assert last != "$", "a watch must read from a concrete id"
         got = [x for x in self.entries if self._k(x[0]) > self._k(last)]
         if not got:
             raise Stop()
         return [(LG.STREAM, got)]
+
+
+class Pipe:
+    def __init__(self, r): self.r, self.ops = r, []
+    def xrange(self, *a, **kw): self.ops.append(lambda: self.r.xrange(*a, **kw))
+    def xinfo_stream(self, *a): self.ops.append(lambda: self.r.xinfo_stream(*a))
+    def execute(self): return [op() for op in self.ops]
 
 
 def run(r, name="me"):
@@ -61,6 +74,51 @@ class Watch(unittest.TestCase):
 
     def test_first_run_says_it_starts_from_now(self):
         self.assertIn("watching from now", run(self.r))
+
+    def test_first_run_pins_the_last_id_so_a_kill_before_any_event_loses_nothing(self):
+        self.r.add(type="old", by="x")
+        run(self.r)                                   # first run: pins 1-0, then no event arrives and it stops
+        self.assertEqual(self.r.h[LG.CURSOR_PREFIX + "me"]["id"], "1-0")
+        self.r.add(type="between", by="x")
+        self.assertIn("between", run(self.r)); self.assertNotIn("old", run(self.r))
+
+    def test_unnamed_watch_keeps_no_cursor_and_starts_from_now(self):
+        self.r.add(type="old", by="x")
+        out = run(self.r, name=None)
+        self.assertEqual((out, self.r.h), ("", {}))
+
+    def test_stream_recreated_is_reported_as_reset_and_read_from_the_start(self):
+        for _ in range(3):
+            self.r.add(type="e", by="x")
+        self.r.h[LG.CURSOR_PREFIX + "me"] = {"id": "3-0", "pos": "3"}
+        self.r.recreate(); self.r.add(type="fresh", by="x")
+        out = run(self.r)
+        self.assertIn("stream reset", out); self.assertIn("fresh", out)
+
+    def test_stream_deleted_is_reported_as_reset(self):
+        self.r.h[LG.CURSOR_PREFIX + "me"] = {"id": "3-0", "pos": "3"}
+        self.assertIn("stream reset", run(self.r))
+
+    def test_single_trimmed_event_uses_singular_wording(self):
+        for _ in range(4):
+            self.r.add(type="e", by="x")
+        self.r.h[LG.CURSOR_PREFIX + "me"] = {"id": "1-0", "pos": "1"}
+        self.r.trim(1)
+        self.assertIn("2 events trimmed", run(self.r))
+        self.r.h[LG.CURSOR_PREFIX + "me"] = {"id": "2-0", "pos": "2"}
+        self.assertIn("1 event trimmed since", run(self.r))
+
+    def test_ids_compare_numerically_not_as_strings(self):
+        self.assertLess(LG._id_key("9-0"), LG._id_key("10-0"))
+
+    def test_server_without_entries_added_skips_the_count(self):
+        self.r.old_server = True
+        for _ in range(3):
+            self.r.add(type="e", by="x")
+        self.r.h[LG.CURSOR_PREFIX + "me"] = {"id": "1-0"}
+        self.r.trim(1)
+        out = run(self.r)
+        self.assertIn("events trimmed since last watch", out); self.assertNotIn("2 events", out)
 
     def test_event_raised_between_watches_is_printed_on_restart(self):
         self.r.add(type="hold", by="x"); run(self.r)
