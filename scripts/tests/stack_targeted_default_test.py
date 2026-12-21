@@ -51,6 +51,19 @@ class TargetedDefault(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 SL.dispatch(ap, ap.parse_args(["--plan", "--no-precheck-targeted", "why", "1"]))
 
+    def test_the_flag_and_its_opt_out_together_are_refused(self):
+        ap = SL.build_parser()
+        err = io.StringIO()
+        with mock.patch.object(SL, "try_lock", return_value=None), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit):
+                SL.dispatch(ap, ap.parse_args(["--build", "--precheck-targeted", "--no-precheck-targeted", "why", "1"]))
+        self.assertIn("contradict", err.getvalue())
+
+    def test_the_help_names_the_default_and_the_hosts_variable(self):
+        text = SL.build_parser().format_help() + Path(PATH).read_text(encoding="utf-8").split('"""')[1]
+        self.assertIn("SIDE_TEST_HOSTS", text)
+        self.assertIn("DEFAULT of --build", text)
+
 
 if __name__ == "__main__":
     unittest.main()

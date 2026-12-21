@@ -13,7 +13,11 @@
                                                --build runs it only for the stack's admitted members);
                                                `pass | fail <nodeids> | skipped <reason>` per PR. With --build it
                                                drops failing members (`DROPPED #N: precheck fail ...`) and continues
-  stack-land --build --precheck-targeted N..   after the push, also runs CI's short-check selection (read from the
+  stack-land --build [--precheck-targeted] N.. targeted pre-check is the DEFAULT of --build (the flag is a no-op; opt
+                                               out with --no-precheck-targeted REASON, never together with the flag).
+                                               SIDE_TEST_HOSTS="user@host=keypath ..." (whitespace separated) spreads
+                                               the members over several hosts; unset = the one SIDE_TEST_* host.
+                                               After the push, also runs CI's short-check selection (read from the
                                                workflow at runtime) on the stacked tree before dispatch (#194)
                                                and the repo_tests/ guards ONCE on the stack tip (#196): a red guard
                                                is attributed per member merge step, one red on the base ejects
@@ -6800,8 +6804,8 @@ def build_parser():
     g.add_argument("--split", metavar="ID", help="bisect a red stack, one step per call")
     g.add_argument("--precheck-only", metavar="REF", help="run the sidepiece pre-check on a branch/sha, build nothing")
     ap.add_argument("--precheck-targeted", action="store_true", help="targeted pre-check of the PRs' own tests on "
-                    "sidepiece (fetch into the existing mirror, no clone or venv build): alone, or with --build to "
-                    "drop failing members (#157)")
+                    "the pre-check host(s) (SIDE_TEST_HOSTS spreads members over several): alone it always runs the "
+                    "tests; with --build it is the default (#264) and drops failing members (#157)")
     ap.add_argument("--no-precheck-targeted", metavar="REASON", help="with --build: skip the targeted pre-check, which "
                     "is on by default (#264); loud line, REASON recorded in the stack state")
     ap.add_argument("--cleanup", action="store_true", help="with --split: delete the stack and probe branches")
@@ -6902,6 +6906,8 @@ def dispatch(ap, a):
     check_land_flags(a)
     if a.no_precheck_targeted is not None and not a.build:
         die("--no-precheck-targeted goes with --build")
+    if a.no_precheck_targeted is not None and a.precheck_targeted:
+        die("--precheck-targeted and --no-precheck-targeted contradict each other: give one")
     if a.precheck_targeted and not a.build:
         if not a.prs:
             die("give PR numbers")
