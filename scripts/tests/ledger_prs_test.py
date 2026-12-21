@@ -1,6 +1,6 @@
 """ledger prs (pr_state): the canonical per-PR record, its closed enums, one-line rows, --json schema, buckets, the TTL
 cache with an age marker. Fakes only: no redis, no gh, no git."""
-import contextlib, importlib.machinery, importlib.util, io, json, tempfile, types, unittest
+import contextlib, importlib.machinery, importlib.util, io, json, tempfile, time, types, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -207,7 +207,8 @@ class CodeRabbit(Base):
     def test_slim_carries_the_reviewer_state(self):
         raw = {"number": 1, "title": "t", "headRefOid": HEAD, "mergeable": "MERGEABLE", "isDraft": False,
                "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}, "files": {"nodes": []},
-               "commits": {"nodes": []}, **node([{"context": "CodeRabbit", "state": "PENDING"}])}
+               "commits": {"nodes": []}, **node([{"context": "CodeRabbit", "state": "PENDING"}],
+                                                           made=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))}
         self.assertEqual(PS.slim(raw, "ok")["coderabbit"], "pending")
 
 
