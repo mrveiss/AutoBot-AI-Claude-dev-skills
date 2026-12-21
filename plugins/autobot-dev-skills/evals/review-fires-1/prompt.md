@@ -1,5 +1,5 @@
 ---
-max_turns: 3
+max_turns: 6
 allowed_tools: [Skill]
 ---
 

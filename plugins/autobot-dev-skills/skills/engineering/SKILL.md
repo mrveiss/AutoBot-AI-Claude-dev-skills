@@ -1,6 +1,11 @@
 ---
 name: engineering
-description: Use for AutoBot domain work - backend, frontend, data, infra, performance, AI/ML, testing, refactoring, planning, docs, sweeps and memory. The playbooks behind the role agents; read the matching reference before acting.
+description: >-
+  Use for hands-on engineering work - designing, building, profiling or tuning backend services, the Vue
+  frontend, database and vector-store schemas (SQLite, ChromaDB, Redis), connection pools, Docker and infra,
+  LLM, RAG and multimodal code - and for test strategy, refactoring, PRDs and task plans, docs, read-only sweeps
+  and memory upkeep. Not for issue/PR mechanics (lifecycle), failures of unknown layer (debug) or PR review
+  (review). Read the matching reference before acting.
 ---
 
 # Engineering (router)
