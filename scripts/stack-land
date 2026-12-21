@@ -224,16 +224,44 @@ def dissociate_locked():
 
 def clone_scratch():
     url = pc().sh("git", "-C", str(MAIN_CHECKOUT), "remote", "get-url", "origin", timeout=GIT_STEP_TIMEOUT)
+    tmp = SCRATCH.with_name(SCRATCH.name + ".cloning")      # clone beside, rename into place only on success (#271)
+    shutil.rmtree(tmp, ignore_errors=True)
     rc, _, err = pc().sh_rc("git", "clone", "-q", "--no-checkout", "--reference", str(MAIN_CHECKOUT),
-                            "--dissociate", url, str(SCRATCH), timeout=CLONE_STEP_TIMEOUT)
+                            "--dissociate", url, str(tmp), timeout=CLONE_STEP_TIMEOUT)
     if rc:
+        shutil.rmtree(tmp, ignore_errors=True)
         die(f"scratch clone failed: {err[:300]}")
+    try:
+        os.rename(tmp, SCRATCH)
+    except OSError as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        die(f"scratch clone could not be moved into place ({SCRATCH.name} still present?): {e}")
+
+
+NO_HEAD_RE = re.compile(r"not a git repository|unknown revision|ambiguous argument")
+
+
+def scratch_usable():
+    """True when the scratch repo's HEAD resolves. False only for a missing `.git`, or a rev-parse that says there is
+    no HEAD (a clone that died mid-way, #271); any other failure dies WITHOUT deleting a repo another run may use."""
+    if not (SCRATCH / ".git").exists():
+        return False
+    rc, _, err = pc().sh_rc("git", "-C", str(SCRATCH), "rev-parse", "--verify", "-q", "HEAD",
+                            timeout=GIT_STEP_TIMEOUT)
+    if rc == 0:
+        return True
+    if rc == 1 and not err.strip() or NO_HEAD_RE.search(err):
+        return False
+    die(f"SETUP INFRA: cannot tell if the scratch repo is usable (rev-parse rc={rc}: {err[:200]}); not deleted.", 4)
 
 
 def ensure_scratch(fetch=True):
     with scratch_lock():                  # repack, delete and re-clone are one locked step
         dissociate_locked()
-        if not (SCRATCH / ".git").exists():
+        if not scratch_usable():
+            shutil.rmtree(SCRATCH, ignore_errors=True)      # a partial clone is a disposable cache, never trusted
+            if SCRATCH.exists():
+                die(f"SETUP INFRA: the partial scratch repo {SCRATCH.name} could not be removed.", 4)
             clone_scratch()
     if fetch:
         git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True,
@@ -2121,6 +2149,28 @@ VENV_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"     # the index setup-
 # PLACE under an exclusive flock on <venv>.lock; every run then holds a SHARED flock on it for the script's whole life
 # (fds stay open), so the GC's exclusive `flock -n` skips a venv in use. Lock files are never removed: unlinking one
 # lets two processes hold "the" lock on different inodes.
+# The interpreter the pre-check uses (#273): the floor is the merge tree's own `.python-version` (cwd = the checkout),
+# `python<floor>` when on PATH and meeting it, else a plain python3 that meets it, else a SETUP verdict (never a member
+# failure for a host-environment reason). One snippet, reused by the venv script and the frontend scan; idempotent.
+PYSEL_SH = r"""if [ -z "${PY3:-}" ]; then
+PYFLOOR=$(head -n 1 .python-version 2>/dev/null | tr -d '[:space:]')
+case "$PYFLOOR" in "") ;; [0-9]*.[0-9]*)
+  PYFLOOR=$(printf '%s' "$PYFLOOR" | sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\)\(\.[0-9][0-9]*\)\{0,1\}$/\1/p')
+  [ -n "$PYFLOOR" ] || { echo "@@SETUP python-floor-unparsable"; exit 3; };;
+  *) echo "@@SETUP python-floor-unparsable"; exit 3;; esac
+pymeets() { local v; v=$("$1" -V 2>&1 | sed -n 's/^Python \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+  [ -n "$v" ] && [ "$(printf '%s\n%s\n' "$PYFLOOR" "$v" | sort -V | head -n 1)" = "$PYFLOOR" ]; }
+PY3=""
+if [ -z "$PYFLOOR" ]; then command -v python3 >/dev/null && PY3=python3
+elif command -v "python$PYFLOOR" >/dev/null && pymeets "python$PYFLOOR"; then PY3="python$PYFLOOR"
+elif command -v python3 >/dev/null && pymeets python3; then PY3=python3
+elif command -v python3 >/dev/null || command -v "python$PYFLOOR" >/dev/null; then
+  echo "@@SETUP python-floor-missing"; exit 3; fi
+[ -n "$PY3" ] || { echo "@@SETUP python3-missing"; exit 3; }
+fi
+"""
+
+
 VENV_SH = r"""command -v flock >/dev/null || { echo "@@SETUP flock-missing"; exit 3; }
 BS=$SECONDS; mkdir -p "$R/venvs"
 bleft() { local b=$((@BUDGET@-(SECONDS-BS))); [ "$b" -gt 0 ] || b=1; echo "$b"; }
@@ -2138,7 +2188,7 @@ mkvenv() { local x="$1" d="$2" f fd; shift 2; exec {fd}>>"$d.lock"
   [ -z "$(find "$d.failed" -mmin -@FAILMIN@ 2>/dev/null)" ] \
     || { echo "@@SETUP venv build failed (the same build failed under @FAILMIN@ min ago)"; exit 3; }
   flock -x -w "$(bleft)" "$fd" || vtimeout
-  if ! vok "$d"; then rm -rf "$d"; timeout -k @GRACE@ "$(bleft)" python3 -m venv "$d" || vfail "$d" $?
+  if ! vok "$d"; then rm -rf "$d"; timeout -k @GRACE@ "$(bleft)" "$PY3" -m venv "$d" || vfail "$d" $?
     timeout -k @GRACE@ "$(bleft)" "$d/bin/pip" install -q --require-hashes --no-deps -r /dev/stdin \
       < <(printf '%s\n' @BOOT@) >/dev/null || vfail "$d" $?
     for f in "$@"; do timeout -k @GRACE@ "$(bleft)" "$d/bin/pip" install -q --prefer-binary $x -r "$f" >/dev/null \
@@ -2152,8 +2202,8 @@ vgc() { local d g; for d in $(ls -dt "$R"/venvs/*/ 2>/dev/null | tail -n +@KEEP1
     case "$d" in "$V"|"$VS") continue;; esac
     exec {g}>>"$d.lock"; flock -n -x "$g" && rm -rf "$d" "$d.failed" "$d.timedout"; exec {g}>&-; done
   find "$R/venvs" -maxdepth 1 \( -name '*.failed' -o -name '*.timedout' \) -mmin +@SWEEPMIN@ -delete 2>/dev/null; }
-PYV=$(python3 -V 2>&1) || { echo "@@SETUP python3-missing"; exit 3; }
-V=""; VS=""; K=none; S=$SECONDS; SLM_PY=python3
+PYV=$("$PY3" -V 2>&1) || { echo "@@SETUP python3-missing"; exit 3; }
+V=""; VS=""; K=none; S=$SECONDS; SLM_PY="$PY3"
 if @PYCOND@; then
 vkey K "" requirements-ci.txt requirements-ci-test.txt requirements-ci/*.txt constraints/*.txt
 V="$R/venvs/$K"; S=$SECONDS; SLM_PY="$V/bin/python"
@@ -2230,7 +2280,8 @@ fi
 
 def venv_script(budget, slm_cond="true", py_cond="true"):
     """Remote shell (VENV_SH): the backend venv, and the SLM venv when `slm_cond` (a shell test) holds, each keyed on
-    the requirement files of the CURRENT checkout (cwd) plus `python3 -V`, as setup-python-suite hashes them (#200).
+    the requirement files of the CURRENT checkout (cwd) plus the chosen interpreter's `-V` (PYSEL_SH), as
+    setup-python-suite hashes them (#200).
     CI keeps two venvs (websockets<16), so there are two, never co-installed. Built in place inside one `budget`
     (seconds, lock wait included), never cached on failure, sealed by `.complete`, then the GC.
     Sets $V, $VS, $SLM_PY."""
@@ -2250,7 +2301,7 @@ def venv_script(budget, slm_cond="true", py_cond="true"):
         par = par.replace(k, v)
     if py_cond != "true":   # no pytest file selected: the node the python tests shell out to is not needed either
         par = f"if {py_cond}; then\n{par}fi\n"
-    return out + par
+    return PYSEL_SH + out + par
 
 
 def precheck_setup_script(ref, tag, slm_cond="true"):
@@ -3686,9 +3737,8 @@ def fe_scan_shell(fe_changed):
     visible). Its exit status is read from the scan itself, never from a pipe: a crash is a named half-skip."""
     args = " ".join(shlex.quote(str(a)) for a in (FE_ROOT, TARGETED_FE_MAX, TARGETED_FE_SCAN_FILES,
                                                    TARGETED_FE_SCAN_BYTES, *fe_changed))
-    return (f'command -v python3 >/dev/null || {{ echo "@@SETUP python3-missing"; exit 3; }}\n'
-            f"FESCAN=$(cat <<'FESCANPY'\n{FE_SCAN_PY}FESCANPY\n)\nFSEL=()\n"
-            f'if python3 -I -c "$FESCAN" {args} </dev/null >"$W.fsel"; then mapfile -t FSEL <"$W.fsel"\n'
+    return (PYSEL_SH + f"FESCAN=$(cat <<'FESCANPY'\n{FE_SCAN_PY}FESCANPY\n)\nFSEL=()\n"
+            f'if "$PY3" -I -c "$FESCAN" {args} </dev/null >"$W.fsel"; then mapfile -t FSEL <"$W.fsel"\n'
             f'else frc=$?; echo "@@HALFSKIP fe-unavailable"; HS=1\n'
             f'  echo "@@WARN fe-unavailable: the frontend import scan crashed (rc=$frc): its specs were NOT selected"\n'
             f'fi\n')
@@ -3746,7 +3796,8 @@ def targeted_verdict(out):
     skip = re.search(r"^@@SKIP (\S+)", out, re.M)
     if skip:
         return f"skipped {skip.group(1)}", dirty
-    named = re.search(r"^@@SETUP (flock-missing|requirements-unreadable|python3-missing)\b", out, re.M)
+    named = re.search(r"^@@SETUP (flock-missing|requirements-unreadable|python3-missing|python-floor-missing"
+                      r"|python-floor-unparsable)\b", out, re.M)
     if named:
         return f"skipped {named.group(1)}", dirty
     if re.search(r"^@@SETUP venv-build-timeout", out, re.M):

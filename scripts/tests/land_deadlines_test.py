@@ -348,6 +348,8 @@ class GateBounds(LandBase):
 
         def run_bounded(cmd, timeout):
             recorded.append((tuple(cmd), timeout))
+            if "clone" in cmd:                    # a real clone creates its target; the tool renames it into place
+                Path(cmd[-1]).mkdir(parents=True)
             return (0, GQL_NO_THREADS if "graphql" in cmd else "", "")
         redis = mock.Mock()
         redis.exists.return_value = 0
