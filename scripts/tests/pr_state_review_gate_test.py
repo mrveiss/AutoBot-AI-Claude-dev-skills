@@ -46,6 +46,13 @@ class CallSitesTest(unittest.TestCase):
         self.assertIn("pc().PS.mergeable(f)", sl)
         self.assertNotIn('f["mergeable"] != "MERGEABLE"', sl)
 
+    def test_ledger_conflict_cell_reads_pr_state_conflicting(self):
+        lg = load("ledger_for_gate", "ledger")
+        self.assertIn(" conflict", lg._thread_cell({"mergeable": "CONFLICTING"}))
+        for v in ("MERGEABLE", "UNKNOWN", ""):
+            self.assertNotIn("conflict", lg._thread_cell({"mergeable": v}))
+        self.assertNotIn('== "CONFLICTING"', (SCRIPTS / "ledger").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
