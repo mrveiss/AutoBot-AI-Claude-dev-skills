@@ -34,6 +34,7 @@ class KnownRed(unittest.TestCase):
 
     def targeted_one(self, n):
         self.ran.append(n)
+        SL.TESTED[n] = (self.head, self.merge)
         SL.EJECTIONS[n] = {"verdict": self.verdict, "block": [], "evidence": "/ev/5-abc", "tags": ["5-abc"]}
         return self.verdict
 
@@ -70,6 +71,26 @@ class KnownRed(unittest.TestCase):
         self.verdict = "fail web/a.spec.ts > does it"
         self.run_it()
         self.assertEqual(len(SL.precheck_red_read()), 1)
+
+    def test_the_record_uses_the_merge_the_tests_ran_on_and_asks_github_for_nothing(self):
+        with mock.patch.object(SL, "pr_merge_info", side_effect=AssertionError("re-read")):
+            self.run_it(build=False)
+        self.assertEqual(list(SL.precheck_red_read()), [f"{self.head}:{self.merge[:12]}"])
+
+    def test_a_verdict_that_is_not_attributed_never_reaches_github(self):
+        SL.TESTED[5] = (self.head, self.merge)
+        with mock.patch.object(SL, "pr_merge_info", side_effect=AssertionError("asked")):
+            SL.precheck_red_record(5, "fail timeout")
+            SL.precheck_red_record(5, "fail known-red abc: a.py::t")
+
+    def test_a_failed_record_write_warns_and_keeps_the_verdict(self):
+        class Full(PC):
+            def write_atomic(self, path, text):
+                raise OSError("disk full")
+        with mock.patch.object(SL, "_PC", [Full()]), mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            res, _ = self.run_it(build=False)
+        self.assertEqual(res[5], "fail repo_tests/x_test.py::t")
+        self.assertIn("known-red record was not written", err.getvalue())
 
     def test_a_non_dict_record_file_reads_as_none(self):
         SL.PRECHECK_RED_FILE.write_text("[1, 2]", encoding="utf-8")

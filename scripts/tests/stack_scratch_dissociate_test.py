@@ -59,8 +59,38 @@ class Dissociate(unittest.TestCase):
                 SL.dissociate_scratch()
             self.assertFalse(scratch.exists())
 
+    def test_ensure_scratch_reclones_under_the_same_lock_that_deleted_the_repo(self):
+        events = []
+
+        class Seq:
+            def sh_rc(self, *a, timeout=None):
+                events.append(a[1] if a[0] != "git" else a[3] if a[1] == "-C" else a[1])
+                return (128, "", "fatal: unable to read 1234") if "repack" in a else (0, "", "")
+
+            def sh(self, *a, timeout=None):
+                return "url"
+        with tempfile.TemporaryDirectory() as d:
+            scratch = Path(d) / "repo"
+            (scratch / ".git/objects/info").mkdir(parents=True)
+            (scratch / ".git/objects/info/alternates").write_text("/gone", encoding="utf-8")
+            held = []
+            real = SL.scratch_lock
+
+            def lock():
+                lk = real()
+                held.append(True)
+                return lk
+            with mock.patch.object(SL, "SCRATCH", scratch), mock.patch.object(SL, "_PC", [Seq()]), \
+                    mock.patch.object(SL, "scratch_lock", lock), mock.patch.object(SL, "git"), \
+                    mock.patch.object(SL, "clone_scratch", side_effect=lambda: events.append("clone")), \
+                    mock.patch("builtins.print"):
+                SL.ensure_scratch()
+            self.assertEqual(held, [True])                 # ONE lock covers the delete and the clone
+            self.assertIn("clone", events)
+            self.assertFalse(scratch.exists())
+
     def test_a_repo_without_alternates_is_left_alone(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(SL, "SCRATCH", Path(d)):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(SL, "SCRATCH", Path(d) / "s"):
             SL.dissociate_scratch()
 
 

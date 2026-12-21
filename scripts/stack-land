@@ -193,35 +193,48 @@ MISSING_OBJECT = re.compile(r"missing|unable to read|bad object|did not exist|no
 def dissociate_scratch():
     """#193: a scratch repo that still borrows the main checkout's objects (objects/info/alternates) loses them to a
     `git prune` there, because its own refs are invisible to that repo's reachability. Copy the borrowed objects in
-    (repack without -l), then drop the alternates file: the scratch repo is self-contained from then on. Under a lock
-    (two runs must not repack at once); a repack that finds an object already pruned deletes the scratch repo, a
-    disposable cache the next clone rebuilds."""
+    (repack without -l), then drop the alternates file: the scratch repo is self-contained from then on."""
+    with scratch_lock():
+        dissociate_locked()
+
+
+def scratch_lock():
+    """The lock every scratch repack, deletion and clone holds: two runs never repack or reclone at once."""
+    SCRATCH.parent.mkdir(parents=True, exist_ok=True)
+    lk = open(SCRATCH.parent / "scratch.lock", "a", encoding="utf-8")
+    fcntl.flock(lk, fcntl.LOCK_EX)
+    return lk
+
+
+def dissociate_locked():
+    """The repack, under scratch_lock. A repack that finds an object already pruned deletes the scratch repo, a
+    disposable cache the caller's clone (same lock) rebuilds."""
     alt = SCRATCH / ".git" / "objects" / "info" / "alternates"
     if not alt.exists():
         return
-    with open(SCRATCH.parent / "scratch.lock", "a", encoding="utf-8") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        if not alt.exists():
-            return
-        rc, _, err = pc().sh_rc("git", "-C", str(SCRATCH), "repack", "-a", "-d", "-q", timeout=CLONE_STEP_TIMEOUT)
-        if rc and MISSING_OBJECT.search(err):
-            print(f"note: the scratch repo borrows objects that were pruned ({err.strip()[:120]}); recloning it")
-            shutil.rmtree(SCRATCH)
-        elif rc:
-            die(f"scratch repack failed (alternates kept): {err[:300]}")
-        else:
-            alt.unlink(missing_ok=True)
+    rc, _, err = pc().sh_rc("git", "-C", str(SCRATCH), "repack", "-a", "-d", "-q", timeout=CLONE_STEP_TIMEOUT)
+    if rc and MISSING_OBJECT.search(err):
+        print(f"note: the scratch repo borrows objects that were pruned ({err.strip()[:120]}); recloning it")
+        shutil.rmtree(SCRATCH)
+    elif rc:
+        die(f"scratch repack failed (alternates kept): {err[:300]}")
+    else:
+        alt.unlink(missing_ok=True)
+
+
+def clone_scratch():
+    url = pc().sh("git", "-C", str(MAIN_CHECKOUT), "remote", "get-url", "origin", timeout=GIT_STEP_TIMEOUT)
+    rc, _, err = pc().sh_rc("git", "clone", "-q", "--no-checkout", "--reference", str(MAIN_CHECKOUT),
+                            "--dissociate", url, str(SCRATCH), timeout=CLONE_STEP_TIMEOUT)
+    if rc:
+        die(f"scratch clone failed: {err[:300]}")
 
 
 def ensure_scratch(fetch=True):
-    dissociate_scratch()                  # a legacy borrowed layout is made self-contained, or dropped to be recloned
-    if not (SCRATCH / ".git").exists():
-        SCRATCH.parent.mkdir(parents=True, exist_ok=True)
-        url = pc().sh("git", "-C", str(MAIN_CHECKOUT), "remote", "get-url", "origin", timeout=GIT_STEP_TIMEOUT)
-        rc, _, err = pc().sh_rc("git", "clone", "-q", "--no-checkout", "--reference", str(MAIN_CHECKOUT),
-                                "--dissociate", url, str(SCRATCH), timeout=CLONE_STEP_TIMEOUT)
-        if rc:
-            die(f"scratch clone failed: {err[:300]}")
+    with scratch_lock():                  # repack, delete and re-clone are one locked step
+        dissociate_locked()
+        if not (SCRATCH / ".git").exists():
+            clone_scratch()
     if fetch:
         git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True,
             timeout=GIT_STEP_TIMEOUT)
@@ -3796,6 +3809,7 @@ def targeted_one(n):
     merge, head, skip = pr_merge_info(n)
     if skip:
         return f"skipped {skip}"
+    TESTED[n] = (head, merge)
     refs = path_ref_refs(n, merge, needles) if needles else ([], "")
     if not cands and not fe and not refs[0]:
         if refs[1]:
@@ -3860,7 +3874,8 @@ def precheck_red_read():
 def attributed_failure(verdict):
     """True only for a `fail` verdict that names a real failing test (a pytest `file::test` or a vitest `file > test`
     id): a timeout, `rc=N`, an npm failure or a crash says nothing about the PR's own code and is never recorded."""
-    return verdict.startswith("fail") and ("::" in verdict or " > " in verdict)
+    return (verdict.startswith("fail") and not verdict.startswith("fail known-red")
+            and ("::" in verdict or " > " in verdict))
 
 
 def precheck_red_key(n):
@@ -3869,21 +3884,31 @@ def precheck_red_key(n):
     return "" if skip or not merge or not head else f"{head}:{merge[:12]}"
 
 
+TESTED = {}      # {pr: (head, merge sha)} the targeted pre-check actually ran on, set by targeted_one (#267)
+
+
 def precheck_red_record(n, verdict):
     """Remember that PR n at this head+merge failed its targeted pre-check on a named test, so the same tree is not
     run again by a `--build` (#267). The read-modify-write is under one lock, with the evidence directory kept."""
-    key = precheck_red_key(n)
-    if not key or not attributed_failure(verdict):
+    if not attributed_failure(verdict) or n not in TESTED:
         return
+    key = "{}:{}".format(TESTED[n][0], TESTED[n][1][:12])
     ej = EJECTIONS.get(n) or {}
     entry = {"pr": n, "verdict": verdict[:300], "at": datetime.datetime.now().isoformat(timespec="seconds"),
              "evidence": ej.get("evidence", ""), "tags": ej.get("tags", [])}
-    STATE.mkdir(parents=True, exist_ok=True)
-    with open(PRECHECK_RED_FILE.with_suffix(".lock"), "a", encoding="utf-8") as lk:
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        lk = open(PRECHECK_RED_FILE.with_suffix(".lock"), "a", encoding="utf-8")
+    except OSError as e:
+        return print(f"WARNING: #{n}: the known-red record was not written ({e.__class__.__name__})", file=sys.stderr)
+    with lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         rec = precheck_red_read()
         rec[key] = entry
-        pc().write_atomic(PRECHECK_RED_FILE, json.dumps(rec))
+        try:
+            pc().write_atomic(PRECHECK_RED_FILE, json.dumps(rec))
+        except OSError as e:       # only a skip optimisation is lost: the pre-check result itself stands
+            print(f"WARNING: #{n}: the known-red record was not written ({e.__class__.__name__})", file=sys.stderr)
 
 
 def known_red_verdict(n):
@@ -3954,12 +3979,11 @@ def run_on_hosts(hosts, nums, skip_known_red=False):
 
     def one(k, n):
         v = known_red_verdict(n) if skip_known_red else ""
-        if not v:
-            v = targeted_one(n)
-            precheck_red_record(n, v)
+        v = v or targeted_one(n)
         with lock:
             res[n] = v
             print(f"#{n}: {v}" + (f" [host {k + 1} of {len(hosts)}]" if len(hosts) > 1 else ""))
+        precheck_red_record(n, v)       # after the verdict is set: a failed write cannot lose it
 
     def work(k, mine):
         _HOST.entry = hosts[k]
