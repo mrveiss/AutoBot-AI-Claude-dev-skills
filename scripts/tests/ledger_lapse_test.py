@@ -51,9 +51,6 @@ class Lapse(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.exists = True
-        patch2 = mock.patch.object(LG, "_worktree_exists", lambda *a: self.exists)
-        patch2.start()
-        self.addCleanup(patch2.stop)
         patch3 = mock.patch.object(LG, "_locate", lambda *a: (None, LG.GONE) if not self.exists else (Path("/x"), ""))
         patch3.start()
         self.addCleanup(patch3.stop)
