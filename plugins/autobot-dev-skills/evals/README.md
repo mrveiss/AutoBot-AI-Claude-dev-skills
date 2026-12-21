@@ -16,4 +16,8 @@ Never run in CI: a run costs tokens. Run on demand, one skill at a time:
 Every reported fire rate carries the CLI version (`claude --version`) and the model it ran on; a rate without
 both is not evidence. The CLI writes results to `evals/results/` (created by the first run).
 
+Defaults: `--runs 3`, `--threshold 1.0`; fire rates rarely reach 1.0, so report the rate, not pass/fail.
+The default `with-without` ablation runs a no-plugin baseline arm: it fails every "fires" case by design, which is
+not a regression.
+
 Description changes rejected on this evidence go to `rejected-description-changes.md` (append-only).
