@@ -141,7 +141,7 @@ class ForkClusterFailure(Harness, unittest.TestCase):
         step = {"pr": 11, "head": "h11", "merge_sha": "m" * 40, "tree": "t" * 40}
         seen = {}
         with mock.patch.object(SL, "plan_prs", return_value=([(11, "h11")], "")), \
-                mock.patch.object(SL, "drop_targeted_failures", side_effect=lambda ok: ok), \
+                mock.patch.object(SL, "drop_targeted_failures", side_effect=lambda ok, dropped=None: ok), \
                 mock.patch.object(SL, "ensure_scratch"), mock.patch.object(SL, "git", return_value=(0, "b" * 40, "")), \
                 mock.patch.object(SL, "sync_members", side_effect=lambda p: p), mock.patch.object(SL, "fetch_heads"), \
                 mock.patch.object(SL, "merge_dropping_conflicts", return_value=([step], [(11, "h11")])), \

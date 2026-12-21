@@ -381,6 +381,26 @@ class Fill(LoopBase):
         self.loop.fill()
         self.assertIn("build-failed", self.events[0])
 
+    def test_a_timed_out_precheck_build_is_build_deferred_not_build_failed(self):
+        """#291: stack-land exits 76 for an all-timeout build; report_build must say build-deferred."""
+        self.loop.report_build("built", "build-failed", LOOP.RC_INFRA,
+                               "build deferred: the targeted pre-check was inconclusive (timed out) for #7", "")
+        self.assertEqual(len(self.events), 1)
+        self.assertIn("EVENT build-deferred rc=76", self.events[0])
+        self.assertNotIn("build-failed", self.events[0])
+
+    def test_a_pr_that_always_times_out_escalates_by_name_and_consecutive_deferrals_escalate(self):
+        self.cfg.infra_cap = 2
+        out = "ESCALATE #7: its targeted pre-check timed out 5 builds in a row\nbuild deferred: x"
+        self.loop.report_build("built", "build-failed", LOOP.RC_INFRA, out, "")
+        self.assertTrue(any("EVENT escalate build" in e and "#7" in e for e in self.events))
+        self.events.clear()
+        self.loop.report_build("built", "build-failed", LOOP.RC_INFRA, "build deferred: x", "")
+        self.assertTrue(any("2 consecutive deferred builds" in e for e in self.events))
+        self.events.clear()
+        self.loop.report_build("built", "build-failed", 1, "refused", "")      # any other result resets the streak
+        self.assertFalse((self.state / ".infra-build").exists())
+
     def test_a_pr_with_no_author_is_a_candidate_not_a_crash(self):
         self.assertEqual(LOOP.select_candidates([{"number": 1, "isDraft": False, "author": None}], None), [1])
 
