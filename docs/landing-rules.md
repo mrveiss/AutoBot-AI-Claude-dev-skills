@@ -177,6 +177,7 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L8.10 | CI wins by nice, not refusal; pre-check guard is hardware-only. Clean scratch. (12-20) | Shared capacity | M |
 | L8.11 | Keep runner /tmp on disk; install there any dependency hosted images carry. | OOM and false reds | M |
 | L8.12 | `--build` pre-checks by default; opt out with `--no-precheck-targeted "reason"`. (12-20) | 45m red | M |
+| L8.13 | Pre-check account passes `docker info`: join runtime group, restart `landing-loop`. (#281) | No runtime | M |
 
 ## 9 Coordination and ownership
 
