@@ -90,6 +90,28 @@ class Advisory(Base):
         self.assertEqual(self.dispatched, [])
         self.assertEqual(log, ["#7 preboard lane skipped: pre-flight mode (the stack run is the gate)"])
 
+    def test_the_lane_never_runs_while_per_pr_ci_is_off_even_without_preflight(self):
+        """#108/#141 + owner 2026-12-09: with the per-PR CI switch off the lane is per-PR CI like any other."""
+        PC.PREFLIGHT = False
+        self.addCleanup(setattr, PC, "PER_PR_CI", True)
+        PC.PER_PR_CI = False
+        seen, log, att = {}, [], []
+        for _ in range(3):
+            self.adv(seen, log, att)
+        self.assertEqual(self.dispatched, [])
+        self.assertEqual(log, ["#7 preboard lane skipped: no per-PR CI (stack runs only)"])
+
+    def test_preflight_defaults_on_and_a_zero_restores_the_lane(self):
+        """#108 AC2: PR_COORDINATOR_PREFLIGHT defaults to 1; 0 is the legacy behaviour (the lane dispatches)."""
+        env = {k: v for k, v in os.environ.items() if k != "PR_COORDINATOR_PREFLIGHT"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertTrue(load().PREFLIGHT)
+        with mock.patch.dict(os.environ, {"PR_COORDINATOR_PREFLIGHT": "0"}):
+            self.assertFalse(load().PREFLIGHT)
+        PC.PREFLIGHT = False
+        self.adv({}, [], [])
+        self.assertEqual(len(self.dispatched), 1)
+
     def adv(self, seen, log, att):
         return PC.preboard_advisory(7, self.p, seen, log, att)
 
@@ -231,6 +253,15 @@ class LaneRunsNeverCancelled(Base):
         self.assertIn(PC.PREBOARD_LANE_NAME, PC.EXEMPT_WORKFLOWS)
         PC.sh = lambda *a, **k: "1\tissue-9\tsha\tworkflow_dispatch\tmrveiss/AutoBot-AI\tDispatch Preboard Guards\n2\tissue-9\tsha\tpull_request\tmrveiss/AutoBot-AI\tAutoBot CI/CD Pipeline"
         self.assertEqual([r[0] for r in PC.actions_runs()], ["2"])
+
+    def test_generated_types_autofix_dispatch_is_exempt_by_exact_name_only(self):
+        """#272: the api.ts regeneration tool survives the run sweep; a non-exempt run on the same branch does not."""
+        self.assertIn("Dispatch Generated Types Autofix", PC.EXEMPT_WORKFLOWS)
+        PC.sh = lambda *a, **k: (
+            "1\tissue-9\tsha\tworkflow_dispatch\tmrveiss/AutoBot-AI\tDispatch Generated Types Autofix\n"
+            "2\tissue-9\tsha\tpull_request\tmrveiss/AutoBot-AI\tAutoBot CI/CD Pipeline\n"
+            "3\tissue-9\tsha\tworkflow_dispatch\tmrveiss/AutoBot-AI\tDispatch Generated Types Autofix 2")
+        self.assertEqual([r[0] for r in PC.actions_runs()], ["2", "3"])
 
 
 class InfraRerun(Base):

@@ -525,6 +525,53 @@ class FindingsGate(Base):
         self.runs = [self._inflight("completed")]
         self.assertIsNone(PC._inflight_findings_run(7, HEAD))
 
+    def _ended_success(self, ended="2026-12-21T10:00:00Z"):
+        self.runs = [{"id": 31, "path": ".github/workflows/pr-blocking-findings.yml", "status": "completed",
+                      "conclusion": "success", "created_at": "2026-12-21T09:55:00Z", "updated_at": ended,
+                      "display_title": "PR #7 @ " + HEAD}]
+
+    def _activity(self, **by_path):
+        """Review-activity feeds by path fragment -> (rc, out); anything else answers as the Base fake does."""
+        real = PC.sh_rc
+        feeds = {"pulls/7/reviews": (0, ""), "pulls/7/comments": (0, ""), "issues/7/comments": (0, ""), **by_path}
+
+        def fake(*a, **k):
+            j = " ".join(a)
+            hit = next((v for f, v in feeds.items() if f in j), None)
+            return (hit[0], hit[1], "boom" if hit[0] else "") if hit else real(*a, **k)
+        PC.sh_rc = fake
+        self.addCleanup(setattr, PC, "sh_rc", real)
+
+    def test_a_success_at_the_head_with_no_review_activity_after_it_is_reused(self):
+        """#176 AC2: nothing was said since the run ended, so its verdict still holds: nothing is dispatched."""
+        self._ended_success()
+        self._activity(**{"pulls/7/reviews": (0, "2026-12-21T09:00:00Z")})
+        self.assertEqual(PC.findings_gate_cli(7), 0)
+        self.assertEqual(self.posts, [])
+
+    def test_review_activity_after_the_run_dispatches_a_fresh_one(self):
+        for feed in ("pulls/7/reviews", "pulls/7/comments", "issues/7/comments"):
+            self.posts.clear()
+            self._ended_success()
+            self._activity(**{feed: (0, "2026-12-21T10:00:01Z")})
+            PC.TICK.clear()
+            self.assertEqual(PC.findings_gate_cli(7), 0, feed)     # the fresh dispatch succeeds (Base fake)
+            self.assertEqual(self.dispatched(), ["pr-blocking-findings.yml"], feed)
+
+    def test_an_unreadable_activity_feed_is_not_quiet(self):
+        self._ended_success()
+        self._activity(**{"issues/7/comments": (1, "")})
+        self.assertIsNone(PC._reusable_findings_success(7, HEAD))
+
+    def test_a_failed_or_foreign_run_is_never_reused(self):
+        self._activity()
+        self._ended_success()
+        self.runs[0]["conclusion"] = "failure"
+        self.assertIsNone(PC._reusable_findings_success(7, HEAD))
+        self._ended_success()
+        self.runs[0]["display_title"] = "PR #8 @ " + HEAD
+        self.assertIsNone(PC._reusable_findings_success(7, HEAD))
+
     def test_three_cutover_states(self):
         self.cut = None
         self.assertEqual(self.run_gate("success"), 1)          # unreadable: no merge

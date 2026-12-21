@@ -653,7 +653,12 @@ REQUIRED_CONTEXT_PUBLISHERS = {
 PREBOARD_LANE_NAME = "Dispatch Preboard Guards"   # the lane's `name:` in dispatch-preboard-guards.yml, as Actions reports it
 # The lane runs on the PR branch, outside the CI slots (#49): rule 2/4 and the degraded tick must never cancel it,
 # or every non-slot PR's lane reads as cancelled and burns its retries.
-EXEMPT_WORKFLOWS = {"Issue landing notes", PREBOARD_LANE_NAME} | REQUIRED_CONTEXT_PUBLISHERS
+# The one-job tool that regenerates api.ts is dispatched on purpose on the branch of a PR that may not be on the
+# landing stack; cancelling it loses its `generated-types-patch` artifact, the only sanctioned way to regenerate
+# api.ts (#272). Exact name, not an event: slot runs are workflow_dispatch too (#85).
+GENERATED_TYPES_AUTOFIX_NAME = "Dispatch Generated Types Autofix"
+EXEMPT_WORKFLOWS = ({"Issue landing notes", PREBOARD_LANE_NAME, GENERATED_TYPES_AUTOFIX_NAME}
+                    | REQUIRED_CONTEXT_PUBLISHERS)
 
 
 RUN_STATUSES = ("in_progress", "queued", "waiting", "pending")
@@ -972,6 +977,17 @@ def preboard_note(n, p, seen, log, detail):
         log.append(f"#{n} preboard lane result not usable (advisory, ignored): {detail}")
 
 
+def preboard_skipped(n, head, seen, log):
+    """The lane is per-PR CI: it never runs in pre-flight mode (the stack run is the gate; the lane starved the required
+    checks, #108) nor while the per-PR CI switch is off (owner 2026-12-09: CI only for PRs landing on main, #141).
+    Logged once per head."""
+    k = f"{n}:preboard-skipped:{head}"
+    if k not in seen:
+        seen[k] = int(time.time())
+        why = "pre-flight mode (the stack run is the gate)" if PREFLIGHT else "no per-PR CI (stack runs only)"
+        log.append(f"#{n} preboard lane skipped: {why}")
+
+
 def preboard_advisory(n, p, seen, log, attention):
     """The lane is ADVISORY (owner decision): it never gates the suite, a slot, a merge or landing. For a slot PR
     head, dispatch it once alongside the suite; once its result is red, page the owner once per head with
@@ -981,12 +997,8 @@ def preboard_advisory(n, p, seen, log, attention):
         return                                    # a fork's headRefName is not a ref of this repo: no lane
     if f"{n}:preboard-unavailable:{head}" in seen:
         return
-    if PREFLIGHT:                                 # the stack run is the gate; the lane would starve required checks
-        k = f"{n}:preboard-skipped:{head}"
-        if k not in seen:
-            seen[k] = int(time.time())
-            log.append(f"#{n} preboard lane skipped: pre-flight mode (the stack run is the gate)")
-        return
+    if PREFLIGHT or not PER_PR_CI:
+        return preboard_skipped(n, head, seen, log)
     runs = lane_runs(head)
     if not runs and f"{n}:preboard-dispatch:{head}" not in seen and seen.get(f"{n}:preboard-tries:{head}", 0) < PREBOARD_MAX_TRIES:
         return preboard_dispatch(n, p, seen, log)
@@ -1256,7 +1268,7 @@ def yield_queued_preflights(prs, seen, log):
 
 def _dispatched_runs(sha):
     rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/actions/runs?head_sha={sha}&event=workflow_dispatch&per_page=100", "--paginate", "--jq",
-                       ".workflow_runs[]|{id,path,status,conclusion,created_at,"
+                       ".workflow_runs[]|{id,path,status,conclusion,created_at,updated_at,"
                        "head_branch,display_title}|tojson")
     try:
         return [json.loads(line) for line in out.splitlines() if line.strip()] if rc == 0 else None
@@ -1843,6 +1855,10 @@ def _findings_adopt_or_dispatch(n, p, ref, base, start):
     """Wait on this PR's in-flight findings run, else dispatch one. #240: the workflow cancels a PR's older dispatch
     (concurrency), so a fresh dispatch would send a queued run to the back of the queue on every retry."""
     seen, sha = {}, p["headRefOid"]
+    reused = _reusable_findings_success(n, sha)
+    if reused:
+        print(f"#{n} findings gate: success (reusing run {reused['id']} at {sha[:9]}; no review activity since)")
+        return 0
     live = _inflight_findings_run(n, sha)
     if live:
         print(f"#{n} findings gate: adopting in-flight run {live['id']} ({live.get('status')})")
@@ -1868,6 +1884,40 @@ def _inflight_findings_run(n, sha):
             and r.get("status") != "completed" and r.get("display_title") == f"PR #{n} @ {sha}"
             and r.get("created_at", "") >= _iso(time.time() - FINDINGS_QUEUE_SECS)]
     return max(runs, key=lambda r: r["created_at"], default=None)
+
+
+REVIEW_ACTIVITY_PATHS = ("pulls/{n}/reviews|.submitted_at", "pulls/{n}/comments|.updated_at",
+                         "issues/{n}/comments|.updated_at")   # a finding can change with a review, a thread, a comment
+
+
+def _last_review_activity(n):
+    """The newest review / thread-comment / PR-comment timestamp on PR n ('' = none yet), or None when any read fails
+    (unreadable is not 'quiet': the caller must not reuse a verdict on it)."""
+    stamps = []
+    for spec in REVIEW_ACTIVITY_PATHS:
+        path, field = spec.format(n=n).split("|")
+        rc, out, err = sh_rc("gh", "api", f"repos/{REPO}/{path}", "--paginate", "--jq", f".[]|{field}//empty")
+        if rc != 0:
+            print(f"#{n} findings gate: review activity unreadable ({path}: {err[:120]}); not reusing a prior run")
+            return None
+        stamps += [x for x in out.splitlines() if x.strip()]
+    return max(stamps, default="")
+
+
+def _reusable_findings_success(n, sha):
+    """#176 AC2: the newest COMPLETED findings run dispatched for PR n at this head, when it succeeded and no review
+    activity landed after it ended. Blocking findings change with review activity, not only with commits, so any
+    review, thread comment or PR comment newer than the run (or an unreadable activity feed) means dispatch again."""
+    runs = [r for r in (_dispatched_runs(sha) or []) if (r.get("path") or "").endswith("/" + FINDINGS_WORKFLOW)
+            and r.get("display_title") == f"PR #{n} @ {sha}"]
+    newest = max(runs, key=lambda r: r.get("created_at", ""), default=None)
+    if not newest or newest.get("status") != "completed" or newest.get("conclusion") != "success":
+        return None
+    ended = newest.get("updated_at")
+    if not ended:
+        return None
+    last = _last_review_activity(n)
+    return newest if last is not None and last <= ended else None
 
 
 def _newest_findings_run(sha, t0, run_id):
