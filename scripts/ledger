@@ -212,8 +212,8 @@ def _claim_path(ident: str) -> str:
     """Absolute path to record on a worktree claim: `ident` itself when it is a path, else the listed worktree of that
     name (also when its directory is not there yet); '' when unknown. Decides "missing" on disk later (#84)."""
     if os.path.isabs(ident):
-        return ident
-    return next((str(p) for p in _worktree_paths() or [] if p.name == ident), "")
+        return os.path.realpath(ident)
+    return next((os.path.realpath(p) for p in _worktree_paths() or [] if p.name == ident), "")
 
 
 GONE = "gone"
@@ -296,9 +296,9 @@ def _lapsed_takeover(r, a, mine) -> tuple:
     if not prev or prev == mine or alive(r, prev) != "alive":
         return "", prev if prev != mine else ""
     path = last.get("path", "")
-    if not _worktree_exists(a.id, path):
-        return _refused(a, prev, last, "its directory is missing (the owner may not have created it yet)"), prev
     loc, why = _locate(a.id, path)
+    if why == GONE:
+        return _refused(a, prev, last, "its directory is missing (the owner may not have created it yet)"), prev
     why = why if loc is None else _unsafe_to_take(loc)
     return (_refused(a, prev, last, why), prev) if why else ("", prev)
 
@@ -316,7 +316,8 @@ def cmd_claim(r, a):
     since = cur.get("since", t) if cur.get("owner") == mine else t
     ttl = seconds(a.ttl)
     note = a.note or cur.get("note", "")
-    path = (_claim_path(a.id) if a.kind == "worktree" else "") or cur.get("path", "")
+    inherited = r.hget(_last_key(key), "path") or ""      # the lapse record's path survives a take-over
+    path = (_claim_path(a.id) if a.kind == "worktree" else "") or cur.get("path", "") or inherited
     extra = {"path": path} if path else {}
     r.hset(key, mapping={"owner": mine, "note": note, "since": since, "heartbeat": t, "ttl": ttl, **extra})
     r.expire(key, ttl)

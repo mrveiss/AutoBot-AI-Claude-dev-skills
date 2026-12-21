@@ -54,7 +54,7 @@ class Lapse(unittest.TestCase):
         patch2 = mock.patch.object(LG, "_worktree_exists", lambda *a: self.exists)
         patch2.start()
         self.addCleanup(patch2.stop)
-        patch3 = mock.patch.object(LG, "_locate", lambda *a: (Path("/x"), ""))
+        patch3 = mock.patch.object(LG, "_locate", lambda *a: (None, LG.GONE) if not self.exists else (Path("/x"), ""))
         patch3.start()
         self.addCleanup(patch3.stop)
         self.addCleanup(setattr, LG, "AS", None)
@@ -92,6 +92,13 @@ class Lapse(unittest.TestCase):
         rc, out = claim(self.r, "other")
         self.assertEqual(rc, 0)
         self.assertIn("taken over from owner by other", out)
+
+    def test_a_takeover_keeps_the_lapsed_path_when_the_taker_cannot_resolve_one(self):
+        self.r.hset("lg:last:worktree:wt", "path", "/recorded/wt")
+        with mock.patch.object(LG, "_claim_path", lambda ident: ""):
+            self.assertEqual(claim(self.r, "other")[0], 0)
+        self.assertEqual(self.r.hget("lg:claim:worktree:wt", "path"), "/recorded/wt")
+        self.assertEqual(self.r.hget("lg:last:worktree:wt", "path"), "/recorded/wt")
 
     def test_a_dead_owner_dirty_worktree_is_taken_over_unchecked(self):
         self.unsafe = "it has uncommitted changes"      # no beat for "owner": the orphan rule skips the check
@@ -260,6 +267,12 @@ class Locate(unittest.TestCase):
         self.assertNotEqual(why, LG.GONE)
         self.assertIn("LEDGER_REPO_ROOT", why)
         self.assertTrue(LG._worktree_exists("wt-live"))
+
+    def test_the_recorded_path_is_canonical(self):
+        d = self.tmp / "a"
+        d.mkdir()
+        want = os.path.realpath(d / "wt-new")                      # the directory does not exist yet
+        self.assertEqual(LG._claim_path(f"{d}/sub/../wt-new/"), want)
 
     def test_claim_records_the_absolute_path(self):
         self.assertEqual(LG._claim_path(str(self.tmp / "x")), str(self.tmp / "x"))
