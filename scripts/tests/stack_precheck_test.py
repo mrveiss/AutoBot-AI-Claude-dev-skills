@@ -99,6 +99,14 @@ class Unreachable(unittest.TestCase):
                 SL.precheck_reachable()
         self.assertEqual(cm.exception.code, 4)
 
+    def test_the_refusal_never_names_the_configured_host(self):
+        env = {"SIDE_TEST_HOST": "secret-host.example", "SIDE_TEST_USER": "ssh-user", "SIDE_TEST_KEY": "k"}
+        with mock.patch.dict(os.environ, env), mock.patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            with self.assertRaises(SystemExit):
+                SL.precheck_unreachable("ssh rc=255: ssh-user@secret-host.example: Permission denied")
+        self.assertNotIn("secret-host", err.getvalue())
+        self.assertNotIn("ssh-user", err.getvalue())
+
     def test_missing_env_refuses(self):
         with mock.patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit) as cm:
             SL.run_precheck("main")
