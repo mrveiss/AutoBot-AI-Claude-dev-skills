@@ -133,7 +133,8 @@ verdict that ejects nobody. `STACK_LAND_SERVICES_TIMEOUT` (default 240 s) bounds
 changes that step runs its code there: the host is the trust boundary, as for the PR's own tests. A newline, carriage
 return or NUL in any service name, image, env or option is refused (`@@SETUP service-definition-refused`); set
 `STACK_LAND_SERVICES_REGISTRIES` (comma-separated registry hosts; Docker Hub images have none) to pin where images may
-come from. Unset, any registry is accepted.
+come from. Docker Hub images (no registry in the name) are matched by the literal entry `docker.io`. Unset, any
+registry is accepted.
 
 `stack-land --build` runs the targeted pre-check by default (opt out with `--no-precheck-targeted REASON`; the
 contradictory pair with `--precheck-targeted` is refused). `SIDE_TEST_HOSTS` (whitespace-separated `user@host=keypath`
@@ -191,7 +192,9 @@ comes from the environment, usually a systemd `EnvironmentFile`.
   `LANDING_LOOP_SLEEP`, `LANDING_LOOP_RETIRE_TRIES`, `LANDING_LOOP_RETIRE_WAIT`, `LANDING_LOOP_INFRA_CAP`,
   `LANDING_LOOP_LAND_TIMEOUT`, `LANDING_LOOP_GH_TIMEOUT` (defaults in the script header). `STACK_LAND_STATE` and
   `LANDING_LOOP_REPO` are required: no state path or repository is built in. After `LANDING_LOOP_INFRA_CAP` consecutive
-  76s a stack emits an `escalate` event and stops holding a fill slot. `scripts/systemd/landing-loop.service` runs it.
+  76s a stack emits an `escalate` event and stops holding a fill slot. `scripts/systemd/landing-loop.service` runs
+  it: a config error exits 2 and is not restarted, and
+  `TimeoutStopSec=900` lets an in-flight land finish on a stop (raise it with the land timeout).
 - `scripts/stack-retire ID REASON` retires one stack under the stack lock (the loop calls it when main moved under a
   green stack). Exit 0 retired, 1 not (lock held).
 - `scripts/ledger-tunnel` forwards the coordinator host's ledger socket to the CI host so both share ONE ledger, and

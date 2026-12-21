@@ -1,7 +1,7 @@
 """#275: the landing loop's tick decisions (land / retry / done), the fill, the Dependabot order, the retire helper and
 the ledger tunnel. Every process is faked; the tunnel test runs the real script against a fake ssh."""
 import _sandbox  # noqa: F401
-import importlib.machinery, importlib.util, json, os, stat, subprocess, tempfile, unittest
+import importlib.machinery, importlib.util, json, os, stat, subprocess, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -343,6 +343,12 @@ class Tunnel(unittest.TestCase):
         self.assertIn("ExitOnForwardFailure=yes", calls[1])
         self.assertTrue(calls[1].endswith("u@h"))
 
+    def test_the_far_socket_is_unlinked_only_when_nothing_listens(self):
+        p, calls = self.run_script({"LEDGER_TUNNEL_TARGET": "u@h", "LEDGER_TUNNEL_SOCKET": "/s/redis.sock"})
+        self.assertIn("ConnectionRefusedError", calls[0])
+        self.assertIn("FileNotFoundError", calls[0])
+        self.assertNotIn("except OSError", calls[0])
+
     def test_a_missing_socket_is_refused_never_derived_from_home(self):
         p, calls = self.run_script({"LEDGER_TUNNEL_TARGET": "u@h"})
         self.assertNotEqual(p.returncode, 0)
@@ -383,11 +389,27 @@ class LoopMain(LoopBase):
     def test_runs_time_out_as_infra_not_as_a_verdict(self):
         ops = LOOP.Ops(self.cfg)
         with mock.patch.object(LOOP.subprocess, "run", side_effect=LOOP.subprocess.TimeoutExpired("x", 1)):
-            rc, text = ops.run(["/x/stack-land"], Path(self.tmp.name) / "o.log")
-            self.assertEqual(rc, LOOP.RC_INFRA)
             self.assertIsNone(ops.gh("pr", "list"))
             self.cfg.retire_tries = 1
             self.assertFalse(ops.retire("sid", "r"))
+
+    def test_a_grandchild_holding_the_pipes_cannot_hang_a_timed_out_run(self):
+        fake = Path(self.tmp.name) / "fake-land"
+        fake.write_text("#!/bin/sh\nsleep 30 &\necho started\nsleep 30\n", encoding="utf-8")
+        fake.chmod(0o755)
+        self.cfg.land_timeout = 1
+        t0 = time.time()
+        rc, text = LOOP.Ops(self.cfg).run([str(fake)], Path(self.tmp.name) / "o.log")
+        self.assertLess(time.time() - t0, 15)
+        self.assertEqual(rc, LOOP.RC_INFRA)
+        self.assertIn("timed out", text)
+
+    def test_a_config_error_exits_2_which_the_unit_does_not_restart(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(LOOP.main([]), 2)
+        unit = (SCRIPTS / "systemd/landing-loop.service").read_text(encoding="utf-8")
+        self.assertIn("RestartPreventExitStatus=2", unit)
+        self.assertRegex(unit, r"TimeoutStopSec=\d+")
 
 
 if __name__ == "__main__":

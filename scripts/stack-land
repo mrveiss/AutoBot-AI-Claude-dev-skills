@@ -2353,8 +2353,8 @@ def clean(text, what):
 
 def image_ok(image):
     head = image.split("/")[0]
-    registry = head if "/" in image and ("." in head or ":" in head or head == "localhost") else ""
-    return bool(IMAGE.fullmatch(image)) and (not REGISTRIES or registry in REGISTRIES)
+    registry = head if "/" in image and ("." in head or ":" in head or head == "localhost") else "docker.io"
+    return bool(IMAGE.fullmatch(image)) and (not REGISTRIES or registry in REGISTRIES)   # docker.io = implicit Hub
 
 
 def options(spec):

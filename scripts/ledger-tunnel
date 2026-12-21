@@ -22,7 +22,7 @@ p = sys.argv[1]
 if os.path.exists(p):
     try:
         socket.socket(socket.AF_UNIX).connect(p)
-    except OSError:
+    except (ConnectionRefusedError, FileNotFoundError):
         os.unlink(p)
 '
 q="$(printf '%q' "$sock")"

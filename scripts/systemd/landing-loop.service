@@ -16,7 +16,11 @@ StartLimitIntervalSec=0
 EnvironmentFile=%h/.config/landing-loop/loop.env
 ExecStart=/bin/sh -c 'exec "$${LANDING_LOOP_BIN:-$$HOME/.claude/scripts/landing-loop}"'
 Restart=always
+RestartPreventExitStatus=2
 RestartSec=30
+# an in-flight land gets this long to finish after a stop (control-group SIGTERM);
+# LANDING_LOOP_LAND_TIMEOUT bounds a run
+TimeoutStopSec=900
 
 [Install]
 WantedBy=default.target

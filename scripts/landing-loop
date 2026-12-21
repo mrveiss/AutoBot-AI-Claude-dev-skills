@@ -36,7 +36,7 @@ Environment (nothing about a host or an account lives in this repo; a systemd un
   LANDING_LOOP_LAND_TIMEOUT / LANDING_LOOP_GH_TIMEOUT   seconds a stack-land / a gh or retire call may run (default
                               10800 / 120); a timeout is rc 76 (retried), never a verdict
 """
-import json, os, re, subprocess, sys, time, traceback
+import json, os, re, signal, subprocess, sys, time, traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -139,15 +139,23 @@ class Ops:
     def run(self, cmd, out_path):
         """(rc, text) of cmd run in the checkout; its output is appended to out_path."""
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            p = subprocess.run(cmd, cwd=self.cfg.checkout, capture_output=True, text=True, encoding="utf-8",
-                               timeout=self.cfg.land_timeout)
-            rc, text = p.returncode, p.stdout + p.stderr
-        except subprocess.TimeoutExpired:      # nothing was decided about the stack: retried like any infra result
-            rc, text = RC_INFRA, f"landing-loop: {Path(cmd[0]).name} timed out after {self.cfg.land_timeout:g}s\n"
+        rc, text = self.run_group(cmd)
         with open(out_path, "a", encoding="utf-8") as f:
             f.write(text)
         return rc, text
+
+    def run_group(self, cmd):
+        """(rc, text) of cmd in its own process group: on timeout the whole group is killed, so a grandchild holding
+        the pipes cannot hang the read. A timeout is RC_INFRA (nothing was decided about the stack: retried)."""
+        p = subprocess.Popen(cmd, cwd=self.cfg.checkout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             encoding="utf-8", start_new_session=True)
+        try:
+            out, _ = p.communicate(timeout=self.cfg.land_timeout)
+            return p.returncode, out
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            out, _ = p.communicate()
+            return RC_INFRA, f"{out}landing-loop: {Path(cmd[0]).name} timed out after {self.cfg.land_timeout:g}s\n"
 
     def stack_land(self, args):
         return self.run([self.cfg.stack_land, *args], self.cfg.log)
@@ -355,7 +363,11 @@ class Loop:
 
 
 def main(argv):
-    cfg = Config(os.environ)
+    try:
+        cfg = Config(os.environ)
+    except ConfigError as e:
+        print(e, file=sys.stderr)
+        return 2            # the unit's RestartPreventExitStatus=2: a bad setting is not retried forever
     for k, v in LAND_TIMEOUT_DEFAULTS.items():
         os.environ.setdefault(k, v)
     loop = Loop(cfg, Ops(cfg))

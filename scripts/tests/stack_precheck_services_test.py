@@ -191,6 +191,15 @@ class Services(Base):
         self.assertIn("@@SETUP service-definition-refused redis", r.stdout)
         self.assertFalse(any(c.startswith("run ") for c in self.calls()))
 
+    def test_a_docker_io_entry_means_implicit_hub_images(self):
+        self.workflow(CI.replace("registry.example/ci-redis:7-alpine", "redis:7-alpine"))
+        with mock.patch.object(SL, "SERVICES_REGISTRIES", "docker.io"):
+            r = self.run_script(SL.services_script())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with mock.patch.object(SL, "SERVICES_REGISTRIES", "ghcr.io"):
+            r = self.run_script(SL.services_script())
+        self.assertEqual(r.returncode, 3, r.stdout)
+
     def test_the_registry_allowlist_comes_from_the_environment(self):
         with mock.patch.object(SL, "SERVICES_REGISTRIES", "registry.example"):
             r = self.run_script(SL.services_script())
