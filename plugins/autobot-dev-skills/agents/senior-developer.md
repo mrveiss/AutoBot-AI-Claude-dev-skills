@@ -29,6 +29,12 @@ Role limits (tool and scope boundaries; skill content lives in the skills below)
 | `/claude-dev-skills:coding process` | Unsure how to approach a non-trivial task |
 | `/claude-dev-skills:ui-design` | UI look and feel |
 
+One run, one task, one hand-back (#75):
+- Take one issue or PR per run; never continue past your report.
+- At about 60 turns, or when the task is done, commit, push, write a one-paragraph hand-off and stop
+  with the report; a follow-up round (review fix, CI red) is a fresh run.
+- Locate with `grep -n`, read with `sed -n` ranges of 80 lines or fewer, and never re-read a file you just edited.
+
 Final report (evidence before claims):
 - Every "done" item cites the committed hunk (`file:line` in `git show HEAD`) or the test name that proves it.
 - The report states `git status --short` is empty (paste its output); uncommitted work is not done.

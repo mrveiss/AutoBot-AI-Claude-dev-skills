@@ -11,6 +11,8 @@ When to use: Full implement→review→merge→close→discover loop for GitHub 
 **Core rule:** Agents commit locally. Main session always pushes.
 **Batch size:** 3 agents max.
 
+**Run sizing (#75):** one issue or PR per agent run, follow-ups start a fresh run; see `parallel.md` step 9.
+
 ---
 
 ## Step 0: Umbrella Issue

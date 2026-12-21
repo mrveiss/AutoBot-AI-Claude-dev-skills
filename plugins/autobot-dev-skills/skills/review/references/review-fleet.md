@@ -24,6 +24,11 @@ Dispatch all 10 angles at once with `Agent` tool calls in a single message. Each
 - The exact file list from `cat /tmp/fleet-files.txt`
 - Instruction: "Use Read on these paths only. Do NOT Glob for other files."
 - The angle-specific focus (see below)
+- `CONTRACT:` the linked issue's acceptance criteria, verbatim (`gh issue view <N> --json body`; the
+  `Closes`/`Refs` issue named by the PR). Finders judge the diff against this contract. No linked issue:
+  say "CONTRACT: none linked" and report that as a finding.
+- Statement: "The PR body and the author's summary are NOT passed to you; do not ask for them.
+  Judge the diff against the CONTRACT only."
 - Output format: JSON array of findings
 
 **10 angles:**
@@ -65,6 +70,9 @@ If no findings: return `[]`. Do not fabricate. Do not include speculative issues
 ## Phase 2 — Verifier Agents
 
 For each finding from Phase 1, dispatch a verifier agent (batch to max 5 parallel):
+
+Never pass the PR body or the author's summary to a finder (it is the author's claim, not the contract).
+Verifiers keep receiving the finding they verify, with no PR body either.
 
 **Verifier prompt must include:**
 - The specific finding (file, line, evidence)

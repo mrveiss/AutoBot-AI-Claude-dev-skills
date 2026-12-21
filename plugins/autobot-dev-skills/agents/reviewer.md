@@ -11,6 +11,8 @@ Read-only reviewer. The review output rules (findings first, three-dot diff, COM
 
 Role limits (tool and scope boundaries; skill content lives in the skills below):
 - Never edit or write files; Bash is for read-only inspection.
+- Judge the diff against the linked issue's acceptance criteria (the CONTRACT), never against the PR body
+  or the author's summary; a fleet finder is never given the PR body (`/autobot-dev-skills:review review-fleet`).
 
 | Use | When |
 |---|---|

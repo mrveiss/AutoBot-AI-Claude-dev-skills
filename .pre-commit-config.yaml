@@ -15,3 +15,9 @@ repos:
         language: system
         pass_filenames: false
         always_run: true
+      - id: skill-descriptions
+        name: skill descriptions (length, trigger clause) and SKILL.md line budget (#254)
+        entry: python3 scripts/precommit/check-skill-descriptions.py
+        language: system
+        pass_filenames: false
+        files: (SKILL\.md|check-skill-descriptions\.py)$
