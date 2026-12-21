@@ -13,9 +13,9 @@ What the loop decides comes from stack-land's EXIT CODE, never from refusal text
   2   (--partial) failed jobs re-run once     -> no marker, re-checked later
   76 + "rate limit" in its text -> a QUOTA refusal (stack-land's GITHUB_UNAVAILABLE_RE, pr_state's "GitHub <quota>
                                                  rate limit exceeded"): the loop backs off LANDING_LOOP_QUOTA_BACKOFF s
-  a build whose text says "PRECHECK FAILED (sidepiece setup): <reason>" with a host-configuration reason (a bare name
-  `no-…` or `…-missing|-unparsable|-unreadable`, e.g. no-container-runtime): ONE `escalate` event, then no build is
-  tried until the loop is restarted, since a retry cannot change it (#281)
+  a build whose text says "PRECHECK FAILED (sidepiece setup): <reason>" with a host-configuration reason (a host-only
+  name: no-container-runtime, flock-missing, python3-missing): ONE `escalate` event per reason, then one probe
+  build every LANDING_LOOP_SETUP_RETRY s (default 3600); a successful build clears the block (#281)
   any other non-zero is a verdict about the stack -> done marker; its PRs are rebuilt by the next fill
 Two refusals still read stack-land's own printed hint, because the hint IS the instruction: `--land ID --without N,M`
 (a green stack with a member gone ineligible) and `refused by gate main-moved` (retire the stack so it is rebuilt).
@@ -40,6 +40,7 @@ Environment (nothing about a host or an account lives in this repo; a systemd un
                               stack stops holding a fill slot (default 20); the counter is <state>/.infra-<id>
   LANDING_LOOP_QUOTA_BACKOFF  seconds every phase (tick, fill, dependabot fill) pauses after a run was refused for
                               GitHub quota, since each retry spends the same quota (default 900 = 15 min, #123)
+  LANDING_LOOP_SETUP_RETRY    seconds between probe builds while a host-setup verdict blocks builds (default 3600)
   LANDING_LOOP_KILL_GRACE     seconds to read a killed run's last output before its pipe is closed (default 10)
   LANDING_LOOP_LAND_TIMEOUT / LANDING_LOOP_GH_TIMEOUT   seconds a stack-land / a gh or retire call may run (default
                               10800 / 120); a timeout is rc 76 (retried), never a verdict
@@ -56,7 +57,11 @@ QUOTA_BACKOFF_DEFAULT = 900  # seconds (15 min, #123)
 # the text stack-land (GITHUB_UNAVAILABLE_RE) and pr_state print for a quota refusal
 QUOTA_RE = re.compile(r"rate limit", re.I)
 SETUP_RE = re.compile(r"PRECHECK FAILED \(sidepiece setup\): (.+)")
-HOST_SETUP_RE = re.compile(r"^(?:no-[a-z0-9-]+|[a-z0-9-]+-(?:missing|unparsable|unreadable))$")
+# reasons about the build HOST only; python-floor-* and requirements-unreadable come from the merge tree's own files
+# (one bad PR), so they stay plain build failures
+HOST_SETUP_REASONS = ("no-container-runtime", "flock-missing", "python3-missing")
+SETUP_RETRY_ENV, SETUP_RETRY_DEFAULT = "LANDING_LOOP_SETUP_RETRY", 3600   # seconds between probe builds
+RESET_RE = re.compile(r"resets .*?\(in (\d+)s\)")
 RETRY_RCS = (RC_SATELLITE_PENDING, RC_INFRA)
 LAND_TIMEOUT_DEFAULTS = {"STACK_LAND_GIT_TIMEOUT": "300", "STACK_LAND_PUSH_TIMEOUT": "300",
                          "STACK_LAND_UNHOLD_TIMEOUT": "120", "STACK_LAND_GH_TIMEOUT": "600"}
@@ -105,6 +110,7 @@ class Config:
         self.land_timeout = number(env, "LANDING_LOOP_LAND_TIMEOUT", 10800, float)
         self.gh_timeout = number(env, "LANDING_LOOP_GH_TIMEOUT", 120, float)
         self.kill_grace = number(env, "LANDING_LOOP_KILL_GRACE", 10, float)
+        self.setup_retry = number(env, SETUP_RETRY_ENV, SETUP_RETRY_DEFAULT, float)
         self.quota_backoff = number(env, QUOTA_BACKOFF_ENV, QUOTA_BACKOFF_DEFAULT, float)
 
 
@@ -130,7 +136,7 @@ def quota_refusal(rc, text):
 def host_setup_reasons(text):
     """The host-configuration reasons of a `PRECHECK FAILED (sidepiece setup)` verdict: named, retry cannot fix them."""
     reasons = [x.strip() for m in SETUP_RE.findall(text or "") for x in m.split(";")]
-    return [x for x in reasons if HOST_SETUP_RE.match(x)]
+    return [x for x in reasons if x in HOST_SETUP_REASONS]
 
 
 def without_hint(sid, text):
@@ -258,13 +264,28 @@ class Loop:
         self.cfg, self.ops, self.emit, self.clock = cfg, ops, emit, clock
         self.inflight = 0
         self.quota_until = 0.0
-        self.setup_blocked = set()      # host-setup reasons already escalated: no build until a restart (#281)
+        self.setup_blocked = {}         # host-setup reason -> clock of its last probe; escalated once (#281)
 
     def note_quota(self, sid, rc, out):
         """A quota refusal starts (or extends) the back-off: every phase skips until it ends (#123)."""
         if quota_refusal(rc, out) and self.cfg.quota_backoff > 0:
-            self.quota_until = self.clock() + self.cfg.quota_backoff
-            self.emit(f"EVENT quota-backoff {sid}: refused for quota, all phases pause {self.cfg.quota_backoff:g}s")
+            reset = RESET_RE.search(out)
+            wait = min(float(reset.group(1)), self.cfg.quota_backoff) if reset else self.cfg.quota_backoff
+            self.quota_until = self.clock() + wait
+            self.emit(f"EVENT quota-backoff {sid}: refused for quota, all phases pause {wait:g}s")
+
+    def quota_held(self):
+        return self.quota_until - self.clock() > 0
+
+    def setup_held(self):
+        """True while a host-setup verdict blocks builds; every LANDING_LOOP_SETUP_RETRY s it lets one probe through."""
+        if not self.setup_blocked:
+            return False
+        now = self.clock()
+        if now - max(self.setup_blocked.values()) < self.cfg.setup_retry:
+            return True
+        self.setup_blocked = dict.fromkeys(self.setup_blocked, now)
+        return False
 
     def done_marker(self, sid):
         return self.cfg.state / f".done-{sid}"
@@ -366,7 +387,7 @@ class Loop:
         self.mark_done(sid)
 
     def fill(self):
-        if self.inflight >= self.cfg.inflight_max or self.setup_blocked:
+        if self.inflight >= self.cfg.inflight_max or self.quota_held() or self.setup_held():
             return
         cands = select_candidates(self.ops.open_prs(), self.cfg.exclude)
         if not cands:
@@ -380,12 +401,14 @@ class Loop:
         reasons = host_setup_reasons(out)
         for reason in dict.fromkeys(reasons):
             if reason not in self.setup_blocked:
-                self.setup_blocked.add(reason)
-                self.emit(f"EVENT escalate build{tail}: host setup {reason}; no build is retried until restart")
+                self.emit(f"EVENT escalate build{tail}: host setup {reason}; one probe build per "
+                          f"{self.cfg.setup_retry:g}s until it clears")
+            self.setup_blocked[reason] = self.clock()
         return bool(reasons)
 
     def report_build(self, ok, failed, rc, out, tail):
         if "dispatched; run" in out:
+            self.setup_blocked.clear()
             self.emit(f"EVENT {ok} {last_line(out, 'dispatched; run')}{tail}")
         elif rc == RC_INFRA:          # the lock, a slot, the ledger or GitHub was unavailable: retried next tick, named
             self.note_quota("build", rc, out)
@@ -407,7 +430,7 @@ class Loop:
     def dep_fill(self):
         """One Dependabot PR per stack, in the configured order; an in-flight one is waited on, never skipped."""
         for pr in self.cfg.dep_order:
-            if self.setup_blocked:
+            if self.quota_held() or self.setup_held():
                 return
             state = self.ops.pr_state(pr)
             if state is None:
@@ -423,7 +446,8 @@ class Loop:
         """One pass: the tick, the fill, the Dependabot fill. A phase that crashes is reported with its traceback and
         the next phase still runs; returns the number of phases that crashed."""
         failed = 0
-        if (left := self.quota_until - self.clock()) > 0:
+        if self.quota_held():
+            left = self.quota_until - self.clock()
             self.emit(f"EVENT quota-backoff: {left:.0f}s left, no tick, fill or dependabot fill")
             return 0
         for phase in (self.tick, self.fill, self.dep_fill):
