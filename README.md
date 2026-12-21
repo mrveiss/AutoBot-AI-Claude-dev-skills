@@ -153,6 +153,26 @@ name, exists under `~/.claude/scripts` or `~/.claude/state` (not `state/4e-artif
 `scripts/` for duplicate names and needs no install; run it before every PR that touches `scripts/`
 (this repo has no CI workflow yet to run it).
 
+## The landing loop and the ledger tunnel
+
+Installed with the rest of `scripts/` (the symlink above). Nothing about a host or an account is in the repo; everything
+comes from the environment, usually a systemd `EnvironmentFile`.
+
+- `scripts/landing-loop` drives `stack-land` on the CI host: each tick lands every green stack, partial-lands every red
+  one, then fills free slots and builds the ordered Dependabot PRs. `landing-loop --once` runs one pass. It decides from
+  stack-land's **exit code**, never from refusal text: `0` landed, `75` satellite pending and `76` infrastructure
+  unavailable (ledger, GitHub, the stack lock or every concurrency slot) are retried and never write the stack's done
+  marker, any other non-zero is a verdict and does. Variables: `STACK_LAND_STATE`, `LANDING_LOOP_CHECKOUT`,
+  `LANDING_LOOP_REPO`, `LANDING_LOOP_STACK_LAND`, `LANDING_LOOP_RETIRE`, `LANDING_LOOP_LOG`, `LANDING_LOOP_BUILD_LOGS`,
+  `LANDING_LOOP_SINCE`, `LANDING_LOOP_EXCLUDE_RE`, `LANDING_LOOP_DEP_ORDER`, `LANDING_LOOP_INFLIGHT_MAX`,
+  `LANDING_LOOP_SLEEP`, `LANDING_LOOP_RETIRE_TRIES`, `LANDING_LOOP_RETIRE_WAIT` (defaults in the script header).
+- `scripts/stack-retire ID REASON` retires one stack under the stack lock (the loop calls it when main moved under a
+  green stack). Exit 0 retired, 1 not (lock held).
+- `scripts/ledger-tunnel` forwards the coordinator host's ledger socket to the CI host so both share ONE ledger, and
+  `scripts/systemd/ledger-tunnel@.service` runs it as a `systemd --user` unit (`Restart=always`, started at login with
+  `loginctl enable-linger`). Variables: `LEDGER_TUNNEL_TARGET` (`user@host`), `LEDGER_TUNNEL_KEY`,
+  `LEDGER_TUNNEL_SOCKET`. The install steps are the unit file's header.
+
 ## Updating
 
 ```bash

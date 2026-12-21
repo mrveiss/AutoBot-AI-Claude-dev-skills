@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# ledger-tunnel -- forward the coordinator host's ledger socket to the CI host (same path) so stack-land there shares
+# ONE ledger. ONE connection attempt per run: the supervisor restarts it (systemd --user, scripts/systemd/
+# ledger-tunnel@.service: Restart=always, started at login), so a dead tunnel never outlives its supervisor (#275).
+#
+# Environment (nothing about a host or an account lives in this repo):
+#   LEDGER_TUNNEL_TARGET   required: ssh destination of the CI host, user@host
+#   LEDGER_TUNNEL_KEY      ssh identity file (default: ssh's own choice)
+#   LEDGER_TUNNEL_SOCKET   ledger socket path, the same on both ends
+#                          (default $HOME/.local/state/claude-ix/ledger/redis.sock)
+set -u
+target="${LEDGER_TUNNEL_TARGET:?LEDGER_TUNNEL_TARGET is not set (user@host of the CI host)}"
+sock="${LEDGER_TUNNEL_SOCKET:-$HOME/.local/state/claude-ix/ledger/redis.sock}"
+opts=(-o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
+[ -n "${LEDGER_TUNNEL_KEY:-}" ] && opts+=(-i "$LEDGER_TUNNEL_KEY" -o IdentitiesOnly=yes)
+# a socket left by the previous tunnel makes the forward fail: remove it on the far side first
+clear="rm -f -- $(printf '%q' "$sock")"
+ssh "${opts[@]}" "$target" "$clear" || echo "ledger-tunnel: could not clear the remote socket (rc=$?); forwarding" >&2
+exec ssh -N "${opts[@]}" -o ExitOnForwardFailure=yes -R "$sock:$sock" "$target"

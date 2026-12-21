@@ -437,7 +437,7 @@ class CallSites(unittest.TestCase):
             with mock.patch.object(SL.sys, "argv", ["stack-land", *argv]), mock.patch("builtins.print") as pr, \
                     self.assertRaises(SystemExit) as cm:
                 SL.main()
-            self.assertEqual(cm.exception.code, 1)
+            self.assertEqual(cm.exception.code, SL.INFRA_RC)     # a held lock is retryable, never a verdict (#275)
             pr.assert_called_once_with("stack lock held by another build/land/split; retry when it finishes",
                                        file=SL.sys.stderr)
 

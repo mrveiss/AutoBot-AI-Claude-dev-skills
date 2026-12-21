@@ -34,7 +34,9 @@
                                                pr-checks, findings-gate): land the others at their own heads,
                                                mark main untested; refused for a member that passes every gate
   --preflight                                  legacy per-PR gate (only meaningful with PR_COORDINATOR_PER_PR_CI=1)
-  stack-land --land ID                         (exit 75 = satellite workflows pending or unreadable: retry)
+  stack-land --land ID                         (exit 75 = satellite workflows pending or unreadable: retry;
+                                               exit 76 = refused for an INFRASTRUCTURE reason, the ledger, GitHub or
+                                               the stack lock was unavailable: retry, never mark the stack done)
   stack-land --land ID                         re-verify everything live, then merge the PRs in order (--admin, see
                                                land_one); a refusal names its gate, `land-next` stays on unmerged PRs
 Owner 2026-12-09 "CI only for PRs landing on main": no per-PR CI. Admission = open, non-draft, mergeable, no hold,
@@ -58,6 +60,46 @@ from pathlib import Path
 def die(msg, rc=1):
     print(msg, file=sys.stderr)
     raise SystemExit(rc)
+
+
+# Exit codes a caller (the landing loop) may act on without reading text: 4 = SETUP INFRA (pre-check host, scratch
+# repo), 75 = satellite workflows pending (EX_TEMPFAIL), 76 = a land/build refused for an INFRASTRUCTURE reason: the
+# ledger, GitHub or the stack lock was unavailable, so nothing was decided about the stack and it must be retried,
+# never marked done (#275). Every other non-zero code is a verdict or a refusal about the stack itself.
+INFRA_RC = 76
+
+
+# GitHub's own failure texts meaning "unavailable", not "this PR is refused": a rate limit, a 5xx, a dropped connection.
+# (pr_state.PRStateError carries only text; a typed `retryable` there would replace this match.)
+GITHUB_UNAVAILABLE_RE = re.compile(r"rate limit|HTTP 5\d\d|timed? ?out|connection (?:reset|refused)|unreachable", re.I)
+
+
+def infra_die(msg):
+    """A refusal caused by infrastructure, never by the stack: exits INFRA_RC with a non-empty reason."""
+    die(msg or "infrastructure unavailable (no detail given)", INFRA_RC)
+
+
+def ledger_errors():
+    """The exceptions that mean the shared ledger cannot be reached (redis' own; a refused or reset socket)."""
+    try:
+        import redis
+    except ImportError:
+        return (ConnectionError,)
+    return (redis.exceptions.RedisError, ConnectionError)
+
+
+def ledger_probe():
+    """One PING before a build/land/split: an unreachable ledger is INFRA_RC, never an empty refusal (#275). The ix
+    helper that opens the connection exits with a TEXT code (`ix: redis-stack-server not found ...`) when it cannot
+    reach or start a ledger; that text becomes the reason."""
+    try:
+        pc()._redis().ping()
+    except SystemExit as e:
+        if isinstance(e.code, int):
+            raise
+        infra_die(f"ledger unavailable: {e.code}")
+    except ledger_errors() as e:
+        infra_die(f"ledger unavailable: {type(e).__name__}: {e}")
 
 
 def _env_number(kind, name, default, fallback=None):
@@ -560,7 +602,7 @@ def pr_facts(n):
     try:
         return ps.pr_record(REPO, n)
     except ps.PRStateError as e:
-        die(f"#{n}: {e}")
+        (infra_die if GITHUB_UNAVAILABLE_RE.search(str(e)) else die)(f"#{n}: {e}")
 
 
 def required_contexts():
@@ -4617,17 +4659,17 @@ def member_gates(st, only=None, reconcile=True, green=False):
         reconcile_merged(st)
     live = live_main()
     if not live:
-        die("refused by gate main-tip-unreadable: main tip unreadable; re-run --land")
+        infra_die("refused by gate main-tip-unreadable: main tip unreadable; re-run --land")
     resumed = bool(st.get("landed")) and live == st.get("expected_main")
     require_main_at_base(st, live, resumed)
     had = {}
     for s in st["prs"]:
         if s["pr"] in st.get("landed", []) or (only is not None and s["pr"] not in only):
             continue   # resume after a partial landing: this one is already on main (or not part of this landing)
-        gate, why, f, _ = member_refusal(s, green=True) if green else member_refusal(s)
+        gate, why, f, transient = member_refusal(s, green=True) if green else member_refusal(s)
         if gate:
             try:
-                die(f"refused by gate {gate}: {why}")
+                die(f"refused by gate {gate}: {why}", INFRA_RC if transient else 1)
             except SystemExit as e:
                 e.refused = s["pr"] if only is None else None      # refusal_hint reads it (a plain --land only)
                 raise
@@ -5194,7 +5236,8 @@ def land_one(st, s, tree_check=True):
     try:
         why = merge_refusal(s, expected) or regen_land_sync(st, s, expected) or merge_pr(n, s["head"])
     except subprocess.TimeoutExpired as e:
-        return f"#{n} refused by gate step-timeout: {step_timeout_msg(e)}; check #{n} on GitHub before re-running"
+        return InfraProblem(f"#{n} refused by gate step-timeout: {step_timeout_msg(e)}; "
+                            f"check #{n} on GitHub before re-running")
     if why:
         return why
     st["landed"].append(n)                  # merged on GitHub NOW: nothing after this may re-label it as unmerged
@@ -5207,9 +5250,14 @@ def land_one(st, s, tree_check=True):
     except subprocess.TimeoutExpired as e:
         st["expected_main_stale"] = True
         save(st)
-        return f"#{n} merged (recorded), then a step timed out: {step_timeout_msg(e)}; re-run --land to reconcile"
+        return InfraProblem(f"#{n} merged (recorded), then a step timed out: {step_timeout_msg(e)}; "
+                            "re-run --land to reconcile")
     say(f"merged #{n} ({st['expected_main'][:9]})")
     return why
+
+
+class InfraProblem(str):
+    """A land_one problem caused by infrastructure (a timed-out step), not by the stack: --land then exits INFRA_RC."""
 
 
 def land_report(st, problem, restored=(), failed=(), warn=(), slow=()):
@@ -5224,7 +5272,7 @@ def land_report(st, problem, restored=(), failed=(), warn=(), slow=()):
     if problem:
         print(f"STOPPED: {problem}\nlabel `{SLOT_LABEL}` restored on {list(restored)}; merged PRs lose it by "
               "merging. Fix the refusal, then re-run --land (rebuild if main moved).")
-        return 1
+        return INFRA_RC if isinstance(problem, InfraProblem) else 1
     return 1 if failed or warn else 0
 
 
@@ -5327,7 +5375,7 @@ def land_gates(st):
             red = concl if status == "completed" and concl in RED_CONCLUSIONS else None
             return red, ([] if red else land_preconditions(st))
     except subprocess.TimeoutExpired as e:
-        die(f"refused by gate step-timeout: {step_timeout_msg(e)}; nothing merged")
+        infra_die(f"refused by gate step-timeout: {step_timeout_msg(e)}; nothing merged")
 
 
 def freeze_heads(st, had):
@@ -6903,7 +6951,9 @@ def main():
     try:
         return dispatch(ap, ap.parse_args())
     except subprocess.TimeoutExpired as e:    # a bounded step outside --land's own handling: named, not a traceback
-        die(f"stack-land: step timed out: {step_timeout_msg(e)}")
+        infra_die(f"stack-land: step timed out: {step_timeout_msg(e)}")
+    except ledger_errors() as e:              # the ledger dropped mid-run: retry, never a verdict (#275)
+        infra_die(f"stack-land: ledger unavailable: {type(e).__name__}: {e}")
 
 
 def end_planning_pass():
@@ -6932,7 +6982,7 @@ def plan_build_pass(a):
         print("WARNING: --rebuild-red only applies with --build; ignored", file=sys.stderr)
     running = inflight_stacks()
     if a.build and (why := slot_refusal([st["id"] for st in running])):
-        die(why)
+        infra_die(why)       # every concurrent-stack slot is taken: a later tick retries, it is no verdict on the PRs
     pending = red_pending_stacks()           # concluded red, partial land not yet attempted: members stay deferred
     beside = inflight_members([st for st in running if st["id"] != a.on]) + inflight_members(pending, red=True)
     if a.plan:
@@ -6975,6 +7025,19 @@ def land_variant(a):
     return cmd_land_partial(a.land)
 
 
+def take_lock(a):
+    """The stack lock for --build / --land / --split (None for the rest), then one ledger PING: both unavailable are
+    INFRA_RC, never a refusal about the stack."""
+    if not (a.build or a.land or a.split):
+        return None
+    lock = try_lock()
+    if lock is None:
+        infra_die("stack lock held by another build/land/split; retry when it finishes")
+    _LOCK_HELD.append(1)
+    ledger_probe()
+    return lock
+
+
 def dispatch(ap, a):
     if not (a.plan or a.build or a.status or a.land or a.split or a.precheck_only or a.precheck_targeted):
         ap.error("one of --plan --build --status --land --split --precheck-only --precheck-targeted is required")
@@ -6990,12 +7053,7 @@ def dispatch(ap, a):
     if a.preflight:
         pc().PREFLIGHT = True
     STATE.mkdir(parents=True, exist_ok=True)
-    needs_lock = a.build or a.land or a.split
-    lock = try_lock() if needs_lock else None   # kept open for the whole command: closing it releases the lock
-    if needs_lock and lock is None:
-        die("stack lock held by another build/land/split; retry when it finishes")
-    if lock is not None:
-        _LOCK_HELD.append(1)
+    lock = take_lock(a)    # kept open for the whole command: closing it releases the lock
     if a.precheck_only:
         return cmd_precheck_only(a.precheck_only)
     if a.plan or a.build:

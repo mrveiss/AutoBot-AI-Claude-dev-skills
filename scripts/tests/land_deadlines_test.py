@@ -228,7 +228,7 @@ class CleanupDeadlines(LandBase):
     def test_a_timeout_before_any_merge_is_a_named_die_and_nothing_merged(self):
         self.hang = {"--findings-gate"}
         rc, _, err = self.land()
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, SL.INFRA_RC)       # a timed-out read decided nothing about the stack: retryable (#275)
         self.assertIn("refused by gate step-timeout", err)
         self.assertIn("nothing merged", err)
         self.assertFalse([a for a, _ in self.calls if a[:3] == ("gh", "pr", "merge")])
@@ -454,7 +454,7 @@ class Reconcile(LandBase):
     def test_an_unreadable_main_tip_at_preconditions_is_named_not_main_moved(self):
         with mock.patch.object(SL, "live_main", return_value=""):
             rc, _, err = self.land()
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, SL.INFRA_RC)
         self.assertIn("main tip unreadable; re-run --land", err)
         self.assertNotIn("main-moved", err)
 
@@ -500,7 +500,7 @@ class Entry(LandBase):
                 side_effect=subprocess.TimeoutExpired(["gh", "api", "x"], 120)), contextlib.redirect_stderr(err):
             with self.assertRaises(SystemExit) as cm:
                 SL.main()
-        self.assertEqual(cm.exception.code, 1)
+        self.assertEqual(cm.exception.code, SL.INFRA_RC)
         self.assertIn("stack-land: step timed out: gh api x timed out after 120s", err.getvalue())
 
 

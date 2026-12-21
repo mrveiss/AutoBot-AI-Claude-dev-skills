@@ -1,0 +1,22 @@
+# systemd --user unit template for scripts/ledger-tunnel (#275). One instance per CI host; the instance name picks the
+# environment file, so no host, address or account is in this repo:
+#   install -d ~/.config/systemd/user ~/.config/ledger-tunnel
+#   cp scripts/systemd/ledger-tunnel@.service ~/.config/systemd/user/
+#   printf 'LEDGER_TUNNEL_TARGET=user@host\nLEDGER_TUNNEL_KEY=/path/to/key\n' > ~/.config/ledger-tunnel/ci.env
+#   systemctl --user daemon-reload && systemctl --user enable --now ledger-tunnel@ci.service
+#   loginctl enable-linger "$USER"      # starts at boot, survives logout
+# The script path below is read from LEDGER_TUNNEL_BIN in the same file, default the install symlink.
+[Unit]
+Description=Ledger socket tunnel to the CI host (%i)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=%h/.config/ledger-tunnel/%i.env
+ExecStart=/bin/sh -c 'exec "${LEDGER_TUNNEL_BIN:-$HOME/.claude/scripts/ledger-tunnel}"'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
