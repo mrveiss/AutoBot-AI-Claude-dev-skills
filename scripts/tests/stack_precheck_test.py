@@ -75,8 +75,8 @@ class Fail(unittest.TestCase):
         self.assertIn("repo_tests -q -p no:cacheprovider", s)
         self.assertIn('--basetemp="$BT"', s)                      # #175: disk, not the host tmpfs
         self.assertIn('"$BT"', SL.precheck_setup_script("main", "t").split("trap")[1].split("EXIT")[0])
-        self.assertIn("--dead-surface --fail-on-unwired", s)
-        self.assertIn("--baseline scripts/api_wiring_baseline.txt", s)
+        self.assertIn("_gate-api-wiring.yml", s)                  # #258: the audit is read from the workflow
+        self.assertNotIn("--dead-surface", s)                     # ... never copied here
 
     def test_the_precheck_shell_has_what_a_ci_runner_has(self):
         """#205: GITHUB_WORKSPACE, node at the .nvmrc major, and a basetemp short enough for an AF_UNIX path."""

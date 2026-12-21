@@ -59,7 +59,7 @@ class Selection(Harness, unittest.TestCase):
             p = Path(d) / "ci.yml"
             p.write_text(wf, encoding="utf-8")
             r = subprocess.run(["awk", "-v", f"job={SL.SHORT_CHECK_JOB}", "-v", f"step={SL.SHORT_CHECK_STEP}",
-                                SL.SHORT_CHECK_AWK, str(p)], capture_output=True, text=True)
+                                SL.STEP_BODY_AWK, str(p)], capture_output=True, text=True)
         return r.stdout
 
     def test_selection_is_the_step_body_of_the_short_check_job_only(self):

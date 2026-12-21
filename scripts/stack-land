@@ -649,14 +649,23 @@ def ci_run_ok(head):
     return bool(not rc and out)
 
 
-METADATA_WORKFLOWS = ("no-commit-trailers.yml", "pr-blocking-findings.yml")   # the per-PR metadata merge gates
+# The per-PR metadata gate that runs at --build and is READ at --land. pr-blocking-findings.yml is NOT here (#258): the
+# findings can change after the build, so the one verdict is the fresh run `pr-coordinator --findings-gate` makes at
+# land time (member_refusal); a build-time dispatch and a read of its context would be a second, staler copy of it.
+METADATA_WORKFLOWS = ("no-commit-trailers.yml",)
+FINDINGS_CONTEXT = "No open blocks-merge issues reference this PR"   # the check-run of pr-blocking-findings.yml
+
+
+def metadata_contexts():
+    """pr-coordinator's PREFLIGHT_EXTRA without the findings context: that one is judged at land time only."""
+    return tuple(c for c in pc().PREFLIGHT_EXTRA if c != FINDINGS_CONTEXT)
 
 
 def metadata_problems(head):
-    """Per-PR metadata contexts (pr-coordinator PREFLIGHT_EXTRA: no commit trailers, no open blocks-merge issues) not
-    green at this head. ONE implementation, pr-coordinator's preflight_failures (the same check the pre-flight gate
-    used); --build dispatches the two workflows, --land requires them green (owner 2026-12-09, stack runs only)."""
-    return pc().preflight_failures(check_rows(head), pc().PREFLIGHT_EXTRA)
+    """Per-PR metadata contexts (no commit trailers) not green at this head. ONE implementation, pr-coordinator's
+    preflight_failures (the same check the pre-flight gate used); --build dispatches METADATA_WORKFLOWS,
+    --land requires them green (owner 2026-12-09, stack runs only) and runs the findings gate itself (#258)."""
+    return pc().preflight_failures(check_rows(head), metadata_contexts())
 
 
 def check_pr(n, facts=None, metadata=False):
@@ -2095,25 +2104,6 @@ PRECHECK_SSH_CONNECT_TIMEOUT = env_int("PRECHECK_SSH_CONNECT_TIMEOUT", 15)   # s
 PRECHECK_GUARD_TIMEOUT = env_int("PRECHECK_GUARD_TIMEOUT", 60)   # seconds for the remote guard call
 PATH_RE = re.compile(r"[\w./@-]+\.(?:py|ts|vue|txt|json|ya?ml|md|sh)\b")
 
-# The audit step is the body of .github/workflows/_gate-api-wiring.yml "Run API wiring audit", with `python` = the venv.
-AUDIT_STEP = r'''
-mkdir -p data logs static config
-export PYTHONPATH="$PWD:$PWD/autobot-backend:${PYTHONPATH:-}"
-if python scripts/audit_api_wiring.py --dump-openapi openapi.json; then
-  SLM_ARGS=()
-  export PYTHONPATH="$PWD:$PWD/autobot-slm-backend:${PYTHONPATH:-}"
-  if "$SLM_PY" scripts/audit_api_wiring.py --dump-slm-openapi slm_openapi.json; then
-    SLM_ARGS=(--slm-openapi slm_openapi.json)
-  else echo "NOTE: SLM app build failed - auditing against autobot-backend routes only"; fi
-  python scripts/audit_api_wiring.py --openapi openapi.json "${SLM_ARGS[@]}" \
-    --baseline scripts/api_wiring_baseline.txt --dead-surface --fail-on-unwired
-else
-  echo "NOTE: app build failed - falling back to the static (heuristic) audit, as ci.yml does"
-  python scripts/audit_api_wiring.py
-fi
-'''
-
-
 _HOST = threading.local()      # the pre-check host this thread talks to; unset = the first configured one (#268)
 
 
@@ -2396,14 +2386,14 @@ def precheck_run_script(members=1, base=""):
     """Remote part 2: repo_tests AND the api-wiring audit, BOTH always run to completion (no -x, owner: every
     failure in one run). xdist when the venv has it."""
     t = PRECHECK_TIMEOUT
-    return fblk_function(members) + ratchet_base_export(base) + f'''E="$R/evidence/${{W##*/}}"
+    return fblk_function(members) + ratchet_base_export(base) + audit_extract_script() + f'''E="$R/evidence/${{W##*/}}"
 N=""; python -c 'import xdist' 2>/dev/null && N="-n $((($(nproc)+1)/2))"; S=$SECONDS
 timeout {t} nice -n {PRECHECK_NICE} python -m pytest repo_tests -q -p no:cacheprovider --basetemp="$BT" \\
   -rfE $N >"$W.pytest.log" 2>&1; P=$?
 echo "@@PYTEST rc=$P seconds=$((SECONDS-S)) xdist=${{N:-no}}"
 grep -E '^(FAILED|ERROR) ' "$W.pytest.log" | sed 's/^/@@FAIL /'
 tail -n {PRECHECK_TAIL} "$W.pytest.log" | sed 's/^/@@PTAIL /'; S=$SECONDS
-( {AUDIT_STEP} ) >"$W.audit.log" 2>&1 ; A=$?
+{audit_run_script()}
 echo "@@AUDIT rc=$A seconds=$((SECONDS-S))"; tail -n {PRECHECK_TAIL} "$W.audit.log" | sed 's/^/@@ATAIL /'
 if [ $P -ne 0 ] || [ $A -ne 0 ]; then
   mkdir -p "$E" && mv -f "$W.pytest.log" "$W.audit.log" "$E/" && echo "@@EVID $E" \\
@@ -2731,14 +2721,39 @@ def cmd_precheck_only(ref):
 SHORT_CHECK_WORKFLOW = ".github/workflows/ci.yml"
 SHORT_CHECK_JOB = "short-check"
 SHORT_CHECK_STEP = "Fast guards"
-# job keys sit at indent 2, steps at `    - `, a step's `run: |` at indent 6, its body at indent >= 8 (dedented by 8).
-SHORT_CHECK_AWK = r'''/^  [A-Za-z0-9_-]+:[[:space:]]*$/ { injob = ($1 == job ":"); instep = 0; inrun = 0; next }
-injob && /^    - / { q = "[\"\047]?"   # an optionally quoted step name
-        instep = ($0 ~ ("^    - name: " q step q "[[:space:]]*(#.*)?$")); inrun = 0; next }
-injob && instep && /^      run: [|>][-+]?[[:space:]]*$/ { inrun = 1; next }
+# job keys sit at indent 2; a step is a `- ` list item at any indent, its `run: |` one level in and its body deeper
+# than that key (dedented by the key's indent + 2). ONE extractor for every workflow step the pre-check runs verbatim.
+STEP_BODY_AWK = r'''/^  [A-Za-z0-9_-]+:[[:space:]]*$/ { injob = ($1 == job ":"); instep = 0; inrun = 0; next }
+injob && /^ +- / { q = "[\"\047]?"   # an optionally quoted step name
+        instep = ($0 ~ ("^ +- name: " q step q "[[:space:]]*(#.*)?$")); inrun = 0; next }
+injob && instep && /^ +run: [|>][-+]?[[:space:]]*$/ { match($0, /^ +/); ind = RLENGTH + 2; inrun = 1; next }
 inrun { if ($0 ~ /^[[:space:]]*$/) { print ""; next }
-        if ($0 ~ /^        /) { sub(/^        /, ""); print; next }
+        match($0, /^ +/)
+        if (RSTART && RLENGTH >= ind) { print substr($0, ind + 1); next }
         inrun = 0 }'''
+# The api-wiring audit is the body of _gate-api-wiring.yml's "Run API wiring audit" step, read from the checkout under
+# test at run time (#258: no copy to drift). The pre-check keeps the SLM app in its own keyed venv, so its dump
+# (the one call carrying SLM_DUMP_FLAG) runs on $SLM_PY; every other `python` is the backend venv's, as in CI.
+AUDIT_WORKFLOW = ".github/workflows/_gate-api-wiring.yml"
+AUDIT_JOB = "audit"
+AUDIT_STEP_NAME = "Run API wiring audit"
+SLM_DUMP_FLAG = "--dump-slm-openapi"
+
+
+def audit_extract_script():
+    """Remote: the audit step's body into $AS, or a SETUP failure (exit 3) when the workflow has no such step."""
+    q = shlex.quote
+    return f'''AS="$W.audit.sh"
+awk -v job={q(AUDIT_JOB)} -v step={q(AUDIT_STEP_NAME)} {q(STEP_BODY_AWK)} {q(AUDIT_WORKFLOW)} >"$AS"
+grep -q '[^[:space:]]' "$AS" \\
+  || {{ echo "@@SETUP no run body for step '{AUDIT_STEP_NAME}' of job {AUDIT_JOB}"; exit 3; }}
+'''
+
+
+def audit_run_script():
+    """Remote: run the extracted audit body in a subshell with errexit (CI's `bash -e`), the SLM dump on $SLM_PY."""
+    shim = f'python() {{ case "$*" in *{SLM_DUMP_FLAG}*) "$SLM_PY" "$@";; *) command python "$@";; esac; }}'
+    return f'( set -e; {shim}; . "$AS" ) >"$W.audit.log" 2>&1 ; A=$?; rm -f "$AS"'
 
 
 def short_check_run_script(base, members=1):
@@ -2749,7 +2764,7 @@ def short_check_run_script(base, members=1):
     The rc/@@FAIL/@@PTAIL/@@FBLK markers match run_precheck's, so parse and eject are shared."""
     q = shlex.quote
     return fblk_function(members) + f'''E="$R/evidence/${{W##*/}}"; S=$SECONDS; SC="$W.sc.sh"
-awk -v job={q(SHORT_CHECK_JOB)} -v step={q(SHORT_CHECK_STEP)} '{SHORT_CHECK_AWK}' {q(SHORT_CHECK_WORKFLOW)} >"$SC"
+awk -v job={q(SHORT_CHECK_JOB)} -v step={q(SHORT_CHECK_STEP)} '{STEP_BODY_AWK}' {q(SHORT_CHECK_WORKFLOW)} >"$SC"
 grep -q '[^[:space:]]' "$SC" \\
   || {{ echo "@@SETUP no run body for step '{SHORT_CHECK_STEP}' of job {SHORT_CHECK_JOB}"; exit 3; }}
 echo "@@SC lines=$(wc -l <"$SC")"; mkdir -p "$BT"
