@@ -51,9 +51,14 @@ import shutil, subprocess, sys, tempfile, threading, time, uuid
 import urllib.parse
 from pathlib import Path
 
+def die(msg, rc=1):
+    print(msg, file=sys.stderr)
+    raise SystemExit(rc)
+
+
 def _env_number(kind, name, default, fallback=None):
-    """The number in env var `name` (or, when unset, `fallback`'s); empty, unset or not a `kind` gives `default`. A bad
-    value is named on stderr, never a traceback at import (#212)."""
+    """The number in env var `name` (or, when unset, `fallback`'s); empty or unset gives `default`. A non-empty value
+    that is not a `kind` stops the run (exit 2) naming the variable: a typo is never silently replaced (#212)."""
     for n in (name, fallback):
         raw = (os.environ.get(n) or "").strip() if n else ""
         if not raw:
@@ -61,8 +66,7 @@ def _env_number(kind, name, default, fallback=None):
         try:
             return kind(raw)
         except ValueError:
-            print(f"WARNING: {n}={raw!r} is not a valid {kind.__name__}; using the default {default}", file=sys.stderr)
-            return default
+            die(f"{n}={raw!r} is not a valid {kind.__name__}; fix or unset it (the default is {default})", 2)
     return default
 
 
@@ -144,11 +148,6 @@ def gh_api(path, *extra):
     if limit <= 0:
         raise subprocess.TimeoutExpired(["gh", "api", path], 0)
     return pc().sh_rc("gh", "api", path, *extra, timeout=limit)
-
-
-def die(msg, rc=1):
-    print(msg, file=sys.stderr)
-    raise SystemExit(rc)
 
 
 # ------------------------------------------------ scratch repo (merge computation, no worktree of the main checkout)
@@ -2093,6 +2092,7 @@ VENV_TIMEOUT_TTL_MIN = env_int("STACK_LAND_VENV_TIMEOUT_TTL_MIN", 5)   # a timed
 VENV_STEPS, VENV_KILL_GRACE = 8, 10     # backend + SLM: venv, pip upgrade, 2 installs each; `timeout -k` grace per step
 # #207: the venv bootstrap, exact versions and sha256 of the py3-none-any wheels (bumped deliberately; wheel needs
 # packaging). `pip install --require-hashes --no-deps`, never an unpinned `--upgrade`.
+# The pinned wheels below need Python >= 3.10 (setuptools 84, packaging 26); the pre-check hosts run 3.14.
 VENV_BOOTSTRAP = (
     ("pip==26.3.1", "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb"),
     ("setuptools==84.2.1", "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2"),
