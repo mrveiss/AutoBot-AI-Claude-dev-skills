@@ -1,7 +1,9 @@
 """ledger claim (#84): a worktree claim that lapsed while its owner is alive and the directory exists is refused to
 another session; a lapse records one `expire` event; an owner that is gone loses it. Fake redis; no network."""
-import argparse, contextlib, importlib.machinery, importlib.util, io, sys, time, types, unittest
+import argparse, contextlib, importlib.machinery, importlib.util, io, shutil, subprocess, sys, tempfile, time
+import types, unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     import redis.exceptions  # noqa: F401
@@ -87,6 +89,44 @@ class Lapse(unittest.TestCase):
             LG.cmd_who(self.r, argparse.Namespace(kind="worktree", id="wt"))
         self.assertIn("lapsed", out.getvalue())
         self.assertIn("alive", out.getvalue())
+
+
+class WorktreeExists(unittest.TestCase):
+    """_worktree_exists asks git about a configured repository, matches the path, and fails closed (#84)."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.repo = self.tmp / "repo"
+        git = lambda *a, cwd=self.repo: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)
+        self.repo.mkdir()
+        git("init", "-q", "-b", "main")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i")
+        git("worktree", "add", "-q", str(self.tmp / "wt-live"), "-b", "live")
+        patch = mock.patch.object(LG, "WORKTREE_REPO_ROOT", str(self.repo))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.real = importlib.machinery.SourceFileLoader("ledger_real_wt", PATH)
+
+    def check(self, ident):
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ledger_real_wt", self.real))
+        self.real.exec_module(mod)
+        mod.WORKTREE_REPO_ROOT = LG.WORKTREE_REPO_ROOT
+        return mod._worktree_exists(ident)
+
+    def test_name_and_full_path_match_a_directory_that_exists(self):
+        self.assertTrue(self.check("wt-live"))
+        self.assertTrue(self.check(str(self.tmp / "wt-live")))
+
+    def test_unknown_name_and_a_removed_directory_do_not_match(self):
+        self.assertFalse(self.check("other"))
+        shutil.rmtree(self.tmp / "wt-live")
+        self.assertFalse(self.check("wt-live"))
+
+    def test_git_failure_fails_closed(self):
+        LG.WORKTREE_REPO_ROOT = str(self.tmp / "not-a-repo")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertTrue(self.check("anything"))
+        self.assertIn("LEDGER_REPO_ROOT", err.getvalue())
 
 
 if __name__ == "__main__":
