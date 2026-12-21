@@ -2288,10 +2288,9 @@ def review_ok(n, p, rv=None):
     (head, review) pair per process; nothing is cached across ticks beyond the ledger's recorded carry."""
     rv = rv if rv is not None else _redis().hgetall(f"lg:pr:{n}")
     sha, head = rv.get("review_sha", ""), p["headRefOid"]
-    if rv.get("review_verdict") != "approve":
-        return False
-    if PS.approved_at(rv, head):
-        return True
+    gate = PS.review_gate(rv, head)          # the pure verdict is pr_state's; the gh carry and its write are here
+    if gate != "carry":
+        return gate == "approved"
     key = (n, head, sha)
     if key not in _REVIEW_MEMO:
         _REVIEW_MEMO[key] = try_carry(n, rv, head) or review_carries(sha, head, n)
@@ -3742,10 +3741,9 @@ def _prefetch_review(p, rv):
     """The reads review_ok will make; True when the review would pass at this head. try_carry's ledger write and
     the verdict itself stay in the serial pass, which finds these answers in the memo."""
     head, sha = p["headRefOid"], rv.get("review_sha", "")
-    if rv.get("review_verdict") != "approve":
-        return False
-    if PS.approved_at(rv, head):
-        return True
+    gate = PS.review_gate(rv, head)
+    if gate != "carry":
+        return gate == "approved"
     approved = rv.get("carried_sha") or sha
     return bool((clean_merge_carry(approved, head, p["number"]) if approved else "")
                 or review_carries(sha, head, p["number"]))
