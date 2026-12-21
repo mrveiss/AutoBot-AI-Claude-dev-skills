@@ -1,0 +1,22 @@
+{
+  "skill": "review",
+  "note": "fires: skill must load; quiet: adjacent request it must stay out of. Never run in CI.",
+  "cases": [
+    {
+      "prompt": "Review PR 345 and decide whether it can merge.",
+      "expect": "fires"
+    },
+    {
+      "prompt": "Run the high-effort review fleet on this PR.",
+      "expect": "fires"
+    },
+    {
+      "prompt": "Implement issue 345.",
+      "expect": "quiet"
+    },
+    {
+      "prompt": "Find unwired routers in the frontend.",
+      "expect": "quiet"
+    }
+  ]
+}

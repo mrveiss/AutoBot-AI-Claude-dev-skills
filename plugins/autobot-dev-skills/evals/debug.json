@@ -1,0 +1,22 @@
+{
+  "skill": "debug",
+  "note": "fires: skill must load; quiet: adjacent request it must stay out of. Never run in CI.",
+  "cases": [
+    {
+      "prompt": "The upload works locally but returns 500 on the deployed VM and I do not know which layer fails.",
+      "expect": "fires"
+    },
+    {
+      "prompt": "I fixed the backend error but the UI still shows the same failure.",
+      "expect": "fires"
+    },
+    {
+      "prompt": "Add a new column to the settings table.",
+      "expect": "quiet"
+    },
+    {
+      "prompt": "Merge PR 88 once CI is green.",
+      "expect": "quiet"
+    }
+  ]
+}
