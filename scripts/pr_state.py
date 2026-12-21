@@ -120,6 +120,19 @@ def approved_sha(rv) -> str:
     return rv.get("carried_sha") or rv.get("review_sha") or ""
 
 
+def review_gate(rv, head) -> str:
+    """The pure half of the coordinator's review check: "approved" (an approve whose recorded sha covers `head`),
+    "carry" (an approve that does not cover `head` yet: the gh-backed carry checks decide), "no" (no approve)."""
+    if rv.get("review_verdict") != "approve":
+        return "no"
+    return "approved" if approved_at(rv, head) else "carry"
+
+
+def mergeable(p) -> bool:
+    """GitHub says the PR can merge now (`mergeable` as GitHub spells it, on a coordinator or a snapshot PR)."""
+    return (p.get("mergeable") or "") == "MERGEABLE"
+
+
 def conflicting(p) -> bool:
     """GitHub says the PR cannot merge cleanly (`mergeable` as GitHub spells it, on a coordinator or a snapshot PR)."""
     return (p.get("mergeable") or "") == "CONFLICTING"
@@ -694,7 +707,7 @@ def merge_state(p) -> str:
     gen = tuple(stack_land().GENERATED_FILES)
     if conflicting(p):
         return "conflicting-gen-only" if p["files"] and all(f in gen for f in p["files"]) else "conflicting"
-    return "mergeable" if p["mergeable"] == "MERGEABLE" else unknown("mergeable-unknown")
+    return "mergeable" if mergeable(p) else unknown("mergeable-unknown")
 
 
 def derive(review_valid, p, mergeable) -> list:

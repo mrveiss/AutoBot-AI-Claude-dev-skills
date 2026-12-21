@@ -695,7 +695,7 @@ def admission_problems(n, f):
     if f["state"] != "OPEN" or f["isDraft"] or f["baseRefName"] != "main":
         why.append(f"not an open non-draft PR into main "
                    f"(state={f['state']} draft={f['isDraft']} base={f['baseRefName']})")
-    if f["mergeable"] != "MERGEABLE":
+    if not pc().PS.mergeable(f):
         why.append(f"mergeable={f['mergeable']}")
     if pc()._redis().exists(f"lg:hold:pr:{n}"):
         why.append("ledger hold pr:%d is set" % n)

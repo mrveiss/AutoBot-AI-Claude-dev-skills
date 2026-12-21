@@ -473,9 +473,10 @@ def cmd_orphan(r, a):
 
 # ---- PR state -----------------------------------------------------------------------------------
 def _thread_cell(d) -> str:
+    ps = _load_pr_state()
     cell = (f" threads={d['threads']}(cr{d.get('threads_coderabbit', '0')})"
-            if _load_pr_state().threads_open(d.get("threads", "0")) else "")
-    return cell + (" conflict" if d.get("mergeable") == "CONFLICTING" else "")
+            if ps.threads_open(d.get("threads", "0")) else "")
+    return cell + (" conflict" if ps.conflicting(d) else "")
 
 
 def row(r, n, d) -> str:
