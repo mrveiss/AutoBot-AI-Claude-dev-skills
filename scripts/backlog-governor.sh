@@ -15,6 +15,7 @@
 #
 # Repo is derived from the working directory, never hardcoded.
 
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/gh-pr-list-all.sh"
 STATE_DIR="${CLAUDE_STATE_DIR:-$HOME/.claude/state}"
 CACHE_TTL="${GOVERNOR_CACHE_TTL:-600}"      # seconds to reuse a computed verdict
 PR_DRAIN_LIMIT="${GOVERNOR_PR_LIMIT:-6}"    # open PRs at which the loop must drain
@@ -106,8 +107,7 @@ repo_slug() {
 compute_verdict() {
   local repo="$1" prs since filed7 closed7 open_prs unreviewed red verdict
 
-  prs=$(gh pr list --state open --limit 100 \
-          --json number,reviewDecision,statusCheckRollup 2>/dev/null) || return 1
+  prs=$(gh_pr_list_all . --state open --json number,reviewDecision,statusCheckRollup) || return 1
   [ -n "$prs" ] || return 1
 
   open_prs=$(printf '%s' "$prs" | jq 'length')

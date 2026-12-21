@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""pr-body — the ONE place a PR body is created or edited (#82).
+
+A body published from a shared scratch name (`body.md`) was cross-written between concurrent agents: PR #22381 got
+#22380's text. This helper takes the body on STDIN, so no caller owns a fixed path; it stages it in a private,
+per-PR, per-process temp file, refuses a body whose Closes/Refs line does not name the PR's own issue, and edits with
+compare-and-swap (the body the caller read must still be the body on GitHub).
+
+  pr-body create --base BASE --head BRANCH --title T [--issue N] [--repo OWNER/NAME] < body
+  pr-body get PR [--repo R]          prints the body; the line `body-sha: <sha1>` goes to stderr for `edit`
+  pr-body edit PR --base-sha SHA1 [--issue N] [--repo R] < new-body
+Repo: --repo, else $REPO, else the gh repo of the current directory.
+
+The own issue is `--issue`, else the number in a branch named `issue-<N>-...`. Without either the call is refused:
+a body that cannot be tied to an issue is exactly the cross-write this exists to stop.
+Limit (TOCTOU): `gh pr edit` has no conditional write. `edit` re-reads the body immediately before writing, so a
+concurrent writer can still win inside that one API round trip; the window is narrowed to it, not closed.
+Exit: 0 done | 1 gh failed | 2 refused (reference mismatch, no own issue, empty body, body changed since it was read).
+"""
+import argparse, hashlib, json, os, re, subprocess, sys, tempfile
+from pathlib import Path
+
+REF_LINE = re.compile(r"^\s*(?:closes|closed|fixes|fixed|resolves|resolved|refs?)\b[^\n#]*#(\d+)", re.I | re.M)
+BRANCH_ISSUE = re.compile(r"^(?:issue|hotfix)-(\d+)(?:-|$)")
+
+
+def gh(*args, stdin=None):
+    res = subprocess.run(["gh", *args], capture_output=True, text=True, input=stdin, encoding="utf-8", check=False)
+    return res.returncode, res.stdout, res.stderr
+
+
+def own_issue(branch, issue):
+    """The issue this PR belongs to: --issue, else the number in the branch name, else None."""
+    if issue:
+        return int(issue)
+    m = BRANCH_ISSUE.match(branch or "")
+    return int(m.group(1)) if m else None
+
+
+def check_reference(body, branch, issue):
+    """'' when the body's Closes/Refs lines name the PR's own issue; else why it is refused."""
+    own = own_issue(branch, issue)
+    if own is None:
+        return f"cannot tell this PR's issue (branch {branch!r} has no issue-<N> and no --issue was given)"
+    named = sorted({int(n) for n in REF_LINE.findall(body)})
+    if own not in named:
+        found = ", ".join(f"#{n}" for n in named) or "no issue"
+        return f"the body's Closes/Refs lines name {found}, not this PR's issue #{own}"
+    return ""
+
+
+EMPTY_SHA = hashlib.sha1(b"").hexdigest()    # what `get` reports for an empty body, or after a failed read
+
+
+def sha_of(text):
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+
+def staged(body, tag):
+    """The body in a private file unique to this PR and process (mkstemp: never a name another agent can pick)."""
+    fd, path = tempfile.mkstemp(prefix=f"pr-{tag}-{os.getpid()}-", suffix=".md")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(body)
+    return Path(path)
+
+
+def read_body():
+    body = sys.stdin.read()
+    if not body.strip():
+        sys.exit("pr-body: empty body on stdin (pipe the body in; no file name is shared)")
+    return body
+
+
+def cmd_create(a):
+    body = read_body()
+    why = check_reference(body, a.head, a.issue)
+    if why:
+        print(f"pr-body: refused: {why}", file=sys.stderr)
+        return 2
+    path = staged(body, re.sub(r"[^A-Za-z0-9._-]", "_", a.head))
+    try:
+        rc, out, err = gh("pr", "create", "-R", a.repo, "--base", a.base, "--head", a.head, "--title", a.title,
+                          "--body-file", str(path))
+    finally:
+        path.unlink()
+    if rc:
+        print(f"pr-body: gh pr create failed: {err.strip()[-300:]}", file=sys.stderr)
+        return 1
+    print(out.strip())
+    return 0
+
+
+def fetch(n, repo):
+    rc, out, err = gh("pr", "view", str(n), "-R", repo, "--json", "body,headRefName")
+    if rc:
+        sys.exit(f"pr-body: cannot read PR {n}: {err.strip()[-200:]}")
+    d = json.loads(out)
+    return d["headRefName"], d["body"] or ""
+
+
+def cmd_get(a):
+    _, body = fetch(a.pr, a.repo)
+    sys.stdout.write(body)
+    print(f"body-sha: {sha_of(body)}", file=sys.stderr)
+    return 0
+
+
+def cmd_edit(a):
+    new = read_body()
+    branch, current = fetch(a.pr, a.repo)
+    if a.base_sha == EMPTY_SHA and current.strip():
+        print(f"pr-body: refused: --base-sha is the hash of an EMPTY body but PR {a.pr} has one; the read that "
+              "produced it probably failed", file=sys.stderr)
+        return 2
+    if sha_of(current) != a.base_sha:
+        print(f"pr-body: refused: PR {a.pr}'s body changed since it was read (now {sha_of(current)[:12]}, "
+              f"you read {a.base_sha[:12]}); re-read with `pr-body get` and merge", file=sys.stderr)
+        return 2
+    why = check_reference(new, branch, a.issue)
+    if why:
+        print(f"pr-body: refused: {why}", file=sys.stderr)
+        return 2
+    path = staged(new, f"{a.pr}-{re.sub(r'[^A-Za-z0-9._-]', '_', branch)}")
+    try:
+        _, again = fetch(a.pr, a.repo)             # compare-and-swap: re-read immediately before the write
+        if sha_of(again) != a.base_sha:
+            print(f"pr-body: refused: PR {a.pr}'s body changed while this edit was prepared", file=sys.stderr)
+            return 2
+        rc, _out, err = gh("pr", "edit", str(a.pr), "-R", a.repo, "--body-file", str(path))
+    finally:
+        path.unlink()
+    if rc:
+        print(f"pr-body: gh pr edit failed: {err.strip()[-300:]}", file=sys.stderr)
+    return 1 if rc else 0
+
+
+def current_repo():
+    """The gh repo of the current directory: nothing is hardcoded and a caller need not pass --repo."""
+    rc, out, err = gh("repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner")
+    if rc or not out.strip():
+        sys.exit(f"pr-body: no repo (pass --repo OWNER/NAME or set $REPO): {err.strip()[-120:]}")
+    return out.strip()
+
+
+def main(argv=None):
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    repo = dict(default=os.environ.get("REPO", ""), help="OWNER/NAME (default: $REPO, else the cwd's gh repo)")
+    c = sub.add_parser("create")
+    for flag in ("--base", "--head", "--title"):
+        c.add_argument(flag, required=True)
+    c.add_argument("--issue"), c.add_argument("--repo", **repo)
+    c.set_defaults(fn=cmd_create)
+    g = sub.add_parser("get")
+    g.add_argument("pr"), g.add_argument("--repo", **repo)
+    g.set_defaults(fn=cmd_get)
+    e = sub.add_parser("edit")
+    e.add_argument("pr"), e.add_argument("--base-sha", required=True)
+    e.add_argument("--issue"), e.add_argument("--repo", **repo)
+    e.set_defaults(fn=cmd_edit)
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")        # bodies carry non-ASCII: never the locale's codec
+    a = ap.parse_args(argv)
+    a.repo = a.repo or current_repo()
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

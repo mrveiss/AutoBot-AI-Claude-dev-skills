@@ -69,8 +69,10 @@ flock -n 9 || { echo "conflict-scan: another scan holds $SCR.lock; skipped (it l
 ensure_scratch
 gnet fetch -q origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null \
   || fail "fetch of main failed or timed out after ${GIT_T}s"
-list=$(timeout -k 5 "$GH_T" gh pr list --repo $REPO --state open --base main --limit 200 --json number,headRefName \
-  -q '.[]|"\(.number) \(.headRefName)"') || fail "gh pr list failed or timed out after ${GH_T}s"
+HELPER="$(dirname "$(readlink -f "$0")")/gh-pr-list-all.sh"
+list=$(timeout -k 5 "$GH_T" bash -c '. "$1"; shift; gh_pr_list_all "$@"' _ "$HELPER" \
+  '.[]|"\(.number) \(.headRefName)"' --repo $REPO --state open --base main --json number,headRefName) \
+  || fail "gh pr list failed, reached its limit or timed out after ${GH_T}s"
 # shellcheck disable=SC2046
 gnet fetch -q origin $(awk '{print "+refs/heads/"$2":refs/remotes/origin/"$2}' <<<"$list" | tr '\n' ' ') 2>/dev/null \
   || echo "conflict-scan: fetch of PR branches failed or timed out after ${GIT_T}s; scanning what is present" >&2

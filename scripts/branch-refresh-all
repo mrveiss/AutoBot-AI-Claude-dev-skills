@@ -6,9 +6,12 @@
 # Skips release/main/Dev_new_gui and branches claimed in the ledger by an active session.
 set -u
 REPO=mrveiss/AutoBot-AI; APPLY=${1:-}
-open=$(gh pr list --repo $REPO --state open --limit 300 --json headRefName -q '.[].headRefName' | sort -u)
+. "$(dirname "$(readlink -f "$0")")/gh-pr-list-all.sh"
+raw=$(gh_pr_list_all '.[].headRefName' --repo $REPO --state open --json headRefName) || exit 1
+open=$(sort -u <<<"$raw")
 claimed=$(~/.claude/scripts/ledger claims 2>/dev/null | awk '$1=="branch"{print $2}' | sort -u)
-git ls-remote --heads https://github.com/$REPO 2>/dev/null | awk '{sub("refs/heads/","",$2);print $2}' | while read -r b; do
+heads=$(git ls-remote --heads https://github.com/$REPO) || exit 1
+awk '{sub("refs/heads/","",$2);print $2}' <<<"$heads" | while read -r b; do
   case "$b" in main|release|Dev_new_gui) continue;; esac
   grep -qx "$b" <<<"$open" && continue
   grep -qx "$b" <<<"$claimed" && { echo "SKIP-CLAIMED $b"; continue; }

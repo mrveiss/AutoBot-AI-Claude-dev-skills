@@ -5,12 +5,18 @@
 # on PRs that are NOT land-next are cancelled — they get a fresh run when they enter the landing set.
 # Conflicts are reported (never resolved here). Stacked PRs, release/main/Dev_new_gui, rescued/* skipped.
 set -u
+. "$(dirname "$(readlink -f "$0")")/gh-pr-list-all.sh"
 REPO=mrveiss/AutoBot-AI; MAX=${1:-10}; upd=""; conf=""; cancelled=0
 # Coordinator hold (2026-09-19: an unattributed bulk update-branch at 17:51-18:00Z imported a red
 # main into 5+ PRs and ~200 runs had to be cancelled). While the flag is set, updates are sequenced
 # by the coordinator in landing order; clear with: redis-cli -n 15 DEL claude:hold-updates
 hold=$(redis-cli --no-auth-warning -n 15 GET claude:hold-updates 2>/dev/null)
 [ -n "$hold" ] && { echo "branch-refresh: HOLD set by coordinator — $hold. Not updating anything." >&2; exit 4; }
+# The PR list is read FIRST: a failed or truncated read must end the run non-zero, never fall through to an empty
+# loop that prints "updated: none" as if nothing was behind.
+ROW='.[]|"\(.number) \(.headRefName) \(.baseRefName) \([.labels[].name]|index("land-next")!=null)"'
+PRS=$(gh_pr_list_all "$ROW" --repo $REPO --state open --json number,headRefName,baseRefName,labels) \
+  || { echo "branch-refresh: open-PR list unavailable; nothing updated" >&2; exit 1; }
 while read -r n b base land; do
   [ "$base" != main ] && continue
   case "$b" in release|main|Dev_new_gui|rescued/*) continue;; esac
@@ -32,6 +38,5 @@ while read -r n b base land; do
       done
     fi
   else conf="$conf #$n($behind)"; fi
-done < <(gh pr list --repo $REPO --state open --limit 200 --json number,headRefName,baseRefName,labels \
-          -q '.[]|"\(.number) \(.headRefName) \(.baseRefName) \([.labels[].name]|index("land-next")!=null)"')
+done <<<"$PRS"
 echo "updated:${upd:- none}"; echo "conflicts (owner must resolve):${conf:- none}"; echo "cancelled non-land-next runs: $cancelled"

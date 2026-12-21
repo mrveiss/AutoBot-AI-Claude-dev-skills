@@ -181,15 +181,17 @@ RED = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ERROR", "ACTION_REQUIRED"}
 # Contexts that go red BECAUSE a PR is parked: ci-dispatch-watchdog fails any head with no executed CI
 # (#12823/#13045). For a parked PR that is the queue working, not a defect; counting it as red would bar
 # the PR from ever getting the slot that would clear it. Declared once, in pr_state.py (shared with ledger).
-def _parking_artifacts():
+def _pr_state():
+    """pr_state.py beside this script: the one PR-state record and its pure definitions (conflicting, ...)."""
     path = Path(__file__).resolve().parent / "pr_state.py"
     loader = importlib.machinery.SourceFileLoader("pr_state_for_coordinator", str(path))
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_state_for_coordinator", loader))
     loader.exec_module(mod)
-    return mod.PARKING_ARTIFACTS
+    return mod
 
 
-PARKING_ARTIFACTS = _parking_artifacts()
+PS = _pr_state()
+PARKING_ARTIFACTS = PS.PARKING_ARTIFACTS
 # Contexts that fail on MAIN itself because of a tracked defect: {context: fix PR}. A PR red only on these
 # is not at fault and must not lose its FIFO place; once it next holds a slot it is updated to main and
 # reruns. Remove an entry once its fix has landed and the stale reds have cycled through.
@@ -541,7 +543,7 @@ def fetch_prs():
         threads = not (hit and hit["updatedAt"] == p["updatedAt"])
         if not threads:
             p["reviewThreads"] = hit["threads"]
-        checks = p["mergeable"] != "CONFLICTING" and p["changedFiles"] > 0
+        checks = not PS.conflicting(p) and p["changedFiles"] > 0
         if threads or checks:
             want.append((p, threads, checks))
     chunks = [want[i:i + DETAIL_CHUNK] for i in range(0, len(want), DETAIL_CHUNK)]
@@ -653,7 +655,12 @@ REQUIRED_CONTEXT_PUBLISHERS = {
 PREBOARD_LANE_NAME = "Dispatch Preboard Guards"   # the lane's `name:` in dispatch-preboard-guards.yml, as Actions reports it
 # The lane runs on the PR branch, outside the CI slots (#49): rule 2/4 and the degraded tick must never cancel it,
 # or every non-slot PR's lane reads as cancelled and burns its retries.
-EXEMPT_WORKFLOWS = {"Issue landing notes", PREBOARD_LANE_NAME} | REQUIRED_CONTEXT_PUBLISHERS
+# The one-job tool that regenerates api.ts is dispatched on purpose on the branch of a PR that may not be on the
+# landing stack; cancelling it loses its `generated-types-patch` artifact, the only sanctioned way to regenerate
+# api.ts (#272). Exact name, not an event: slot runs are workflow_dispatch too (#85).
+GENERATED_TYPES_AUTOFIX_NAME = "Dispatch Generated Types Autofix"
+EXEMPT_WORKFLOWS = ({"Issue landing notes", PREBOARD_LANE_NAME, GENERATED_TYPES_AUTOFIX_NAME}
+                    | REQUIRED_CONTEXT_PUBLISHERS)
 
 
 RUN_STATUSES = ("in_progress", "queued", "waiting", "pending")
@@ -972,6 +979,17 @@ def preboard_note(n, p, seen, log, detail):
         log.append(f"#{n} preboard lane result not usable (advisory, ignored): {detail}")
 
 
+def preboard_skipped(n, head, seen, log):
+    """The lane is per-PR CI: it never runs in pre-flight mode (the stack run is the gate; the lane starved the required
+    checks, #108) nor while the per-PR CI switch is off (owner 2026-12-09: CI only for PRs landing on main, #141).
+    Logged once per head."""
+    k = f"{n}:preboard-skipped:{head}"
+    if k not in seen:
+        seen[k] = int(time.time())
+        why = "pre-flight mode (the stack run is the gate)" if PREFLIGHT else "no per-PR CI (stack runs only)"
+        log.append(f"#{n} preboard lane skipped: {why}")
+
+
 def preboard_advisory(n, p, seen, log, attention):
     """The lane is ADVISORY (owner decision): it never gates the suite, a slot, a merge or landing. For a slot PR
     head, dispatch it once alongside the suite; once its result is red, page the owner once per head with
@@ -981,12 +999,8 @@ def preboard_advisory(n, p, seen, log, attention):
         return                                    # a fork's headRefName is not a ref of this repo: no lane
     if f"{n}:preboard-unavailable:{head}" in seen:
         return
-    if PREFLIGHT:                                 # the stack run is the gate; the lane would starve required checks
-        k = f"{n}:preboard-skipped:{head}"
-        if k not in seen:
-            seen[k] = int(time.time())
-            log.append(f"#{n} preboard lane skipped: pre-flight mode (the stack run is the gate)")
-        return
+    if PREFLIGHT or not PER_PR_CI:
+        return preboard_skipped(n, head, seen, log)
     runs = lane_runs(head)
     if not runs and f"{n}:preboard-dispatch:{head}" not in seen and seen.get(f"{n}:preboard-tries:{head}", 0) < PREBOARD_MAX_TRIES:
         return preboard_dispatch(n, p, seen, log)
@@ -1256,7 +1270,7 @@ def yield_queued_preflights(prs, seen, log):
 
 def _dispatched_runs(sha):
     rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/actions/runs?head_sha={sha}&event=workflow_dispatch&per_page=100", "--paginate", "--jq",
-                       ".workflow_runs[]|{id,path,status,conclusion,created_at,"
+                       ".workflow_runs[]|{id,path,status,conclusion,created_at,updated_at,"
                        "head_branch,display_title}|tojson")
     try:
         return [json.loads(line) for line in out.splitlines() if line.strip()] if rc == 0 else None
@@ -1413,11 +1427,11 @@ def dispatch_gate(n, p, base, seen, log, attention, sync=True):
     until the conflicts are resolved. 'bad-base' = base_sha is not an ancestor of the head: refused (pr-context fails).
     `sync=False` skips the mergeability checks: a release promotion head is a main commit that stays exactly that."""
     sha = p["headRefOid"]
-    if sync and p.get("mergeable") == "CONFLICTING":
+    if sync and PS.conflicting(p):
         _page_once(n, p, "conflict", sha, seen, attention, reason="conflict: resolve before CI")
         log.append(f"#{n} dispatch skipped: merge conflicts, resolve before CI")
         return "conflict"
-    if sync and p.get("mergeable") == "UNKNOWN":
+    if sync and PS.mergeability_unknown(p):
         log.append(f"#{n} dispatch waits: mergeability UNKNOWN, next tick")
         return "unknown"
     if not base_is_ancestor(sha, base, seen):
@@ -1726,7 +1740,7 @@ def _cancelled_only_generation(n, p, seen):
 
 def _bump_barred(n, p, seen):
     """A hand-cancelled red or conflicting head is not re-dispatched by the cancelled-only bump."""
-    if p.get("mergeStateStatus") in ("DIRTY", "UNKNOWN") or p.get("mergeable") == "CONFLICTING":
+    if p.get("mergeStateStatus") in ("DIRTY", "UNKNOWN") or PS.conflicting(p):
         return True
     return ci_gate_text(n, p, seen).startswith("RED")
 
@@ -1843,6 +1857,10 @@ def _findings_adopt_or_dispatch(n, p, ref, base, start):
     """Wait on this PR's in-flight findings run, else dispatch one. #240: the workflow cancels a PR's older dispatch
     (concurrency), so a fresh dispatch would send a queued run to the back of the queue on every retry."""
     seen, sha = {}, p["headRefOid"]
+    reused = _reusable_findings_success(n, sha)
+    if reused:
+        print(f"#{n} findings gate: success (reusing run {reused['id']} at {sha[:9]}; no review activity since)")
+        return 0
     live = _inflight_findings_run(n, sha)
     if live:
         print(f"#{n} findings gate: adopting in-flight run {live['id']} ({live.get('status')})")
@@ -1868,6 +1886,46 @@ def _inflight_findings_run(n, sha):
             and r.get("status") != "completed" and r.get("display_title") == f"PR #{n} @ {sha}"
             and r.get("created_at", "") >= _iso(time.time() - FINDINGS_QUEUE_SECS)]
     return max(runs, key=lambda r: r["created_at"], default=None)
+
+
+#: (path, timestamp field): a review is activity when SUBMITTED, a thread or PR comment when CREATED. An edit of an old
+#: comment (CodeRabbit rewrites its walkthrough on every push) moves updated_at, not created_at: it is no new finding.
+REVIEW_ACTIVITY_PATHS = (("pulls/{n}/reviews", "submitted_at"), ("pulls/{n}/comments", "created_at"),
+                         ("issues/{n}/comments", "created_at"))
+#: The workflow's own comment and other Actions chatter are not review activity: they would void every reuse.
+ACTIVITY_IGNORED_AUTHORS = ("github-actions[bot]",)
+
+
+def _last_review_activity(n):
+    """The newest review / thread-comment / PR-comment timestamp on PR n ('' = none yet), or None when any read fails
+    (unreadable is not 'quiet': the caller must not reuse a verdict on it). Actions' own comments do not count."""
+    stamps = []
+    for path, field in REVIEW_ACTIVITY_PATHS:
+        path = path.format(n=n)
+        rc, out, err = sh_rc("gh", "api", f"repos/{REPO}/{path}", "--paginate", "--jq",
+                             f'.[]|{{u:(.user.login // ""),t:.{field}}}|tojson')
+        if rc != 0:
+            print(f"#{n} findings gate: review activity unreadable ({path}: {err[:120]}); not reusing a prior run")
+            return None
+        rows = [json.loads(x) for x in out.splitlines() if x.strip()]
+        stamps += [x["t"] for x in rows if x.get("t") and x.get("u") not in ACTIVITY_IGNORED_AUTHORS]
+    return max(stamps, default="")
+
+
+def _reusable_findings_success(n, sha):
+    """#176 AC2: the newest COMPLETED findings run dispatched for PR n at this head, when it succeeded and no review
+    activity landed after it ended. Blocking findings change with review activity, not only with commits, so any
+    review, thread comment or PR comment newer than the run (or an unreadable activity feed) means dispatch again."""
+    runs = [r for r in (_dispatched_runs(sha) or []) if (r.get("path") or "").endswith("/" + FINDINGS_WORKFLOW)
+            and r.get("display_title") == f"PR #{n} @ {sha}"]
+    newest = max(runs, key=lambda r: r.get("created_at", ""), default=None)
+    if not newest or newest.get("status") != "completed" or newest.get("conclusion") != "success":
+        return None
+    ended = newest.get("updated_at")
+    if not ended:
+        return None
+    last = _last_review_activity(n)
+    return newest if last is not None and last <= ended else None
 
 
 def _newest_findings_run(sha, t0, run_id):
@@ -2176,10 +2234,6 @@ REVIEW_STALE_WHY = "review not approve at this head (owner 2026-12-06: one combi
 _REVIEW_MEMO = {}
 
 
-def _carried_at(rv, head):
-    return bool(rv.get("carried_sha")) and head.startswith(rv["carried_sha"])
-
-
 def _merge_diff(args):
     rc, diff, _ = _pgit("diff", "--no-color", "--binary", "--full-index", *args)
     return _normalise_diff(diff) if rc == 0 and diff else b""
@@ -2236,7 +2290,7 @@ def review_ok(n, p, rv=None):
     sha, head = rv.get("review_sha", ""), p["headRefOid"]
     if rv.get("review_verdict") != "approve":
         return False
-    if _carried_at(rv, head) or (sha and head.startswith(sha)):
+    if PS.approved_at(rv, head):
         return True
     key = (n, head, sha)
     if key not in _REVIEW_MEMO:
@@ -3078,7 +3132,7 @@ def release_promotion_phase(prs, r, seen, log, attention):
     hold or unresolved review threads keep it from merging, never from the dispatch."""
     for p in prs:
         n = p["number"]
-        if not is_release_promotion(p) or p["isDraft"] or r.exists(f"lg:hold:pr:{n}") or p["mergeable"] == "CONFLICTING":
+        if not is_release_promotion(p) or p["isDraft"] or r.exists(f"lg:hold:pr:{n}") or PS.conflicting(p):
             continue
         dispatch_release_checks(n, p, seen, log, attention)
         gate = sh(str(S / "ci-gate"), str(n))
@@ -3150,7 +3204,7 @@ def next_stack_set(prs, order, unpark_failed=(), held=(), stack_members=()):
     (`stack_members`) are kept first. Ci-slot holding plays no part: the label is the admission gate for pre-flight CI
     and means "about to merge", which the strict landing order decides, not who got a slot (#131)."""
     by = {p["number"]: p for p in prs}
-    ok = lambda n: (n in by and by[n].get("mergeable") != "CONFLICTING" and not by[n].get("isCrossRepository")
+    ok = lambda n: (n in by and not PS.conflicting(by[n]) and not by[n].get("isCrossRepository")
                     and n not in held and n not in unpark_failed)
     out = []
     for n in list(stack_members) + list(order):
@@ -3232,7 +3286,7 @@ def _stuck_tripped(prs, slots, seen, now):
     hit = []
     for p in prs:
         n, since_k = p["number"], f"{p['number']}:slot-stuck-since"
-        if n not in slots or not (p.get("red") or p.get("mergeable") == "CONFLICTING"):
+        if n not in slots or not (p.get("red") or PS.conflicting(p)):
             seen.pop(since_k, None)
             continue
         since = seen.setdefault(since_k, now)
@@ -3412,8 +3466,7 @@ def ledger_order(prs, r):
     for p in sorted(prs, key=admission_key):
         rv = r.hgetall(f"lg:pr:{p['number']}")
         head = p["headRefOid"]
-        if rv.get("review_verdict") == "approve" and (
-                _carried_at(rv, head) or (rv.get("review_sha") and head.startswith(rv["review_sha"]))):
+        if PS.approved_at(rv, head):
             out.append(p["number"])
     return out
 
@@ -3524,7 +3577,7 @@ def ci_red_why(p, path=None):
 def _status_why(p, r, rvb, parked):
     """Hold-type reasons: blocked review, ledger hold, draft, release promotion, old train."""
     n = p["number"]
-    if rvb.get("review_verdict") == "blocked" and p["headRefOid"].startswith(rvb.get("review_sha", "-")) \
+    if PS.blocked_at(rvb, p["headRefOid"]) \
             and SIGNAL_RUN.get(str(n)) != rvb.get("review_sha", "")[:9]:
         return "review BLOCKED at this head: changes requested, so no slot until a new head"
     if (why := ci_red_why(p)):
@@ -3543,7 +3596,7 @@ def _status_why(p, r, rvb, parked):
 def _tree_why(p, deps, open_now):
     """Branch-state reasons: conflicts, empty diff, dependency, fork constraints."""
     n = p["number"]
-    if p["mergeable"] == "CONFLICTING":
+    if PS.conflicting(p):
         return "conflicts with main"
     if p["changedFiles"] == 0:              # nothing to land: a full suite here buys nothing
         return "empty diff vs main"
@@ -3675,10 +3728,10 @@ def _would_gate(p, r, rv, deps, open_now):
     """Cheap, side-effect-free test: would admission_why reach the review and proof gates for p (so their reads
     are worth prefetching)? A wrong "no" only leaves those reads to the serial pass; it never adds a call."""
     n, head, parked = p["number"], p["headRefOid"], is_parked(p)
-    blocked = rv.get("review_verdict") == "blocked" and head.startswith(rv.get("review_sha", "-"))
+    blocked = PS.blocked_at(rv, head)
     if (blocked or _has_label(p, RED_LABEL) or r.exists(f"lg:hold:pr:{n}") or (p["isDraft"] and not parked)
             or is_release_promotion(p) or p["headRefName"].startswith("train-")
-            or p["mergeable"] == "CONFLICTING" or p["changedFiles"] == 0):
+            or PS.conflicting(p) or p["changedFiles"] == 0):
         return False
     if any(d in open_now for d in deps.get(str(n), [])):
         return False
@@ -3691,7 +3744,7 @@ def _prefetch_review(p, rv):
     head, sha = p["headRefOid"], rv.get("review_sha", "")
     if rv.get("review_verdict") != "approve":
         return False
-    if _carried_at(rv, head) or (sha and head.startswith(sha)):
+    if PS.approved_at(rv, head):
         return True
     approved = rv.get("carried_sha") or sha
     return bool((clean_merge_carry(approved, head, p["number"]) if approved else "")
@@ -3701,12 +3754,12 @@ def _prefetch_review(p, rv):
 def _prefetch_pr(p, rv, gate, seen):
     """Warm the memos for one PR with the reads the serial pass makes, in its order (a pool worker: reads only)."""
     n, head = p["number"], p["headRefOid"]
-    if p["changedFiles"] and p["mergeable"] != "CONFLICTING":
+    if p["changedFiles"] and not PS.conflicting(p):
         fork_stuck_behind(p)
     unproven = proof_table_reason(p.get("body")) and f"{n}:proof-exempt:{head}" not in seen
     if gate and _prefetch_review(p, rv) and unproven:
         head_is_exempt(p)
-    if p.get("isCrossRepository") and not p["isDraft"] and p["mergeable"] != "CONFLICTING" and not _has_checks(p):
+    if p.get("isCrossRepository") and not p["isDraft"] and not PS.conflicting(p) and not _has_checks(p):
         fork_runs_await_approval(p)
 
 
@@ -3789,7 +3842,7 @@ def _pr_ci_facts(p, r, lg, seen, log, attention):
         p["red"] = red = auto_rerun(p, seen, log, attention)
     p["awaiting"] = fork_awaiting_approval(p, red)
     if not LOW_QUOTA and not p["awaiting"] and p.get("isCrossRepository") and not p["total"] and not p["isDraft"] \
-            and p["mergeable"] != "CONFLICTING":
+            and not PS.conflicting(p):
         p["awaiting"] = fork_runs_await_approval(p)   # no check runs at all: look at the Actions runs
     if p["awaiting"]:
         p["red"] = red = []                       # not a failure: the fork's runs wait for a maintainer to approve them

@@ -12,7 +12,7 @@ SYSTEM OF RECORD per field; everything else is a projection rebuilt on every rea
   ready, bucket, blockers          derived from the fields above (never stored)
 Every status value is a member of a closed set below, or `unknown:<reason>` (reason from REASONS); never blank.
 """
-import fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess, sys, time
+import calendar, fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess, sys, time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -36,7 +36,7 @@ REVIEW_STATES = ("approve", "approve+carried", "approve+sync", "stale", "blocked
 MERGE_STATES = ("mergeable", "conflicting", "conflicting-gen-only")
 PROOF_STATES = ("ok", "missing", "unsigned")
 READY_STATES = ("yes", "no")
-BLOCKERS = ("review", "conflict", "threads", "proofs", "draft", "unknown")     # also the bucket order after `ready`
+BLOCKERS = ("review", "conflict", "threads", "coderabbit", "proofs", "draft", "unknown")   # bucket order after `ready`
 BUCKETS = ("ready",) + BLOCKERS
 REASONS = ("snapshot-unavailable", "proof-check-failed", "mergeable-unknown", "run-unreadable", "no-run-recorded")
 ENUMS = {"ci": CI_STATES, "review": REVIEW_STATES, "mergeable": MERGE_STATES, "proofs": PROOF_STATES,
@@ -95,10 +95,126 @@ def validate(d) -> None:
         raise ValueError(f"blockers={d['blockers']!r}")
 
 
+# ---- the shared pure definitions: ledger and pr-coordinator call these, neither keeps its own copy (#162) ----
+def covers_head(rv, head) -> str:
+    """Which recorded review sha covers `head`, whatever the verdict: "carried" (a recorded clean-merge carry, checked
+    first), "reviewed" (the reviewed sha), or "". `rv` is the ledger hash of the PR."""
+    carried, sha = rv.get("carried_sha") or "", rv.get("review_sha") or ""
+    if carried and head.startswith(carried):
+        return "carried"
+    return "reviewed" if sha and head.startswith(sha) else ""
+
+
+def approved_at(rv, head) -> bool:
+    """The recorded verdict is approve and a recorded sha (carry first) covers `head`."""
+    return rv.get("review_verdict") == "approve" and bool(covers_head(rv, head))
+
+
+def blocked_at(rv, head) -> bool:
+    """The recorded verdict is blocked at exactly this head (a block at an older head says nothing about this one)."""
+    return rv.get("review_verdict") == "blocked" and head.startswith(rv.get("review_sha", "-"))
+
+
+def approved_sha(rv) -> str:
+    """The head the approve covers now: the carried head if a clean-merge carry is recorded, else the reviewed one."""
+    return rv.get("carried_sha") or rv.get("review_sha") or ""
+
+
+def conflicting(p) -> bool:
+    """GitHub says the PR cannot merge cleanly (`mergeable` as GitHub spells it, on a coordinator or a snapshot PR)."""
+    return (p.get("mergeable") or "") == "CONFLICTING"
+
+
+def mergeability_unknown(p) -> bool:
+    return p.get("mergeable") == "UNKNOWN"
+
+
+def threads_open(threads) -> bool:
+    """True when `threads` (a count string, or "100+" for a full first page) means unresolved review threads."""
+    return threads == "100+" or int(threads or 0) > 0
+
+
+def recorded_ci(d) -> str:
+    """The poller's recorded ci, `stale` when it was recorded for an older head than the approved one: the approve (or
+    its carry) came after the poller last saw the PR, so that result says nothing about the approved head."""
+    ci, ci_sha, ap = d.get("ci", "?"), d.get("ci_sha") or "", approved_sha(d)
+    if d.get("review_verdict") != "approve" or not ci_sha or not ap or ci_sha.startswith(ap) or ap.startswith(ci_sha):
+        return ci
+    approved_ts = max(float(d.get("review_ts") or 0), float(d.get("carried_ts") or 0))
+    return "stale" if float(d.get("ci_ts") or 0) < approved_ts else ci
+
+
+# CodeRabbit re-reviews every push and its threads arrive minutes after the commit (#179). A head is READY-eligible only
+# once that review of THIS head has landed: its review, or its CodeRabbit check run finished. A finished check run is
+# authoritative whatever its conclusion (a rate-limited review concludes there too); no comment text is matched.
+# With no signal at all the review may not have started: wait while the head is younger than CR_START_GRACE_S, then
+# none is coming. A check stuck QUEUED / IN_PROGRESS is capped by CR_PENDING_MAX_S so a head is never held forever.
+# Both clocks run from the head commit's committedDate, which can PREDATE the push (a rebased or old commit), so a head
+# pushed late may skip its grace; a held PR never waits longer than CR_PENDING_MAX_S either way.
+CR_START_GRACE_S = int(os.environ.get("LEDGER_CR_START_GRACE_S", "900"))
+CR_PENDING_MAX_S = int(os.environ.get("LEDGER_CR_PENDING_MAX_S", "3600"))
+CR_NAME = "coderabbit"
+CR_DONE_STATES = ("SUCCESS", "FAILURE", "ERROR")
+
+
+def _cr(login) -> bool:
+    return CR_NAME in (login or "").lower()
+
+
+def _cr_context(node) -> str:
+    """"landed" / "pending" for one status-rollup node of CodeRabbit, "" for any other check."""
+    name = node.get("context") or node.get("name") or ""
+    if not _cr(name):
+        return ""
+    done = node.get("state") in CR_DONE_STATES if "state" in node else node.get("status") == "COMPLETED"
+    return "landed" if done else "pending"
+
+
+def _epoch_of(iso) -> float:
+    return calendar.timegm(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+def _head_commit(p) -> dict:
+    return next(iter((p.get("headCommit") or {}).get("nodes") or [{}]), {}).get("commit") or {}
+
+
+def _cr_states(commit) -> tuple:
+    """(CodeRabbit check states at the head, rollup truncated). A truncated page that shows no CodeRabbit check says
+    nothing: it must never be read as "landed"."""
+    ctx = (commit.get("statusCheckRollup") or {}).get("contexts") or {}
+    states = [x for x in (_cr_context(n or {}) for n in ctx.get("nodes") or []) if x]
+    return states, bool((ctx.get("pageInfo") or {}).get("hasNextPage"))
+
+
+def reviewer_state(p, now=None) -> str:
+    """"landed" when CodeRabbit's review of the head of `p` (one GraphQL PR node) has finished: a review naming the
+    head, or its finished check run. "pending" while it runs, has shown no sign yet on a head younger than
+    CR_START_GRACE_S, or the rollup page was truncated; never past CR_PENDING_MAX_S of head age."""
+    head = p["headRefOid"]
+    if any(_cr((r.get("author") or {}).get("login")) and (r.get("commit") or {}).get("oid") == head
+           for r in (p.get("reviews") or {}).get("nodes") or []):
+        return "landed"
+    commit = _head_commit(p)
+    made = commit.get("committedDate") or ""
+    age = ((now or time.time()) - _epoch_of(made)) if made else CR_PENDING_MAX_S
+    states, truncated = _cr_states(commit)
+    if "landed" in states and "pending" not in states and not truncated:
+        return "landed"
+    if age >= CR_PENDING_MAX_S:
+        return "landed"
+    if states or truncated:
+        return "pending"
+    return "pending" if age < CR_START_GRACE_S else "landed"
+
+
 QUERY = ("query($endCursor:String){repository(owner:\"%s\",name:\"%s\")"
          "{pullRequests(states:OPEN,first:%d,after:$endCursor)"
          "{pageInfo{hasNextPage endCursor} nodes{number title headRefOid mergeable isDraft body createdAt "
          "reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}} "
+         "reviews(last:30){nodes{author{login} commit{oid}}} "
+         "headCommit:commits(last:1){nodes{commit{oid committedDate statusCheckRollup{contexts(first:60){"
+         "pageInfo{hasNextPage} nodes{... on StatusContext{context state} "
+         "... on CheckRun{name status conclusion}}}}}}} "
          "files(first:100){pageInfo{hasNextPage} nodes{path}} "
          "commits(last:50){nodes{commit{oid parents(first:3){nodes{oid}} author{name} committer{name}}}}}}}}")
 
@@ -266,7 +382,7 @@ def slim(p, proof) -> dict:
     more = (rt.get("pageInfo") or {}).get("hasNextPage")
     return {"number": p["number"], "title": p["title"][:80], "head": p["headRefOid"],
             "mergeable": p.get("mergeable") or "UNKNOWN", "draft": bool(p.get("isDraft")),
-            "threads": "100+" if more else str(unresolved),
+            "threads": "100+" if more else str(unresolved), "coderabbit": reviewer_state(p),
             "files": None if truncated else [f["path"] for f in p["files"]["nodes"]],
             "commits": commits, "proofs": proof}
 
@@ -522,11 +638,10 @@ def review_state(rv, p, verify) -> tuple:
         return "none", "", False
     if verdict != "approve":
         return "blocked", sha, False
+    covers = covers_head(rv, head)
+    if covers:
+        return ("approve+carried" if covers == "carried" else "approve"), sha, True
     carried = rv.get("carried_sha") or ""
-    if carried and head.startswith(carried):
-        return "approve+carried", sha, True
-    if head.startswith(sha):
-        return "approve", sha, True
     if any(sync_after(p["commits"], b, verify) for b in (carried, sha) if b):
         return "approve+sync", sha, True
     return "stale", sha, False
@@ -577,14 +692,15 @@ def ci_fields(st, i, p, runs) -> tuple:
 
 def merge_state(p) -> str:
     gen = tuple(stack_land().GENERATED_FILES)
-    if p["mergeable"] == "CONFLICTING":
+    if conflicting(p):
         return "conflicting-gen-only" if p["files"] and all(f in gen for f in p["files"]) else "conflicting"
     return "mergeable" if p["mergeable"] == "MERGEABLE" else unknown("mergeable-unknown")
 
 
 def derive(review_valid, p, mergeable) -> list:
     """The blockers (BLOCKERS members, in bucket order) that keep this PR from `ready`."""
-    why = {"review": not review_valid, "conflict": mergeable.startswith("conflicting"), "threads": p["threads"] != "0",
+    why = {"review": not review_valid, "conflict": mergeable.startswith("conflicting"),
+           "threads": threads_open(p["threads"]), "coderabbit": p.get("coderabbit") == "pending",
            "proofs": p["proofs"] != "ok", "draft": p["draft"],
            "unknown": mergeable.startswith("unknown") or p["proofs"].startswith("unknown")}
     return [b for b in BLOCKERS if why[b]]

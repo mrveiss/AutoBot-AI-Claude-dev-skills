@@ -48,8 +48,17 @@ Refs #<issue-number>
 ```
 
 ```bash
-gh pr create --base main --title "<type>(scope): <description> (#issue-number)" --body-file <file>
+~/.claude/scripts/pr-body create --base main --head <branch> \
+  --title "<type>(scope): <description> (#issue-number)" <<'EOF'
+<the body above>
+EOF
 ```
+
+`pr-body` (#82) is the one place a PR body is created or edited: the body comes on stdin, so no caller owns a shared
+`body.md`; it is staged in a private per-PR, per-process file, and a body whose `Closes`/`Refs` line does not name the
+PR's own issue (from `issue-<n>` in the branch, or `--issue`) is refused before publishing. To edit:
+`pr-body get <pr>` prints the body and its `body-sha`; `pr-body edit <pr> --base-sha <sha>` publishes only if the body
+is still the one you read.
 
 ## Step 4 — CI
 

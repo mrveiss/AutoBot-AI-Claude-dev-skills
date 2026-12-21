@@ -77,12 +77,16 @@ No local runs: see `session-lifecycle.md` (No local test runs). Write to these, 
 ## Step 8 — Push and open the PR
 ```bash
 git push -u origin issue-<n>
-gh pr create --base main --title "<type>(scope): <title> (#<n>)" --body-file <file>
+~/.claude/scripts/pr-body create --base main --head issue-<n> --title "<type>(scope): <title> (#<n>)" <<'EOF'
+<body>
+EOF
 ```
 - Target `main`. Direct commits on `release`/`master` are blocked by the pre-commit hook.
 - PR body uses these exact headings — never Summary/Test Plan:
   `## Thinking Path` · `## What Changed` · `## Verification` · `## Model Used`
-- Use `--body-file`, never an inline `--body`: backticks inside it execute as shell commands.
+- Publish bodies through `pr-body` (body on stdin, never an inline `--body` and never a fixed scratch name like
+  `body.md`): backticks in an inline body execute as shell commands, and a shared file cross-writes concurrent agents.
+  It refuses a `Closes`/`Refs` line that does not name this PR's issue (see `pr.md` Step 3).
 
 ## Step 9 — CI
 - `gh pr checks <PR>` — nothing PENDING and `smoke-test` SUCCESS before hand-off. Never busy-poll: one wakeup or Monitor, no sleep loops.

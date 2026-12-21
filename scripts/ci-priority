@@ -6,6 +6,7 @@
 # priority, pause the ones that will have to land later". Runs on main and release, and all non-PR runs,
 # are never cancelled. Each cancel is handed the run's branch, PR and event (no lookups in ci-cancel). Dry run with CI_PRIORITY_DRY=1.
 set -u
+. "$(dirname "$(readlink -f "$0")")/gh-pr-list-all.sh"
 REPO=mrveiss/AutoBot-AI
 [ $# -ge 1 ] || { echo "usage: ci-priority PR [PR...]" >&2; exit 2; }
 keep="main"
@@ -31,7 +32,8 @@ done
 # the release build+tag+publish: a priority sweep cancelled the v0.11.0 Release run, 2026-11-30),
 # and any branch kept above.
 # ONE `gh pr list` maps branch -> open PR so ci-cancel needs no per-run lookup (gh run list has no PR field).
-prmap=$(gh pr list --repo $REPO --state open --limit 300 --json number,headRefName -q '.[]|"\(.headRefName)=\(.number)"' 2>/dev/null | tr '\n' ' ')
+prmap=$(gh_pr_list_all '.[]|"\(.headRefName)=\(.number)"' --repo $REPO --state open \
+  --json number,headRefName | tr '\n' ' '; [ "${PIPESTATUS[0]}" = 0 ]) || exit 1
 ids=$(gh run list --repo $REPO --limit 300 --json databaseId,status,headBranch,event,workflowName \
   -q '.[]|select(.status!="completed" and .workflowName!="Dispatch Preboard Guards")|"\(.databaseId) \(.headBranch) \(.event)"' \
   | awk -v k=" $keep " -v prs="$prmap" 'BEGIN{n=split(prs,a," ");for(i=1;i<=n;i++){j=match(a[i],/=[0-9]+$/);pr[substr(a[i],1,j-1)]=substr(a[i],j+1)}} ($3=="pull_request" || $3=="pull_request_target" || $3=="workflow_dispatch") && $2!="main" && $2!="release" && $2!="" && index(k, " "$2" ")==0 {print $1, $2, ($2 in pr ? pr[$2] : "-"), $3}')

@@ -42,9 +42,22 @@ fi
 git rev-parse --verify --quiet "$BASE" >/dev/null 2>&1 || { echo "base '$BASE' not found" >&2; exit 1; }
 
 # Branches that currently have a PR, so a parked branch is not double-counted.
-OPEN_PRS=$(gh pr list --state open --limit 200 --json headRefName -q '.[].headRefName' 2>/dev/null | sort -u)
-MERGED_PRS=$(gh pr list --state merged --limit 400 --json headRefName -q '.[].headRefName' 2>/dev/null | sort -u)
-CLOSED_PRS=$(gh pr list --state closed --limit 400 --json headRefName -q '.[].headRefName' 2>/dev/null | sort -u)
+. "$(dirname "$(readlink -f "$0")")/gh-pr-list-all.sh"
+# The open set is read whole (it is small, and the ceiling refusal applies to it). The merged and closed history is NOT
+# read as a set: it only ever grows (thousands of PRs) and would either truncate or hit any ceiling. Each parked branch
+# is asked about by head instead (`gh pr list --head B --state all`, one call per branch, exact, no ceiling).
+OPEN_PRS=$(gh_pr_list_all '.[].headRefName' --state open --json headRefName | sort -u) || exit 1
+
+# pr_state_of BRANCH: open | merged | closed | none (a branch can head several PRs: open wins, then merged).
+pr_state_of() {
+  local states
+  states=$(gh pr list --head "$1" --state all --json state -q '.[].state') \
+    || { echo "gh pr list failed for $1" >&2; exit 1; }
+  if grep -qx OPEN <<<"$states"; then echo open
+  elif grep -qx MERGED <<<"$states"; then echo merged
+  elif grep -qx CLOSED <<<"$states"; then echo closed
+  else echo none; fi
+}
 
 rows=""
 while IFS= read -r line; do
@@ -59,9 +72,7 @@ while IFS= read -r line; do
   age=$(( ( $(date +%s) - $(git log -1 --format=%ct "$branch" 2>/dev/null || date +%s) ) / 86400 ))
 
   if printf '%s\n' "$OPEN_PRS" | grep -qx -- "$branch"; then pr="open"
-  elif printf '%s\n' "$MERGED_PRS" | grep -qx -- "$branch"; then pr="merged"
-  elif printf '%s\n' "$CLOSED_PRS" | grep -qx -- "$branch"; then pr="closed"
-  else pr="none"; fi
+  else pr=$(pr_state_of "$branch") || exit 1; fi
 
   # Conflict risk, without git>=2.38's merge-tree: count the files this branch
   # touched that the base has also moved since they diverged.

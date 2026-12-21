@@ -103,7 +103,9 @@ Local runs: see `session-lifecycle.md` (No local test runs). Then `git push -u o
 ## Step 5: Create & Review PR
 
 ```bash
-gh pr create --base main --head issue-<n> --title "..." --body-file <file>
+~/.claude/scripts/pr-body create --base main --head issue-<n> --title "..." <<'EOF'   # per-PR private staging (#82)
+<body>
+EOF
 ```
 
 - Call-site impact: grep that nothing removed is still called elsewhere.

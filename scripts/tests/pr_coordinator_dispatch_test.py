@@ -525,6 +525,95 @@ class FindingsGate(Base):
         self.runs = [self._inflight("completed")]
         self.assertIsNone(PC._inflight_findings_run(7, HEAD))
 
+    def sh_rc(self, *a):
+        """A dispatch also makes a fresh, completed run appear, as GitHub does: the wait must adopt THAT one."""
+        out = super().sh_rc(*a)
+        if "/dispatches" in " ".join(a) and getattr(self, "fresh_run_on_dispatch", False):
+            self.runs.append({"id": 99, "path": ".github/workflows/pr-blocking-findings.yml", "status": "completed",
+                              "conclusion": "success", "created_at": PC._iso(time.time() + 5),
+                              "display_title": "PR #7 @ " + HEAD})
+        return out
+
+    def _at(self, delta):
+        """ISO stamp `delta` seconds after the stale run ended; the whole timeline is in the past, so the stale run
+        stays older than the gate's t0 and only a run created after the dispatch can be adopted."""
+        return PC._iso(self.ended + delta)
+
+    def _ended_success(self):
+        self.ended = time.time() - 600
+        self.runs = [{"id": 31, "path": ".github/workflows/pr-blocking-findings.yml", "status": "completed",
+                      "conclusion": "success", "created_at": PC._iso(self.ended - 300),
+                      "updated_at": PC._iso(self.ended), "display_title": "PR #7 @ " + HEAD}]
+
+    @staticmethod
+    def _line(stamp, user="alice"):
+        return json.dumps({"u": user, "t": stamp})
+
+    def _activity(self, **by_path):
+        """Review-activity feeds by path fragment -> (rc, out); anything else answers as the Base fake does."""
+        real = PC.sh_rc
+        feeds = {"pulls/7/reviews": (0, ""), "pulls/7/comments": (0, ""), "issues/7/comments": (0, ""), **by_path}
+
+        def fake(*a, **k):
+            j = " ".join(a)
+            hit = next((v for f, v in feeds.items() if f in j), None)
+            return (hit[0], hit[1], "boom" if hit[0] else "") if hit else real(*a, **k)
+        PC.sh_rc = fake
+        self.addCleanup(setattr, PC, "sh_rc", real)
+
+    def test_a_success_at_the_head_with_no_review_activity_after_it_is_reused(self):
+        """#176 AC2: nothing was said since the run ended, so its verdict still holds: nothing is dispatched."""
+        self._ended_success()
+        self._activity(**{"pulls/7/reviews": (0, self._line(self._at(-3600)))})
+        self.assertEqual(PC.findings_gate_cli(7), 0)
+        self.assertEqual(self.posts, [])
+
+    def test_review_activity_after_the_run_dispatches_a_fresh_one(self):
+        for feed in ("pulls/7/reviews", "pulls/7/comments", "issues/7/comments"):
+            self.posts.clear()
+            self._ended_success()
+            self.fresh_run_on_dispatch = True
+            self._activity(**{feed: (0, self._line(self._at(1)))})
+            PC.TICK.clear()
+            self.assertEqual(PC.findings_gate_cli(7), 0, feed)     # the fresh dispatch succeeds (Base fake)
+            self.assertEqual(self.dispatched(), ["pr-blocking-findings.yml"], feed)
+            adopted = PC._newest_findings_run(HEAD, time.time(), None)
+            self.assertEqual(adopted["id"], 99, feed)              # the fresh run, never the stale pre-dispatch 31
+
+    def test_the_runs_own_comment_does_not_void_the_reuse(self):
+        """Actions' comment lands after the run ends; it is not review activity (#176 AC2)."""
+        self._ended_success()
+        self._activity(**{"issues/7/comments": (0, self._line(self._at(5), "github-actions[bot]"))})
+        self.assertEqual(PC.findings_gate_cli(7), 0)
+        self.assertEqual(self.posts, [])
+
+    def test_an_edit_of_an_old_comment_is_not_new_activity_but_a_new_one_is(self):
+        """The walkthrough is rewritten on every push: the feed reads created_at, so only the creation stamp counts."""
+        self._ended_success()
+        self._activity(**{"issues/7/comments": (0, self._line(self._at(-3600), "coderabbitai[bot]"))})
+        self.assertIsNotNone(PC._reusable_findings_success(7, HEAD))
+        self._activity(**{"pulls/7/comments": (0, self._line(self._at(180), "coderabbitai[bot]"))})
+        self.assertIsNone(PC._reusable_findings_success(7, HEAD))
+
+    def test_the_feeds_ask_for_creation_and_submission_stamps_not_edit_stamps(self):
+        fields = dict(PC.REVIEW_ACTIVITY_PATHS)
+        self.assertEqual(fields, {"pulls/{n}/reviews": "submitted_at", "pulls/{n}/comments": "created_at",
+                                  "issues/{n}/comments": "created_at"})
+
+    def test_an_unreadable_activity_feed_is_not_quiet(self):
+        self._ended_success()
+        self._activity(**{"issues/7/comments": (1, "")})
+        self.assertIsNone(PC._reusable_findings_success(7, HEAD))
+
+    def test_a_failed_or_foreign_run_is_never_reused(self):
+        self._activity()
+        self._ended_success()
+        self.runs[0]["conclusion"] = "failure"
+        self.assertIsNone(PC._reusable_findings_success(7, HEAD))
+        self._ended_success()
+        self.runs[0]["display_title"] = "PR #8 @ " + HEAD
+        self.assertIsNone(PC._reusable_findings_success(7, HEAD))
+
     def test_three_cutover_states(self):
         self.cut = None
         self.assertEqual(self.run_gate("success"), 1)          # unreadable: no merge

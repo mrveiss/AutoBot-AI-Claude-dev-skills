@@ -3,6 +3,7 @@
 # GREEN/RED/MERGED/CLOSED (or changes head+verdict), prints those lines, exits.
 # One wake per real event; verdicts cached in Redis db15 (claude:watch:<pr>).
 set -u
+. "$(dirname "$(readlink -f "$0")")/gh-pr-list-all.sh"
 REPO=mrveiss/AutoBot-AI; RC="redis-cli --no-auth-warning -n 15"; iv=${1:-300}
 NS=${CI_WATCH_NS:-coord}  # per-session namespace: peers MUST set CI_WATCH_NS=<their name>
 # One watcher per namespace, enforced: a second instance wakes the session twice per event
@@ -10,7 +11,7 @@ NS=${CI_WATCH_NS:-coord}  # per-session namespace: peers MUST set CI_WATCH_NS=<t
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/ci-watch.$NS.lock"
 flock -n 9 || { echo "ci-watch: an instance for namespace '$NS' is already running — not starting a second" >&2; exit 3; }
 while true; do
-  prs=$(gh pr list --repo $REPO --state open --label land-next --limit 50 --json number -q '.[].number' 2>/dev/null)
+  prs=$(gh_pr_list_all '.[].number' --repo $REPO --state open --label land-next --json number) || prs=""
   prs="$prs $($RC SMEMBERS claude:watch:$NS:set 2>/dev/null)"
   out=""
   for p in $(tr ' ' '\n' <<<"$prs" | grep -E '^[0-9]+$' | sort -un); do

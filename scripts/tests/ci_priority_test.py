@@ -29,7 +29,7 @@ class CiPriority(unittest.TestCase):
         listing = "".join(f"{i} {b} {e}\\n" for i, b, e in RUNS)
         stub(tmp / "bin" / "gh", f'''case "$*" in
   "run list"*) printf "{listing}";;
-  "pr list"*) echo "issue-9-other=93";;
+  "pr list"*) echo '[{{"number":93,"headRefName":"issue-9-other"}}]';;
   "pr view 7"*) echo issue-7-next;;
   "pr view 8"*) {'echo issue-8-slot;;' if holder_lookup_ok else 'exit 1;;'}
 esac
