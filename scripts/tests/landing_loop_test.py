@@ -152,6 +152,58 @@ class GreenStack(LoopBase):
         self.assertTrue(self.done(sid))
 
 
+class QuotaBackoff(LoopBase):
+    """#123: a run refused for GitHub quota pauses every phase for LANDING_LOOP_QUOTA_BACKOFF (default 15 min)."""
+    QUOTA = "GitHub core rate limit exceeded; resets 10:00 (in 600s)"
+
+    def setUp(self):
+        super().setUp()
+        self.now = 1000.0
+        self.loop = LOOP.Loop(self.cfg, self.ops, self.events.append, clock=lambda: self.now)
+
+    def refuse(self, rc=LOOP.RC_INFRA, text=QUOTA, sid="20261221-1000"):
+        self.stack(sid)
+        self.ops.states[11] = "completed success"
+        self.ops.land_results[sid] = (rc, text)
+        self.loop.once()
+        self.ops.calls.clear()
+        self.events.clear()
+
+    def test_the_default_is_fifteen_minutes_and_env_backed(self):
+        self.assertEqual(self.cfg.quota_backoff, 900)
+        cfg = LOOP.Config({"STACK_LAND_STATE": "/s", "LANDING_LOOP_REPO": "o/r", "LANDING_LOOP_QUOTA_BACKOFF": "30"})
+        self.assertEqual(cfg.quota_backoff, 30)
+
+    def test_a_quota_refusal_pauses_every_phase_until_the_backoff_ends(self):
+        self.refuse()
+        self.now += 899
+        self.assertEqual(self.loop.once(), 0)
+        self.assertEqual(self.ops.calls, [])
+        self.assertIn("EVENT quota-backoff", self.events[0])
+
+    def test_the_loop_resumes_after_the_backoff(self):
+        self.refuse()
+        self.now += 901
+        self.ops.land_results["20261221-1000"] = (0, "LANDED: [1]")
+        self.ops.build_results = [(1, "SKIPPED")]
+        self.loop.once()
+        self.assertIn(("--land", "20261221-1000"), self.ops.calls)
+
+    def test_an_infra_refusal_without_the_quota_text_does_not_back_off(self):
+        self.refuse(text="stack lock held by another build/land/split")
+        self.assertEqual(self.loop.quota_until, 0.0)
+
+    def test_a_non_infra_exit_with_the_quota_text_does_not_back_off(self):
+        self.refuse(rc=1, text=self.QUOTA)
+        self.assertEqual(self.loop.quota_until, 0.0)
+
+    def test_a_quota_refused_build_starts_the_backoff(self):
+        self.ops.prs = [{"number": 5, "isDraft": False, "author": {"login": "a"}, "mergeable": "MERGEABLE"}]
+        self.ops.build_results = [(LOOP.RC_INFRA, self.QUOTA)]
+        self.loop.fill()
+        self.assertEqual(self.loop.quota_until, 1000.0 + 900)
+
+
 class OtherStacks(LoopBase):
     def test_a_red_stack_is_partial_landed_and_done(self):
         self.stack("20261221-1200")
