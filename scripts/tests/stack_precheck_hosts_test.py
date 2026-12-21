@@ -24,7 +24,7 @@ class Hosts(unittest.TestCase):
         self.answers = {"alpha.example": FREE, "beta.example": FREE}
         self.ran = []
         patches = {"ssh_run": self.ssh_run, "targeted_one": self.targeted_one, "known_red_verdict": lambda n: "",
-                   "pr_facts": lambda n: {"headRefOid": "h"}}
+                   "precheck_red_record": lambda n, v: None, "pr_facts": lambda n: {"headRefOid": "h"}}
         for k, v in patches.items():
             p = mock.patch.object(SL, k, v)
             p.start()
@@ -94,6 +94,27 @@ class Hosts(unittest.TestCase):
         self.answers["beta.example"] = (255, "no route")
         self.run_it([1])
         self.assertEqual({h for _, h in self.ran}, {"alpha.example"})
+
+    def test_a_die_in_a_worker_thread_aborts_the_run_with_its_code_and_names_the_unfinished_members(self):
+        def boom(n):
+            if n == 2:
+                raise SystemExit(4)
+            return "pass"
+        with mock.patch.object(SL, "targeted_one", boom):
+            with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.run_it([1, 2, 3, 4])
+        self.assertEqual(cm.exception.code, 4)
+        self.assertIn("PRECHECK ABORTED at #2", err.getvalue())
+        self.assertIn("members without a verdict", err.getvalue())
+        self.assertNotIn("KeyError", err.getvalue())
+
+    def test_the_guard_runs_on_every_host_and_the_run_passes_when_one_is_free(self):
+        self.answers["alpha.example"] = (5, "@@BUSY load 30 on 12 cpus;\n")
+        SL.precheck_reachable()
+        self.answers["beta.example"] = (5, "@@BUSY load 30 on 12 cpus;\n")
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
+            SL.precheck_reachable()
+        self.assertEqual(cm.exception.code, 5)
 
     def test_scrub_removes_every_configured_host_and_user(self):
         text = "ssh ua@alpha.example failed; ub@beta.example too"

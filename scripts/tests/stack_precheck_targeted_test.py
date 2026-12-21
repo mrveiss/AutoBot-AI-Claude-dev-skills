@@ -231,8 +231,9 @@ class Run(unittest.TestCase):
 class Build(unittest.TestCase):
     def test_failing_member_dropped_rest_continue(self):
         verdicts = {1: "pass", 2: "fail t_test.py::a", 3: "skipped no-venv"}
-        with mock.patch.object(SL, "targeted_run", return_value=verdicts), mock.patch("builtins.print") as pr:
+        with mock.patch.object(SL, "targeted_run", return_value=verdicts) as run, mock.patch("builtins.print") as pr:
             kept = SL.drop_targeted_failures([(1, "h1"), (2, "h2"), (3, "h3")])
+        run.assert_called_once_with([1, 2, 3], skip_known_red=True)      # a --build may skip a known-red tree (#267)
         self.assertEqual(kept, [(1, "h1"), (3, "h3")])
         self.assertIn("DROPPED #2: precheck fail t_test.py::a", str(pr.call_args))
 

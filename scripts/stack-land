@@ -2568,14 +2568,15 @@ def precheck_reachable():
     _, miss = precheck_env()
     if miss:
         precheck_unreachable("missing environment " + ", ".join(miss))
-    try:
-        rc, out = ssh_run(guard_script(), PRECHECK_GUARD_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        rc, out = 255, "timed out"
-    if parse_precheck(out)["busy"]:
-        refuse_busy(parse_precheck(out)["busy"][0])
-    if rc:
+    hosts, why = probe_hosts(probe_single=True)
+    if hosts:
+        return
+    if len(precheck_hosts()) == 1:        # one host: its own guard answer names the cause
+        rc, out = guard_one()
+        if parse_precheck(out)["busy"]:
+            refuse_busy(parse_precheck(out)["busy"][0])
         precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
+    refuse_busy("; ".join(why))
 
 
 def cmd_precheck_only(ref):
@@ -3823,7 +3824,7 @@ def report_targeted(n, out, verdict, dirty):
         print(f"WARNING #{n}: throwaway worktree {w} is DIRTY and was NOT removed (no --force)", file=sys.stderr)
 
 
-PRECHECK_RED_FILE = STATE / "precheck-red.json"       # {head sha: {pr, verdict, at}} of heads the pre-check failed
+PRECHECK_RED_FILE = STATE / "precheck-red.json"       # {head:merge key: {pr, verdict, at, ...}} of attributed failures
 PRECHECK_RED_TTL_H = env_float("STACK_LAND_PRECHECK_RED_TTL_H", 72)      # a record older than this is ignored (#267)
 
 
@@ -3833,78 +3834,135 @@ def precheck_red_read():
         rec = json.loads(PRECHECK_RED_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    if not isinstance(rec, dict):
+        return {}
     cut = (datetime.datetime.now() - datetime.timedelta(hours=PRECHECK_RED_TTL_H)).isoformat(timespec="seconds")
     return {h: r for h, r in rec.items() if isinstance(r, dict) and str(r.get("at", "")) >= cut}
 
 
-def precheck_red_record(head, n, verdict):
-    """Remember that PR n at `head` failed its targeted pre-check, so the same head is not run again (#267)."""
-    rec = precheck_red_read()
-    rec[head] = {"pr": n, "verdict": verdict[:300], "at": datetime.datetime.now().isoformat(timespec="seconds")}
+def attributed_failure(verdict):
+    """True only for a `fail` verdict that names a real failing test (a pytest `file::test` or a vitest `file > test`
+    id): a timeout, `rc=N`, an npm failure or a crash says nothing about the PR's own code and is never recorded."""
+    return verdict.startswith("fail") and ("::" in verdict or " > " in verdict)
+
+
+def precheck_red_key(n):
+    """`<head>:<merge sha>` of PR n, the tree the pre-check ran on; "" when GitHub gave no usable merge ref."""
+    merge, head, skip = pr_merge_info(n)
+    return "" if skip or not merge or not head else f"{head}:{merge[:12]}"
+
+
+def precheck_red_record(n, verdict):
+    """Remember that PR n at this head+merge failed its targeted pre-check on a named test, so the same tree is not
+    run again by a `--build` (#267). The read-modify-write is under one lock, with the evidence directory kept."""
+    key = precheck_red_key(n)
+    if not key or not attributed_failure(verdict):
+        return
+    ej = EJECTIONS.get(n) or {}
+    entry = {"pr": n, "verdict": verdict[:300], "at": datetime.datetime.now().isoformat(timespec="seconds"),
+             "evidence": ej.get("evidence", ""), "tags": ej.get("tags", [])}
     STATE.mkdir(parents=True, exist_ok=True)
-    pc().write_atomic(PRECHECK_RED_FILE, json.dumps(rec))
+    with open(PRECHECK_RED_FILE.with_suffix(".lock"), "a", encoding="utf-8") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        rec = precheck_red_read()
+        rec[key] = entry
+        pc().write_atomic(PRECHECK_RED_FILE, json.dumps(rec))
 
 
 def known_red_verdict(n):
-    """`fail known-red ...` (and the SKIPPED line) when PR n's current head already failed the pre-check, else ""."""
-    head = pr_facts(n)["headRefOid"]
-    rec = precheck_red_read().get(head)
+    """`fail known-red ...` (and the SKIPPED line, with its evidence) when PR n's current head+merge already failed
+    the pre-check on a named test, else "". The record is also an ejection entry, so the stack state keeps it."""
+    key = precheck_red_key(n)
+    rec = precheck_red_read().get(key) if key else None
     if not rec:
         return ""
-    print(f"SKIPPED #{n}: head {head[:9]} already failed the targeted pre-check ({rec['verdict']}); "
-          f"record {PRECHECK_RED_FILE.name}, no re-run until a new head")
-    return f"fail known-red {head[:9]}: {rec['verdict']}"
+    ev = rec.get("evidence") or ""
+    print(f"SKIPPED #{n}: head {key[:9]} already failed the targeted pre-check ({rec['verdict']}); evidence "
+          f"{(rec.get('tags') or ['-'])[-1]} {ev or '-'}; record {PRECHECK_RED_FILE.name}, no re-run until a new head")
+    v = f"fail known-red {key[:9]}: {rec['verdict']}"
+    EJECTIONS[n] = merge_ejection(EJECTIONS.get(n), {"verdict": v, "block": [], "evidence": ev,
+                                                      "tags": list(rec.get("tags") or [])})
+    return v
 
 
-def probe_hosts():
+def probe_hosts(probe_single=False):
     """([passing hosts, least loaded first], [reason per refused host]) of every configured pre-check host, each asked
     the same guard (#268). One configured host is not probed: the guard inside its own script is the check. A host
     that cannot be reached counts as refused, named by its ordinal only."""
     hosts = precheck_hosts()
-    if len(hosts) == 1:
+    if len(hosts) == 1 and not probe_single:
         return hosts, []
     ok, why = [], []
-    for i, h in enumerate(hosts, 1):
-        _HOST.entry = h
-        try:
-            rc, out = ssh_run(guard_script(), PRECHECK_GUARD_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            rc, out = 255, "timed out"
-        load = re.search(r"^@@LOAD (\S+) (\d+)", out, re.M)
-        busy = parse_precheck(out)["busy"]
-        if rc == 0 and not busy:
-            ok.append((float(load.group(1)) / max(1, int(load.group(2))) if load else 0.0, h))
-        else:
-            why.append(f"host {i}: " + (busy[0].strip() if busy else f"unreachable (rc={rc})"))
-    _HOST.entry = None
+    try:
+        for i, h in enumerate(hosts, 1):
+            _HOST.entry = h
+            rc, out = guard_one()
+            load = re.search(r"^@@LOAD (\S+) (\d+)", out, re.M)
+            busy = parse_precheck(out)["busy"]
+            if rc == 0 and not busy:
+                ok.append((float(load.group(1)) / max(1, int(load.group(2))) if load else 0.0, h))
+            else:
+                why.append(f"host {i}: " + (busy[0].strip() if busy else f"unreachable (rc={rc})"))
+    finally:
+        _HOST.entry = None
     return [h for _, h in sorted(ok, key=lambda x: x[0])], why
 
 
-def run_on_hosts(hosts, nums):
+def guard_one():
+    """(rc, output) of the busy guard on this thread's host; a timeout is an unreachable host (rc 255)."""
+    try:
+        return ssh_run(guard_script(), PRECHECK_GUARD_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return 255, "timed out"
+
+
+def abort_of(e):
+    """(exit code, text) of what stopped a worker: a die's SystemExit keeps its code (its text is already printed)."""
+    if isinstance(e, SystemExit):
+        return (e.code if isinstance(e.code, int) and e.code else 1), f"exit code {e.code}"
+    return 1, f"{type(e).__name__}: {e}"
+
+
+def raise_aborted(aborts, unfinished):
+    """Leave the pre-check with the first abort's code; every member without a verdict is named (a refusal)."""
+    n, code, msg = sorted(aborts)[0]
+    print(f"PRECHECK ABORTED at #{n}: {scrub(msg)}; members without a verdict: {unfinished}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def run_on_hosts(hosts, nums, skip_known_red=False):
     """{pr: verdict}: the members dealt round-robin over `hosts` (least loaded first), one worker thread per host, each
     host working its members one at a time. A verdict line names the host's ordinal when there are several."""
-    res, lock = {}, threading.Lock()
+    res, aborts, lock = {}, [], threading.Lock()
+
+    def one(k, n):
+        v = known_red_verdict(n) if skip_known_red else ""
+        if not v:
+            v = targeted_one(n)
+            precheck_red_record(n, v)
+        with lock:
+            res[n] = v
+            print(f"#{n}: {v}" + (f" [host {k + 1} of {len(hosts)}]" if len(hosts) > 1 else ""))
 
     def work(k, mine):
         _HOST.entry = hosts[k]
         for n in mine:
-            v = known_red_verdict(n)
-            if not v:
-                v = targeted_one(n)
-                if v.startswith("fail"):
-                    precheck_red_record(pr_facts(n)["headRefOid"], n, v)
-            with lock:
-                res[n] = v
-                print(f"#{n}: {v}" + (f" [host {k + 1} of {len(hosts)}]" if len(hosts) > 1 else ""))
+            try:
+                one(k, n)
+            except BaseException as e:      # a SystemExit (die) in a worker thread would be lost: carry it out
+                aborts.append((n, *abort_of(e)))      # list.append is atomic
+                return
     threads = [threading.Thread(target=work, args=(k, nums[k::len(hosts)])) for k in range(len(hosts))]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    if aborts:
+        raise_aborted(aborts, [m for m in nums if m not in res])
     return {n: res[n] for n in nums}
 
 
-def targeted_run(nums):
+def targeted_run(nums, skip_known_red=False):
     """{pr: verdict}. The members are spread over the pre-check hosts that pass the guard; the run is refused only when
     every host is busy or unreachable (#268). A single host is one code path: one host, one worker."""
     _, miss = precheck_env()
@@ -3915,16 +3973,17 @@ def targeted_run(nums):
         refuse_busy(scrub("; ".join(why)))
     for w in why:
         print(f"note: pre-check {scrub(w)}; the members go to the other host(s)")
-    return run_on_hosts(hosts, list(nums))
+    return run_on_hosts(hosts, list(nums), skip_known_red)
 
 
 def cmd_precheck_targeted(nums):
+    """Standalone: always runs the tests (a known-red record is never a verdict here, only a --build's shortcut)."""
     return 3 if any(v.startswith("fail") for v in targeted_run(nums).values()) else 0
 
 
 def drop_targeted_failures(ok):
     """--build --precheck-targeted: run the targeted pre-check, drop failing members (DROPPED line), keep the rest."""
-    res = targeted_run([n for n, _ in ok])
+    res = targeted_run([n for n, _ in ok], skip_known_red=True)
     for n, v in res.items():
         if v.startswith("fail"):
             print(f"DROPPED #{n}: precheck {v}")
