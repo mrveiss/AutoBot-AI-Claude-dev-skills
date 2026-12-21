@@ -160,6 +160,8 @@ class Ops:
             if p.poll() is None:        # any other exception (KeyboardInterrupt ...) must not leave the child running
                 self.kill_group(p)
                 p.wait()
+            if p.stdout and not p.stdout.closed:
+                p.stdout.close()
 
     @staticmethod
     def kill_group(p):

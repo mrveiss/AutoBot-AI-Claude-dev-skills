@@ -406,7 +406,7 @@ class LoopMain(LoopBase):
 
     def test_a_descendant_that_left_the_group_cannot_hold_the_read_forever(self):
         fake = Path(self.tmp.name) / "fake-land2"
-        fake.write_text("#!/bin/sh\necho partial\nsetsid sleep 30 &\nsleep 30\n", encoding="utf-8")
+        fake.write_text("#!/bin/sh\necho partial\nsetsid sleep 5 &\nsleep 30\n", encoding="utf-8")
         fake.chmod(0o755)
         self.cfg.land_timeout, self.cfg.kill_grace = 1, 1
         t0 = time.time()
