@@ -1,7 +1,7 @@
 """#183: stack-land retires its own stack/* branches (non-green run, rebuild, failed pre-check), tips recorded first,
 deletes leased on the recorded tip, outcomes recorded per branch."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
-import fcntl, importlib.machinery, importlib.util, json, tempfile, unittest
+import datetime, fcntl, importlib.machinery, importlib.util, json, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -241,7 +241,7 @@ class Retire(FakeRemote):
 
     def test_grace_hours_come_from_the_environment(self):
         src = (SCRIPTS / "stack-land").read_text(encoding="utf-8")
-        self.assertIn('RETIRE_GRACE_HOURS = float(os.environ.get("STACK_RETIRE_GRACE_HOURS", "24"))', src)
+        self.assertIn('RETIRE_GRACE_HOURS = env_float("STACK_RETIRE_GRACE_HOURS", 24)', src)
 
     def test_warnings_go_to_stderr(self):
         with mock.patch("builtins.print") as pr:
@@ -581,3 +581,66 @@ class CallSites(unittest.TestCase):
         out = [str(c.args[0]) for c in pr.call_args_list if c.args]
         self.assertTrue(any("pushed and dispatched; run 9" in o for o in out))
         self.assertTrue(any(o.startswith("WARNING: 20261213-1000: not superseded") for o in out))
+
+
+GHOST_TEXT = "has not been queued yet"
+
+
+class GhostRun(unittest.TestCase):                                  # #266
+    ST = {"id": "g1", "run_id": 77, "branch": "stack/g1", "tip": "t", "prs": [], "landed": []}
+
+    def setUp(self):
+        self.calls, self.retired = [], []
+        self.made, self.jobs, self.status = "2020-01-01T00:00:00Z", "0", "completed"
+        self.cancel_says, self.force_says = "Cannot cancel a workflow run that is completed", GHOST_TEXT
+        saved = {k: getattr(SL, k) for k in ("gh_api", "load", "save", "retire_stack", "stack_tips", "warn_out",
+                                              "retire_under_lock")}
+        self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
+        SL.gh_api = self.gh_api
+        SL.load, SL.save, SL.stack_tips, SL.warn_out = lambda sid: dict(self.ST), lambda st: None, lambda st: {}, print
+        SL.retire_stack = lambda st, tips, why: self.retired.append((why, st.get("ghost_run"))) or []
+        SL.retire_under_lock = lambda fn: fn()
+
+    def gh_api(self, path, *a):
+        self.calls.append((path, a))
+        if path.endswith("/cancel"):
+            return 1, "", self.cancel_says
+        if path.endswith("/force-cancel"):
+            return 1, "", self.force_says
+        if "--jq" in a and a[-1] == ".status":
+            return 0, self.status, ""
+        return (0, self.jobs, "") if "/jobs" in path else (0, self.made, "")
+
+    def test_a_queued_run_with_no_jobs_past_the_threshold_is_a_ghost_and_retires_its_stack(self):
+        self.assertTrue(SL.run_is_ghost(self.ST, "queued"))
+        with mock.patch("builtins.print") as pr:
+            SL.retire_ghost("g1")
+        self.assertEqual(self.retired, [("ghost run 77", 77)])
+        verbs = [c[0].rsplit("/", 1)[1] for c in self.calls if c[0].endswith("cancel")]
+        self.assertEqual(verbs, ["cancel", "force-cancel"])
+        said = " ".join(str(c.args[0]) for c in pr.call_args_list)
+        self.assertIn("Cannot cancel", said)
+        self.assertIn("has not been queued yet", said)
+
+    def test_a_ghost_whose_cancels_fail_and_that_is_still_queued_keeps_its_stack(self):
+        self.cancel_says = self.force_says = "HTTP 502"
+        self.status = "queued"
+        with mock.patch("builtins.print"), mock.patch("sys.stderr"):
+            SL.retire_ghost("g1")
+        self.assertEqual(self.retired, [])
+
+    def test_a_ghost_that_reads_back_completed_retires_even_with_other_cancel_text(self):
+        self.cancel_says = self.force_says = "HTTP 409"
+        with mock.patch("builtins.print"):
+            SL.retire_ghost("g1")
+        self.assertEqual(self.retired, [("ghost run 77", 77)])
+
+    def test_a_young_run_is_untouched(self):
+        self.made = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self.assertFalse(SL.run_is_ghost(self.ST, "queued"))
+
+    def test_a_run_with_jobs_or_not_queued_is_untouched(self):
+        self.jobs = "3"
+        self.assertFalse(SL.run_is_ghost(self.ST, "queued"))
+        self.jobs = "0"
+        self.assertFalse(SL.run_is_ghost(self.ST, "in_progress"))

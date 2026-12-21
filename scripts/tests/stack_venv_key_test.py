@@ -255,3 +255,22 @@ class VenvKey(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BootstrapIsPinned(unittest.TestCase):                      # #207
+    def script(self):
+        return SL.venv_script(600)
+
+    def test_the_bootstrap_installs_hashed_exact_versions_never_an_unpinned_upgrade(self):
+        s = self.script()
+        self.assertNotIn("--upgrade", s)
+        self.assertIn("--require-hashes --no-deps", s)
+        for req, digest in SL.VENV_BOOTSTRAP:
+            self.assertRegex(req, r"^[A-Za-z0-9_.-]+==\d+(\.\d+)*$")
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+            self.assertIn(f"{req} --hash=sha256:{digest}", s)
+        self.assertEqual({r.split("==")[0] for r, _ in SL.VENV_BOOTSTRAP}, {"pip", "setuptools", "wheel", "packaging"})
+
+    def test_the_script_is_valid_shell(self):
+        r = subprocess.run(["bash", "-n"], input=self.script(), capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)

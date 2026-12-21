@@ -404,3 +404,28 @@ class PartialLand(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PartialBlockers(unittest.TestCase):                      # #263
+    JOB = {"name": "frontend-tests", "conclusion": "failure", "who": {2: ["web/a.ts"]}, "gap": "", "cases": []}
+
+    def test_each_held_member_names_the_overlapping_files_and_their_source(self):
+        files = {1: {"web/a.ts", "x.py"}, 2: {"web/a.ts", "web/b.ts"}, 3: {"web/b.ts", "y.py"}, 4: {"z.py"}}
+        got = SL.partial_blockers([1, 2, 3, 4], files, [self.JOB], [2])
+        self.assertEqual(got, {1: [("web/a.ts", "named by frontend-tests"), ("web/a.ts", "culprit #2")],
+                               3: [("web/b.ts", "culprit #2")]})
+
+    def test_file_lists_work_like_file_sets(self):
+        files = {1: ["web/a.ts"], 2: ["web/a.ts"]}
+        self.assertEqual(SL.partial_blockers([1, 2], files, [self.JOB], [2]),
+                         {1: [("web/a.ts", "named by frontend-tests"), ("web/a.ts", "culprit #2")]})
+
+    def test_a_landable_member_and_a_landed_one_are_not_listed(self):
+        files = {1: {"a.py"}, 2: {"web/a.ts"}, 3: {"web/a.ts"}}
+        self.assertEqual(SL.partial_blockers([1, 2, 3], files, [self.JOB], [2], landed=[3]), {})
+
+    def test_the_refusal_prints_the_held_lines(self):
+        st = {"prs": [{"pr": 1}, {"pr": 2}], "landed": []}
+        with mock.patch("builtins.print") as pr:
+            SL.print_partial_blockers(st, [2], [self.JOB], {1: {"web/a.ts"}, 2: {"web/a.ts"}})
+        self.assertIn("HELD #1: web/a.ts (named by frontend-tests); web/a.ts (culprit #2)", pr.call_args[0][0])

@@ -641,17 +641,16 @@ class Split(unittest.TestCase):
         self.git_rc = {"stack/s": (1, "", "denied")}
         self.assertEqual(SL.cmd_split_cleanup("s"), 1)
 
-    def test_main_ci_ok_reads_the_latest_run_only(self):
+    def test_main_ci_why_reads_the_latest_run_only(self):
         self.addCleanup(setattr, SL, "gh_api", SL.gh_api)
-        self.addCleanup(setattr, SL, "main_ci_ok", SL.main_ci_ok)
         SL.main_ci_why = self.saved_main_ci_why
-        SL.main_ci_ok = lambda sha: not SL.main_ci_why(sha)
+        main_ok = lambda sha: not SL.main_ci_why(sha)       # the one main-green check, as production calls it (#217)
         for out, want in (("completed\tsuccess", True), ("completed\tfailure", False), ("", False),
                           ("in_progress\t", False)):
             SL.gh_api = lambda *a, o=out: (0, o, "")
-            self.assertEqual(SL.main_ci_ok("abc"), want, out)
+            self.assertEqual(main_ok("abc"), want, out)
         SL.gh_api = lambda *a: (1, "", "boom")
-        self.assertFalse(SL.main_ci_ok("abc"))
+        self.assertFalse(main_ok("abc"))
 
     saved_main_ci_why = staticmethod(SL.main_ci_why)
 

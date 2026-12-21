@@ -123,6 +123,11 @@ own requirement files (one backend venv, one SLM venv, as CI keeps two), built o
 The standalone `--precheck-targeted` therefore pip-installs the PR's requirement files into a keyed venv on the host,
 which is the same trust level as pytest running the PR's code there.
 
+`stack-land --build` runs the targeted pre-check by default (opt out with `--no-precheck-targeted REASON`; the
+contradictory pair with `--precheck-targeted` is refused). `SIDE_TEST_HOSTS` (whitespace-separated `user@host=keypath`
+entries) spreads the members over several pre-check hosts; each host runs the same busy guard, and the run is refused
+only when every host is busy or unreachable. Unset, the single `SIDE_TEST_*` host is the one entry.
+
 ## Installing the shared scripts
 
 `scripts/` is the only copy of the shared dev tools. The Claude Code config's scripts directory is

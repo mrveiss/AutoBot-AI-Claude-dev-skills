@@ -13,7 +13,11 @@
                                                --build runs it only for the stack's admitted members);
                                                `pass | fail <nodeids> | skipped <reason>` per PR. With --build it
                                                drops failing members (`DROPPED #N: precheck fail ...`) and continues
-  stack-land --build --precheck-targeted N..   after the push, also runs CI's short-check selection (read from the
+  stack-land --build [--precheck-targeted] N.. targeted pre-check is the DEFAULT of --build (the flag is a no-op; opt
+                                               out with --no-precheck-targeted REASON, never together with the flag).
+                                               SIDE_TEST_HOSTS="user@host=keypath ..." (whitespace separated) spreads
+                                               the members over several hosts; unset = the one SIDE_TEST_* host.
+                                               After the push, also runs CI's short-check selection (read from the
                                                workflow at runtime) on the stacked tree before dispatch (#194)
                                                and the repo_tests/ guards ONCE on the stack tip (#196): a red guard
                                                is attributed per member merge step, one red on the base ejects
@@ -43,13 +47,40 @@ Reuses from ~/.claude/scripts/pr-coordinator (loaded as a module, nothing copied
 safe-merge / pr-coordinator do. Not reused from safe-merge (a bash script): its --admin merge and 0-behind rule are
 what this replaces.
 git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a private scratch clone
-(STATE/_scratch/repo, objects borrowed from the main checkout read-only); the main checkout is never touched.
+(STATE/_scratch/repo, objects copied from the main checkout at clone time, #193); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
 import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, signal, stat
-import subprocess, sys, tempfile, time, uuid
+import shutil, subprocess, sys, tempfile, threading, time, uuid
 import urllib.parse
 from pathlib import Path
+
+def die(msg, rc=1):
+    print(msg, file=sys.stderr)
+    raise SystemExit(rc)
+
+
+def _env_number(kind, name, default, fallback=None):
+    """The number in env var `name` (or, when unset, `fallback`'s); empty or unset gives `default`. A non-empty value
+    that is not a `kind` stops the run (exit 2) naming the variable: a typo is never silently replaced (#212)."""
+    for n in (name, fallback):
+        raw = (os.environ.get(n) or "").strip() if n else ""
+        if not raw:
+            continue
+        try:
+            return kind(raw)
+        except ValueError:
+            die(f"{n}={raw!r} is not a valid {kind.__name__}; fix or unset it (the default is {default})", 2)
+    return default
+
+
+def env_int(name, default, *, fallback=None):
+    return _env_number(int, name, default, fallback)
+
+
+def env_float(name, default, *, fallback=None):
+    return _env_number(float, name, default, fallback)
+
 
 REPO = "mrveiss/AutoBot-AI"
 # its own checkout (the live scripts dir is a symlink to it), so a test or a branch copy uses its own pr-coordinator
@@ -61,18 +92,18 @@ MAIN_CHECKOUT = Path(os.environ.get("STACK_LAND_MAIN_CHECKOUT", str(Path.home() 
 MUST_RUN = {"smoke-test", "python-suite"}   # all-skipped is RED for these (same rule as ci-gate)
 SLOT_LABEL = "land-next"
 # Per-step deadlines (seconds) for every subprocess of --land (#185). Env-backed: a slow network is tuned, not edited.
-GIT_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_GIT_TIMEOUT", "60"))        # fetch, rev-parse
-PUSH_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_PUSH_TIMEOUT", "60"))      # push --delete
-UNHOLD_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_UNHOLD_TIMEOUT", "30"))  # ledger unhold
-GH_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_GH_TIMEOUT", "120"))         # each gh call
-TIP_READ_PAUSE = float(os.environ.get("STACK_LAND_TIP_READ_PAUSE", "1"))   # seconds between the two main-tip reads
-CLONE_STEP_TIMEOUT = float(os.environ.get("STACK_LAND_CLONE_TIMEOUT", "600"))    # first scratch clone
-MERGE_REREAD_TRIES = int(os.environ.get("STACK_LAND_MERGE_REREAD_TRIES", "3"))   # re-reads after a merge timeout
-MERGE_REREAD_BACKOFF = float(os.environ.get("STACK_LAND_MERGE_REREAD_BACKOFF", "2"))   # seconds, grows per try
+GIT_STEP_TIMEOUT = env_float("STACK_LAND_GIT_TIMEOUT", 60)        # fetch, rev-parse
+PUSH_STEP_TIMEOUT = env_float("STACK_LAND_PUSH_TIMEOUT", 60)      # push --delete
+UNHOLD_STEP_TIMEOUT = env_float("STACK_LAND_UNHOLD_TIMEOUT", 30)  # ledger unhold
+GH_STEP_TIMEOUT = env_float("STACK_LAND_GH_TIMEOUT", 120)         # each gh call
+TIP_READ_PAUSE = env_float("STACK_LAND_TIP_READ_PAUSE", 1)   # seconds between the two main-tip reads
+CLONE_STEP_TIMEOUT = env_float("STACK_LAND_CLONE_TIMEOUT", 600)    # first scratch clone
+MERGE_REREAD_TRIES = env_int("STACK_LAND_MERGE_REREAD_TRIES", 3)   # re-reads after a merge timeout
+MERGE_REREAD_BACKOFF = env_float("STACK_LAND_MERGE_REREAD_BACKOFF", 2)   # seconds, grows per try
 SCAN_SCRATCH = STATE / "_scratch" / "scan"      # conflict-scan's own repo: never the caller's checkout
 SCAN_LOGS = STATE / "conflict-scan"
 RED_LABEL = os.environ.get("STACK_LAND_RED_LABEL", "ci-red")
-STACK_MAX = int(os.environ.get("STACK_LAND_MAX", "8"))   # stack size, separate from the pre-flight slot width
+STACK_MAX = env_int("STACK_LAND_MAX", 8)   # stack size, separate from the pre-flight slot width
 LANDING_RULES_POINTER = "Rules for landing, CI and PRs: docs/landing-rules.md (dev-skills repo; the rulebook)."
 # Regenerated shared files (#158): two members that both change one conflict by construction, and a hand merge of a
 # generated file is wrong anyway. A conflict confined to these defers the LATER member to the next stack unless regen
@@ -123,11 +154,6 @@ def gh_api(path, *extra):
     return pc().sh_rc("gh", "api", path, *extra, timeout=limit)
 
 
-def die(msg, rc=1):
-    print(msg, file=sys.stderr)
-    raise SystemExit(rc)
-
-
 # ------------------------------------------------ scratch repo (merge computation, no worktree of the main checkout)
 # time.monotonic() deadline for every scratch git call, or None (the default: no bound). The ledger's sync verifier
 # sets it around one pure_sync_merge so a hung checkout/merge ends as TimeoutExpired, not a hung `ledger prs` (#174).
@@ -161,14 +187,54 @@ def git(*a, check=False, timeout=None):
     return rc, out, err
 
 
+MISSING_OBJECT = re.compile(r"missing|unable to read|bad object|did not exist|not a valid object|invalid object", re.I)
+
+
+def dissociate_scratch():
+    """#193: a scratch repo that still borrows the main checkout's objects (objects/info/alternates) loses them to a
+    `git prune` there, because its own refs are invisible to that repo's reachability. Copy the borrowed objects in
+    (repack without -l), then drop the alternates file: the scratch repo is self-contained from then on."""
+    with scratch_lock():
+        dissociate_locked()
+
+
+def scratch_lock():
+    """The lock every scratch repack, deletion and clone holds: two runs never repack or reclone at once."""
+    SCRATCH.parent.mkdir(parents=True, exist_ok=True)
+    lk = open(SCRATCH.parent / "scratch.lock", "a", encoding="utf-8")
+    fcntl.flock(lk, fcntl.LOCK_EX)
+    return lk
+
+
+def dissociate_locked():
+    """The repack, under scratch_lock. A repack that finds an object already pruned deletes the scratch repo, a
+    disposable cache the caller's clone (same lock) rebuilds."""
+    alt = SCRATCH / ".git" / "objects" / "info" / "alternates"
+    if not alt.exists():
+        return
+    rc, _, err = pc().sh_rc("git", "-C", str(SCRATCH), "repack", "-a", "-d", "-q", timeout=CLONE_STEP_TIMEOUT)
+    if rc and MISSING_OBJECT.search(err):
+        print(f"note: the scratch repo borrows objects that were pruned ({err.strip()[:120]}); recloning it")
+        shutil.rmtree(SCRATCH)
+    elif rc:
+        die(f"scratch repack failed (alternates kept): {err[:300]}")
+    else:
+        alt.unlink(missing_ok=True)
+
+
+def clone_scratch():
+    url = pc().sh("git", "-C", str(MAIN_CHECKOUT), "remote", "get-url", "origin", timeout=GIT_STEP_TIMEOUT)
+    rc, _, err = pc().sh_rc("git", "clone", "-q", "--no-checkout", "--reference", str(MAIN_CHECKOUT),
+                            "--dissociate", url, str(SCRATCH), timeout=CLONE_STEP_TIMEOUT)
+    if rc:
+        die(f"scratch clone failed: {err[:300]}")
+
+
 def ensure_scratch(fetch=True):
-    if not (SCRATCH / ".git").exists():
-        SCRATCH.parent.mkdir(parents=True, exist_ok=True)
-        url = pc().sh("git", "-C", str(MAIN_CHECKOUT), "remote", "get-url", "origin", timeout=GIT_STEP_TIMEOUT)
-        rc, _, err = pc().sh_rc("git", "clone", "-q", "--no-checkout", "--reference", str(MAIN_CHECKOUT), url,
-                                str(SCRATCH), timeout=CLONE_STEP_TIMEOUT)
-        if rc:
-            die(f"scratch clone failed: {err[:300]}")
+    with scratch_lock():                  # repack, delete and re-clone are one locked step
+        dissociate_locked()
+        if not (SCRATCH / ".git").exists():
+            clone_scratch()
     if fetch:
         git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True,
             timeout=GIT_STEP_TIMEOUT)
@@ -208,7 +274,7 @@ def reset_scratch():
 # prefix (the #181 sandbox); without one nothing runs. The recipe runs on a .git-less export of the merged tree; only
 # GENERATED_FILES are read back (O_NOFOLLOW) and staged into the index.
 # NOTE: --plan goes through merge_chain too, so it runs the recipe when configured.
-REGEN_TIMEOUT = float(os.environ.get("STACK_LAND_REGEN_TIMEOUT", "600"))
+REGEN_TIMEOUT = env_float("STACK_LAND_REGEN_TIMEOUT", 600)
 REGEN_ENV_KEEP = ("PATH", "LANG", "LC_ALL")
 
 
@@ -582,7 +648,7 @@ def per_pr_ci_problems(n, head):
 
 CULPRIT_FILE = ".culprit-{}"   # STATE/.culprit-<pr>: {head, stack, main}, ONE file per PR (no read-modify-write, no
 #                                lock) and no .json suffix (not a stack state file); written only for a SOLE attribution
-STACK_CULPRIT_TTL_H = float(os.environ.get("STACK_CULPRIT_TTL_H", "24"))   # a record older than this is ignored, pruned
+STACK_CULPRIT_TTL_H = env_float("STACK_CULPRIT_TTL_H", 24)   # a record older than this is ignored, pruned
 CULPRIT_CONCLUSIONS = ("failure",)    # a cancelled, timed-out or never-started run/job is infrastructure, not a verdict
 
 
@@ -925,7 +991,7 @@ def preflight_problems(head):
     return pc().preflight_failures(rows, pc().PREFLIGHT_ALLOW) + gentypes_failures(rows)
 
 
-CARRY_MAX = int(os.environ.get("STACK_LAND_CARRY_MAX", "5"))   # first-parent steps searched for a carried pre-flight
+CARRY_MAX = env_int("STACK_LAND_CARRY_MAX", 5)   # first-parent steps searched for a carried pre-flight
 
 
 def first_parent(sha):
@@ -952,7 +1018,7 @@ def behind_by(head):
 # Owner decision 2026-12-15: TWO concurrent stacks. A build may coexist with at most MAX_CONCURRENT_STACKS-1 other
 # in-flight (dispatched, run not concluded) stacks. The stack lock is held only while a build/land/split step runs,
 # never across the CI run, so it does not serialise the runs themselves.
-MAX_CONCURRENT_STACKS = int(os.environ.get("STACK_LAND_MAX_CONCURRENT", "2"))
+MAX_CONCURRENT_STACKS = env_int("STACK_LAND_MAX_CONCURRENT", 2)
 
 
 UNTESTED = "untested-main"   # STATE/.untested-main: set by a partial land, cleared by a green verifying stack
@@ -1218,7 +1284,7 @@ def stack_state(sid):
         return None
 
 
-UNREADABLE_RUN_HOURS = float(os.environ.get("STACK_LAND_UNREADABLE_RUN_HOURS", "6"))
+UNREADABLE_RUN_HOURS = env_float("STACK_LAND_UNREADABLE_RUN_HOURS", 6)
 
 
 def created_age_hours(st):
@@ -1238,7 +1304,7 @@ def stack_age_hours(st):
 
 
 # A stack older than this never counts as in flight, so a forgotten one cannot block builds forever.
-INFLIGHT_MAX_AGE_HOURS = float(os.environ.get("STACK_LAND_INFLIGHT_MAX_AGE_HOURS", "24"))
+INFLIGHT_MAX_AGE_HOURS = env_float("STACK_LAND_INFLIGHT_MAX_AGE_HOURS", 24)
 _AGED_WARNED = set()
 _LOCK_HELD = []     # non-empty while this process holds the stack lock (dispatch), so a retire must not retake it
 DRAINED = []        # ids found with nothing left to land by stack_in_flight, retired by inflight_stacks
@@ -1575,8 +1641,8 @@ def merge_dropping_conflicts(base, prs):
             return [], prs
 
 
-SYNC_WAIT = int(os.environ.get("STACK_LAND_SYNC_WAIT", "60"))   # seconds to wait for GitHub to report the synced head
-SYNC_POLL = float(os.environ.get("STACK_LAND_SYNC_POLL", "3"))
+SYNC_WAIT = env_int("STACK_LAND_SYNC_WAIT", 60)   # seconds to wait for GitHub to report the synced head
+SYNC_POLL = env_float("STACK_LAND_SYNC_POLL", 3)
 
 
 def update_branch_refusal(rc, out, err):
@@ -1922,23 +1988,23 @@ PRECHECK_ROOT = os.environ.get("PRECHECK_ROOT", "side-test/precheck")   # under 
 def checked_precheck_root(root):
     """PRECHECK_ROOT feeds `rm -rf` on the host: it must be non-empty, relative and free of `..` components."""
     parts = root.split("/")
-    if not root.strip() or root.startswith("/") or ".." in parts or "~" in root:
-        sys.exit(f"stack-land: PRECHECK_ROOT={root!r} must be a non-empty relative path under $HOME without '..'")
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", root) or root.startswith("/") or ".." in parts:
+        sys.exit(f"stack-land: PRECHECK_ROOT={root!r} must be a relative path of [A-Za-z0-9._/-] under $HOME, no '..'")
     return root
 
 
 PRECHECK_ROOT = checked_precheck_root(PRECHECK_ROOT)
-PRECHECK_TIMEOUT = int(os.environ.get("STACK_LAND_PRECHECK_TIMEOUT", "1500"))   # seconds, per step
+PRECHECK_TIMEOUT = env_int("STACK_LAND_PRECHECK_TIMEOUT", 1500)   # seconds, per step
 PRECHECK_TAIL = 60
 # #188: the failure block of each failing test (pytest section header, `>` assertion, `E` lines, file:line) is kept on
 # an ejection, at most this many lines per PR (a full run is extracted at this cap x members, then split per
 # attributed PR); the pytest log of a failing run is kept under <root>/evidence/<tag>.
-FAILURE_LINES = int(os.environ.get("STACK_PRECHECK_FAILURE_LINES", "60"))
-EVIDENCE_RM_TIMEOUT = int(os.environ.get("STACK_EVIDENCE_RM_TIMEOUT", "120"))   # seconds, one remote removal
+FAILURE_LINES = env_int("STACK_PRECHECK_FAILURE_LINES", 60)
+EVIDENCE_RM_TIMEOUT = env_int("STACK_EVIDENCE_RM_TIMEOUT", 120)   # seconds, one remote removal
 EVIDENCE_TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
-FAILURE_TEST_LINES = int(os.environ.get("STACK_PRECHECK_TEST_LINES", "15"))   # assertion/E lines per failing test
-FAILURE_LINE_WIDTH = int(os.environ.get("STACK_PRECHECK_LINE_WIDTH", "400"))   # chars per stored line
-EVIDENCE_TTL_DAYS = int(os.environ.get("STACK_EVIDENCE_TTL_DAYS", "14"))   # backstop: older evidence dirs are swept
+FAILURE_TEST_LINES = env_int("STACK_PRECHECK_TEST_LINES", 15)   # assertion/E lines per failing test
+FAILURE_LINE_WIDTH = env_int("STACK_PRECHECK_LINE_WIDTH", 400)   # chars per stored line
+EVIDENCE_TTL_DAYS = env_int("STACK_EVIDENCE_TTL_DAYS", 14)   # backstop: older evidence dirs are swept
 FBLK_AWK = r'''function emit(l) { if (n >= cap) { cut = 1; exit } print "@@FBLK " substr(l, 1, w); n++ }
 /^=+ (FAILURES|ERRORS) =+$/ { inf = 1; sec = 0; next }
 /^=+ / { inf = 0; sec = 0; next }
@@ -1953,10 +2019,10 @@ EJECTIONS = {}   # targeted ejections of this process, {pr: record}; copied into
 # "no limitations on usage - just what hardware can handle". A CI runner job alone never refuses the pre-check; CI
 # keeps priority through nice/ionice (PRECHECK_NICE), not refusal.
 PRECHECK_MAX_LOAD = os.environ.get("PRECHECK_MAX_LOAD_PER_CPU", "1.0")   # 1-minute load average per cpu
-PRECHECK_MIN_MEM_MB = int(os.environ.get("PRECHECK_MIN_MEM_MB", "6144"))   # MemAvailable
+PRECHECK_MIN_MEM_MB = env_int("PRECHECK_MIN_MEM_MB", 6144)   # MemAvailable
 PRECHECK_REFUSE_ON_RUNNER = os.environ.get("PRECHECK_REFUSE_ON_RUNNER", "0") == "1"   # opt-in: refuse on a CI job
-PRECHECK_SSH_CONNECT_TIMEOUT = int(os.environ.get("PRECHECK_SSH_CONNECT_TIMEOUT", "15"))   # seconds
-PRECHECK_GUARD_TIMEOUT = int(os.environ.get("PRECHECK_GUARD_TIMEOUT", "60"))   # seconds for the remote guard call
+PRECHECK_SSH_CONNECT_TIMEOUT = env_int("PRECHECK_SSH_CONNECT_TIMEOUT", 15)   # seconds
+PRECHECK_GUARD_TIMEOUT = env_int("PRECHECK_GUARD_TIMEOUT", 60)   # seconds for the remote guard call
 PATH_RE = re.compile(r"[\w./@-]+\.(?:py|ts|vue|txt|json|ya?ml|md|sh)\b")
 
 # The audit step is the body of .github/workflows/_gate-api-wiring.yml "Run API wiring audit", with `python` = the venv.
@@ -1978,13 +2044,39 @@ fi
 '''
 
 
+_HOST = threading.local()      # the pre-check host this thread talks to; unset = the first configured one (#268)
+
+
+def precheck_hosts():
+    """[(user, host, key)] of the pre-check hosts, from SIDE_TEST_HOSTS (whitespace separated `user@host=keypath`
+    entries) or, unset, the one-entry list made of SIDE_TEST_USER / SIDE_TEST_HOST / SIDE_TEST_KEY: one code path. A
+    malformed entry is a named refusal that does not echo the entry. [] when nothing is configured."""
+    raw = os.environ.get("SIDE_TEST_HOSTS", "").split()
+    if not raw:
+        e = os.environ
+        one = (e.get("SIDE_TEST_USER", ""), e.get("SIDE_TEST_HOST", ""), e.get("SIDE_TEST_KEY", ""))
+        return [one] if all(one) else []
+    out = []
+    for i, entry in enumerate(raw, 1):
+        target, _, key = entry.partition("=")
+        user, _, host = target.partition("@")
+        if not (user and host and key):
+            die(f"SIDE_TEST_HOSTS entry {i} is malformed: expected user@host=keypath", 2)
+        out.append((user, host, key))
+    return out
+
+
 def precheck_env():
-    """(ssh argv prefix, missing names): host, user, key come from SIDE_TEST_* (no host is named in this repo)."""
-    miss = [n for n in ("SIDE_TEST_HOST", "SIDE_TEST_USER", "SIDE_TEST_KEY") if not os.environ.get(n)]
-    e = os.environ
-    argv = ["ssh", "-i", e.get("SIDE_TEST_KEY", ""), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-            "-o", f"ConnectTimeout={PRECHECK_SSH_CONNECT_TIMEOUT}",
-            f"{e.get('SIDE_TEST_USER', '')}@{e.get('SIDE_TEST_HOST', '')}"]
+    """(ssh argv prefix, missing names) for this thread's host (SIDE_TEST_HOSTS or SIDE_TEST_*; no host is named in
+    this repo)."""
+    hosts = precheck_hosts()
+    if os.environ.get("SIDE_TEST_HOSTS", "").split():
+        miss = [] if hosts else ["SIDE_TEST_HOSTS"]
+    else:
+        miss = [n for n in ("SIDE_TEST_HOST", "SIDE_TEST_USER", "SIDE_TEST_KEY") if not os.environ.get(n)]
+    user, host, key = getattr(_HOST, "entry", None) or (hosts[0] if hosts else ("", "", ""))
+    argv = ["ssh", "-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", f"ConnectTimeout={PRECHECK_SSH_CONNECT_TIMEOUT}", f"{user}@{host}"]
     return argv, miss
 
 
@@ -2005,15 +2097,25 @@ def guard_script():
 L=$(cut -d" " -f1 /proc/loadavg); C=$(nproc); MEM=$(awk '/MemAvailable/{{print int($2/1024)}}' /proc/meminfo)
 awk -v l="$L" -v c="$C" -v m={PRECHECK_MAX_LOAD} 'BEGIN{{exit !(l>c*m)}}' && B="$B load $L on $C cpus;"
 [ "$MEM" -lt {PRECHECK_MIN_MEM_MB} ] && B="$B available memory ${{MEM}}MB;"
-{runner}[ -z "$B" ] || {{ echo "@@BUSY $B"; exit 5; }}
+{runner}echo "@@LOAD $L $C"
+[ -z "$B" ] || {{ echo "@@BUSY $B"; exit 5; }}
 '''
 
 
-VENV_KEEP = int(os.environ.get("STACK_LAND_VENV_KEEP", "8"))      # most recently used venvs/<key> kept by the GC
-VENV_BUILD_TIMEOUT = int(os.environ.get("STACK_LAND_VENV_BUILD_TIMEOUT", "400"))   # seconds: lock wait + builds
-VENV_FAILED_TTL_MIN = int(os.environ.get("STACK_LAND_VENV_FAILED_TTL_MIN", "15"))  # no retry of a failed build sooner
-VENV_TIMEOUT_TTL_MIN = int(os.environ.get("STACK_LAND_VENV_TIMEOUT_TTL_MIN", "5"))   # a timed-out build waits this long
+VENV_KEEP = env_int("STACK_LAND_VENV_KEEP", 8)      # most recently used venvs/<key> kept by the GC
+VENV_BUILD_TIMEOUT = env_int("STACK_LAND_VENV_BUILD_TIMEOUT", 400)   # seconds: lock wait + builds
+VENV_FAILED_TTL_MIN = env_int("STACK_LAND_VENV_FAILED_TTL_MIN", 15)  # no retry of a failed build sooner
+VENV_TIMEOUT_TTL_MIN = env_int("STACK_LAND_VENV_TIMEOUT_TTL_MIN", 5)   # a timed-out build waits this long
 VENV_STEPS, VENV_KILL_GRACE = 8, 10     # backend + SLM: venv, pip upgrade, 2 installs each; `timeout -k` grace per step
+# #207: the venv bootstrap, exact versions and sha256 of the py3-none-any wheels (bumped deliberately; wheel needs
+# packaging). `pip install --require-hashes --no-deps`, never an unpinned `--upgrade`.
+# The pinned wheels below need Python >= 3.10 (setuptools 84, packaging 26); the pre-check hosts run 3.14.
+VENV_BOOTSTRAP = (
+    ("pip==26.3.1", "5a08f47025d7d2502ca1434017098ba9ad26ab253cbfde8065aa4accc0d22afb"),
+    ("setuptools==84.2.1", "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2"),
+    ("wheel==0.48.0", "3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab"),
+    ("packaging==26.4", "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"),
+)
 VENV_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"     # the index setup-python-suite installs from
 # The shell side of the venv cache. Placeholders (@BUDGET@ ...) are filled by venv_script(). One venv per key, built IN
 # PLACE under an exclusive flock on <venv>.lock; every run then holds a SHARED flock on it for the script's whole life
@@ -2037,7 +2139,8 @@ mkvenv() { local x="$1" d="$2" f fd; shift 2; exec {fd}>>"$d.lock"
     || { echo "@@SETUP venv build failed (the same build failed under @FAILMIN@ min ago)"; exit 3; }
   flock -x -w "$(bleft)" "$fd" || vtimeout
   if ! vok "$d"; then rm -rf "$d"; timeout -k @GRACE@ "$(bleft)" python3 -m venv "$d" || vfail "$d" $?
-    timeout -k @GRACE@ "$(bleft)" "$d/bin/pip" install -q --upgrade pip setuptools wheel >/dev/null || vfail "$d" $?
+    timeout -k @GRACE@ "$(bleft)" "$d/bin/pip" install -q --require-hashes --no-deps -r /dev/stdin \
+      < <(printf '%s\n' @BOOT@) >/dev/null || vfail "$d" $?
     for f in "$@"; do timeout -k @GRACE@ "$(bleft)" "$d/bin/pip" install -q --prefer-binary $x -r "$f" >/dev/null \
       || vfail "$d" $?; done
     : > "$d/.complete"; rm -f "$d.failed" "$d.timedout"; fi
@@ -2080,7 +2183,7 @@ NODE_MAJOR = "22"
 NODE_WHEEL_VERSION = "22.20.0"
 NODE_WHEEL_BIN = "nodejs_wheel"          # the package whose bin/ directory holds node and npm
 NODE_WHEEL_TOOLS = ("node", "npm")       # linked into the PATH dir; npx and corepack are not needed by the tests
-NODE_BUILD_TIMEOUT = int(os.environ.get("STACK_LAND_NODE_BUILD_TIMEOUT", "300"))   # seconds: its OWN budget
+NODE_BUILD_TIMEOUT = env_int("STACK_LAND_NODE_BUILD_TIMEOUT", 300)   # seconds: its OWN budget
 NODE_VENV_STEPS = 3   # `timeout -k` steps of the node build: venv, pip upgrade, the one install
 PRECHECK_SSH_SLACK = 1800 + NODE_BUILD_TIMEOUT   # seconds an ssh call may exceed its test budgets: setup + a cold node
 NODE_WHEEL_HASHES = (   # manylinux + musllinux, x86_64 + aarch64 (PyPI, nodejs-wheel-binaries 22.20.0)
@@ -2135,6 +2238,7 @@ def venv_script(budget, slm_cond="true", py_cond="true"):
             "@INDEX@": VENV_TORCH_INDEX, "@GRACE@": str(VENV_KILL_GRACE),
             "@TOMIN@": str(VENV_TIMEOUT_TTL_MIN), "@SWEEPMIN@": str(4 * VENV_FAILED_TTL_MIN),
             "@SLMCOND@": slm_cond, "@PYCOND@": py_cond}
+    subs["@BOOT@"] = " ".join(shlex.quote(f"{r} --hash=sha256:{h}") for r, h in VENV_BOOTSTRAP)
     out = VENV_SH
     for k, v in subs.items():
         out = out.replace(k, v)
@@ -2228,7 +2332,7 @@ def parse_precheck(out):
             "seconds": {n: int(m.group(1)) for n, m in secs.items() if m}, "fails": tag("FAIL"),
             "ptail": tag("PTAIL"), "atail": tag("ATAIL"), "busy": tag("BUSY"),
             "fblk": tag("FBLK"), "evid": tag("EVID"), "warn": tag("WARN"),
-            "vitest_rc": rc("VITEST"), "vfails": tag("VFAIL"), "halfskip": tag("HALFSKIP"),
+            "vitest_rc": rc("VITEST"), "vfails": tag("VFAIL"), "halfskip": tag("HALFSKIP"), "partial": tag("PARTIAL"),
             "npmfail": tag("NPMFAIL")}
 
 
@@ -2309,7 +2413,7 @@ def precheck_report(res, who):
 
 
 def precheck_unreachable(why):
-    die("PRECHECK REFUSED: sidepiece is UNREACHABLE or not configured - " + why +
+    die("PRECHECK REFUSED: the pre-check host is UNREACHABLE or not configured - " + scrub(why) +
         "\n  Nothing was dispatched. Fix access, or drop --precheck to dispatch WITHOUT the pre-check "
         "(CI then finds these failures at ~40 minutes each).", 4)
 
@@ -2370,14 +2474,16 @@ def split_block(block, who):
     return {k: cap_block(v) for k, v in out.items()}
 
 
-NO_SECTION_POINTER = "failure detail filed under the stack record (no section named this PR's files)"
+NO_SECTION_POINTER = "failure detail below is the run's shared block (no section named this PR's files)"
+NO_EXTRACT_POINTER = "no failure block captured; see the evidence log (tag in this record)"
 
 
 def own_records(parts, who, res):
     """Every attributed PR without a part of its own gets one: the pointer, then the shared `stack` block (or, when
     every section was claimed by other PRs, the whole run's block), capped at FAILURE_LINES. The owner of an ejected
-    PR always finds the evidence under their own PR."""
-    shared = parts.get("stack") or cap_block(res["fblk"])
+    PR always finds the evidence under their own PR. An empty extract (#190) falls back to the capped pytest tail,
+    else to an explicit no-extract line pointing at the evidence log."""
+    shared = parts.get("stack") or cap_block(res["fblk"]) or cap_block(res["ptail"]) or [NO_EXTRACT_POINTER]
     return {**{str(pr): [NO_SECTION_POINTER] + shared for pr in who if str(pr) not in parts}, **parts}
 
 
@@ -2492,14 +2598,15 @@ def precheck_reachable():
     _, miss = precheck_env()
     if miss:
         precheck_unreachable("missing environment " + ", ".join(miss))
-    try:
-        rc, out = ssh_run(guard_script(), PRECHECK_GUARD_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        rc, out = 255, "timed out"
-    if parse_precheck(out)["busy"]:
-        refuse_busy(parse_precheck(out)["busy"][0])
-    if rc:
+    hosts, why = probe_hosts(probe_single=True)
+    if hosts:
+        return
+    if len(precheck_hosts()) == 1:        # one host: its own guard answer names the cause
+        rc, out = guard_one()
+        if parse_precheck(out)["busy"]:
+            refuse_busy(parse_precheck(out)["busy"][0])
         precheck_unreachable(f"ssh rc={rc}: {out.strip()[-200:]}")
+    refuse_busy("; ".join(why))
 
 
 def cmd_precheck_only(ref):
@@ -2574,10 +2681,10 @@ def short_check_report(res, who):
 # warns loudly and files / updates one dev-skills issue. Guards run on EVERY stack: repo_tests also guards docs.
 GUARD_DIR = "repo_tests"
 GUARD_MARKERS = "not integration and not slow and not distributed and not performance"   # CI python-suite's filter
-GUARD_WORKERS = int(os.environ.get("STACK_LAND_GUARD_WORKERS", "4"))        # xdist workers
-GUARD_TIMEOUT = int(os.environ.get("STACK_LAND_GUARD_TIMEOUT", "1500"))     # seconds: guard session + collect scopes
-GUARD_SCAN_TIMEOUT = int(os.environ.get("STACK_LAND_GUARD_SCAN_TIMEOUT", "600"))   # seconds: all attribution re-runs
-GUARD_MAX_IDS = int(os.environ.get("STACK_LAND_GUARD_MAX_IDS", "200"))      # more failing ids than this: infra
+GUARD_WORKERS = env_int("STACK_LAND_GUARD_WORKERS", 4)        # xdist workers
+GUARD_TIMEOUT = env_int("STACK_LAND_GUARD_TIMEOUT", 1500)     # seconds: guard session + collect scopes
+GUARD_SCAN_TIMEOUT = env_int("STACK_LAND_GUARD_SCAN_TIMEOUT", 600)   # seconds: all attribution re-runs
+GUARD_MAX_IDS = env_int("STACK_LAND_GUARD_MAX_IDS", 200)      # more failing ids than this: infra
 GUARD_STREAK = STATE / "guard-infra.streak"      # consecutive INFRA verdicts (not *.json: those are stacks)
 GUARD_STREAK_WARN = 2                            # the infra streak at which the warning and the issue start
 GUARD_ISSUE_REPO = os.environ.get("STACK_LAND_ISSUE_REPO", "mrveiss/AutoBot-AI-Claude-dev-skills")
@@ -2830,8 +2937,24 @@ def scrub_ipv6(m):
 def scrub_target(text):
     """`text` without the configured sidepiece target: user@ form, the user, the host and (for a name, not an IP) its
     short name of at least SCRUB_MIN_LABEL characters; each only as a whole word."""
-    host, user = os.environ.get("SIDE_TEST_HOST", ""), os.environ.get("SIDE_TEST_USER", "")
     word = lambda n: rf"(?<![\w-]){re.escape(n)}(?![\w-])"
+    for user, host in scrub_pairs():
+        text = scrub_one_target(text, user, host, word)
+    return text
+
+
+def scrub_pairs():
+    """Every configured (user, host), leniently read (a malformed entry never stops a scrub): the single-host trio
+    and each SIDE_TEST_HOSTS entry."""
+    pairs = [(os.environ.get("SIDE_TEST_USER", ""), os.environ.get("SIDE_TEST_HOST", ""))]
+    for entry in os.environ.get("SIDE_TEST_HOSTS", "").split():
+        user, _, host = entry.partition("=")[0].partition("@")
+        pairs.append((user, host))
+    return pairs
+
+
+def scrub_one_target(text, user, host, word):
+    """scrub_target for one configured (user, host)."""
     if user:
         text = re.sub(rf"{re.escape(user)}@", "<user>@", text)
         text = re.sub(word(user), "<user>", text) if len(user) >= SCRUB_MIN_LABEL else text
@@ -2991,28 +3114,28 @@ def guard_report(st, res, who, combo, whole, base_red, notes=None):
 # `git worktree add --detach` a throwaway, run only the tests the PR touches in a venv keyed on that merge
 # ref's requirements (built once per key, #200).
 # Never a clone: a missing mirror is `skipped <reason>`.
-TARGETED_MAX = int(os.environ.get("STACK_LAND_TARGETED_MAX", "40"))   # test files per PR, else skipped too-many
-TARGETED_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_TIMEOUT", "600"))   # seconds, per PR (all groups)
-TARGETED_FETCH_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FETCH_TIMEOUT", "45"))   # seconds, each of 2 fetches
+TARGETED_MAX = env_int("STACK_LAND_TARGETED_MAX", 40)   # test files per PR, else skipped too-many
+TARGETED_TIMEOUT = env_int("STACK_LAND_TARGETED_TIMEOUT", 600)   # seconds, per PR (all groups)
+TARGETED_FETCH_TIMEOUT = env_int("STACK_LAND_TARGETED_FETCH_TIMEOUT", 45)   # seconds, each of 2 fetches
 # fetches + every venv step's kill grace (backend/SLM venvs and the node build) + worktree add, GC, ssh setup
 # `npm ci` of the frontend pre-check (#208) is one more `timeout -k` step, with its OWN budget counted in the ssh slack
-TARGETED_FE_INSTALL_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_INSTALL_TIMEOUT", "600"))   # s, cold npm ci
-TARGETED_FE_MAX = int(os.environ.get("STACK_LAND_TARGETED_FE_MAX", "40"))   # vitest files per PR, else skipped too-many
-TARGETED_FE_WORKERS = int(os.environ.get("STACK_LAND_TARGETED_FE_WORKERS", "2"))   # vitest --maxWorkers (the lease's)
-TARGETED_FE_SCAN_FILES = int(os.environ.get("STACK_LAND_TARGETED_FE_SCAN_FILES", "20000"))   # spec files the scan reads
-TARGETED_FE_SCAN_BYTES = int(os.environ.get("STACK_LAND_TARGETED_FE_SCAN_BYTES", "524288"))   # bytes read per spec
-TARGETED_FE_KEEP = int(os.environ.get("STACK_LAND_TARGETED_FE_KEEP", "3"))   # node_modules caches kept by the GC
-TARGETED_FE_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_TIMEOUT", "600"))   # s, vitest's own clock
-TARGETED_FE_HEAP_MB = int(os.environ.get("STACK_LAND_TARGETED_FE_HEAP_MB", "4096"))   # ci.yml NODE_OPTIONS heap
-TARGETED_FE_MAX_IDS = int(os.environ.get("STACK_LAND_TARGETED_FE_MAX_IDS", "20"))   # failing ids named, then `+N more`
-TARGETED_FE_NODE_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_NODE_TIMEOUT", "300"))   # s, node tarball
-TARGETED_FE_EXTRACT_TIMEOUT = int(os.environ.get("STACK_LAND_TARGETED_FE_EXTRACT_TIMEOUT", "120"))   # s, tar -x
-PRECHECK_NICE = int(os.environ.get("STACK_LAND_PRECHECK_NICE", os.environ.get("STACK_LAND_TARGETED_NICE", "19")))
+TARGETED_FE_INSTALL_TIMEOUT = env_int("STACK_LAND_TARGETED_FE_INSTALL_TIMEOUT", 600)   # s, cold npm ci
+TARGETED_FE_MAX = env_int("STACK_LAND_TARGETED_FE_MAX", 40)   # vitest files per PR, else skipped too-many
+TARGETED_FE_WORKERS = env_int("STACK_LAND_TARGETED_FE_WORKERS", 2)   # vitest --maxWorkers (the lease's)
+TARGETED_FE_SCAN_FILES = env_int("STACK_LAND_TARGETED_FE_SCAN_FILES", 20000)   # spec files the scan reads
+TARGETED_FE_SCAN_BYTES = env_int("STACK_LAND_TARGETED_FE_SCAN_BYTES", 524288)   # bytes read per spec
+TARGETED_FE_KEEP = env_int("STACK_LAND_TARGETED_FE_KEEP", 3)   # node_modules caches kept by the GC
+TARGETED_FE_TIMEOUT = env_int("STACK_LAND_TARGETED_FE_TIMEOUT", 600)   # s, vitest's own clock
+TARGETED_FE_HEAP_MB = env_int("STACK_LAND_TARGETED_FE_HEAP_MB", 4096)   # ci.yml NODE_OPTIONS heap
+TARGETED_FE_MAX_IDS = env_int("STACK_LAND_TARGETED_FE_MAX_IDS", 20)   # failing ids named, then `+N more`
+TARGETED_FE_NODE_TIMEOUT = env_int("STACK_LAND_TARGETED_FE_NODE_TIMEOUT", 300)   # s, node tarball
+TARGETED_FE_EXTRACT_TIMEOUT = env_int("STACK_LAND_TARGETED_FE_EXTRACT_TIMEOUT", 120)   # s, tar -x
+PRECHECK_NICE = env_int("STACK_LAND_PRECHECK_NICE", 19, fallback="STACK_LAND_TARGETED_NICE")
 # ^ niceness of every remote pre-check process (STACK_LAND_TARGETED_NICE is the older name, still accepted)
 TARGETED_FE_STEPS = 4   # `timeout -k` steps of the frontend half: node download, extraction, npm ci, vitest
 TARGETED_OVERHEAD = (2 * TARGETED_FETCH_TIMEOUT
                      + (VENV_STEPS + NODE_VENV_STEPS + TARGETED_FE_STEPS) * VENV_KILL_GRACE + 30)
-TARGETED_SSH_MARGIN = int(os.environ.get("STACK_LAND_TARGETED_SSH_MARGIN", "60"))   # seconds that must remain unused
+TARGETED_SSH_MARGIN = env_int("STACK_LAND_TARGETED_SSH_MARGIN", 60)   # seconds that must remain unused
 # seconds over TARGETED_TIMEOUT before the node build: venv build + overhead + margin, rounded up to 100s
 TARGETED_SSH_BASE = -(-(VENV_BUILD_TIMEOUT + TARGETED_OVERHEAD + TARGETED_SSH_MARGIN) // 100) * 100
 # seconds the ssh call may exceed TARGETED_TIMEOUT: the setup, a cold node build, a cold npm ci, vitest's own clock
@@ -3098,7 +3221,7 @@ PATH_REF_GENERIC = frozenset({"__init__.py", "conftest.py", "setup.py", "main.py
                               "requirements.txt", "tsconfig.json", "docker-compose.yml", "ci.yml", "CLAUDE.md",
                               ".gitignore"})
 PATH_REF_MIN_NAME = 8        # a shorter name (`a.py`) names nothing in particular: it is searched as <parent>/<name>
-TARGETED_REF_MAX = int(os.environ.get("STACK_LAND_TARGETED_REF_MAX", "20"))   # extras past this are named, not added
+TARGETED_REF_MAX = env_int("STACK_LAND_TARGETED_REF_MAX", 20)   # extras past this are named, not added
 
 
 def path_ref_names_of(f):
@@ -3188,6 +3311,7 @@ def path_ref_script(refs, failed=""):
                   '  if [ "$ADDED" -lt "$ROOM" ]; then SEL+=("$t"); ADDED=$((ADDED+1)); echo "@@WHY ${REFW[$i]}"\n'
                   '  else DROP+=("$t"); fi; done\n'
                   'if [ "${#DROP[@]}" -gt 0 ]; then echo "@@HALFSKIP path-ref-too-many"; HS=1\n'
+                  '  echo "@@PARTIAL ${#SEL[@]} $(( ${#SEL[@]} + ${#DROP[@]} ))"\n'
                   '  echo "@@WARN path-ref: no room for ${#DROP[@]} test(s) naming a changed file: ${DROP[*]}"; fi\n')
 
 
@@ -3632,6 +3756,9 @@ def targeted_verdict(out):
     py, vt = res["pytest_rc"], res["vitest_rc"]
     if py or vt or res["npmfail"]:
         return "fail " + failure_ids(res, out), dirty
+    if res["partial"] and {h.split()[0] for h in res["halfskip"]} == {"path-ref-too-many"} and py == 0:
+        ran, total = res["partial"][0].split()[:2]       # #265: the selected tests ran and passed, the rest did not fit
+        return f"partial: {ran} of {total} selected", dirty
     if res["halfskip"]:   # a half that could not run, or was over its cap, is never a pass
         return f"skipped {res['halfskip'][0].split()[0]}", dirty
     return ("skipped no-result" if py is None and vt is None else "pass"), dirty
@@ -3682,6 +3809,7 @@ def targeted_one(n):
     merge, head, skip = pr_merge_info(n)
     if skip:
         return f"skipped {skip}"
+    TESTED[n] = (head, merge)
     refs = path_ref_refs(n, merge, needles) if needles else ([], "")
     if not cands and not fe and not refs[0]:
         if refs[1]:
@@ -3727,25 +3855,176 @@ def report_targeted(n, out, verdict, dirty):
         print(f"WARNING #{n}: throwaway worktree {w} is DIRTY and was NOT removed (no --force)", file=sys.stderr)
 
 
-def targeted_run(nums):
-    """One PR at a time (CI gets the host first: a busy host stops the run). {pr: verdict}."""
+PRECHECK_RED_FILE = STATE / "precheck-red.json"       # {head:merge key: {pr, verdict, at, ...}} of attributed failures
+PRECHECK_RED_TTL_H = env_float("STACK_LAND_PRECHECK_RED_TTL_H", 72)      # a record older than this is ignored (#267)
+
+
+def precheck_red_read():
+    """The recorded failing heads still inside the TTL; an unreadable file reads as none (a rerun is merely slower)."""
+    try:
+        rec = json.loads(PRECHECK_RED_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(rec, dict):
+        return {}
+    cut = (datetime.datetime.now() - datetime.timedelta(hours=PRECHECK_RED_TTL_H)).isoformat(timespec="seconds")
+    return {h: r for h, r in rec.items() if isinstance(r, dict) and str(r.get("at", "")) >= cut}
+
+
+def attributed_failure(verdict):
+    """True only for a `fail` verdict that names a real failing test (a pytest `file::test` or a vitest `file > test`
+    id): a timeout, `rc=N`, an npm failure or a crash says nothing about the PR's own code and is never recorded."""
+    return (verdict.startswith("fail") and not verdict.startswith("fail known-red")
+            and ("::" in verdict or " > " in verdict))
+
+
+def precheck_red_key(n):
+    """`<head>:<merge sha>` of PR n, the tree the pre-check ran on; "" when GitHub gave no usable merge ref."""
+    merge, head, skip = pr_merge_info(n)
+    return "" if skip or not merge or not head else f"{head}:{merge[:12]}"
+
+
+TESTED = {}      # {pr: (head, merge sha)} the targeted pre-check actually ran on, set by targeted_one (#267)
+
+
+def precheck_red_record(n, verdict):
+    """Remember that PR n at this head+merge failed its targeted pre-check on a named test, so the same tree is not
+    run again by a `--build` (#267). The read-modify-write is under one lock, with the evidence directory kept."""
+    if not attributed_failure(verdict) or n not in TESTED:
+        return
+    key = "{}:{}".format(TESTED[n][0], TESTED[n][1][:12])
+    ej = EJECTIONS.get(n) or {}
+    entry = {"pr": n, "verdict": verdict[:300], "at": datetime.datetime.now().isoformat(timespec="seconds"),
+             "evidence": ej.get("evidence", ""), "tags": ej.get("tags", [])}
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        lk = open(PRECHECK_RED_FILE.with_suffix(".lock"), "a", encoding="utf-8")
+    except OSError as e:
+        return print(f"WARNING: #{n}: the known-red record was not written ({e.__class__.__name__})", file=sys.stderr)
+    with lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        rec = precheck_red_read()
+        rec[key] = entry
+        try:
+            pc().write_atomic(PRECHECK_RED_FILE, json.dumps(rec))
+        except OSError as e:       # only a skip optimisation is lost: the pre-check result itself stands
+            print(f"WARNING: #{n}: the known-red record was not written ({e.__class__.__name__})", file=sys.stderr)
+
+
+def known_red_verdict(n):
+    """`fail known-red ...` (and the SKIPPED line, with its evidence) when PR n's current head+merge already failed
+    the pre-check on a named test, else "". The record is also an ejection entry, so the stack state keeps it."""
+    key = precheck_red_key(n)
+    rec = precheck_red_read().get(key) if key else None
+    if not rec:
+        return ""
+    ev = rec.get("evidence") or ""
+    print(f"SKIPPED #{n}: head {key[:9]} already failed the targeted pre-check ({rec['verdict']}); evidence "
+          f"{(rec.get('tags') or ['-'])[-1]} {ev or '-'}; record {PRECHECK_RED_FILE.name}, no re-run until a new head")
+    v = f"fail known-red {key[:9]}: {rec['verdict']}"
+    EJECTIONS[n] = merge_ejection(EJECTIONS.get(n), {"verdict": v, "block": [], "evidence": ev,
+                                                      "tags": list(rec.get("tags") or [])})
+    return v
+
+
+def probe_hosts(probe_single=False):
+    """([passing hosts, least loaded first], [reason per refused host]) of every configured pre-check host, each asked
+    the same guard (#268). One configured host is not probed: the guard inside its own script is the check. A host
+    that cannot be reached counts as refused, named by its ordinal only."""
+    hosts = precheck_hosts()
+    if len(hosts) == 1 and not probe_single:
+        return hosts, []
+    ok, why = [], []
+    try:
+        for i, h in enumerate(hosts, 1):
+            _HOST.entry = h
+            rc, out = guard_one()
+            load = re.search(r"^@@LOAD (\S+) (\d+)", out, re.M)
+            busy = parse_precheck(out)["busy"]
+            if rc == 0 and not busy:
+                ok.append((float(load.group(1)) / max(1, int(load.group(2))) if load else 0.0, h))
+            else:
+                why.append(f"host {i}: " + (busy[0].strip() if busy else f"unreachable (rc={rc})"))
+    finally:
+        _HOST.entry = None
+    return [h for _, h in sorted(ok, key=lambda x: x[0])], why
+
+
+def guard_one():
+    """(rc, output) of the busy guard on this thread's host; a timeout is an unreachable host (rc 255)."""
+    try:
+        return ssh_run(guard_script(), PRECHECK_GUARD_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return 255, "timed out"
+
+
+def abort_of(e):
+    """(exit code, text) of what stopped a worker: a die's SystemExit keeps its code (its text is already printed)."""
+    if isinstance(e, SystemExit):
+        return (e.code if isinstance(e.code, int) and e.code else 1), f"exit code {e.code}"
+    return 1, f"{type(e).__name__}: {e}"
+
+
+def raise_aborted(aborts, unfinished):
+    """Leave the pre-check with the first abort's code; every member without a verdict is named (a refusal)."""
+    n, code, msg = sorted(aborts)[0]
+    print(f"PRECHECK ABORTED at #{n}: {scrub(msg)}; members without a verdict: {unfinished}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def run_on_hosts(hosts, nums, skip_known_red=False):
+    """{pr: verdict}: the members dealt round-robin over `hosts` (least loaded first), one worker thread per host, each
+    host working its members one at a time. A verdict line names the host's ordinal when there are several."""
+    res, aborts, lock = {}, [], threading.Lock()
+
+    def one(k, n):
+        v = known_red_verdict(n) if skip_known_red else ""
+        v = v or targeted_one(n)
+        with lock:
+            res[n] = v
+            print(f"#{n}: {v}" + (f" [host {k + 1} of {len(hosts)}]" if len(hosts) > 1 else ""))
+        precheck_red_record(n, v)       # after the verdict is set: a failed write cannot lose it
+
+    def work(k, mine):
+        _HOST.entry = hosts[k]
+        for n in mine:
+            try:
+                one(k, n)
+            except BaseException as e:      # a SystemExit (die) in a worker thread would be lost: carry it out
+                aborts.append((n, *abort_of(e)))      # list.append is atomic
+                return
+    threads = [threading.Thread(target=work, args=(k, nums[k::len(hosts)])) for k in range(len(hosts))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if aborts:
+        raise_aborted(aborts, [m for m in nums if m not in res])
+    return {n: res[n] for n in nums}
+
+
+def targeted_run(nums, skip_known_red=False):
+    """{pr: verdict}. The members are spread over the pre-check hosts that pass the guard; the run is refused only when
+    every host is busy or unreachable (#268). A single host is one code path: one host, one worker."""
     _, miss = precheck_env()
     if miss:
         precheck_unreachable("missing environment " + ", ".join(miss))
-    res = {}
-    for n in nums:
-        res[n] = targeted_one(n)
-        print(f"#{n}: {res[n]}")
-    return res
+    hosts, why = probe_hosts()
+    if not hosts:
+        refuse_busy(scrub("; ".join(why)))
+    for w in why:
+        print(f"note: pre-check {scrub(w)}; the members go to the other host(s)")
+    return run_on_hosts(hosts, list(nums), skip_known_red)
 
 
 def cmd_precheck_targeted(nums):
+    """Standalone: always runs the tests (a known-red record is never a verdict here, only a --build's shortcut)."""
     return 3 if any(v.startswith("fail") for v in targeted_run(nums).values()) else 0
 
 
 def drop_targeted_failures(ok):
     """--build --precheck-targeted: run the targeted pre-check, drop failing members (DROPPED line), keep the rest."""
-    res = targeted_run([n for n, _ in ok])
+    res = targeted_run([n for n, _ in ok], skip_known_red=True)
     for n, v in res.items():
         if v.startswith("fail"):
             print(f"DROPPED #{n}: precheck {v}")
@@ -3835,7 +4114,8 @@ def new_stack_state(steps, bases, on, flags):
             "tip": steps[-1]["merge_sha"], "tip_tree": steps[-1]["tree"], "branch": f"stack/{sid}", "run_id": None,
             "landed": [], "ours": stack_ours([x["pr"] for x in steps]), "base_tree": base_tree, "parent": on,
             "verifies_partial": untested_since(), "diff_base": diff_base, "precheck": precheck,
-            "short_check": targeted, "ejections": ejections_state()}
+            "short_check": targeted, "ejections": ejections_state(),
+            **({"targeted_skipped": TARGETED_SKIP[0]} if TARGETED_SKIP[0] else {})}
 
 
 def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=()):
@@ -4173,12 +4453,67 @@ def retry_unfinished_retire(sid, st):
     retire_under_lock(go)
 
 
+GHOST_AFTER = env_int("STACK_LAND_GHOST_AFTER", 600)   # seconds a dispatched run may sit queued with zero jobs (#266)
+
+
+def run_is_ghost(st, status):
+    """True when the stack's run is `queued`, has no job at all, and is older than GHOST_AFTER (#266: GitHub never
+    created its jobs, so it can never conclude). An unreadable age or job count is never a ghost."""
+    if status != "queued":
+        return False
+    rid = st["run_id"]
+    rc, made, _ = gh_api(f"repos/{REPO}/actions/runs/{rid}", "--jq", ".created_at")
+    rc2, jobs, _ = gh_api(f"repos/{REPO}/actions/runs/{rid}/jobs?per_page=1", "--jq", ".total_count")
+    try:
+        born = datetime.datetime.fromisoformat(made.strip().replace("Z", "+00:00"))
+        age = (datetime.datetime.now(datetime.timezone.utc) - born).total_seconds()
+        return not rc and not rc2 and int(jobs.strip()) == 0 and age > GHOST_AFTER
+    except ValueError:
+        return False
+
+
+GHOST_NOT_QUEUED = "has not been queued yet"      # GitHub's answer for a run it never created jobs for (#266)
+
+
+def ghost_is_gone(rid, answers):
+    """True when run `rid` can no longer conclude: re-read after both cancels it is neither queued nor running, or a
+    cancel answered the known `not queued yet` text. An unreadable run is not gone: the stack stays."""
+    if any(GHOST_NOT_QUEUED in a for a in answers):
+        return True
+    rc, out, _ = gh_api(f"repos/{REPO}/actions/runs/{rid}", "--jq", ".status")
+    return not rc and out.strip() not in ("", "queued", "in_progress", "waiting", "pending", "requested")
+
+
+def retire_ghost(sid):
+    """Cancel, then force-cancel, a ghost run (both answers logged), record `ghost_run` and retire the stack with the
+    reason `ghost run <id>` so its members are buildable again (#266). Under the stack lock."""
+    def go():
+        st = load(sid)
+        rid = st["run_id"]
+        answers = []
+        for verb in ("cancel", "force-cancel"):
+            rc, out, err = gh_api(f"repos/{REPO}/actions/runs/{rid}/{verb}", "-X", "POST")
+            answers.append((out or err).strip())
+            print(f"  ghost run {rid}: {verb} -> rc={rc} {answers[-1][:160]}")
+        if not ghost_is_gone(rid, answers):
+            print(f"WARNING: ghost run {rid} is still queued after cancel and force-cancel; stack {sid} is KEPT",
+                  file=sys.stderr)
+            return
+        st["ghost_run"] = rid
+        save(st)
+        warn_out(retire_stack(st, stack_tips(st), f"ghost run {rid}"))
+        print(f"stack {sid} retired: ghost run {rid} (queued with no jobs for over {GHOST_AFTER}s)")
+    retire_under_lock(go)
+
+
 def cmd_status(sid):
     st = load(sid)
     if not st.get("run_id"):
         retry_unfinished_retire(sid, st)
         die("stack has no recorded run id")
     status, concl, sha, url = run_info(st)
+    if run_is_ghost(st, status):
+        retire_ghost(sid)
     tip = "tip" if sha == st["tip"] else "NOT the recorded tip " + st["tip"][:9]
     print(f"stack {sid}: run {st['run_id']} {status}/{concl or '-'} at {sha[:9]} ({tip}) "
           f"PRs {[s['pr'] for s in st['prs']]}")
@@ -4252,13 +4587,13 @@ def member_gates(st, only=None, reconcile=True, green=False):
 
 
 # an unfinished satellite older than this (from run_started_at) stops blocking (notice); the observed maximum is 46 min
-SATELLITE_MAX_AGE_S = float(os.environ.get("STACK_LAND_SATELLITE_MAX_AGE_S", "3600"))
+SATELLITE_MAX_AGE_S = env_float("STACK_LAND_SATELLITE_MAX_AGE_S", 3600)
 SATELLITE_PENDING_RC = 75       # exit code of "satellite pending, retry" (unfinished / unreadable; EX_TEMPFAIL), not a refusal (1)
 SATELLITE_RED = ("failure", "timed_out")
 SATELLITE_RUN_JQ = (".workflow_runs[]|[.id,.workflow_id,.name,.path,.status,(.conclusion//\"\"),.html_url,"
                     "(.run_started_at//.created_at)]|@tsv")
 _REFERENCE_MEMO = {}            # (stack id, base_tree) -> reference_stack result (definite results only)
-SATELLITE_REF_SCAN = int(os.environ.get("STACK_LAND_SATELLITE_REF_SCAN", "20"))   # landed candidates ancestry-checked
+SATELLITE_REF_SCAN = env_int("STACK_LAND_SATELLITE_REF_SCAN", 20)   # landed candidates ancestry-checked
 _SATELLITE_MEMO = {}            # (tip, reference sha) -> result: the gate runs once per land attempt, notices print once
 
 
@@ -5495,6 +5830,36 @@ def partial_plan(order, files_by_pr, jobs, landed=(), coverage="", churn=()):
     return "", culprits, landable
 
 
+def partial_blockers(order, files_by_pr, jobs, culprits, landed=()):
+    """{pr: [(file, source)]} for every non-culprit member `partial_plan` holds back (#263): the exact files it shares
+    with a failure (`named by <job>`) or with a culprit's own changes (`culprit #N`), so a refusal always says why."""
+    named = {}
+    for j in jobs:
+        for fl in j["who"].values():
+            for f in fl:
+                named.setdefault(f, j["name"])
+    out = {}
+    for n in order:
+        if n in culprits or n in landed:
+            continue
+        mine = set(files_by_pr.get(n, ()))
+        hits = [(f, f"named by {named[f]}") for f in sorted(mine & set(named))]
+        hits += [(f, f"culprit #{c}") for c in culprits for f in sorted(mine & set(files_by_pr.get(c, ())))]
+        if hits:
+            out[n] = hits
+    return out
+
+
+def print_partial_blockers(st, culprits, jobs, files):
+    """One line per held-back member: its overlapping files and where each overlap comes from (#263)."""
+    for n, hits in partial_blockers([s["pr"] for s in st["prs"]], files, jobs, culprits, st.get("landed", [])).items():
+        print(f"  HELD #{n}: " + "; ".join(f"{f} ({src})" for f, src in hits[:PARTIAL_BLOCKER_LINES]) +
+              (f"; +{len(hits) - PARTIAL_BLOCKER_LINES} more" if len(hits) > PARTIAL_BLOCKER_LINES else ""))
+
+
+PARTIAL_BLOCKER_LINES = env_int("STACK_LAND_PARTIAL_BLOCKER_LINES", 10)   # overlapping files named per held member
+
+
 def run_jobs(st):
     """[(id, name, conclusion)] of ALL jobs of the stack run; None when unreadable."""
     rc, out, _ = gh_api(f"repos/{REPO}/actions/runs/{st['run_id']}/jobs?per_page=100", "--paginate", "--jq",
@@ -5754,7 +6119,7 @@ def problem_is_transient(problem):
     return bool(TRANSIENT_PROBLEM_RE.search(problem or "")) and not reason_is_verdict(problem)
 
 
-PARTIAL_MAX_TRIES = int(os.environ.get("STACK_LAND_PARTIAL_MAX_TRIES", "3"))   # failed attempts before `refused`
+PARTIAL_MAX_TRIES = env_int("STACK_LAND_PARTIAL_MAX_TRIES", 3)   # failed attempts before `refused`
 
 
 def finish_partial(st, culprits, problem, bad=()):
@@ -5841,7 +6206,8 @@ def cmd_land_partial(sid):
         print(f"  {j['name']} [{j['conclusion']}]: " + ("; ".join(f"#{n}: {', '.join(fl)}" for n, fl in
                                                          sorted(j["who"].items())) or "UNATTRIBUTED"))
     if why or not landable:
-        refuse_partial(st, why or "every member is a culprit or touches a failing file")
+        print_partial_blockers(st, culprits, jobs, files)
+        refuse_partial(st, why or "every member is a culprit or touches a failing file (see the HELD lines)")
     return land_partial(st, culprits, landable, jobs)
 
 
@@ -6138,7 +6504,7 @@ def warn_out(warns):
 
 
 # A red run nobody re-runs, splits or supersedes would keep its stack/* branch forever: after this long it retires.
-RETIRE_GRACE_HOURS = float(os.environ.get("STACK_RETIRE_GRACE_HOURS", "24"))
+RETIRE_GRACE_HOURS = env_float("STACK_RETIRE_GRACE_HOURS", 24)
 
 
 def run_ended_at(st):
@@ -6363,10 +6729,6 @@ def direct_main_ci_why(sha):
         f"main red at {sha[:9]} (latest ci.yml run: {concl})"
 
 
-def main_ci_ok(sha):
-    return not main_ci_why(sha)
-
-
 def need_branch(st, why, refuse=None):
     """What needs a stack's own branch (`why`) dies with a named message when a retire already deleted it, naming the
     recorded tip and the restore command. An unreadable remote is left to the caller's own git call."""
@@ -6466,8 +6828,10 @@ def build_parser():
     g.add_argument("--split", metavar="ID", help="bisect a red stack, one step per call")
     g.add_argument("--precheck-only", metavar="REF", help="run the sidepiece pre-check on a branch/sha, build nothing")
     ap.add_argument("--precheck-targeted", action="store_true", help="targeted pre-check of the PRs' own tests on "
-                    "sidepiece (fetch into the existing mirror, no clone or venv build): alone, or with --build to "
-                    "drop failing members (#157)")
+                    "the pre-check host(s) (SIDE_TEST_HOSTS spreads members over several): alone it always runs the "
+                    "tests; with --build it is the default (#264) and drops failing members (#157)")
+    ap.add_argument("--no-precheck-targeted", metavar="REASON", help="with --build: skip the targeted pre-check, which "
+                    "is on by default (#264); loud line, REASON recorded in the stack state")
     ap.add_argument("--cleanup", action="store_true", help="with --split: delete the stack and probe branches")
     ap.add_argument("--preflight", action="store_true", help="per-PR gate = pre-flight tier only (the default, "
                     "a no-op; PR_COORDINATOR_PREFLIGHT=0 restores the legacy gate)")
@@ -6522,7 +6886,24 @@ def plan_build_pass(a):
     beside = inflight_members([st for st in running if st["id"] != a.on]) + inflight_members(pending, red=True)
     if a.plan:
         return cmd_plan(a.prs, a.max, beside)
-    return cmd_build(a.prs, a.max, a.dry_run, a.precheck and not a.no_precheck, a.precheck_targeted, a.on, beside)
+    return cmd_build(a.prs, a.max, a.dry_run, a.precheck and not a.no_precheck, targeted_wanted(a), a.on, beside)
+
+
+TARGETED_SKIP = [""]      # the reason --no-precheck-targeted was given, recorded in the stack state (#264)
+
+
+def targeted_wanted(a):
+    """#264: --build runs the targeted pre-check unless `--no-precheck-targeted REASON` opts out (loudly, recorded);
+    `--precheck-targeted` stays accepted and is then a no-op."""
+    why = a.no_precheck_targeted
+    if why is None:
+        return True
+    if not why.strip():
+        die("--no-precheck-targeted needs a reason: the skip is recorded in the stack state")
+    TARGETED_SKIP[0] = why.strip()
+    print(f"!!! TARGETED PRE-CHECK SKIPPED by --no-precheck-targeted: {TARGETED_SKIP[0]!r} (recorded in the stack "
+          "state); a failing member test will cost a full stack run", file=sys.stderr)
+    return False
 
 
 def check_land_flags(a):
@@ -6547,6 +6928,10 @@ def dispatch(ap, a):
     if not (a.plan or a.build or a.status or a.land or a.split or a.precheck_only or a.precheck_targeted):
         ap.error("one of --plan --build --status --land --split --precheck-only --precheck-targeted is required")
     check_land_flags(a)
+    if a.no_precheck_targeted is not None and not a.build:
+        die("--no-precheck-targeted goes with --build")
+    if a.no_precheck_targeted is not None and a.precheck_targeted:
+        die("--precheck-targeted and --no-precheck-targeted contradict each other: give one")
     if a.precheck_targeted and not a.build:
         if not a.prs:
             die("give PR numbers")
