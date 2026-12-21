@@ -1906,15 +1906,21 @@ def _restore_scratch(head):
         git("checkout", "-q", "--detach", head)
 
 
-def _fetch_parents(parents):
-    """Bring parent commits the scratch clone lacks (and the history to find a merge base when it is shallow) from
-    origin before the recompute, so a missing object or a shallow clone is never mistaken for a conflict (#280).
-    Best effort: what stays unreadable is reported precisely by the caller."""
-    missing = [p for p in parents if git("cat-file", "-e", f"{p}^{{commit}}")[0]]
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _fetch_parents(shas):
+    """Bring commits the scratch clone lacks (and the history to find a merge base when it is shallow) from origin
+    before the recompute, so a missing object or a shallow clone is never mistaken for a conflict (#280). Only full
+    40-hex SHAs are used (anything else is skipped and then fails closed). Bounded by GIT_DEADLINE (#174)."""
+    shas = [x for x in shas if SHA_RE.fullmatch(x)]
+    limit = git_timeout(None)
+    step = GIT_STEP_TIMEOUT if limit is None else min(GIT_STEP_TIMEOUT, limit)
+    missing = [x for x in shas if git("cat-file", "-e", "--", f"{x}^{{commit}}")[0]]
     if missing:
-        git("fetch", "-q", "origin", *missing, timeout=GIT_STEP_TIMEOUT)
+        git("fetch", "-q", "origin", "--", *missing, timeout=step)
     if git("rev-parse", "--is-shallow-repository")[1] == "true":
-        git("fetch", "-q", "--unshallow", "origin", timeout=GIT_STEP_TIMEOUT)
+        git("fetch", "-q", "--unshallow", "origin", timeout=step)
 
 
 def sync_merge_why(sha, parents):
