@@ -160,6 +160,17 @@ name, exists under `~/.claude/scripts` or `~/.claude/state` (not `state/4e-artif
 `scripts/` for duplicate names and needs no install; run it before every PR that touches `scripts/`
 (this repo has no CI workflow yet to run it).
 
+## side-test
+
+`scripts/side-test` runs targeted tests of an owner branch on a test host. Its target (`SIDE_TEST_HOST`,
+`SIDE_TEST_USER`, `SIDE_TEST_KEY`, and every other `SIDE_TEST_*` variable) comes from the environment or, when the
+environment has none, from one `NAME=value` config file outside the repo (`$SIDE_TEST_CONFIG`, else
+`$CLAUDE_CONFIG_DIR/side-test.env`, else `~/.claude/side-test.env`). Its venv installs what CI installs for the
+backend suite (`requirements-ci.txt`, `requirements-ci-test.txt`). The uploaded tree is the provenance-checked sha's
+tree and is given a minimal git history on the host (a base commit at `origin/main`, a head commit), so tests that
+call `git ls-files` or `git merge-base HEAD origin/main` run; the host refuses to run anything if HEAD's tree id is
+not the checked sha's.
+
 ## The landing loop and the ledger tunnel
 
 Installed with the rest of `scripts/` (the symlink above). Nothing about a host or an account is in the repo; everything

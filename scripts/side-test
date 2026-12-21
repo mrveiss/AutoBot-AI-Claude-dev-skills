@@ -19,13 +19,23 @@ rebase and amend of a fork commit all look "local" there, so it is not used); (c
 reachable from refs/remotes/<non-origin>/* or refs/pull/*; (4) every commit carries the owner's author email (last
 layer only). Known limit: a local attacker who forges refs/remotes/origin/* itself is out of scope.
 
-Environment (nothing about the host lives in this repo):
+The uploaded tree is the checked sha's tree and nothing else, but it is given a minimal git history on the host: a
+`base` commit holding the merge base's tree (the sha's tree with the branch's own diff reversed) with refs/remotes/
+origin/main on it, and a `head` commit holding the sha's tree. `git ls-files`, `git merge-base HEAD origin/main` and
+`git diff origin/main...HEAD` then work, as in a checkout. The host verifies HEAD's tree id is the checked sha's tree
+id before any test runs, so what runs is still exactly the provenance-checked content (#102).
+
+Environment (nothing about the host lives in this repo). Every variable below may instead be set, one `NAME=value`
+per line, in ONE config file outside the repo: $SIDE_TEST_CONFIG, else $CLAUDE_CONFIG_DIR/side-test.env, else
+~/.claude/side-test.env. A variable in the environment wins over the file (#107).
   SIDE_TEST_HOST, SIDE_TEST_USER, SIDE_TEST_KEY   required: ssh target and identity file
   SIDE_TEST_OWNER_EMAIL   owner author email (default: `git config user.email` of the worktree)
   SIDE_TEST_OWNER_REPO    owner/name of the repository origin must be (default mrveiss/AutoBot-AI)
   SIDE_TEST_MAX_FILES     test-file cap per run (default 25)
   SIDE_TEST_TIMEOUT       seconds before pytest is killed (default 900)
-  SIDE_TEST_REQS          space-separated requirements files in the repo (default autobot-backend/requirements.txt)
+  SIDE_TEST_REQS          space-separated requirements files in the repo (default: what CI installs for the backend
+                          suite, requirements-ci.txt requirements-ci-test.txt)
+  SIDE_TEST_PIP_ARGS      extra `pip install` arguments (default: the CPU torch index and --prefer-binary, as CI)
   SIDE_TEST_ROOT          base dir on the sidepiece (default side-test, relative to the remote home)
 """
 import hashlib, json, os, re, shlex, subprocess, sys, uuid
@@ -41,10 +51,38 @@ class Refused(Exception):
     pass
 
 
+def config_path():
+    explicit = os.environ.get("SIDE_TEST_CONFIG")
+    if explicit:
+        return Path(explicit)
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "side-test.env"
+
+
+def config_values():
+    """{NAME: value} of the config file; {} when it does not exist. A line that is not `NAME=value` is refused by
+    name and number, never skipped."""
+    path = config_path()
+    if not path.is_file():
+        return {}
+    out = {}
+    for no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, eq, value = line.partition("=")
+        if not eq or not re.fullmatch(r"SIDE_TEST_[A-Z_]+", name.strip()):
+            raise Refused(f"{path}:{no}: expected SIDE_TEST_<NAME>=<value>")
+        out[name.strip()] = value.strip().strip("'\"")
+    return out
+
+
 def env(name, default=None):
-    v = os.environ.get(name, default)
+    """The environment, else the config file, else `default`; a name set nowhere without a default is refused."""
+    v = os.environ.get(name)
     if v is None:
-        raise Refused(f"{name} is not set (see the header of this script)")
+        v = config_values().get(name, default)
+    if v is None:
+        raise Refused(f"{name} is not set (environment or {config_path()}; see the header of this script)")
     return v
 
 
@@ -183,8 +221,9 @@ def resolve_targets(wt, args, limit):
 
 
 def req_hash(wt, reqs):
+    """Keyed on the requirement files and the tracked constraints/*.txt, as setup-python-suite keys its venv."""
     h = hashlib.sha256()
-    for r in reqs:
+    for r in [*reqs, *sorted(git(wt, "ls-files", "constraints/*.txt").split())]:
         h.update(r.encode() + b"\0" + git(wt, "show", f"HEAD:{r}").encode("utf-8"))
     return h.hexdigest()[:16]
 
@@ -205,29 +244,79 @@ def rpath(*parts):
     return '"$HOME"/' + "/".join(shlex.quote(p) for p in parts)
 
 
-def remote_script(root, bdir, venv_key, reqs, files, timeout):
+# what setup-python-suite installs for the backend suite (the same pair stack-land VENV_SH installs)
+DEFAULT_REQS = "requirements-ci.txt requirements-ci-test.txt"
+DEFAULT_PIP_ARGS = "--extra-index-url https://download.pytorch.org/whl/cpu --prefer-binary"   # CPU torch, as CI
+
+
+def git_setup_script(patch, tree):
+    """Remote, inside the uploaded tree: a minimal history so `git ls-files`, `git merge-base HEAD origin/main` and
+    `git diff origin/main...HEAD` work (#102). `base` holds the merge base's tree (the uploaded tree with the branch's
+    own diff `patch` reversed), refs/remotes/origin/main points at it, `head` holds the uploaded tree. HEAD's tree id
+    must be `tree`, the provenance-checked sha's, or nothing runs: what the tests see is exactly that content."""
+    q, commit = shlex.quote, "git -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --allow-empty"
+    bad = 'echo "side-test: the uploaded tree does not match the branch diff: refusing"'
+    forward = f"git apply --whitespace=nowarn {patch} && git add -A -f"
+    return "\n".join([
+        'command -v git >/dev/null || { echo "side-test: git is not installed on the host" >&2; exit 2; }',
+        "git init -q && git config user.name side-test && git config user.email side-test@localhost",
+        f"[ ! -s {patch} ] || git apply -R --whitespace=nowarn {patch} || {{ {bad} >&2; exit 2; }}",
+        f"git add -A -f && {commit} -m base && git update-ref refs/remotes/origin/main HEAD",
+        f"[ ! -s {patch} ] || {{ {forward}; }} || {{ {bad} >&2; exit 2; }}",
+        f"{commit} -m head",
+        f'[ "$(git rev-parse {q("HEAD^{tree}")})" = {q(tree)} ] || {{ echo "side-test: the uploaded tree is not the '
+        'checked sha\'s tree (export-ignore or a content filter?): refusing" >&2; exit 2; }',
+    ])
+
+
+def remote_script(root, bdir, venv_key, reqs, files, timeout, tree, pip_args=DEFAULT_PIP_ARGS):
     """The remote script, built only from shlex-quoted values. `bdir` is this run's own work dir (removed on exit)."""
     venv, work = rpath(root, "venvs", venv_key), rpath(root, "work", bdir)
-    tmp = rpath(root, "venvs", f"{venv_key}.tmp-{bdir}")      # per run: two runs never build in one directory
-    pip = f"{tmp}/bin/pip install -q"
+    tmp, patch = rpath(root, "venvs", f"{venv_key}.tmp-{bdir}"), rpath(root, "work", f"{bdir}.patch")
+    pip = f"{tmp}/bin/pip install -q {pip_args}"     # per run: two runs never build in one directory
     installs = " && ".join(   # relative paths in a requirements file (-e ../pkg) resolve from its own directory
         f"(cd {work}/{shlex.quote(str(Path(r).parent))} && {pip} -r {shlex.quote(Path(r).name)})" for r in reqs)
     return "\n".join([
         "set -eu",
-        f"cleanup() {{ rm -rf {work} {tmp}; }}; trap cleanup EXIT",
+        f"cleanup() {{ rm -rf {work} {tmp} {patch}; }}; trap cleanup EXIT",
         f"[ -x {venv}/bin/python ] || {{ rm -rf {tmp} && python3 -m venv {tmp} && "
         f"{pip} pytest pytest-asyncio && {installs} && "
         f"{{ mv -T {tmp} {venv} || [ -x {venv}/bin/python ]; }}; }}",   # no half-built venv; a racing run is fine
         f"cd {work}",
+        git_setup_script(patch, tree),
         f"timeout {int(timeout)} {venv}/bin/python -m pytest -q -p no:cacheprovider "
         f'{" ".join(shlex.quote(f) for f in files)} 2>&1 | tail -n {SUMMARY_LINES}; exit "${{PIPESTATUS[0]}}"',
     ])
 
 
+def history_patch(wt, sha):
+    """The branch's own diff (merge base -> sha) as a binary patch, for git_setup_script."""
+    base = git(wt, "merge-base", BASE, sha).strip()
+    r = subprocess.run(["git", "-C", str(wt), "diff", "--binary", "--no-renames", base, sha], capture_output=True)
+    if r.returncode:
+        raise Refused(f"git diff {base[:9]}..{sha[:9]} failed: {r.stderr.decode('utf-8', 'replace')[:200]}")
+    return r.stdout
+
+
 def upload(wt, root, bdir, sha):
-    """Copy tracked files at the checked sha (never a re-resolved HEAD) to this run's own dir.
-    Nothing is pushed anywhere; a failed upload removes it."""
-    work = rpath(root, "work", bdir)
+    """Copy tracked files at the checked sha (never a re-resolved HEAD) to this run's own dir, and the branch's own
+    diff beside it (the host builds its minimal history from the two). Nothing is pushed anywhere; a failed upload
+    removes both."""
+    work, patch = rpath(root, "work", bdir), rpath(root, "work", f"{bdir}.patch")
+    prep = (f"cleanup() {{ rc=$?; [ $rc -eq 0 ] || rm -rf {work} {patch}; }}; trap cleanup EXIT; "
+            f"mkdir -p {work} && tar -x -C {work} && cat > {patch}")
+    arc = subprocess.Popen(["git", "-C", str(wt), "archive", sha], stdout=subprocess.PIPE)
+    rc = subprocess.run([*ssh_base(), f"tar_to() {{ {prep}; }}; tar_to"], stdin=arc.stdout).returncode
+    arc.stdout.close()
+    if rc or arc.wait():
+        raise Refused(f"upload failed (ssh rc={rc})")
+
+
+def upload(wt, root, bdir, sha):
+    """Copy tracked files at the checked sha (never a re-resolved HEAD) to this run's own dir, and the branch's own
+    diff beside it (the host builds its minimal history from the two). Nothing is pushed anywhere; a failed upload
+    removes both."""
+    work, patch = rpath(root, "work", bdir), rpath(root, "work", f"{bdir}.patch")
     prep = (f"cleanup() {{ rc=$?; [ $rc -eq 0 ] || rm -rf {work}; }}; trap cleanup EXIT; "
             f"mkdir -p {work} && tar -x -C {work}")
     arc = subprocess.Popen(["git", "-C", str(wt), "archive", sha], stdout=subprocess.PIPE)
@@ -235,6 +324,10 @@ def upload(wt, root, bdir, sha):
     arc.stdout.close()
     if rc or arc.wait():
         raise Refused(f"upload failed (ssh rc={rc})")
+    rc = subprocess.run([*ssh_base(), f"cat > {patch}"], input=history_patch(wt, sha)).returncode
+    if rc:
+        subprocess.run([*ssh_base(), f"rm -rf {work} {patch}"])
+        raise Refused(f"upload of the branch diff failed (ssh rc={rc})")
 
 
 def run(argv):
@@ -247,9 +340,11 @@ def run(argv):
     wt = Path(pos[0]).resolve()
     sha = check_authors(wt)
     files = resolve_targets(wt, pos[1:], int(env("SIDE_TEST_MAX_FILES", "25")))
-    reqs = env("SIDE_TEST_REQS", "autobot-backend/requirements.txt").split()
+    reqs = env("SIDE_TEST_REQS", DEFAULT_REQS).split()
     root, bdir = env("SIDE_TEST_ROOT", "side-test"), f"{branch_dir(wt)}-{uuid.uuid4().hex[:8]}"
-    script = remote_script(root, bdir, req_hash(wt, reqs), reqs, files, int(env("SIDE_TEST_TIMEOUT", "900")))
+    tree = git(wt, "rev-parse", f"{sha}^{{tree}}").strip()          # the checked sha's tree: the host verifies it
+    script = remote_script(root, bdir, req_hash(wt, reqs), reqs, files, int(env("SIDE_TEST_TIMEOUT", "900")), tree,
+                           env("SIDE_TEST_PIP_ARGS", DEFAULT_PIP_ARGS))
     print(f"side-test: {len(files)} test file(s) from {bdir}", flush=True)
     if dry:
         print("\n".join(files))

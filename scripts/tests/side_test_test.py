@@ -15,6 +15,7 @@ def load():
 
 ST = load()
 REAL_GIT = ST.git
+REAL_REQ_HASH = ST.req_hash
 TRACKED = ["a/x.py", "a/x_test.py", "a/y.py", "a/test_z.py", "repo_tests/r_test.py", "d/one_test.py", "d/two_test.py"]
 BOT = ST.BOT_EMAIL
 CHECKED_SHA = "c0ffee0123456789"
@@ -30,7 +31,8 @@ class FakeGit(unittest.TestCase):
         ST.check_provenance = lambda wt, branch: self.provenance(branch)
         self.addCleanup(setattr, ST.subprocess, "run", subprocess.run)
         ST.subprocess.run = self.run_ssh
-        os.environ.update(SIDE_TEST_HOST="h", SIDE_TEST_USER="u", SIDE_TEST_KEY="k", SIDE_TEST_OWNER_EMAIL="me@x")
+        os.environ.update(SIDE_TEST_HOST="h", SIDE_TEST_USER="u", SIDE_TEST_KEY="k", SIDE_TEST_OWNER_EMAIL="me@x",
+                          SIDE_TEST_CONFIG="/nonexistent/side-test.env")     # a developer's own config never leaks in
 
     def git(self, wt, *a, check=True):
         if a[0] == "diff":
@@ -41,6 +43,8 @@ class FakeGit(unittest.TestCase):
             return "\n".join(self.log)
         if a[:2] == ("remote", "get-url"):
             return self.origin
+        if a[0] == "rev-parse" and a[1].endswith("^{tree}"):
+            return "tree-of-" + a[1][:-len("^{tree}")]
         return "main"
 
     def provenance(self, branch):
@@ -108,8 +112,11 @@ class Authors(FakeGit):
 
         self.addCleanup(setattr, ST.subprocess, "Popen", subprocess.Popen)
         ST.subprocess.Popen = Arc
-        ST.upload(".", "root", "bdir", CHECKED_SHA)
+        with mock.patch.object(ST, "history_patch", return_value=b"") as hp:
+            ST.upload(".", "root", "bdir", CHECKED_SHA)
         self.assertEqual(argv[-2:], ["archive", CHECKED_SHA])
+        self.assertEqual(hp.call_args.args[1], CHECKED_SHA)           # the diff is the checked sha's too
+        self.assertEqual(len(self.ssh), 2)                           # the archive, then the branch diff
 
     def test_owner_only_passes(self):
         self.log = ["a1|me@x|p1", "b2|ME@x|p1"]
@@ -335,14 +342,14 @@ class Config(FakeGit):
             ST.run(["."])
 
     def test_remote_script_times_out_and_names_files(self):
-        s = ST.remote_script("r", "br", "abc", ["req.txt"], ["a/x_test.py"], 60)
+        s = ST.remote_script("r", "br", "abc", ["req.txt"], ["a/x_test.py"], 60, "t")
         self.assertIn("timeout 60", s)
         self.assertIn("-m pytest -q", s)
         self.assertIn("a/x_test.py", s)
         self.assertIn("trap cleanup EXIT", s)
 
     def test_remote_script_quotes_every_value_and_keeps_home_outside_the_quotes(self):
-        s = ST.remote_script("r o'ot", "b;rm -rf ~", "k$(x)", ["d ir/req.txt"], ["a b/x_test.py; id"], 60)
+        s = ST.remote_script("r o'ot", "b;rm -rf ~", "k$(x)", ["d ir/req.txt"], ["a b/x_test.py; id"], 60, "t")
         self.assertIn("\"$HOME\"/'r o'\"'\"'ot'/venvs/'k$(x)'", s)
         self.assertIn("'b;rm -rf ~'", s)
         self.assertIn("'a b/x_test.py; id'", s)
@@ -350,8 +357,8 @@ class Config(FakeGit):
         self.assertNotIn("\"$HOME/", s)                 # never `$HOME/<unquoted value>` inside double quotes
 
     def test_venv_build_dir_is_per_run(self):
-        a = ST.remote_script("r", "br-1", "key", ["q.txt"], ["a_test.py"], 60)
-        b = ST.remote_script("r", "br-2", "key", ["q.txt"], ["a_test.py"], 60)
+        a = ST.remote_script("r", "br-1", "key", ["q.txt"], ["a_test.py"], 60, "t")
+        b = ST.remote_script("r", "br-2", "key", ["q.txt"], ["a_test.py"], 60, "t")
         self.assertIn("venvs/key.tmp-br-1", a)
         self.assertNotIn("key.tmp-br-1", b)
         self.assertNotIn("'key.tmp'", a)
@@ -381,6 +388,168 @@ class Config(FakeGit):
             ST.run([".", "a/x_test.py"])
             ST.run([".", "a/x_test.py"])
         self.assertEqual(len(set(dirs)), 2)
+
+
+class ConfigFile(FakeGit):
+    """#107: the target and every other SIDE_TEST_* variable may come from one config file outside the repo."""
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = Path(self.tmp.name) / "side-test.env"
+        os.environ["SIDE_TEST_CONFIG"] = str(self.cfg)
+        for k in ("SIDE_TEST_HOST", "SIDE_TEST_USER", "SIDE_TEST_KEY"):
+            del os.environ[k]
+
+    def test_a_session_with_no_environment_reaches_the_configured_host(self):
+        self.cfg.write_text("# the one target\nSIDE_TEST_HOST=h1\nSIDE_TEST_USER = u1\nSIDE_TEST_KEY='/k1'\n",
+                            encoding="utf-8")
+        self.assertEqual(ST.ssh_base(), ["ssh", "-i", "/k1", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+                                         "u1@h1"])
+
+    def test_the_environment_overrides_the_file(self):
+        self.cfg.write_text("SIDE_TEST_HOST=from-file\nSIDE_TEST_USER=u\nSIDE_TEST_KEY=k\n", encoding="utf-8")
+        os.environ["SIDE_TEST_HOST"] = "from-env"
+        self.addCleanup(os.environ.pop, "SIDE_TEST_HOST", None)
+        self.assertEqual(ST.ssh_base()[-1], "u@from-env")
+
+    def test_no_file_and_no_environment_is_refused_naming_both(self):
+        with self.assertRaisesRegex(ST.Refused, r"SIDE_TEST_\w+ is not set \(environment or .*side-test.env"):
+            ST.ssh_base()
+
+    def test_a_malformed_line_is_refused_by_number_never_skipped(self):
+        self.cfg.write_text("SIDE_TEST_HOST=h\nnot a setting\n", encoding="utf-8")
+        with self.assertRaisesRegex(ST.Refused, r"side-test.env:2: expected SIDE_TEST_<NAME>=<value>"):
+            ST.config_values()
+
+    def test_only_side_test_names_are_read(self):
+        self.cfg.write_text("PATH=/evil\n", encoding="utf-8")
+        with self.assertRaises(ST.Refused):
+            ST.config_values()
+
+    def test_the_default_path_follows_the_claude_config_dir(self):
+        del os.environ["SIDE_TEST_CONFIG"]
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/cfg"}):
+            self.assertEqual(ST.config_path(), Path("/cfg/side-test.env"))
+
+
+class Requirements(FakeGit):
+    """#107: with no SIDE_TEST_REQS the venv gets what CI installs for the backend suite (test-only packages too)."""
+    def test_the_default_set_is_the_ci_backend_set_with_the_test_requirements(self):
+        self.assertEqual(ST.DEFAULT_REQS.split(), ["requirements-ci.txt", "requirements-ci-test.txt"])
+        seen = []
+        os.environ.pop("SIDE_TEST_REQS", None)
+        with mock.patch.object(ST, "req_hash", lambda wt, reqs: seen.append(reqs) or "h"):
+            ST.run([".", "a/x_test.py", "--dry"])
+        self.assertEqual(seen, [["requirements-ci.txt", "requirements-ci-test.txt"]])
+
+    def test_the_install_uses_the_ci_index_args_and_an_override_wins(self):
+        s = ST.remote_script("r", "b", "k", ["requirements-ci.txt"], ["a_test.py"], 60, "t")
+        self.assertIn("pip install -q --extra-index-url https://download.pytorch.org/whl/cpu --prefer-binary", s)
+        self.assertIn("pip install -q --only-binary=:all: -r", ST.remote_script("r", "b", "k", ["q.txt"], ["a"], 1,
+                                                                                "t", "--only-binary=:all:"))
+
+    def test_the_venv_key_covers_the_tracked_constraints(self):
+        calls = []
+        listing = "constraints/a.txt\nconstraints/b.txt"
+        with mock.patch.object(ST, "git", lambda wt, *a, **k: calls.append(a) or listing):
+            REAL_REQ_HASH(".", ["requirements-ci.txt"])
+        self.assertIn(("show", "HEAD:constraints/b.txt"), calls)
+
+
+def real_git(repo, *a):
+    r = subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                       capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+class GitHistory(unittest.TestCase):
+    """#102, real git: the uploaded tree gets a history in which ls-files, merge-base and diff against origin/main work,
+    and its content is exactly the checked sha's."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo, self.work = Path(self.tmp.name) / "repo", Path(self.tmp.name) / "work"
+        self.repo.mkdir()
+        real_git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "keep.py").write_text("1\n", encoding="utf-8")
+        (self.repo / "gone.py").write_text("x\n", encoding="utf-8")
+        (self.repo / "same.py").write_text("same\n", encoding="utf-8")
+        real_git(self.repo, "add", "-A")
+        real_git(self.repo, "commit", "-q", "-m", "m0")
+        self.base = real_git(self.repo, "rev-parse", "HEAD")
+        real_git(self.repo, "update-ref", "refs/remotes/origin/main", self.base)
+        real_git(self.repo, "checkout", "-q", "-b", "topic")
+        (self.repo / "new_test.py").write_text("def test_a():\n    pass\n", encoding="utf-8")
+        (self.repo / "keep.py").write_text("2\n", encoding="utf-8")
+        (self.repo / "bin.dat").write_bytes(bytes(range(256)))
+        (self.repo / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        (self.repo / "run.sh").chmod(0o755)
+        (self.repo / "gone.py").unlink()
+        real_git(self.repo, "add", "-A")
+        real_git(self.repo, "commit", "-q", "-m", "topic work")
+        self.sha = real_git(self.repo, "rev-parse", "HEAD")
+
+    def stage(self, tamper=""):
+        self.work.mkdir()
+        arc = subprocess.run(["git", "-C", str(self.repo), "archive", self.sha], capture_output=True, check=True)
+        subprocess.run(["tar", "-x", "-C", str(self.work)], input=arc.stdout, check=True)
+        patch = Path(self.tmp.name) / "patch"
+        patch.write_bytes(ST.history_patch(self.repo, self.sha))
+        if tamper:
+            (self.work / tamper).write_text("tampered\n", encoding="utf-8")
+        tree = real_git(self.repo, "rev-parse", f"{self.sha}^{{tree}}")
+        return subprocess.run(["bash", "-c", "set -eu\n" + ST.git_setup_script(shlex_q(patch), tree)], cwd=self.work,
+                              capture_output=True, text=True)
+
+    def test_git_commands_work_and_see_the_branchs_own_diff(self):
+        r = self.stage()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(real_git(self.work, "merge-base", "HEAD", "origin/main"),
+                         real_git(self.work, "rev-parse", "origin/main"))
+        self.assertEqual(sorted(real_git(self.work, "ls-files").split()),
+                         ["bin.dat", "keep.py", "new_test.py", "run.sh", "same.py"])
+        self.assertEqual(sorted(real_git(self.work, "diff", "--name-only", "origin/main...HEAD").split()),
+                         ["bin.dat", "gone.py", "keep.py", "new_test.py", "run.sh"])
+        self.assertEqual(real_git(self.work, "show", "origin/main:gone.py"), "x")      # the merge base's own tree
+
+    def test_the_uploaded_content_is_exactly_the_checked_shas_tree(self):
+        self.stage()
+        self.assertEqual(real_git(self.work, "rev-parse", "HEAD^{tree}"),
+                         real_git(self.repo, "rev-parse", "topic^{tree}"))
+
+    def test_a_file_the_branch_diff_contradicts_is_refused_before_any_test(self):
+        r = self.stage(tamper="keep.py")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("does not match the branch diff", r.stderr)
+
+    def test_a_tree_that_differs_from_the_checked_sha_is_refused_before_any_test(self):
+        r = self.stage(tamper="same.py")                 # a file the branch does not touch: only the tree id sees it
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("the uploaded tree is not the checked sha's tree", r.stderr)
+
+    def test_a_branch_with_no_diff_still_gets_a_history(self):
+        real_git(self.repo, "checkout", "-q", "main")
+        self.sha = self.base
+        r = self.stage()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(real_git(self.work, "merge-base", "HEAD", "origin/main"),
+                         real_git(self.work, "rev-parse", "origin/main"))
+        self.assertEqual(real_git(self.work, "rev-parse", "HEAD^{tree}"),
+                         real_git(self.work, "rev-parse", "origin/main^{tree}"))
+
+    def test_the_patch_is_built_from_the_checked_sha_against_the_merge_base(self):
+        seen = []
+        real = subprocess.run
+        with mock.patch.object(ST.subprocess, "run", lambda cmd, **k: seen.append(cmd) or real(cmd, **k)):
+            ST.history_patch(self.repo, self.sha)
+        diff = next(c for c in seen if "diff" in c)
+        self.assertEqual(diff[-2:], [self.base, self.sha])
+
+
+def shlex_q(path):
+    import shlex
+    return shlex.quote(str(path))
 
 
 if __name__ == "__main__":
