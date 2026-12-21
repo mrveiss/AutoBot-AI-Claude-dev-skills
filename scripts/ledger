@@ -208,11 +208,39 @@ def _worktree_dir(ident: str, paths):
     return next((p for p in paths if (p.name == ident or str(p) == ident) and p.exists()), None)
 
 
-def _worktree_exists(ident: str) -> bool:
-    """True when a worktree of the repository is `ident` (directory name or full path) and its directory exists. Fails
-    closed: when git cannot answer, the directory is assumed to exist (#84)."""
+def _claim_path(ident: str) -> str:
+    """Absolute path to record on a worktree claim: `ident` itself when it is a path, else the listed worktree of that
+    name (also when its directory is not there yet); '' when unknown. Decides "missing" on disk later (#84)."""
+    if os.path.isabs(ident):
+        return ident
+    return next((str(p) for p in _worktree_paths() or [] if p.name == ident), "")
+
+
+GONE = "gone"
+
+
+def _locate(ident: str, path: str = ""):
+    """(Path, "") when the worktree directory is found; (None, GONE) when it is known to be missing; (None, reason)
+    when this directory cannot tell. A recorded `path` is decided on disk alone: a directory present but absent from
+    `git worktree list` is not missing. Without one, the repository is LEDGER_REPO_ROOT's, else the current directory's:
+    absent from that list is then unknown, never missing (#84)."""
+    if path:
+        return (Path(path), "") if Path(path).exists() else (None, GONE)
     paths = _worktree_paths()
-    return True if paths is None else _worktree_dir(ident, paths) is not None
+    if paths is None:
+        return None, "git could not list the worktrees"
+    found = _worktree_dir(ident, paths)
+    if found:
+        return found, ""
+    if WORKTREE_REPO_ROOT:
+        return None, GONE
+    return None, "the claim records no path and this directory's repository does not list it; set LEDGER_REPO_ROOT"
+
+
+def _worktree_exists(ident: str, path: str = "") -> bool:
+    """False only when the worktree directory is known to be missing; an unknown answer counts as present, so the
+    caller fails closed (#84)."""
+    return _locate(ident, path)[1] != GONE
 
 
 def _git_in(path, *args):
@@ -238,18 +266,10 @@ def _unpushed(path) -> str:
     return f"branch {branch} is not pushed at its local head ({head[:9]}; remote {remote[:9] or 'none'})"
 
 
-def _unsafe_to_take(ident: str) -> str:
-    """'' when a worktree can change hands without losing work: it is clean AND its branch is pushed with the remote at
-    the local head. A dirty tree is never takeable, whatever its push state: uncommitted work lives nowhere else.
-    Otherwise why not (owner decision 2026-12-21 on #84). Fails closed: unreadable state is a reason."""
-    if not _worktree_exists(ident):
-        return ""
-    paths = _worktree_paths()
-    if paths is None:
-        return "git could not list the worktrees"
-    path = _worktree_dir(ident, paths)
-    if path is None:
-        return "the worktree directory vanished while it was checked"
+def _unsafe_to_take(path) -> str:
+    """'' when the worktree at `path` can change hands without losing work: it is clean AND its branch is pushed with
+    the remote at the local head. A dirty tree is never takeable, whatever its push state: uncommitted work lives
+    nowhere else. Otherwise why not (owner decision 2026-12-21 on #84). Fails closed: unreadable state is a reason."""
     rc, status, err = _git_in(path, "status", "--porcelain")
     if rc:
         return f"git status failed ({err[:80]})"
@@ -258,25 +278,29 @@ def _unsafe_to_take(ident: str) -> str:
     return _unpushed(path)
 
 
+def _refused(a, prev, last, why):
+    how = "released" if last.get("released") else "lapsed"
+    return (f"{a.kind} {a.id}: claim by {prev} {how} {when(last.get('released') or last.get('lapsed'))} but {prev} "
+            f"is still alive and the worktree is not safe to take: {why}; ask {prev} to push or commit it, "
+            "or --steal REASON with their agreement")
+
+
 def _lapsed_takeover(r, a, mine) -> tuple:
     """(refusal, prev) for a claim over a lapsed or released worktree claim (#84, owner decision 2026-12-21: takeable).
-    `prev` is the previous owner to name in the ledger. A previous owner who is still alive with the directory present
-    gets the take-over only after the worktree is checked: clean, or branch pushed with remote == local head. A
-    directory that no longer exists has nothing to lose: taken over without asking. A previous owner that is dead is
-    taken over UNCHECKED by design (orphan rule): the session is gone, so the successor must finish its work, dirty or
-    not."""
+    `prev` is the previous owner to name in the ledger. A previous owner that is dead is taken over UNCHECKED by design
+    (orphan rule): the session is gone, so the successor finishes its work, dirty or not, directory present or not. A
+    live one gets the take-over only after the worktree is checked: clean and pushed at the local head. Its directory
+    missing is a refusal too (it may claim before `git worktree add`), as is one this cwd cannot locate."""
     last = _last_owner(r, a.kind, a.id) if a.kind == "worktree" and not a.steal else {}
     prev = last.get("owner", "")
-    if not prev or prev == mine:
-        return "", ""
-    if not _worktree_exists(a.id):
-        return "", prev
-    if alive(r, prev) == "alive" and (why := _unsafe_to_take(a.id)):
-        how = "released" if last.get("released") else "lapsed"
-        return (f"{a.kind} {a.id}: claim by {prev} {how} {when(last.get('released') or last.get('lapsed'))} but {prev} "
-                f"is still alive and the worktree is not safe to take: {why}; ask {prev} to push or commit it, "
-                "or --steal REASON with their agreement"), prev
-    return "", prev
+    if not prev or prev == mine or alive(r, prev) != "alive":
+        return "", prev if prev != mine else ""
+    path = last.get("path", "")
+    if not _worktree_exists(a.id, path):
+        return _refused(a, prev, last, "its directory is missing (the owner may not have created it yet)"), prev
+    loc, why = _locate(a.id, path)
+    why = why if loc is None else _unsafe_to_take(loc)
+    return (_refused(a, prev, last, why), prev) if why else ("", prev)
 
 
 def cmd_claim(r, a):
@@ -292,11 +316,13 @@ def cmd_claim(r, a):
     since = cur.get("since", t) if cur.get("owner") == mine else t
     ttl = seconds(a.ttl)
     note = a.note or cur.get("note", "")
-    r.hset(key, mapping={"owner": mine, "note": note, "since": since, "heartbeat": t, "ttl": ttl})
+    path = (_claim_path(a.id) if a.kind == "worktree" else "") or cur.get("path", "")
+    extra = {"path": path} if path else {}
+    r.hset(key, mapping={"owner": mine, "note": note, "since": since, "heartbeat": t, "ttl": ttl, **extra})
     r.expire(key, ttl)
     last = _last_key(key)
     r.delete(last)
-    r.hset(last, "owner", mine)
+    r.hset(last, mapping={"owner": mine, **extra})
     r.expire(last, max(LAPSE_MEMORY_S, ttl))
     stolen = bool(cur) and cur.get("owner") != mine
     before = cur.get("owner") if stolen else prev
@@ -319,7 +345,8 @@ def cmd_release(r, a):
     lkey = f"lg:last:{a.kind}:{a.id}"
     r.delete(lkey)
     if a.kind == "worktree":                   # only a worktree claim is takeable after a release (#84): keep its owner
-        r.hset(lkey, mapping={"owner": mine, "released": now(), "lapsed": now()})   # lapsed set: a release is no expiry
+        keep = {"path": cur["path"]} if cur.get("path") else {}
+        r.hset(lkey, mapping={"owner": mine, "released": now(), "lapsed": now(), **keep})
         r.expire(lkey, LAPSE_MEMORY_S)
     ev(r, "release", kind=a.kind, id=a.id, owner=mine)
     print(f"{a.kind} {a.id}: released")

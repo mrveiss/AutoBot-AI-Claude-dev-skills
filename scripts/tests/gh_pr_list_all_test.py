@@ -76,3 +76,14 @@ class BranchRefreshAll(unittest.TestCase):
             res = subprocess.run(["bash", str(SCRIPTS / "branch-refresh-all"), "--apply"], env=env,
                                  capture_output=True, text=True, timeout=60)
         self.assertEqual(res.returncode, 1)
+
+    def test_a_failed_ls_remote_exits_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, body in (("gh", "echo '[]'\n"), ("git", "exit 128\n")):
+                f = Path(tmp) / name
+                f.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
+                f.chmod(f.stat().st_mode | stat.S_IXUSR)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}
+            res = subprocess.run(["bash", str(SCRIPTS / "branch-refresh-all"), "--apply"], env=env,
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 1)

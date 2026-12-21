@@ -2,7 +2,7 @@
 previous owner is alive and the directory exists only after the worktree is checked: clean, or its branch pushed with
 the remote at the local head. The take-over names the previous owner in the ledger; a lapse records one `expire`
 event; an owner that is gone loses the claim. Fake redis for the claim paths; real git for the safety check."""
-import argparse, contextlib, importlib.machinery, importlib.util, io, shutil, subprocess, sys, tempfile, time
+import argparse, os, contextlib, importlib.machinery, importlib.util, io, shutil, subprocess, sys, tempfile, time
 import types, unittest
 from pathlib import Path
 from unittest import mock
@@ -47,13 +47,16 @@ class Lapse(unittest.TestCase):
     def setUp(self):
         self.r = FakeR()
         self.unsafe = ""                       # _unsafe_to_take also answers "" for a directory that is gone
-        patch = mock.patch.object(LG, "_unsafe_to_take", lambda ident: self.unsafe)
+        patch = mock.patch.object(LG, "_unsafe_to_take", lambda *a: self.unsafe)
         patch.start()
         self.addCleanup(patch.stop)
         self.exists = True
-        patch2 = mock.patch.object(LG, "_worktree_exists", lambda ident: self.exists)
+        patch2 = mock.patch.object(LG, "_worktree_exists", lambda *a: self.exists)
         patch2.start()
         self.addCleanup(patch2.stop)
+        patch3 = mock.patch.object(LG, "_locate", lambda *a: (Path("/x"), ""))
+        patch3.start()
+        self.addCleanup(patch3.stop)
         self.addCleanup(setattr, LG, "AS", None)
         claim(self.r, "owner")
         self.r.h.pop("lg:claim:worktree:wt")   # the TTL lapses
@@ -77,9 +80,15 @@ class Lapse(unittest.TestCase):
         self.assertEqual(self.r.hget("lg:claim:worktree:wt", "owner"), "other")
         self.assertEqual((self.r.events[-1]["type"], self.r.events[-1]["prev"]), ("claim", "owner"))
 
-    def test_a_missing_directory_is_taken_over_even_with_a_live_owner(self):
+    def test_a_missing_directory_with_a_live_owner_is_refused(self):
         self.r.kv["lg:alive:owner"] = str(time.time())
-        self.exists, self.unsafe = False, "dirty"
+        self.exists = False
+        rc, out = claim(self.r, "other")
+        self.assertEqual(rc, 1)
+        self.assertIn("directory is missing", out)
+
+    def test_a_missing_directory_with_a_dead_owner_is_taken_over(self):
+        self.exists = False                                   # no beat for "owner"
         rc, out = claim(self.r, "other")
         self.assertEqual(rc, 0)
         self.assertIn("taken over from owner by other", out)
@@ -202,28 +211,59 @@ class UnsafeToTake(unittest.TestCase):
 
     def test_a_clean_worktree_pushed_at_its_local_head_is_safe(self):
         self.git("push", "-q", "origin", "feat", cwd=self.wt)
-        self.assertEqual(LG._unsafe_to_take("wt-live"), "")
+        self.assertEqual(LG._unsafe_to_take(self.wt), "")
 
     def test_a_clean_but_unpushed_worktree_is_not_safe(self):
-        self.assertIn("branch feat is not pushed", LG._unsafe_to_take("wt-live"))
+        self.assertIn("branch feat is not pushed", LG._unsafe_to_take(self.wt))
 
     def test_a_dirty_worktree_is_never_safe_whatever_its_push_state(self):
         (self.wt / "f.txt").write_text("work", encoding="utf-8")
-        self.assertEqual(LG._unsafe_to_take("wt-live"), "it has uncommitted changes")        # unpushed
+        self.assertEqual(LG._unsafe_to_take(self.wt), "it has uncommitted changes")        # unpushed
         self.git("push", "-q", "origin", "feat", cwd=self.wt)
-        self.assertEqual(LG._unsafe_to_take("wt-live"), "it has uncommitted changes")        # pushed at the local head
+        self.assertEqual(LG._unsafe_to_take(self.wt), "it has uncommitted changes")        # pushed at the local head
 
     def test_a_clean_worktree_pushed_behind_its_local_head_is_not_safe(self):
         self.git("push", "-q", "origin", "feat", cwd=self.wt)
         self.git("commit", "-q", "--allow-empty", "-m", "local only", cwd=self.wt)
-        self.assertIn("not pushed at its local head", LG._unsafe_to_take("wt-live"))
+        self.assertIn("not pushed at its local head", LG._unsafe_to_take(self.wt))
 
     def test_a_clean_worktree_with_an_unreadable_remote_is_not_safe(self):
         self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"))
-        self.assertIn("remote could not be read", LG._unsafe_to_take("wt-live"))
+        self.assertIn("remote could not be read", LG._unsafe_to_take(self.wt))
 
-    def test_a_missing_directory_has_nothing_to_lose(self):
-        self.assertEqual(LG._unsafe_to_take("no-such-worktree"), "")
+class Locate(unittest.TestCase):
+    """_locate/_lapsed_takeover against real git: "missing" is decided on disk from the recorded path; a cwd that
+    cannot list the worktree never reads as missing (#84)."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.other = self.tmp / "other-repo"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.other)], check=True, capture_output=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.other)                                       # a cwd in another repo
+        patch = mock.patch.object(LG, "WORKTREE_REPO_ROOT", "")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_recorded_path_present_on_disk_is_not_missing_whatever_git_lists(self):
+        d = self.tmp / "wt-live"
+        d.mkdir()
+        self.assertEqual(LG._locate("wt-live", str(d)), (d, ""))
+        self.assertTrue(LG._worktree_exists("wt-live", str(d)))
+
+    def test_a_recorded_path_gone_from_disk_is_missing(self):
+        self.assertFalse(LG._worktree_exists("wt-live", str(self.tmp / "nope")))
+
+    def test_wrong_cwd_without_a_recorded_path_is_unknown_never_missing(self):
+        loc, why = LG._locate("wt-live")
+        self.assertIsNone(loc)
+        self.assertNotEqual(why, LG.GONE)
+        self.assertIn("LEDGER_REPO_ROOT", why)
+        self.assertTrue(LG._worktree_exists("wt-live"))
+
+    def test_claim_records_the_absolute_path(self):
+        self.assertEqual(LG._claim_path(str(self.tmp / "x")), str(self.tmp / "x"))
+        self.assertEqual(LG._claim_path("not-listed"), "")
 
 
 if __name__ == "__main__":
