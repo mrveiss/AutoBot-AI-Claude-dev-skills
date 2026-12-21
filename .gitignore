@@ -7,3 +7,6 @@
 # Python bytecode
 __pycache__/
 *.pyc
+
+# claude plugin eval raw output (timestamped run dirs); the dated summary .md stays tracked
+plugins/autobot-dev-skills/evals/results/*/
