@@ -22,6 +22,8 @@
                                                and the repo_tests/ guards ONCE on the stack tip (#196): a red guard
                                                is attributed per member merge step, one red on the base ejects
                                                nobody, a guard timeout / missing dependency is INFRA (exit 4)
+  stack-land --precheck-only REF [--paths T..] sidepiece: pre-check a branch/sha, no PR; with --paths run exactly the
+                                               named test files (missing path / zero collected = exit 3) (#210)
   stack-land --status ID                       stack run status + failing jobs (+ which PRs touch what, when red)
   stack-land --split ID                        red stack: bisect by prefix sub-stacks (one CI run per probe, one step
                                                per call), land the green prefix, label the culprit `ci-red`, name
@@ -1881,11 +1883,19 @@ def note(msg):
 
 
 def _merge_tree(other, main_p):
-    """Tree of the clean merge of `other` and `main_p` in the scratch repo, or None (conflict / git failure)."""
-    if git("checkout", "-q", "--detach", other)[0] or git("merge", "--no-ff", "--no-commit", main_p)[0]:
-        return None
-    rc, tree, _ = git("write-tree")
-    return tree if not rc and tree else None
+    """(tree, "") of the clean merge of `other` and `main_p` in the scratch repo, else ("", precise cause): an
+    unreadable parent, a real conflict (with its paths), or the git failure text (#280)."""
+    rc, _, err = git("checkout", "-q", "--detach", other)
+    if rc:
+        return "", f"cannot check out parent {other[:9]}: {err[:200] or 'unreadable object'}"
+    rc, _, err = git("merge", "--no-ff", "--no-commit", main_p)
+    if rc:
+        paths = git("diff", "--name-only", "--diff-filter=U")[1].split()
+        if paths:
+            return "", "the clean merge of its parents has a real conflict in " + ", ".join(paths[:5])
+        return "", f"the merge of its parents cannot be computed: {err[:200] or 'git merge failed'}"
+    rc, tree, err = git("write-tree")
+    return (tree, "") if not rc and tree else ("", f"write-tree failed: {err[:200]}")
 
 
 def _restore_scratch(head):
@@ -1896,19 +1906,37 @@ def _restore_scratch(head):
         git("checkout", "-q", "--detach", head)
 
 
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _fetch_parents(shas):
+    """Bring commits the scratch clone lacks (and the history to find a merge base when it is shallow) from origin
+    before the recompute, so a missing object or a shallow clone is never mistaken for a conflict (#280). Only full
+    40-hex SHAs are used (anything else is skipped and then fails closed). Bounded by GIT_DEADLINE (#174)."""
+    shas = [x for x in shas if SHA_RE.fullmatch(x)]
+    limit = git_timeout(None)
+    step = GIT_STEP_TIMEOUT if limit is None else min(GIT_STEP_TIMEOUT, limit)
+    missing = [x for x in shas if git("cat-file", "-e", "--", f"{x}^{{commit}}")[0]]
+    if missing:
+        git("fetch", "-q", "origin", "--", *missing, timeout=step)
+    if git("rev-parse", "--is-shallow-repository")[1] == "true":
+        git("fetch", "-q", "--unshallow", "origin", timeout=step)
+
+
 def sync_merge_why(sha, parents):
     """"" when `sha` is a pure main sync, else the reason it is not (fail closed on any git failure)."""
     if len(parents) != 2:
         return f"{sha[:9]} is not a 2-parent merge"
+    _fetch_parents([sha, *parents])
     main_p = next((p for p in reversed(parents) if git("merge-base", "--is-ancestor", p, "origin/main")[0] == 0), None)
     if not main_p:
         return f"{sha[:9]}: no parent is on origin/main (or a parent object is missing)"
     other = parents[0] if main_p == parents[1] else parents[1]
     rc, head, _ = git("rev-parse", "HEAD")
-    merged = _merge_tree(other, main_p)
+    merged, cause = _merge_tree(other, main_p)
     _restore_scratch(head if not rc else "")
-    if merged is None:
-        return f"{sha[:9]}: the clean merge of its parents conflicts or cannot be computed"
+    if cause:
+        return f"{sha[:9]}: {cause}"
     rc, theirs, _ = git("rev-parse", f"{sha}^{{tree}}")
     if rc or not theirs:
         return f"{sha[:9]}: its tree is unreadable"
@@ -2824,20 +2852,34 @@ def evidence_pending(st):
     return any(r.get("tags") for r in (st.get("ejections") or {}).values())
 
 
-def run_precheck(ref, st=None, short=False):
+def precheck_script(paths, short, st):
+    """The remote part 2 of a pre-check: the named files (#210), the short-check selection (#194), or the default."""
+    members = len(st["prs"]) if st else 1
+    base = (st or {}).get("diff_base") or (st or {}).get("base", "")
+    if paths is not None:
+        return paths_run_script(paths, members)
+    return short_check_run_script(base, members) if short else precheck_run_script(members, base)
+
+
+def precheck_verdict(res, who, short, paths):
+    """Print the verdict of the run that precheck_script built; True when green."""
+    if paths is not None:
+        return paths_report(res)
+    return (short_check_report if short else precheck_report)(res, who)
+
+
+def run_precheck(ref, st=None, short=False, paths=None):
     """Pre-check `ref` on sidepiece. True when green, False when red; exits 4 when sidepiece cannot be used.
-    short=True runs CI's short-check selection (dev-skills #194) instead of repo_tests + the api-wiring audit."""
+    short=True runs CI's short-check selection (dev-skills #194) instead of repo_tests + the api-wiring audit;
+    paths=[..] runs exactly those test files (#210)."""
     _, miss = precheck_env()
     if miss:
         precheck_unreachable("missing environment " + ", ".join(miss))
     tag = f"{re.sub(r'[^A-Za-z0-9._-]', '_', ref)[:40]}-{uuid.uuid4().hex[:8]}"
     t0 = time.time()
-    members = len(st["prs"]) if st else 1
-    base = (st or {}).get("diff_base") or (st or {}).get("base", "")
-    run = short_check_run_script(base, members) if short else precheck_run_script(members, base)
     try:
         setup = precheck_setup_script(ref, tag, services=not short)
-        rc, out = ssh_run(setup + run, PRECHECK_TIMEOUT * 2 + PRECHECK_SSH_SLACK)
+        rc, out = ssh_run(setup + precheck_script(paths, short, st), PRECHECK_TIMEOUT * 2 + PRECHECK_SSH_SLACK)
     except subprocess.TimeoutExpired:
         precheck_unreachable("the pre-check timed out")
     res = parse_precheck(out)
@@ -2848,7 +2890,7 @@ def run_precheck(ref, st=None, short=False):
     if res["setup"]:
         die("PRECHECK FAILED (sidepiece setup): " + "; ".join(res["setup"]), 3)
     who = attribute(res, member_files(st), short, tip_files(st) if st.get("tip") else None) if st else {}
-    ok = (short_check_report if short else precheck_report)(res, who)
+    ok = precheck_verdict(res, who, short, paths)
     warn_remote(res)
     if not ok:
         eject_precheck(st, res, who)
@@ -2879,8 +2921,65 @@ def precheck_reachable():
     refuse_busy("; ".join(why))
 
 
-def cmd_precheck_only(ref):
-    return 0 if run_precheck(ref) else 3
+def cmd_precheck_only(ref, paths=None):
+    """--precheck-only REF [--paths P..]: no paths = repo_tests + the api-wiring audit (unchanged); with paths = exactly
+    the named test files (#210). Exit 0 green, 3 red or a setup failure."""
+    if paths is not None:
+        bad = bad_test_paths(paths)
+        if bad:
+            die("PRECHECK FAILED (setup): --paths " + bad, 3)
+    return 0 if run_precheck(ref, paths=paths) else 3
+
+
+def bad_test_paths(paths):
+    """"" when every --paths entry is a plain repo-relative path, else the reason (an empty, absolute or escaping
+    path is a setup failure, never a pass)."""
+    if not paths:
+        return "needs at least one test path"
+    for p in paths:
+        if not p.strip() or p.startswith(("/", "-")) or ".." in p.split("/") or "\n" in p:
+            return f"entry {p!r} is empty or not a plain repo-relative path"
+    return ""
+
+
+def paths_run_script(paths, members=1):
+    """Remote part 2 for `--precheck-only REF --paths`: runs exactly the named files, one pytest session per top-level
+    root (the SLM root on $SLM_PY, as the targeted pre-check does), with the same @@PYTEST/@@FAIL/@@PTAIL/@@EVID/@@FBLK
+    markers and red-log evidence retention. A path that does not exist, or a root that collects zero tests (pytest rc
+    5), is a setup failure (exit 3), never green (#210)."""
+    q = shlex.quote
+    return fblk_function(members) + f'''E="$R/evidence/${{W##*/}}"; mkdir -p "$BT"; S=$SECONDS
+declare -A GRP; for f in {" ".join(q(p) for p in paths)}; do
+  [ -e "$f" ] || {{ echo "@@SETUP path $f does not exist at the ref"; exit 3; }}
+  g="${{f%%/*}}"; case "$f" in */*) ;; *) g=.;; esac; GRP[$g]+="$f"$'\\n'; done
+RC=0; GI=0; ZERO=""
+for g in $(printf '%s\\n' "${{!GRP[@]}}" | sort); do
+  mapfile -t G < <(printf '%s' "${{GRP[$g]}}"); GI=$((GI+1)); PY=python; [ "$g" = autobot-slm-backend ] && PY="$SLM_PY"
+  GL="$W.$GI.log"; B=$(({PRECHECK_TIMEOUT}-(SECONDS-S))); [ "$B" -gt 0 ] || B=1
+  timeout "$B" nice -n {PRECHECK_NICE} "$PY" -m pytest "${{G[@]}}" -q -p no:cacheprovider --basetemp="$BT/$GI" \\
+    -rfE >"$GL" 2>&1; r=$?
+  grep -E '^(FAILED|ERROR) ' "$GL" | sed 's/^/@@FAIL /'
+  if [ "$r" -eq 5 ]; then ZERO="$ZERO ${{G[*]}}"; r=0; fi
+  if [ "$r" -ne 0 ]; then tail -n {PRECHECK_TAIL} "$GL" | sed "s|^|@@PTAIL |"; mkdir -p "$E" && mv -f "$GL" "$E/"
+  else rm -f "$GL"; fi
+  [ "$r" -gt "$RC" ] && RC=$r
+done
+[ -z "$ZERO" ] || {{ echo "@@SETUP no tests collected from:$ZERO"; exit 3; }}
+echo "@@PYTEST rc=$RC seconds=$((SECONDS-S))"
+[ -d "$E" ] && echo "@@EVID $E" && fblk "$E"/*.log
+[ $RC -eq 0 ]
+'''
+
+
+def paths_report(res):
+    """Print the --paths verdict and, when red, every failing test id and the output tail. True when green."""
+    print(f"precheck @ {res['ref'][:9]}: named test files rc={res['pytest_rc']} "
+          f"({res['seconds'].get('PYTEST', '?')}s)")
+    if res["pytest_rc"] == 0:
+        return True
+    print("PRECHECK FAILED (--paths)")
+    print_failures({**res, "audit_rc": 0})
+    return False
 
 
 # ------------------------------------------------ short-check pre-check (dev-skills #194)
@@ -7148,6 +7247,17 @@ PARTIAL_HELP = ("with --land: land a RED stack partially (owner 2026-12-15). Onl
                 "depends on a culprit can pass the gates here and break main; the stack's tree check is skipped.")
 
 
+def add_precheck_args(ap):
+    """--paths (#210) and the targeted pre-check switches."""
+    ap.add_argument("--paths", nargs="+", metavar="TEST", help="with --precheck-only REF: run exactly these test "
+                    "files on the pre-check host (no PR needed); a missing path or zero collected tests exits 3 (#210)")
+    ap.add_argument("--precheck-targeted", action="store_true", help="targeted pre-check of the PRs' own tests on "
+                    "the pre-check host(s) (SIDE_TEST_HOSTS spreads members over several): alone it always runs the "
+                    "tests; with --build it is the default (#264) and drops failing members (#157)")
+    ap.add_argument("--no-precheck-targeted", metavar="REASON", help="with --build: skip the targeted pre-check, which "
+                    "is on by default (#264); loud line, REASON recorded in the stack state")
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="stack-land", description=__doc__.split("\n\n")[0], epilog=LANDING_RULES_POINTER)
     g = ap.add_mutually_exclusive_group()
@@ -7161,11 +7271,7 @@ def build_parser():
                     "findings-gate) right now, else refused. Merges at each member's own head; marks main untested.")
     g.add_argument("--split", metavar="ID", help="bisect a red stack, one step per call")
     g.add_argument("--precheck-only", metavar="REF", help="run the sidepiece pre-check on a branch/sha, build nothing")
-    ap.add_argument("--precheck-targeted", action="store_true", help="targeted pre-check of the PRs' own tests on "
-                    "the pre-check host(s) (SIDE_TEST_HOSTS spreads members over several): alone it always runs the "
-                    "tests; with --build it is the default (#264) and drops failing members (#157)")
-    ap.add_argument("--no-precheck-targeted", metavar="REASON", help="with --build: skip the targeted pre-check, which "
-                    "is on by default (#264); loud line, REASON recorded in the stack state")
+    add_precheck_args(ap)
     ap.add_argument("--cleanup", action="store_true", help="with --split: delete the stack and probe branches")
     ap.add_argument("--preflight", action="store_true", help="per-PR gate = pre-flight tier only (the default, "
                     "a no-op; PR_COORDINATOR_PREFLIGHT=0 restores the legacy gate)")
@@ -7280,6 +7386,8 @@ def dispatch(ap, a):
     if not (a.plan or a.build or a.status or a.land or a.split or a.precheck_only or a.precheck_targeted):
         ap.error("one of --plan --build --status --land --split --precheck-only --precheck-targeted is required")
     check_land_flags(a)
+    if a.paths is not None and not a.precheck_only:
+        die("--paths goes with --precheck-only REF")
     if a.no_precheck_targeted is not None and not a.build:
         die("--no-precheck-targeted goes with --build")
     if a.no_precheck_targeted is not None and a.precheck_targeted:
@@ -7293,7 +7401,7 @@ def dispatch(ap, a):
     STATE.mkdir(parents=True, exist_ok=True)
     lock = take_lock(a)    # kept open for the whole command: closing it releases the lock
     if a.precheck_only:
-        return cmd_precheck_only(a.precheck_only)
+        return cmd_precheck_only(a.precheck_only, a.paths)
     if a.plan or a.build:
         return dispatch_plan_build(a)
     if a.split:

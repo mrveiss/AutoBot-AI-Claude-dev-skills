@@ -141,6 +141,21 @@ contradictory pair with `--precheck-targeted` is refused). `SIDE_TEST_HOSTS` (wh
 entries) spreads the members over several pre-check hosts; each host runs the same busy guard, and the run is refused
 only when every host is busy or unreachable. Unset, the single `SIDE_TEST_*` host is the one entry.
 
+`stack-land --precheck-only REF --paths TEST [TEST ...]` pre-checks a bare branch or sha (no PR) by running exactly the
+named test files on the pre-check host, one pytest session per top-level root, with the same `@@FAIL`/`@@FBLK` markers
+and the same red-log evidence retention as the targeted pre-check. Exit 0 is green; exit 3 is a failure (the failing
+test ids are printed) or a setup failure: a path missing at the ref, or a root that collects zero tests, is never green.
+Without `--paths` the pre-check is unchanged (repo_tests plus the api-wiring audit).
+
+A bot (`github-actions[bot]`) main-sync merge is accepted as ours only when its tree equals the clean merge of its two
+parents. The scratch repo first fetches any parent it lacks (and unshallows itself), so a missing object is never
+read as a conflict; a refusal names its cause: an unreadable parent, a real conflict with its paths, or the git error.
+
+**Pre-check account install step (#281).** The pre-check starts the `services:` containers of the checkout's `ci.yml`,
+so the account that runs `stack-land` on the pre-check host must pass `docker info`. Add it to the container runtime's
+group, then restart `landing-loop` from a new login: a running loop keeps the groups it started with. Without this every
+build stops with `PRECHECK FAILED (sidepiece setup): no-container-runtime`.
+
 ## Installing the shared scripts
 
 `scripts/` is the only copy of the shared dev tools. The Claude Code config's scripts directory is
