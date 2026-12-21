@@ -6,8 +6,10 @@ Each router skill has case directories `<skill>-fires-N` (a prompt the skill mus
 checks that every skill has at least one of each; it does not run them.
 
 Format source: `claude plugin eval --help` and `claude plugin eval init --bare` (CLI 2.1.353). The layout and
-front matter keys were copied from that scaffold. Unverified: whether the llm grader sees that the Skill
-tool was called; a `tool_used: Skill` grader exists per the help text, but its keys were not confirmed.
+front matter keys were copied from that scaffold. The llm grader does NOT see the Skill tool call (run of
+2026-12-21, CLI 2.1.353, `results/2026-12-21.md`): the trace showed the Skill call in 6/6 `debug-fires-*`
+runs and the judge voted FAIL in all 6. "Fires" cases need a `tool_used: Skill` grader (named in the help
+text; its keys are not confirmed) and a `max_turns` above 3, which every fires run hit.
 
 Never run in CI: a run costs tokens. Run on demand, one skill at a time:
 
