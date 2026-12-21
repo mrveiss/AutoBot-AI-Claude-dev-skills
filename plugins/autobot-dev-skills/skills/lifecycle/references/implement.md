@@ -47,9 +47,7 @@ ledger iam <session> && ledger claim worktree issue-<n> --ttl 168h
 
 ## Step 4 — Implement
 
-**Run sizing (#75):** one issue or PR per agent run. A follow-up round (review fix, CI red) starts a
-FRESH run from a short brief plus the branch state, never a continuation of the finished run.
-Brief the agent to checkpoint at about 60 turns: commit, push, one-paragraph hand-off, stop.
+**Run sizing (#75):** one issue or PR per agent run, follow-ups start a fresh run; see `parallel.md` step 9.
 
 - <8 files: Read → Edit → verify syntax → next file. No subagents (implementer sessions; the merge/review session delegates by model tier).
 - ≥8 files or genuinely parallel work: subagents.

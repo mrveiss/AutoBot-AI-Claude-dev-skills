@@ -1,14 +1,19 @@
 # Skill description evals (#254)
 
-`<skill>.json` holds paired cases for each router skill: `fires` prompts the skill must load for, and `quiet`
-prompts for an adjacent skill that it must stay out of. `scripts/tests/skill_description_lint_test.py` checks
-that every skill has at least one of each; it does not run the evals.
+Each router skill has case directories `<skill>-fires-N` (a prompt the skill must load for) and
+`<skill>-quiet-N` (an adjacent request it must stay out of). A case is the `claude plugin eval` layout:
+`prompt.md` plus `graders/criteria.md` (an `llm` grader). `scripts/tests/skill_description_lint_test.py`
+checks that every skill has at least one of each; it does not run them.
 
-Never run in CI: an eval run costs tokens. Run on demand, once with the plugin and once without:
+Format source: `claude plugin eval --help` and `claude plugin eval init --bare` (CLI 2.1.353). The layout and
+front matter keys were copied from that scaffold. Unverified: whether the llm grader sees that the Skill
+tool was called; a `tool_used: Skill` grader exists per the help text, but its keys were not confirmed.
 
-    claude plugin eval plugins/autobot-dev-skills/evals/<skill>.json
+Never run in CI: a run costs tokens. Run on demand, one skill at a time:
+
+    claude plugin eval plugins/autobot-dev-skills --case '<skill>-*'
 
 Every reported fire rate carries the CLI version (`claude --version`) and the model it ran on; a rate without
-both is not evidence. Record results under `results/` in the form `<date> <CLI version> <model> <skill> <fires>/<n>`.
+both is not evidence. The CLI writes results to `evals/results/` (created by the first run).
 
 Description changes rejected on this evidence go to `rejected-description-changes.md` (append-only).

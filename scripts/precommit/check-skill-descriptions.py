@@ -39,7 +39,7 @@ def problems(path, text):
         out.append(f"{path}: description {len(desc)} chars > {MAX_DESC}")
     if not TRIGGER.search(desc):
         out.append(f"{path}: description has no trigger clause (start with 'Use ...' or say 'use when')")
-    n = text.count("\n") + 1
+    n = len(text.splitlines())
     if n > MAX_LINES:
         out.append(f"{path}: SKILL.md {n} lines > {MAX_LINES}")
     return out

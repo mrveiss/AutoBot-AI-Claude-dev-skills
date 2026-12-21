@@ -1,5 +1,5 @@
 """scripts/precommit/check-skill-descriptions.py (#254): length, trigger clause, line budget, real skills pass."""
-import importlib.util, json, tempfile, unittest
+import importlib.util, unittest
 from pathlib import Path
 
 PATH = Path(__file__).resolve().parents[1] / "precommit" / "check-skill-descriptions.py"
@@ -35,6 +35,11 @@ class Problems(unittest.TestCase):
         out = LINT.problems("p", skill("Use for x.", LINT.MAX_LINES))
         self.assertTrue(any("lines >" in o for o in out))
 
+    def test_line_count_is_lines_not_newlines(self):
+        at_budget = skill("Use for x.", LINT.MAX_LINES - 4)       # 4 frontmatter lines + body = MAX_LINES
+        self.assertEqual(len(at_budget.splitlines()), LINT.MAX_LINES)
+        self.assertEqual(LINT.problems("p", at_budget), [])
+
     def test_folded_description_is_joined(self):
         text = "---\nname: x\ndescription: >\n  Use when\n  folded.\n---\n"
         self.assertEqual(LINT.description(text), "Use when folded.")
@@ -49,9 +54,10 @@ class RealSkills(unittest.TestCase):
 
     def test_every_router_skill_has_a_fires_and_a_quiet_case(self):
         for p in REPO.glob("plugins/*/skills/*/SKILL.md"):
-            cases = json.loads((p.parents[2] / "evals" / f"{p.parent.name}.json").read_text(encoding="utf-8"))
-            kinds = {c["expect"] for c in cases["cases"]}
-            self.assertEqual(kinds, {"fires", "quiet"}, p.parent.name)
+            evals, name = p.parents[2] / "evals", p.parent.name
+            for kind in ("fires", "quiet"):
+                self.assertTrue(list(evals.glob(f"{name}-{kind}-*/prompt.md")), f"{name} {kind}")
+                self.assertTrue(list(evals.glob(f"{name}-{kind}-*/graders/*.md")), f"{name} {kind} graders")
 
 
 if __name__ == "__main__":
