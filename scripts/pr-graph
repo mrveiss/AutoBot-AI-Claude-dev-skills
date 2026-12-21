@@ -5,11 +5,12 @@
 #   pr-graph pr <n>            files of PR n
 #   pr-graph groups            PR groups sharing non-hub files (the same-file rule)
 set -u
+. "$(dirname "$(readlink -f "$0")")/gh-pr-list-all.sh"
 REPO=mrveiss/AutoBot-AI; RC="redis-cli --no-auth-warning -n 15"
 HUB='(ratchet_baseline|known_large|_baseline|CHANGELOG|changelog/|\.session|locales/|/generated/|package-lock|core_routers\.py|ENV_VARS\.md|\.secrets\.baseline|^CLAUDE\.md|^\.github/|env_registry|README\.md)'
 case "${1:-}" in
 sync)
-  open=$(gh pr list --repo $REPO --state open --limit 200 --json number,headRefOid -q '.[]|"\(.number) \(.headRefOid)"')
+  open=$(gh_pr_list_all '.[]|"\(.number) \(.headRefOid)"' --repo $REPO --state open --json number,headRefOid) || exit 1
   for n in $($RC SMEMBERS claude:prs); do grep -q "^$n " <<<"$open" || {
     for f in $($RC SMEMBERS claude:pr:$n:files); do $RC SREM "claude:file:$f" "$n" >/dev/null; done
     $RC DEL claude:pr:$n:files claude:pr:$n:head >/dev/null; $RC SREM claude:prs "$n" >/dev/null; echo "- #$n"; }; done

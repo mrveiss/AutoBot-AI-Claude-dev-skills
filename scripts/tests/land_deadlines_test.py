@@ -514,8 +514,9 @@ class ConflictScanScript(unittest.TestCase):
         self.bin.mkdir()
         self.script = self.root / "conflict-scan"
         shutil.copy(SCRIPTS / "conflict-scan", self.script)
+        shutil.copy(SCRIPTS / "gh-pr-list-all.sh", self.root / "gh-pr-list-all.sh")   # sourced from beside the script
         self.stub(self.root / "ledger", "echo pr 5 owner-x")
-        self.stub(self.bin / "gh", "echo '5 pr-branch'")
+        self.stub(self.bin / "gh", """echo '[{"number":5,"headRefName":"pr-branch"}]'""")
         self.origin = self.make_origin()
         self.decoy = self.root / "caller"
         self.git(self.decoy.parent, "init", "-q", str(self.decoy))
@@ -618,7 +619,7 @@ class ConflictScanScript(unittest.TestCase):
         self.stub(self.bin / "gh", "exec sleep 60")
         r = self.run_scan(CONFLICT_SCAN_GH_TIMEOUT="1")
         self.assertEqual(r.returncode, 3)
-        self.assertIn("gh pr list failed or timed out after 1s", r.stderr)
+        self.assertIn("gh pr list failed, reached its limit or timed out after 1s", r.stderr)
 
 
 if __name__ == "__main__":

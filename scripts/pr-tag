@@ -3,10 +3,13 @@
 # close (or, failing that, the #N issues named in the title). Dry run unless --apply.
 # Never invents: a PR with no linked issue is reported as NO-LINK and left alone.
 set -u
+. "$(dirname "$(readlink -f "$0")")/gh-pr-list-all.sh"
 REPO=mrveiss/AutoBot-AI; APPLY=${1:-}
 SKIP='^(in-progress|blocked|needs-decision|land-next|good first issue|help wanted|duplicate|wontfix|question)$'
-gh pr list --repo $REPO --state open --limit 200 --json number,title,milestone,labels,closingIssuesReferences \
-  -q '.[]|select(.milestone==null or (.labels|length)==0)|"\(.number)\u001f\(.milestone.title // "")\u001f\(.labels|length)\u001f\([.closingIssuesReferences[].number]|map(tostring)|join(","))\u001f\(.title)"' |
+ROW='.[]|select(.milestone==null or (.labels|length)==0)|"\(.number)\u001f\(.milestone.title // "")'
+ROW+='\u001f\(.labels|length)\u001f\([.closingIssuesReferences[].number]|map(tostring)|join(","))\u001f\(.title)"'
+gh_pr_list_all "$ROW" \
+  --repo $REPO --state open --json number,title,milestone,labels,closingIssuesReferences |
 while IFS=$'\u001f' read -r n ms nl closes title; do
   iss=$closes; [ -z "$iss" ] && iss=$(grep -oE '#[0-9]{4,6}' <<<"$title" | tr -d '#' | tr '\n' ',' | sed 's/,$//')
   [ -z "$iss" ] && { echo "#$n NO-LINK (left alone): ${title:0:60}"; continue; }

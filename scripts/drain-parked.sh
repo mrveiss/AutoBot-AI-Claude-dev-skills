@@ -42,9 +42,10 @@ fi
 git rev-parse --verify --quiet "$BASE" >/dev/null 2>&1 || { echo "base '$BASE' not found" >&2; exit 1; }
 
 # Branches that currently have a PR, so a parked branch is not double-counted.
-OPEN_PRS=$(gh pr list --state open --limit 200 --json headRefName -q '.[].headRefName' 2>/dev/null | sort -u)
-MERGED_PRS=$(gh pr list --state merged --limit 400 --json headRefName -q '.[].headRefName' 2>/dev/null | sort -u)
-CLOSED_PRS=$(gh pr list --state closed --limit 400 --json headRefName -q '.[].headRefName' 2>/dev/null | sort -u)
+. "$(dirname "$(readlink -f "$0")")/gh-pr-list-all.sh"
+OPEN_PRS=$(gh_pr_list_all '.[].headRefName' --state open --json headRefName | sort -u) || exit 1
+MERGED_PRS=$(gh_pr_list_all '.[].headRefName' --state merged --json headRefName | sort -u) || exit 1
+CLOSED_PRS=$(gh_pr_list_all '.[].headRefName' --state closed --json headRefName | sort -u) || exit 1
 
 rows=""
 while IFS= read -r line; do
