@@ -58,6 +58,12 @@ class KeptSlots(Base):
         PC.kept_slots(self.HELD, {1}, FakeR(ttl=7200))
         self.assertEqual(self.calls, [])
 
+    def test_rearm_keeps_original_reason(self):   # #112
+        held = {1: {"by": PC.ME, "reason": "owner priority"}, 2: {"by": PC.ME}}
+        PC.kept_slots(held, {1, 2}, FakeR(ttl=100))
+        self.assertIn("owner priority", next(c for c in self.calls if "ci-slot:1" in c))
+        self.assertIn(PC.SLOT_REASON, next(c for c in self.calls if "ci-slot:2" in c))
+
 
 class KeptSlotReleases(Base):
     HELD = {1: {"by": PC.ME}, 2: {"by": PC.ME}}
@@ -345,7 +351,8 @@ class AdmissionOrder(unittest.TestCase):
 
     def test_non_parked_red_still_excluded(self):
         self.assertEqual(self.why(self.mk(10)), "red")
-        self.assertIn("red at this head", self.why(self.mk(11), red=(), seen=[f"11:red:{HEAD}"]))
+        # #61: a cleared red is not sticky
+        self.assertEqual(self.why(self.mk(11), red=(), seen=[f"11:red:{HEAD}"]), "")
 
     def test_plain_draft_still_excluded(self):
         p = self.mk(10); p["isDraft"] = True

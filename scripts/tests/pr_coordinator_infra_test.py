@@ -116,8 +116,11 @@ class GitNetwork(unittest.TestCase):
 
     def test_each_infra_pattern_has_a_positive(self):
         lines = GIT_NET.splitlines() + ["fatal: early EOF: Connection reset by peer",
-                                        "fatal: unable to access 'https://h/r': Could not connect to server"]
-        for rx in PC.INFRA_PATTERNS[-5:]:
+                                        "fatal: unable to access 'https://h/r': Could not connect to server",
+                                        "##[error]Server Error",   # #61
+                                        "failed to set up container networking: x",
+                                        "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"]
+        for rx in PC.INFRA_PATTERNS[-8:]:
             self.assertTrue(any(rx.search(x) for x in lines), rx.pattern)
 
     def test_app_log_could_not_connect_is_not_infra(self):

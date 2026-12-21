@@ -110,6 +110,9 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L4.11 | Root-cause a CI-process failure before the queue; never work around it. | It taxes every PR | M |
 | L4.12 | Fix all CI faults in one push on the PR owning ci.yml. | Piecemeal cost a stack each | M |
 | L4.13 | Remove an overkill job only for a proven equivalent, named in the PR. | Never delete code | M |
+| L4.14 | Cancel every pull_request-event run once CI is dispatch-only; pace unparks. | Old branches flood CI | PC |
+| L4.15 | Add ci:full to a dependabot PR before any dispatch. | ci.yml holds its suite otherwise | PC |
+| L4.16 | Force-cancel a refused cancel once; refused both ways = UNCANCELLABLE, no retry. | No retry loop | CC |
 
 ## 5 Red stack
 
@@ -125,6 +128,7 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L5.8 | Treat a failure on 2+ PRs as one shared cause: one fix, front of queue. | Fix once | M |
 | L5.9 | Confirm red from the check-runs API before acting. | Ledger red can be stale | M |
 | L5.10 | Move reviewed main-fix commits to the open PR owning the file, not a new PR at 25+. | Main stays red | M |
+| L5.11 | Treat GitHub 5xx and container-network faults as infra; a red mark lapses. | Stale marks parked PRs | PC |
 
 ## 6 Landing
 
@@ -188,6 +192,7 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L9.8 | Link a rule to its row here; never restate it in a brief. | One home | M |
 | L9.9 | Park dependabot PRs without an owner; report only. | No fixer for bots | PC |
 | L9.10 | Check open sibling PRs on your files (gh pr list --json files) first. | Fold, do not collide | M |
+| L9.11 | Refuse a lapsed worktree claim while its owner lives and the directory exists. | A TTL must not steal | LG |
 
 ## 10 Safety (never)
 
@@ -231,7 +236,7 @@ one home: `scripts/stack_regen.py`. In-stack regeneration is tracked in #181.
 | trusted run | A run of code we authored (own branches, stacks, main); never forks |
 | unblocker lane | `ledger set --batch unblocker`: PRs that go ahead of arrival order |
 | order.json, deps.json | Coordinator state: explicit landing order and per-PR pins it must wait for |
-| hold, slot | A ledger hold `ci-slot:N`; the old 2-slot model that stacks replaced |
+| hold, slot | Hold `ci-slot:N` (old 2-slot model); a `[ci]` reason prefix ranks it CI-process in the trim |
 | ci-red | Label plus record that ejects a culprit PR from stacking until its head changes |
 | carry | Re-using an approve at a later head that only adds main merges |
 | tick | One pass of `pr-coordinator` |

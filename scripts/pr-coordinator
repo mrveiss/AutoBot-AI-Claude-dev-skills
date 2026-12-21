@@ -114,10 +114,11 @@ LOW_QUOTA = False   # set per tick by rate_snapshot(); True skips the non-essent
 # Every live pass takes this lock itself (#57). It must NOT be the loop's `flock -n /tmp/pr-coordinator.lock` file:
 # flock(1) holds that one on its own open file description, so a second flock() on the same path would always block.
 LOCK_PATH = os.environ.get("PR_COORDINATOR_PASS_LOCK", "/tmp/pr-coordinator.pass.lock")
-USAGE = """usage: pr-coordinator [--dry | --proof-check PR | --dispatch PR | --findings-gate PR |
+USAGE = """usage: pr-coordinator [--dry | --sweep-pr-events | --proof-check PR | --dispatch PR | --findings-gate PR |
                       --carried-preflight PR | --preflight-admit PR | -h | --help]
   (no args)           one live coordinator pass (takes the pass lock)
   --dry               read-only pass, no lock
+  --sweep-pr-events   cancel every active pull_request-event run after the cutover (CI is dispatch-only), no lock
   --proof-check PR    validate PR's requirement-proof table, no lock
   --dispatch PR       legacy per-PR CI (L4.1: stack runs only): dispatch CI for one slot PR's head;
                       3 = PR holds no slot
@@ -804,6 +805,7 @@ def owner_of(r, lg, pr):
 
 
 MAX_CANCELS = 50   # 1 POST/s stays under the ~80/min write limit; 25 could not drain a 175-run queue (2026-11-18)
+RECENT_FILE = "recent-cancels.json"
 RECENT = {}   # run id -> epoch of our cancel; a cancelled run stays in_progress for minutes
 
 
@@ -817,6 +819,47 @@ def cancel(run_id, branch, n, reason, log, event=""):
     if not DRY:
         time.sleep(1)
         sh(str(S / "ci-cancel"), run_id, ME, reason, branch, str(n), event)
+
+
+#: Event names whose runs are never slot runs once ci.yml is dispatch-only (slot runs are workflow_dispatch) (#85).
+PR_EVENTS = frozenset(os.environ.get("PR_COORDINATOR_PR_EVENTS", "pull_request").split(","))
+#: At most this many `ci-parked` PRs are unparked per pass after the cutover; each fires ready_for_review (#85).
+UNPARK_PER_PASS = int(os.environ.get("PR_COORDINATOR_UNPARK_PER_PASS", "10"))
+
+
+def pr_event_sweep(runs, prs, log):
+    """After the cutover every active pull_request-event run is non-slot, on a slot branch too: a pre-cutover branch
+    still carries its own pull_request workflows and each PR event floods CI. Cancelled through ci-cancel (#85)."""
+    for rid, branch, sha, event, repo in runs:
+        if event in PR_EVENTS and not is_protected(branch, repo):
+            cands = attribute_run(branch, sha, repo, prs)
+            cancel(rid, branch, cands[0]["number"] if len(cands) == 1 else "-",
+                   f"cutover: {event} run on a dispatch-only CI", log, event)
+
+
+def load_recent():
+    """Fill RECENT from the last pass's recent-cancels.json (entries younger than 10 minutes)."""
+    RECENT.update(_recent_on_disk())
+
+
+def _recent_on_disk():
+    """recent-cancels.json entries younger than 10 minutes; an absent or unreadable file reads as empty."""
+    try:
+        disk = json.loads((STATE / RECENT_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in disk.items() if isinstance(v, (int, float)) and time.time() - v < 600}
+
+
+def save_recent():
+    """Merge RECENT into recent-cancels.json under a lock: the pass, the degraded tick and --sweep-pr-events all write
+    it, so each re-reads the file and keeps the newest timestamp per id instead of overwriting the others' (#85)."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / f".{RECENT_FILE}.lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        merged = _recent_on_disk()
+        merged.update({k: max(v, merged.get(k, 0)) for k, v in RECENT.items() if time.time() - v < 600})
+        write_atomic(STATE / RECENT_FILE, json.dumps(merged))
 
 
 def preboard_failures(res):
@@ -1338,6 +1381,31 @@ def base_is_ancestor(sha, base, seen=None):
     return memo_seen(seen, f"{sha}:anc:{base}", raw) in ("ahead", "identical")
 
 
+#: ci.yml holds a dependabot PR (its gates fail on purpose) unless it is a train-* head or carries this label (#86).
+CI_FULL_LABEL = os.environ.get("PR_COORDINATOR_CI_FULL_LABEL", "ci:full")
+#: GraphQL names a dependabot author `dependabot`, the REST/CLI listings `app/dependabot` or `dependabot[bot]`.
+DEPENDABOT_LOGINS = frozenset(os.environ.get("PR_COORDINATOR_DEPENDABOT_LOGINS",
+                                             "dependabot,app/dependabot,dependabot[bot]").split(","))
+
+
+def ensure_ci_full(n, p, log, attention):
+    """A dependabot PR gets CI_FULL_LABEL before any dispatch: without it ci.yml holds the suite and the slot run can
+    only go red (#86). '' = go (not dependabot, or labelled); 'ci-full-label' = the label could not be added, so no
+    dispatch (a held suite is never run)."""
+    login = (p.get("author") or {}).get("login") or ""
+    nodes = (p.get("labels") or {}).get("nodes", [])
+    if login not in DEPENDABOT_LOGINS or any(l["name"] == CI_FULL_LABEL for l in nodes):
+        return ""
+    log.append(f"#{n} dependabot PR: add {CI_FULL_LABEL} before its suite is dispatched")
+    if DRY:
+        return ""
+    if not _gh(n, p, "add ci:full", attention, log, "gh", "pr", "edit", str(n), "--repo", REPO,
+               "--add-label", CI_FULL_LABEL):
+        return "ci-full-label"
+    p.setdefault("labels", {}).setdefault("nodes", []).append({"name": CI_FULL_LABEL})
+    return ""
+
+
 def dispatch_gate(n, p, base, seen, log, attention, sync=True):
     """The ONE gate every PR-head CI dispatch passes (owner 2026-12-09: a sync from main needs no CI and a behind head
     is never refused or synced for CI's sake; CI is required only to update main, and the stack run is that gate).
@@ -1359,12 +1427,15 @@ def dispatch_gate(n, p, base, seen, log, attention, sync=True):
 
 
 def dispatch_workflow(n, p, wf, ref, key, base, digest, seen, log, attention, paced=False, sync=True):
-    """One POST .../dispatches: 'ok' | 'unavailable' (422/404) | 'error' | 'deferred' | a dispatch_gate refusal.
+    """One POST .../dispatches: 'ok' | 'unavailable' (422/404) | 'error' | 'deferred' | a dispatch_gate refusal |
+    'ci-full-label' (a dependabot PR's suite dispatch whose ci:full label could not be added, #86).
     Key written only on success. Every dispatch path funnels here, so dispatch_gate holds for all of them."""
     sha = p["headRefOid"]
     gate = dispatch_gate(n, p, base, seen, log, attention, sync)
     if gate:
         return gate
+    if wf in SUITE_WORKFLOWS and (label := ensure_ci_full(n, p, log, attention)):   # only the held suite needs it
+        return label
     if yields_to_priority(n) and PREFLIGHT and wf == "ci.yml" and tier_declared(ref):
         return "deferred"                             # landing priority: no key written, the next free tick dispatches
     if not pace_take(n, exempt=not paced):
@@ -1503,7 +1574,7 @@ def _dispatch_all(n, p, ref, base, runs, generation, seen, log, attention):
         if verdict != "go":
             continue
         res = dispatch_workflow(n, p, wf, ref, key, base, dg, seen, log, attention, paced=True)
-        if res in ("bad-base", "conflict", "unknown"):
+        if res in ("bad-base", "conflict", "unknown", "ci-full-label"):
             return True                               # gate refused: the rest wait for the next tick
         if res == "unavailable" and wf == SUITE_WORKFLOWS[0]:
             return _unavailable(n, p, seen, log, attention)
@@ -2453,7 +2524,9 @@ INFRA_PATTERNS = [re.compile(x) for x in (
     r"No space left on device", r"Failed to download action", r"Unable to resolve action",
     r"Failed to connect to \S+ port \d+.*(timed out|Connection refused|Could not connect to server)",
     r"unable to access '[^']*':.*Could not connect to server", r"RPC failed; curl \d+",
-    r"protocol error: bad pack header", r"fatal: .*Connection reset by peer")]
+    r"protocol error: bad pack header", r"fatal: .*Connection reset by peer",
+    r"(?m)^##\[error\]Server Error\s*$",     # GitHub's own 5xx on a step (#61); an app's HTTP 500 is a code failure
+    r"failed to set up container networking", r"Cannot connect to the Docker daemon")]
 # Test-failure evidence anywhere in the tail vetoes an infra verdict.
 CODE_FAILURE = re.compile(r"^FAILED \S+::|\b\d+ failed\b|AssertionError|No export is defined on the .* mock|error TS\d+|"
                           r"Test Files +\d+ failed|Tests +\d+ failed|^E {3}", re.M)
@@ -3124,12 +3197,16 @@ def kept_slots(held, open_nums, r, release=()):
     keep = [n for n, h in held.items() if h.get("by") == ME and n in open_nums and n not in release
             and not r.exists(f"lg:hold:pr:{n}")]
     for n in keep:
+        # re-arm keeps the hold's own reason; the coordinator holds it (#112)
         if not DRY and r.ttl(f"lg:hold:ci-slot:{n}") < 3600:
-            sh(str(S / "ledger"), "--as", ME, "hold", f"ci-slot:{n}", "FIFO slot (pr-coordinator)", "--ttl", "6h")
+            sh(str(S / "ledger"), "--as", ME, "hold", f"ci-slot:{n}",
+               held[n].get("reason") or SLOT_REASON, "--ttl", "6h")
     return keep
 
 
 CI_PROCESS_LABELS = {"ci", "infrastructure"}
+CI_REASON_MARKER = "[ci]"    # a hold reason starting with this marks a CI-process slot; a bare "CI" substring does not
+SLOT_REASON = "FIFO slot (pr-coordinator)"
 
 
 def slot_trim_key(p, hold, seen):
@@ -3137,7 +3214,7 @@ def slot_trim_key(p, hold, seen):
     priority), then a PR whose pre-flight run is in progress, then arrival order (admission_key)."""
     reason = (hold or {}).get("reason") or ""
     labels = {l["name"] for l in (p.get("labels") or {}).get("nodes", [])}
-    ci = bool(labels & CI_PROCESS_LABELS) or "CI" in reason
+    ci = bool(labels & CI_PROCESS_LABELS) or reason.lower().startswith(CI_REASON_MARKER)
     owner = bool(reason) and "FIFO slot" not in reason
     return (not ci, not owner, not preflight_on(p, seen), admission_key(p))
 
@@ -3255,12 +3332,17 @@ def unpark_phase(prs, slots, log, seen=None, attention=None):
     `ci-parked` PR is unparked once. A release promotion is never parked (a draft cannot merge) and is unparked whenever parked. Unreadable cutover: do nothing. A draft without the label is the author's own and
     is never touched. Returns the admitted PRs whose unpark failed."""
     attention = [] if attention is None else attention
-    failed, cut, state = set(), cutover_state(), {"label_made": False}
+    failed, cut, state, paced = set(), cutover_state(), {"label_made": False}, 0
     if cut is None:
         return failed
     for p in prs:
         n = p["number"]
         if is_parked(p) and (n in slots or cut or is_release_promotion(p)):
+            bulk = n not in slots and not is_release_promotion(p)       # slot and promotion unparks are never paced
+            if bulk and paced >= UNPARK_PER_PASS:
+                log.append(f"unpark #{n} deferred: {UNPARK_PER_PASS} unparked this pass, the rest next pass (#85)")
+                continue
+            paced += bulk
             log.append(f"unpark #{n} ({'admitted to a slot' if n in slots else 'cutover: parking is over'}): gh pr ready, drop {PARK_LABEL}")
             if not DRY and not _unpark(n, p, log, attention):
                 failed.add(n)
@@ -3278,7 +3360,8 @@ def unblocker_first(eligible, unblock):
 
 def load_order(path):
     """order.json: a JSON array of PR numbers = the explicit landing order ([] / absent = arrival FIFO).
-    Raises ValueError (json.JSONDecodeError is one) on a bad file; order_phase() turns that into a page."""
+    Raises ValueError (json.JSONDecodeError is one) on a bad file, OSError on an unreadable one; order_phase() turns
+    either into a page."""
     if not path.exists():
         return []
     order = json.loads(path.read_text(encoding="utf-8"))
@@ -3335,19 +3418,34 @@ def ledger_order(prs, r):
     return out
 
 
+ORDER_INVALID_WHY = "waits: order.json invalid"
+
+
+def _order_invalid(e, prs, eligible, log, attention, seen):
+    """An unreadable or invalid order.json: log it, page once per distinct error, and give each eligible PR the
+    reason (#95)."""
+    log.append(f"order.json invalid: {e}: no new PR admitted")
+    if f"order-invalid:{e}" not in seen:
+        seen[f"order-invalid:{e}"] = int(time.time())
+        attention.append({"pr": None, "kind": "order-invalid", "owner": None, "detail": str(e)[:200]})
+    for p in prs:
+        if p["number"] in eligible:
+            p["why"] = ORDER_INVALID_WHY
+
+
 def order_phase(prs, eligible, path, deps, unblock, log, attention, seen, ledger=()):
     """Apply order.json plus the ledger-derived PRs (`ledger`, appended after the file's) to `eligible`; returns
-    (eligible, order). An invalid file pages and admits NO new PR this tick (no FIFO fallback); kept slots,
-    landing, paging and release still run."""
+    (eligible, order). An invalid or unreadable file pages and admits NO new PR this tick (no FIFO fallback, and no
+    unblocker-lane PR either); kept slots, landing, paging and release still run. A valid file clears the page memory,
+    so the same breakage after a repair pages again (#95)."""
     try:
         order = load_order(path)
         order += [n for n in ledger if n not in order]
-    except ValueError as e:
-        log.append(f"order.json invalid: {e}: no new PR admitted")
-        if f"order-invalid:{e}" not in seen:
-            seen[f"order-invalid:{e}"] = int(time.time())
-            attention.append({"pr": None, "kind": "order-invalid", "owner": None, "detail": str(e)[:200]})
+    except (ValueError, OSError) as e:
+        _order_invalid(e, prs, eligible, log, attention, seen)
         return [], []
+    for k in [k for k in seen if k.startswith("order-invalid:")]:
+        del seen[k]
     open_now = [p["number"] for p in prs]
     pending = [p["number"] for p in prs if p["why"].startswith("waits for #")]
     ordered = apply_order(eligible, order, pending, deps, open_now, unblock)
@@ -3461,10 +3559,12 @@ def _tree_why(p, deps, open_now):
 
 
 def _red_why(p, red, parked, seen):
+    """'red' while a required check fails at this head. The page memory `<n>:red:<head>` only keeps the owner from being
+    paged twice: once no required check fails (re-run green, cancelled, advisory only) it is dropped and the PR is
+    eligible again, so an infra or already-cleared red never parks it until a new push (#61)."""
     if red and not parked:
         return "red"
-    if not parked and f"{p['number']}:red:{p['headRefOid']}" in seen:   # paged red at THIS head: keep it visible
-        return "red at this head (owner paged); waits for a new head"
+    seen.pop(f"{p['number']}:red:{p['headRefOid']}", None)
     return ""
 
 
@@ -3571,7 +3671,7 @@ def _has_red(p):
                and (c.get("name") or c.get("context")) not in PARKING_ARTIFACTS for c in ctx)
 
 
-def _would_gate(p, r, rv, deps, open_now, seen):
+def _would_gate(p, r, rv, deps, open_now):
     """Cheap, side-effect-free test: would admission_why reach the review and proof gates for p (so their reads
     are worth prefetching)? A wrong "no" only leaves those reads to the serial pass; it never adds a call."""
     n, head, parked = p["number"], p["headRefOid"], is_parked(p)
@@ -3582,7 +3682,7 @@ def _would_gate(p, r, rv, deps, open_now, seen):
         return False
     if any(d in open_now for d in deps.get(str(n), [])):
         return False
-    return parked or not (_has_red(p) or f"{n}:red:{head}" in seen)
+    return parked or not _has_red(p)
 
 
 def _prefetch_review(p, rv):
@@ -3635,7 +3735,7 @@ def prefetch_reads(prs, r, deps, open_now, seen, log):
     jobs = []
     for p in prs:
         rv = r.hgetall(f"lg:pr:{p['number']}")
-        jobs.append((p, rv, _would_gate(p, r, rv, deps, open_now, seen), seen))
+        jobs.append((p, rv, _would_gate(p, r, rv, deps, open_now), seen))
     live = [j for j in jobs if not j[0].get("unreadable")]
     print(f"read phase: {len(live)} PRs, {READ_WORKERS} workers, budget {READ_BUDGET_SECS}s", flush=True)
     t0, calls0 = time.monotonic(), API_CALLS["n"]
@@ -3763,10 +3863,7 @@ def main():
     STATE.mkdir(parents=True, exist_ok=True)
     seen_path = STATE / "notified.json"
     seen = json.loads(seen_path.read_text(encoding="utf-8")) if seen_path.exists() else {}
-    recent_path = STATE / "recent-cancels.json"
-    if recent_path.exists():
-        RECENT.update({k: v for k, v in json.loads(recent_path.read_text(encoding="utf-8")).items()
-                       if time.time() - v < 600})
+    load_recent()
     if r.exists("lg:hold:trainmaster"):
         print("trainmaster active — train rules apply; pr-coordinator reports only")
         globals()["DRY"] = True
@@ -3777,6 +3874,8 @@ def main():
     open_nums = {p["number"] for p in prs}
     log, attention, rows, eligible = [], [], [], []
     tick_open(prs, seen, log)                      # TICK memos start empty, then landing priority
+    if cutover_done():
+        pr_event_sweep(runs, prs, log)             # before the slow work: a pull_request burst holds the runners (#85)
     deps_path = STATE / "deps.json"                # {"<pr>": [<pr it must land after>, ...]}, set by the coordinator
     deps = json.loads(deps_path.read_text(encoding="utf-8")) if deps_path.exists() else {}
     open_now = {p["number"] for p in prs}
@@ -3817,7 +3916,7 @@ def main():
         if n not in held:
             log.append(f"hold ci-slot:{n}")
             if not DRY:
-                sh(str(S / "ledger"), "--as", ME, "hold", f"ci-slot:{n}", "FIFO slot (pr-coordinator)", "--ttl", "6h")
+                sh(str(S / "ledger"), "--as", ME, "hold", f"ci-slot:{n}", SLOT_REASON, "--ttl", "6h")
     held_prs = {p["number"] for p in prs if r.exists(f"lg:hold:pr:{p['number']}")}
     sync_land_next_labels(prs, order, unpark_failed, log, held_prs, running_stack_members())
 
@@ -3840,7 +3939,7 @@ def main():
     if not DRY:
         housekeeping(seen, open_nums)
         write_atomic(seen_path, json.dumps(seen))
-        write_atomic(recent_path, json.dumps(RECENT))
+        save_recent()
         sh("redis-cli", "--no-auth-warning", "-n", "15", "DEL", "claude:landing-order")
         if eligible:
             sh("redis-cli", "--no-auth-warning", "-n", "15", "RPUSH", "claude:landing-order", *map(str, eligible))
@@ -3861,25 +3960,43 @@ def main():
         print("ATTENTION", json.dumps(a))
 
 
+def rest_open_prs():
+    """Open PRs from REST alone (number, head ref and sha, head repo): enough to attribute runs when GraphQL is out."""
+    raw = sh("gh", "api", "--paginate", f"repos/{REPO}/pulls?state=open&per_page=100",
+             "--jq", ".[]|[.number,.head.ref,.head.sha,(.head.repo.full_name // \"\")]|@tsv")
+    return [{"number": int(f[0]), "headRefName": f[1], "headRefOid": f[2], "headRepository": {"nameWithOwner": f[3]}}
+            for f in tsv_rows(raw, 4)]
+
+
+def sweep_pr_events_cli():
+    """`--sweep-pr-events`: cancel every active pull_request-event run once CI is dispatch-only. No pass lock and REST
+    reads only, so a Monitor or timer can run it every few minutes beside a long pass (#85). 0 always: a run that
+    cannot be cancelled is ci-cancel's report, not this sweep's failure."""
+    if not cutover_done():
+        print("pr-event sweep not applicable (before the cutover, or main ci.yml unreadable)")
+        return 0
+    load_recent()
+    log = []
+    pr_event_sweep(actions_runs(), rest_open_prs(), log)
+    if not DRY:
+        save_recent()
+    for line in log or ["no pull_request-event run active"]:
+        print("ACTION", line)
+    return 0
+
+
 def degraded_tick(err):
     """GraphQL refused (secondary rate limit): keep rule 2 alive on REST alone. Slots stay as held;
     every other open PR's runs are cancelled. No pages, no slot moves, no merges until GraphQL returns."""
     r = ledger_client()
     STATE.mkdir(parents=True, exist_ok=True)
-    recent_path = STATE / "recent-cancels.json"
-    if recent_path.exists():
-        RECENT.update({k: v for k, v in json.loads(recent_path.read_text(encoding="utf-8")).items()
-                       if time.time() - v < 600})
+    load_recent()
     held = {int(k.rsplit(":", 1)[1]) for k in r.scan_iter("lg:hold:ci-slot:*")}
-    raw = sh("gh", "api", "--paginate", f"repos/{REPO}/pulls?state=open&per_page=100",
-             "--jq", ".[]|[.number,.head.ref,.head.sha,(.head.repo.full_name // \"\")]|@tsv")
-    prs = [{"number": int(f[0]), "headRefName": f[1], "headRefOid": f[2], "headRepository": {"nameWithOwner": f[3]}}
-           for f in tsv_rows(raw, 4)]
-    log = []
+    prs, log = rest_open_prs(), []
     sweep_runs(actions_runs(), prs, lambda p: "" if p["number"] in held else "rule2: no CI slot (FIFO, degraded tick)",
                set(), "rule2: no CI slot (FIFO, degraded tick)", log)
     if not DRY:
-        write_atomic(recent_path, json.dumps(RECENT))
+        save_recent()
     print(f"DEGRADED tick ({err[:80]}): slots held={sorted(held)}")
     for line in log:
         print("ACTION", line)
@@ -3913,6 +4030,8 @@ def run_cli(argv):
     if argv in (["-h"], ["--help"]):
         print(USAGE)
         return 0
+    if argv == ["--sweep-pr-events"]:
+        return sweep_pr_events_cli()
     if len(argv) == 2 and argv[0] == "--proof-check":
         return proof_check_cli(argv[1])
     if len(argv) == 2 and argv[0] == "--dispatch" and argv[1].isdigit():
@@ -3924,8 +4043,13 @@ def run_cli(argv):
     if argv not in ([], ["--dry"]):
         print(f"pr-coordinator: unknown arguments {argv}\n{USAGE}", file=sys.stdout)
         return 2
-    lock = None if argv == ["--dry"] else take_pass_lock()
-    if argv != ["--dry"] and lock is None:
+    return locked_pass(argv == ["--dry"])
+
+
+def locked_pass(dry):
+    """One live pass under the pass lock (none for --dry); a rate-limit exit becomes a degraded tick. None = ran."""
+    lock = None if dry else take_pass_lock()
+    if not dry and lock is None:
         print("another coordinator pass is running")
         return 0
     try:
