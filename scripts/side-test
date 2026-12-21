@@ -273,7 +273,8 @@ def remote_script(root, bdir, venv_key, reqs, files, timeout, tree, pip_args=DEF
     """The remote script, built only from shlex-quoted values. `bdir` is this run's own work dir (removed on exit)."""
     venv, work = rpath(root, "venvs", venv_key), rpath(root, "work", bdir)
     tmp, patch = rpath(root, "venvs", f"{venv_key}.tmp-{bdir}"), rpath(root, "work", f"{bdir}.patch")
-    pip = f"{tmp}/bin/pip install -q {pip_args}"     # per run: two runs never build in one directory
+    pip_words = " ".join(shlex.quote(w) for w in shlex.split(pip_args))     # each word quoted
+    pip = f"{tmp}/bin/pip install -q {pip_words}"     # per run: two runs never build in one directory
     installs = " && ".join(   # relative paths in a requirements file (-e ../pkg) resolve from its own directory
         f"(cd {work}/{shlex.quote(str(Path(r).parent))} && {pip} -r {shlex.quote(Path(r).name)})" for r in reqs)
     return "\n".join([
@@ -303,28 +304,15 @@ def upload(wt, root, bdir, sha):
     diff beside it (the host builds its minimal history from the two). Nothing is pushed anywhere; a failed upload
     removes both."""
     work, patch = rpath(root, "work", bdir), rpath(root, "work", f"{bdir}.patch")
+    diff = history_patch(wt, sha)      # read before anything is copied: a failure here leaves nothing remote behind
     prep = (f"cleanup() {{ rc=$?; [ $rc -eq 0 ] || rm -rf {work} {patch}; }}; trap cleanup EXIT; "
-            f"mkdir -p {work} && tar -x -C {work} && cat > {patch}")
-    arc = subprocess.Popen(["git", "-C", str(wt), "archive", sha], stdout=subprocess.PIPE)
-    rc = subprocess.run([*ssh_base(), f"tar_to() {{ {prep}; }}; tar_to"], stdin=arc.stdout).returncode
-    arc.stdout.close()
-    if rc or arc.wait():
-        raise Refused(f"upload failed (ssh rc={rc})")
-
-
-def upload(wt, root, bdir, sha):
-    """Copy tracked files at the checked sha (never a re-resolved HEAD) to this run's own dir, and the branch's own
-    diff beside it (the host builds its minimal history from the two). Nothing is pushed anywhere; a failed upload
-    removes both."""
-    work, patch = rpath(root, "work", bdir), rpath(root, "work", f"{bdir}.patch")
-    prep = (f"cleanup() {{ rc=$?; [ $rc -eq 0 ] || rm -rf {work}; }}; trap cleanup EXIT; "
             f"mkdir -p {work} && tar -x -C {work}")
     arc = subprocess.Popen(["git", "-C", str(wt), "archive", sha], stdout=subprocess.PIPE)
     rc = subprocess.run([*ssh_base(), prep], stdin=arc.stdout).returncode
     arc.stdout.close()
     if rc or arc.wait():
         raise Refused(f"upload failed (ssh rc={rc})")
-    rc = subprocess.run([*ssh_base(), f"cat > {patch}"], input=history_patch(wt, sha)).returncode
+    rc = subprocess.run([*ssh_base(), f"cat > {patch}"], input=diff).returncode
     if rc:
         subprocess.run([*ssh_base(), f"rm -rf {work} {patch}"])
         raise Refused(f"upload of the branch diff failed (ssh rc={rc})")

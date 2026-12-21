@@ -44,6 +44,20 @@ class MemberFiles(unittest.TestCase):
                 SL.member_files(ST)
         self.assertEqual(cm.exception.code, 1)
 
+    def test_origin_main_is_fetched_before_any_member_is_placed_on_it(self):
+        order = []
+        with mock.patch.object(SL, "fetch_main_once", side_effect=lambda: order.append("fetch")), \
+                mock.patch.object(SL, "git", side_effect=lambda *a, **k: (order.append(a[0]), fake_git(True)(*a))[1]):
+            SL.member_files(ST)
+        self.assertEqual(order[0], "fetch")
+
+    def test_a_failed_fetch_of_main_dies_naming_it(self):
+        with mock.patch.object(SL, "fetch_main_once", side_effect=OSError("fetch of origin/main failed")), \
+                mock.patch.object(SL, "git") as g, self.assertRaises(SystemExit) as cm, mock.patch("sys.stderr"):
+            SL.member_files(ST)
+        self.assertEqual(cm.exception.code, 1)
+        g.assert_not_called()
+
     def test_an_unanswerable_ancestor_probe_dies(self):
         with mock.patch.object(SL, "git", return_value=(128, "", "bad object")):
             with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
@@ -93,7 +107,7 @@ class OwnChanges(unittest.TestCase):
 
     def files(self, heads):
         st = {"base": self.base, "prs": [{"pr": n, "head": h} for n, h in heads.items()]}
-        with mock.patch.object(SL, "SCRATCH", self.repo):
+        with mock.patch.object(SL, "SCRATCH", self.repo), mock.patch.object(SL, "fetch_main_once"):
             return SL.member_files(st)
 
     def test_main_content_merged_in_at_build_is_not_the_members_own(self):

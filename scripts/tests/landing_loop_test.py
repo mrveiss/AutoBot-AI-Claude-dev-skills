@@ -61,7 +61,8 @@ class LoopBase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name)
-        self.cfg = LOOP.Config({"STACK_LAND_STATE": str(self.state), "LANDING_LOOP_CHECKOUT": self.tmp.name})
+        self.cfg = LOOP.Config({"STACK_LAND_STATE": str(self.state), "LANDING_LOOP_CHECKOUT": self.tmp.name,
+                                "LANDING_LOOP_REPO": "o/r"})
         self.ops, self.events = FakeOps(), []
         self.loop = LOOP.Loop(self.cfg, self.ops, self.events.append)
 
@@ -113,6 +114,36 @@ class GreenStack(LoopBase):
         self.land(1, "refused by gate main-moved: x")
         self.assertTrue(any("retire-failed" in e for e in self.events))
         self.assertFalse(any("EVENT retired" in e for e in self.events))
+
+    def test_a_failed_retire_leaves_the_stack_unmarked_so_it_is_retried(self):
+        self.ops.retire_ok = False
+        sid = self.land(1, "refused by gate main-moved: x")
+        self.assertFalse(self.done(sid))
+        self.assertEqual(self.loop.inflight, 1)
+
+    def test_a_crash_in_one_stack_is_named_and_the_others_still_run(self):
+        (self.state / "20261221-0900.json").write_text("{not json", encoding="utf-8")
+        sid = self.land(0, "LANDED: [1]")
+        self.assertTrue(self.done(sid))
+        self.assertTrue(any("step-error 20261221-0900" in e for e in self.events))
+
+    def test_consecutive_infra_refusals_escalate_at_the_cap_and_free_the_fill(self):
+        self.cfg.infra_cap = 3
+        sid = "20261221-1000"
+        for _ in range(2):
+            self.land(LOOP.RC_INFRA, "unknown refusal text", sid)
+            self.assertEqual(self.loop.inflight, 1)
+        self.land(LOOP.RC_INFRA, "unknown refusal text", sid)
+        self.assertEqual(self.loop.inflight, 0)
+        self.assertTrue(any("EVENT escalate" in e and "3 consecutive" in e for e in self.events))
+        self.assertFalse(self.done(sid))
+
+    def test_a_non_infra_result_resets_the_streak(self):
+        self.cfg.infra_cap = 3
+        sid = "20261221-1000"
+        self.land(LOOP.RC_INFRA, "x", sid)
+        self.land(LOOP.RC_SATELLITE_PENDING, "x", sid)
+        self.assertFalse((self.state / f".infra-{sid}").exists())
 
     def test_the_without_hint_lands_the_rest(self):
         sid = "20261221-1100"
@@ -189,14 +220,20 @@ class Fill(LoopBase):
         self.loop.fill()
         self.assertEqual(self.ops.calls, [])
 
-    def test_an_infra_build_refusal_is_silent_and_a_verdict_is_reported(self):
+    def test_an_infra_build_refusal_is_deferred_by_name_and_a_verdict_is_reported(self):
         self.ops.prs = self.PRS[:1]
         self.ops.build_results = [(LOOP.RC_INFRA, "stack lock held by another build/land/split")]
         self.loop.fill()
-        self.assertEqual(self.events, [])
+        self.assertEqual(len(self.events), 1)
+        self.assertIn("EVENT build-deferred rc=76", self.events[0])
+        self.assertIn("stack lock held", self.events[0])
+        self.events.clear()
         self.ops.build_results = [(1, "SKIPPED #5: not mergeable")]
         self.loop.fill()
         self.assertIn("build-failed", self.events[0])
+
+    def test_a_pr_with_no_author_is_a_candidate_not_a_crash(self):
+        self.assertEqual(LOOP.select_candidates([{"number": 1, "isDraft": False, "author": None}], None), [1])
 
     def test_no_candidates_is_idle(self):
         self.loop.fill()
@@ -216,10 +253,17 @@ class Dependabot(LoopBase):
         self.assertIn("dep-built", self.events[0])
 
     def test_a_pr_in_an_unfinished_stack_is_waited_on_never_skipped(self):
-        (self.state / "20261221-1600.json").write_text(json.dumps({"id": "20261221-1600", "prs": [{"pr": 10}]}),
-                                                       encoding="utf-8")
+        (self.state / "20261221-1600.json").write_text(
+            json.dumps({"id": "20261221-1600", "run_id": 5, "prs": [{"pr": 10}]}), encoding="utf-8")
         self.loop.dep_fill()
         self.assertEqual(self.ops.calls, [])
+
+    def test_a_stack_that_never_dispatched_does_not_block_the_order(self):
+        (self.state / "20261221-1600.json").write_text(      # no run_id: the build failed before dispatch
+            json.dumps({"id": "20261221-1600", "prs": [{"pr": 10}]}), encoding="utf-8")
+        self.ops.build_results = [(0, "dispatched; run 9")]
+        self.loop.dep_fill()
+        self.assertEqual(self.ops.calls, [("--build", "10")])
 
     def test_unreadable_pr_state_stops_the_order(self):
         self.ops.pr_state = lambda n: None
@@ -228,17 +272,23 @@ class Dependabot(LoopBase):
 
 
 class Contract(unittest.TestCase):
-    def test_the_state_default_is_stack_lands(self):
-        env = {k: v for k, v in os.environ.items() if k != "STACK_LAND_STATE"}
-        with mock.patch.dict(os.environ, env, clear=True):
-            fresh = load("stack_land_default_state", "stack-land")
-        self.assertEqual(fresh.STATE, LOOP.DEFAULT_STATE)
+    def test_no_state_path_or_repo_is_built_in(self):
+        for env in ({}, {"STACK_LAND_STATE": "/s"}, {"LANDING_LOOP_REPO": "o/r"}):
+            with self.assertRaises(SystemExit) as cm:
+                LOOP.Config(env)
+            self.assertIn("is not set", str(cm.exception))
 
-    def test_the_repo_default_is_stack_lands(self):
-        self.assertEqual(LOOP.Config({}).repo, SL.REPO)
+    def test_a_non_numeric_setting_is_named_at_start_up(self):
+        base = {"STACK_LAND_STATE": "/s", "LANDING_LOOP_REPO": "o/r"}
+        for k, v in (("LANDING_LOOP_DEP_ORDER", "10 x1"), ("LANDING_LOOP_SLEEP", "soon"),
+                     ("LANDING_LOOP_INFLIGHT_MAX", "two")):
+            with self.assertRaises(SystemExit) as cm:
+                LOOP.Config({**base, k: v})
+            self.assertIn(k, str(cm.exception))
 
     def test_no_host_or_account_is_in_the_scripts(self):
-        for name in ("landing-loop", "stack-retire", "ledger-tunnel", "systemd/ledger-tunnel@.service"):
+        for name in ("landing-loop", "stack-retire", "ledger-tunnel", "systemd/ledger-tunnel@.service",
+                     "systemd/landing-loop.service"):
             text = (SCRIPTS / name).read_text(encoding="utf-8")
             self.assertNotRegex(text, r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", name)
             self.assertNotIn("martins", text, name)
@@ -280,16 +330,24 @@ class Tunnel(unittest.TestCase):
         p = subprocess.run([str(SCRIPTS / "ledger-tunnel")], env=full, capture_output=True, text=True)
         return p, (log.read_text(encoding="utf-8").splitlines() if log.exists() else [])
 
-    def test_it_clears_the_far_socket_then_forwards_it(self):
+    def test_it_prepares_the_far_socket_without_blind_removal_then_forwards_it(self):
         p, calls = self.run_script({"LEDGER_TUNNEL_TARGET": "u@h", "LEDGER_TUNNEL_SOCKET": "/s/redis.sock",
                                     "LEDGER_TUNNEL_KEY": "/k"})
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("rm -f -- /s/redis.sock", calls[0])
+        self.assertIn("mkdir -p", calls[0])
+        self.assertIn("connect", calls[0])               # unlinked only when nothing listens on it
+        self.assertNotIn("rm -f", calls[0])
         self.assertIn("-i /k", calls[0])
         self.assertTrue(calls[1].startswith("-N "))
         self.assertIn("-R /s/redis.sock:/s/redis.sock", calls[1])
         self.assertIn("ExitOnForwardFailure=yes", calls[1])
         self.assertTrue(calls[1].endswith("u@h"))
+
+    def test_a_missing_socket_is_refused_never_derived_from_home(self):
+        p, calls = self.run_script({"LEDGER_TUNNEL_TARGET": "u@h"})
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("LEDGER_TUNNEL_SOCKET", p.stderr)
+        self.assertEqual(calls, [])
 
     def test_a_missing_target_is_refused(self):
         p, calls = self.run_script({})
@@ -302,6 +360,34 @@ class Tunnel(unittest.TestCase):
         self.assertIn("Restart=always", unit)
         self.assertIn("WantedBy=default.target", unit)
         self.assertIn("EnvironmentFile=%h/.config/ledger-tunnel/%i.env", unit)
+
+    def test_the_units_escape_the_dollars_systemd_would_expand(self):
+        for name in ("ledger-tunnel@.service", "landing-loop.service"):
+            exec_line = next(l for l in (SCRIPTS / "systemd" / name).read_text(encoding="utf-8").splitlines()
+                             if l.startswith("ExecStart="))
+            self.assertNotRegex(exec_line, r"(?<!\$)\$\{|(?<!\$)\$HOME", name)
+
+
+class LoopMain(LoopBase):
+    """The daemon loop: a crashing phase is reported and does not stop the others."""
+    def test_a_crashing_phase_is_named_and_the_next_phase_still_runs(self):
+        ran = []
+        self.loop.tick = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+        self.loop.fill = lambda: ran.append("fill")
+        self.loop.dep_fill = lambda: ran.append("dep")
+        with mock.patch.object(LOOP.traceback, "print_exc"):
+            self.assertEqual(self.loop.once(), 1)
+        self.assertEqual(ran, ["fill", "dep"])
+        self.assertIn("EVENT loop-error", self.events[0])
+
+    def test_runs_time_out_as_infra_not_as_a_verdict(self):
+        ops = LOOP.Ops(self.cfg)
+        with mock.patch.object(LOOP.subprocess, "run", side_effect=LOOP.subprocess.TimeoutExpired("x", 1)):
+            rc, text = ops.run(["/x/stack-land"], Path(self.tmp.name) / "o.log")
+            self.assertEqual(rc, LOOP.RC_INFRA)
+            self.assertIsNone(ops.gh("pr", "list"))
+            self.cfg.retire_tries = 1
+            self.assertFalse(ops.retire("sid", "r"))
 
 
 if __name__ == "__main__":

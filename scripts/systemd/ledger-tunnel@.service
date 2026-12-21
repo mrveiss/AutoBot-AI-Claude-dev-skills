@@ -2,7 +2,8 @@
 # environment file, so no host, address or account is in this repo:
 #   install -d ~/.config/systemd/user ~/.config/ledger-tunnel
 #   cp scripts/systemd/ledger-tunnel@.service ~/.config/systemd/user/
-#   printf 'LEDGER_TUNNEL_TARGET=user@host\nLEDGER_TUNNEL_KEY=/path/to/key\n' > ~/.config/ledger-tunnel/ci.env
+#   printf 'LEDGER_TUNNEL_TARGET=user@host\nLEDGER_TUNNEL_SOCKET=/abs/redis.sock\n' > ~/.config/ledger-tunnel/ci.env
+#   (add LEDGER_TUNNEL_KEY=/path/to/key to the same file when ssh's own identity choice is not enough)
 #   systemctl --user daemon-reload && systemctl --user enable --now ledger-tunnel@ci.service
 #   loginctl enable-linger "$USER"      # starts at boot, survives logout
 # The script path below is read from LEDGER_TUNNEL_BIN in the same file, default the install symlink.
@@ -14,7 +15,7 @@ StartLimitIntervalSec=0
 
 [Service]
 EnvironmentFile=%h/.config/ledger-tunnel/%i.env
-ExecStart=/bin/sh -c 'exec "${LEDGER_TUNNEL_BIN:-$HOME/.claude/scripts/ledger-tunnel}"'
+ExecStart=/bin/sh -c 'exec "$${LEDGER_TUNNEL_BIN:-$$HOME/.claude/scripts/ledger-tunnel}"'
 Restart=always
 RestartSec=5
 

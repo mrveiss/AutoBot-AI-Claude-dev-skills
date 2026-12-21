@@ -18,9 +18,9 @@ Two refusals still read stack-land's own printed hint, because the hint IS the i
 Usage: landing-loop [--once]       --once = one tick + fill + dependabot fill, then exit (the default loops)
 
 Environment (nothing about a host or an account lives in this repo; a systemd unit supplies them with EnvironmentFile):
-  STACK_LAND_STATE            stack state dir (default: stack-land's own default)
+  STACK_LAND_STATE            required: stack state dir (the same one stack-land uses)
   LANDING_LOOP_CHECKOUT       directory stack-land runs in (default: the current directory)
-  LANDING_LOOP_REPO           owner/name of the repository whose PRs are built (default mrveiss/AutoBot-AI)
+  LANDING_LOOP_REPO           required: owner/name of the repository whose PRs are built
   LANDING_LOOP_STACK_LAND     stack-land to run (default: the one beside this script)
   LANDING_LOOP_RETIRE         stack-retire to run (default: the one beside this script)
   LANDING_LOOP_LOG            log file of stack-land's output (default: <state>/landing-loop.log)
@@ -31,8 +31,12 @@ Environment (nothing about a host or an account lives in this repo; a systemd un
   LANDING_LOOP_INFLIGHT_MAX   stacks in flight at which the fill stops (default 2)
   LANDING_LOOP_SLEEP          seconds between ticks (default 90)
   LANDING_LOOP_RETIRE_TRIES / LANDING_LOOP_RETIRE_WAIT   retire attempts (default 6) and seconds between (default 30)
+  LANDING_LOOP_INFRA_CAP      consecutive rc 76 results of one stack after which an `escalate` event is emitted and the
+                              stack stops holding a fill slot (default 20); the counter is <state>/.infra-<id>
+  LANDING_LOOP_LAND_TIMEOUT / LANDING_LOOP_GH_TIMEOUT   seconds a stack-land / a gh or retire call may run (default
+                              10800 / 120); a timeout is rc 76 (retried), never a verdict
 """
-import json, os, re, subprocess, sys, time
+import json, os, re, subprocess, sys, time, traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -40,17 +44,36 @@ RC_SATELLITE_PENDING = 75    # stack-land SATELLITE_PENDING_RC
 RC_INFRA = 76                # stack-land INFRA_RC
 RC_PARTIAL_RERUN = 2         # `--land --partial`: failed jobs re-run once, re-check later
 RETRY_RCS = (RC_SATELLITE_PENDING, RC_INFRA)
-DEFAULT_STATE = Path.home() / ".claude/state/autobot-ai-d0/stacks"     # mirrors stack-land's STATE default
 LAND_TIMEOUT_DEFAULTS = {"STACK_LAND_GIT_TIMEOUT": "300", "STACK_LAND_PUSH_TIMEOUT": "300",
                          "STACK_LAND_UNHOLD_TIMEOUT": "120", "STACK_LAND_GH_TIMEOUT": "600"}
 
 
+class ConfigError(SystemExit):
+    """A bad or missing setting: the loop stops at start-up naming it, never mid-run on a traceback."""
+    def __init__(self, msg):
+        super().__init__(f"landing-loop: {msg}")
+
+
+def required(env, name, what):
+    if not env.get(name):
+        raise ConfigError(f"{name} is not set ({what})")
+    return env[name]
+
+
+def number(env, name, default, kind=int):
+    raw = env.get(name, "")
+    try:
+        return kind(raw) if raw.strip() else kind(default)
+    except ValueError:
+        raise ConfigError(f"{name}={raw!r} is not a valid {kind.__name__}") from None
+
+
 class Config:
     def __init__(self, env):
-        state = Path(env.get("STACK_LAND_STATE") or DEFAULT_STATE)
+        state = Path(required(env, "STACK_LAND_STATE", "the stack state dir, the same one stack-land uses"))
         self.state = state
         self.checkout = env.get("LANDING_LOOP_CHECKOUT") or os.getcwd()
-        self.repo = env.get("LANDING_LOOP_REPO", "mrveiss/AutoBot-AI")
+        self.repo = required(env, "LANDING_LOOP_REPO", "owner/name of the repository whose PRs are built")
         self.stack_land = env.get("LANDING_LOOP_STACK_LAND") or str(HERE / "stack-land")
         self.retire = env.get("LANDING_LOOP_RETIRE") or str(HERE / "stack-retire")
         self.log = Path(env.get("LANDING_LOOP_LOG") or state / "landing-loop.log")
@@ -58,10 +81,15 @@ class Config:
         self.since = env.get("LANDING_LOOP_SINCE", "")
         self.exclude = re.compile(env["LANDING_LOOP_EXCLUDE_RE"]) if env.get("LANDING_LOOP_EXCLUDE_RE") else None
         self.dep_order = env.get("LANDING_LOOP_DEP_ORDER", "").split()
-        self.inflight_max = int(env.get("LANDING_LOOP_INFLIGHT_MAX", "2"))
-        self.sleep = float(env.get("LANDING_LOOP_SLEEP", "90"))
-        self.retire_tries = int(env.get("LANDING_LOOP_RETIRE_TRIES", "6"))
-        self.retire_wait = float(env.get("LANDING_LOOP_RETIRE_WAIT", "30"))
+        if bad := [n for n in self.dep_order if not n.isdigit()]:
+            raise ConfigError(f"LANDING_LOOP_DEP_ORDER holds non-numeric entries: {' '.join(bad)}")
+        self.inflight_max = number(env, "LANDING_LOOP_INFLIGHT_MAX", 2)
+        self.sleep = number(env, "LANDING_LOOP_SLEEP", 90, float)
+        self.retire_tries = number(env, "LANDING_LOOP_RETIRE_TRIES", 6)
+        self.retire_wait = number(env, "LANDING_LOOP_RETIRE_WAIT", 30, float)
+        self.infra_cap = number(env, "LANDING_LOOP_INFRA_CAP", 20)
+        self.land_timeout = number(env, "LANDING_LOOP_LAND_TIMEOUT", 10800, float)
+        self.gh_timeout = number(env, "LANDING_LOOP_GH_TIMEOUT", 120, float)
 
 
 def land_decision(rc):
@@ -92,7 +120,9 @@ def last_line(text, pattern, width=300):
 def select_candidates(prs, exclude):
     """PR numbers the fill may build: open non-draft, not Dependabot, not CONFLICTING (stack-land skips those, so they
     must not consume --max slots), not excluded. `prs` is `gh pr list --json number,isDraft,author,mergeable`."""
-    keep = [p["number"] for p in prs if not p["isDraft"] and "dependabot" not in p["author"]["login"]
+    def login(p):
+        return (p.get("author") or {}).get("login") or ""      # a deleted account has a null author
+    keep = [p["number"] for p in prs if not p["isDraft"] and "dependabot" not in login(p)
             and p.get("mergeable") != "CONFLICTING"]
     return sorted(n for n in keep if not (exclude and exclude.search(str(n))))
 
@@ -109,11 +139,15 @@ class Ops:
     def run(self, cmd, out_path):
         """(rc, text) of cmd run in the checkout; its output is appended to out_path."""
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        p = subprocess.run(cmd, cwd=self.cfg.checkout, capture_output=True, text=True, encoding="utf-8")
-        text = p.stdout + p.stderr
+        try:
+            p = subprocess.run(cmd, cwd=self.cfg.checkout, capture_output=True, text=True, encoding="utf-8",
+                               timeout=self.cfg.land_timeout)
+            rc, text = p.returncode, p.stdout + p.stderr
+        except subprocess.TimeoutExpired:      # nothing was decided about the stack: retried like any infra result
+            rc, text = RC_INFRA, f"landing-loop: {Path(cmd[0]).name} timed out after {self.cfg.land_timeout:g}s\n"
         with open(out_path, "a", encoding="utf-8") as f:
             f.write(text)
-        return p.returncode, text
+        return rc, text
 
     def stack_land(self, args):
         return self.run([self.cfg.stack_land, *args], self.cfg.log)
@@ -125,7 +159,11 @@ class Ops:
         return self.run([self.cfg.stack_land, "--build", *args], self.build_log(name))
 
     def gh(self, *args):
-        p = subprocess.run(["gh", *args], cwd=self.cfg.checkout, capture_output=True, text=True, encoding="utf-8")
+        try:
+            p = subprocess.run(["gh", *args], cwd=self.cfg.checkout, capture_output=True, text=True, encoding="utf-8",
+                               timeout=self.cfg.gh_timeout)
+        except subprocess.TimeoutExpired:
+            return None                        # unreadable, like any failed read: the callers wait or stop
         return p.stdout.strip() if p.returncode == 0 else None
 
     def run_state(self, run):
@@ -145,8 +183,12 @@ class Ops:
     def retire(self, sid, reason):
         """stack-retire with retries (it needs the stack lock, which a land or build may hold). True when retired."""
         for i in range(self.cfg.retire_tries):
-            p = subprocess.run([self.cfg.retire, sid, reason], capture_output=True, text=True, encoding="utf-8")
-            if p.returncode == 0:
+            try:
+                rc = subprocess.run([self.cfg.retire, sid, reason], capture_output=True, text=True, encoding="utf-8",
+                                    timeout=self.cfg.gh_timeout).returncode
+            except subprocess.TimeoutExpired:
+                rc = 1
+            if rc == 0:
                 return True
             if i + 1 < self.cfg.retire_tries:
                 time.sleep(self.cfg.retire_wait)
@@ -171,7 +213,35 @@ class Loop:
     def tick(self):
         self.inflight = 0
         for f in self.stack_files():
-            self.step(f)
+            try:
+                self.step(f)
+            except (ValueError, KeyError, TypeError, OSError) as e:    # one unreadable stack never stops the others
+                self.emit(f"EVENT step-error {f.stem}: {type(e).__name__}: {e}")
+
+    def infra_streak(self, sid, rc):
+        """Consecutive rc 76 results of a stack: counted in <state>/.infra-<id>, reset by any other result. Returns the
+        count; at the cap (and every cap after) an `escalate` event names the stack for a human."""
+        marker = self.cfg.state / f".infra-{sid}"
+        if rc != RC_INFRA:
+            marker.unlink(missing_ok=True)
+            return 0
+        try:
+            n = int(marker.read_text(encoding="utf-8")) + 1
+        except (OSError, ValueError):
+            n = 1
+        marker.write_text(str(n), encoding="utf-8")
+        return n
+
+    def retry(self, sid, rc, out, what):
+        """A retried result: holds a fill slot until its consecutive rc 76 count reaches the cap, then it escalates and
+        stops blocking the fill (an unknown refusal text must not hold the queue forever)."""
+        n = self.infra_streak(sid, rc)
+        cap = self.cfg.infra_cap
+        if n and n % cap == 0:
+            self.emit(f"EVENT escalate {sid}: {n} consecutive infra refusals (rc={rc}){what}: {last_line(out, '.')}")
+        elif not n or n < cap:
+            self.inflight += 1
+        self.emit(f"EVENT pending {sid} rc={rc}{what}: {last_line(out, '.')}")
 
     def step(self, f):
         st = json.loads(f.read_text(encoding="utf-8"))
@@ -192,31 +262,36 @@ class Loop:
         rc, out = self.ops.stack_land(["--land", sid])
         decision = land_decision(rc)
         if decision == "retry":
-            self.inflight += 1
-            return self.emit(f"EVENT pending {sid} rc={rc}: {last_line(out, '.') }")
+            return self.retry(sid, rc, out, "")
+        self.infra_streak(sid, rc)
         if decision == "landed":
             self.emit(f"EVENT landed {sid}: {last_line(out, 'LANDED')}")
-        else:
-            self.refused(sid, rc, out)
+        elif not self.refused(sid, rc, out):
+            return          # the stack could not be retired: no done marker, the next tick retries it
         self.mark_done(sid)
 
     def refused(self, sid, rc, out):
+        """Report a refusal about the stack. False when the stack must NOT be marked done (main moved and the retire
+        failed: it stays visible so the next tick retires it and its branches do not linger)."""
         self.emit(f"EVENT land-refused {sid} rc={rc}: {last_line(out, 'refused|REFUSED')}")
         if "refused by gate main-moved" in out:      # main moved under a green stack: it can never land as built
             if self.ops.retire(sid, "main moved under the green stack: rebuild"):
                 self.emit(f"EVENT retired {sid} (main moved): members rebuilt next fill")
             else:
-                self.emit(f"EVENT retire-failed {sid}: the stack lock stayed held; its members stay out of the fill")
+                self.emit(f"EVENT retire-failed {sid}: the stack lock stayed held; retried next tick")
+                self.inflight += 1
+                return False
         if members := without_hint(sid, out):
             rc2, out2 = self.ops.stack_land(["--land", sid, "--without", members])
             self.emit(f"EVENT without {sid} -{members} rc={rc2}: {last_line(out2, 'LANDED|refused|EJECTED')}")
+        return True
 
     def land_red(self, sid, run):
         rc, out = self.ops.stack_land(["--land", sid, "--partial"])
         decision = partial_decision(rc)
         if decision == "retry":
-            self.inflight += 1
-            return self.emit(f"EVENT pending {sid} rc={rc} (partial): {last_line(out, '.')}")
+            return self.retry(sid, rc, out, " (partial)")
+        self.infra_streak(sid, rc)
         if decision == "recheck":
             self.inflight += 1
             return self.emit(f"EVENT partial {sid}: failed jobs re-run once (rc=2), re-checking later")
@@ -236,13 +311,19 @@ class Loop:
     def report_build(self, ok, failed, rc, out, tail):
         if "dispatched; run" in out:
             self.emit(f"EVENT {ok} {last_line(out, 'dispatched; run')}{tail}")
-        elif rc != RC_INFRA:          # 76: the lock, a slot, the ledger or GitHub was unavailable: retried next tick
+        elif rc == RC_INFRA:          # the lock, a slot, the ledger or GitHub was unavailable: retried next tick, named
+            self.emit(f"EVENT build-deferred rc={rc}{tail}: {last_line(out, '.', 200)}")
+        else:
             self.emit(f"EVENT {failed}{tail}: {last_line(out, '.', 200)}")
 
     def dep_in_flight(self, pr):
         for f in self.stack_files():
-            st = json.loads(f.read_text(encoding="utf-8"))
-            if st.get("retired") is None and pr in stack_prs(st) and not self.done_marker(st["id"]).exists():
+            try:
+                st = json.loads(f.read_text(encoding="utf-8"))
+            except (ValueError, OSError):           # the tick names an unreadable state; it must not stall the order
+                continue
+            live = st.get("run_id") and st.get("retired") is None and not self.done_marker(st["id"]).exists()
+            if live and pr in stack_prs(st):
                 return True
         return False
 
@@ -260,9 +341,17 @@ class Loop:
             return self.report_build("dep-built", "dep-build-refused", rc, out, f" #{pr}")
 
     def once(self):
-        self.tick()
-        self.fill()
-        self.dep_fill()
+        """One pass: the tick, the fill, the Dependabot fill. A phase that crashes is reported with its traceback and
+        the next phase still runs; returns the number of phases that crashed."""
+        failed = 0
+        for phase in (self.tick, self.fill, self.dep_fill):
+            try:
+                phase()
+            except Exception as e:
+                failed += 1
+                traceback.print_exc()
+                self.emit(f"EVENT loop-error {phase.__name__}: {type(e).__name__}: {e}")
+        return failed
 
 
 def main(argv):
@@ -272,9 +361,9 @@ def main(argv):
     loop = Loop(cfg, Ops(cfg))
     cfg.state.mkdir(parents=True, exist_ok=True)
     while True:
-        loop.once()
+        failed = loop.once()
         if "--once" in argv:
-            return 0
+            return 1 if failed else 0
         time.sleep(cfg.sleep)
 
 

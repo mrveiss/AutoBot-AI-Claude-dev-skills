@@ -54,7 +54,7 @@ State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
 import argparse, concurrent.futures, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex
 import shutil, signal, stat, subprocess, sys, tempfile, threading, time, uuid
-import urllib.parse
+import traceback, urllib.parse
 from pathlib import Path
 
 def die(msg, rc=1):
@@ -73,7 +73,9 @@ INFRA_RC = 76
 
 # GitHub's own failure texts meaning "unavailable", not "this PR is refused": a rate limit, a 5xx, a dropped connection.
 # (pr_state.PRStateError carries only text; a typed `retryable` there would replace this match.)
-GITHUB_UNAVAILABLE_RE = re.compile(r"rate limit|HTTP 5\d\d|timed? ?out|connection (?:reset|refused)|unreachable", re.I)
+GITHUB_UNAVAILABLE_RE = re.compile(
+    r"rate limit|^gh api \S+ failed: .*?(?:HTTP 5\d\d|timed? ?out|connection (?:reset|refused)|unreachable)",
+    re.I | re.S)
 
 
 def infra_die(msg):
@@ -86,8 +88,9 @@ def ledger_errors():
     try:
         import redis
     except ImportError:
-        return (ConnectionError,)
-    return (redis.exceptions.RedisError, ConnectionError)
+        return (ConnectionError, TimeoutError)
+    # only the reachability classes: any other RedisError (a response or data error) is a bug to see, not "unavailable"
+    return (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, ConnectionError, TimeoutError)
 
 
 def ledger_probe():
@@ -2270,6 +2273,8 @@ NODE_WHEEL_TOOLS = ("node", "npm")       # linked into the PATH dir; npx and cor
 NODE_BUILD_TIMEOUT = env_int("STACK_LAND_NODE_BUILD_TIMEOUT", 300)   # seconds: its OWN budget
 NODE_VENV_STEPS = 3   # `timeout -k` steps of the node build: venv, pip upgrade, the one install
 SERVICES_TIMEOUT = env_int("STACK_LAND_SERVICES_TIMEOUT", 240)    # seconds: pull + start, then the health wait, each
+# allowlist of image registries; "" = unpinned (only the characters of a host list survive into the remote script)
+SERVICES_REGISTRIES = re.sub(r"[^A-Za-z0-9_.:,-]", "", os.environ.get("STACK_LAND_SERVICES_REGISTRIES", ""))
 SERVICES_STALE_S = env_int("STACK_LAND_SERVICES_STALE_S", 21600)  # a labelled container older than this is swept
 # seconds an ssh call may exceed its test budgets: setup + a cold node + the service start and health waits
 PRECHECK_SSH_SLACK = 1800 + NODE_BUILD_TIMEOUT + 2 * SERVICES_TIMEOUT
@@ -2328,8 +2333,9 @@ dest, path = sys.argv[1], sys.argv[2]
 REF = re.compile(r"\$\{\{\s*job\.services\.([\w-]+)\.ports\['(\d+)'\]\s*\}\}")
 PORT = re.compile(r"(\d+)(?::(\d+))?")
 HEALTH = re.compile(r"--health-(cmd|interval|timeout|retries|start-period|start-interval)$")
-NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*$")
-IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@-]*$")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@-]*")
+REGISTRIES = [r for r in "@REGISTRIES@".split(",") if r]    # an allowlist of image registries; empty = no pin
 SELF_HOSTED = "runner.environment == 'self-hosted'"
 
 
@@ -2338,8 +2344,21 @@ def refuse(why):
     sys.exit(3)
 
 
+def clean(text, what):
+    # args are NUL-delimited on disk; a line break or NUL in a PR-controlled value would be a second docker arg
+    if any(c in str(text) for c in "\n\r\0"):
+        refuse("definition-refused " + what + " (control character)")
+    return str(text)
+
+
+def image_ok(image):
+    head = image.split("/")[0]
+    registry = head if "/" in image and ("." in head or ":" in head or head == "localhost") else ""
+    return bool(IMAGE.fullmatch(image)) and (not REGISTRIES or registry in REGISTRIES)
+
+
 def options(spec):
-    words, out, i = shlex.split(spec.get("options") or ""), [], 0
+    words, out, i = shlex.split(clean(spec.get("options") or "", "options")), [], 0
     while i < len(words):
         flag, _, val = words[i].partition("=")
         if not HEALTH.match(flag):
@@ -2350,14 +2369,14 @@ def options(spec):
 
 
 def run_args(name, spec, ports):
-    if not NAME.match(name) or not IMAGE.match(str(spec.get("image", ""))):
+    if not NAME.fullmatch(clean(name, "name")) or not image_ok(clean(spec.get("image", ""), name)):
         refuse("definition-refused " + name)
     args = []
     for k, v in (spec.get("env") or {}).items():
         if "${{" in str(v):
             print("@@WARN service %s env %s is an expression, not set" % (name, k))
         else:
-            args += ["-e", "%s=%s" % (k, v)]
+            args += ["-e", "%s=%s" % (clean(k, name), clean(v, name))]
     for p in ports:
         args += ["-p", "127.0.0.1::%d" % p]
     return args + options(spec) + [spec["image"]]
@@ -2386,7 +2405,7 @@ for job in (yaml.safe_load(open(path, encoding="utf-8")).get("jobs") or {}).valu
     for name, spec in services.items():
         if name not in names:
             names.append(name)
-            write("svc-%s.args" % name, "".join(a + "\n" for a in run_args(name, spec, container_ports(spec))))
+            write("svc-%s.args" % name, "".join(a + "\0" for a in run_args(name, spec, container_ports(spec))))
     for i, step in enumerate(job.get("steps") or [] if services else []):
         port_steps("%s-%d" % (len(names), i), step)
 write("names", "".join(n + "\n" for n in names))
@@ -2407,7 +2426,7 @@ svc_ready() { local t=$((SECONDS+@TIMEOUT@)) h
       "$SVT-$1" 2>/dev/null)
     case "$h" in healthy|running) return 0;; unhealthy|exited|dead) return 1;; esac; sleep 1; done; return 1; }
 svc_start() { local A=()
-  mapfile -t A <"$SVD/svc-$1.args"
+  mapfile -d '' -t A <"$SVD/svc-$1.args"
   timeout -k @GRACE@ @TIMEOUT@ docker run -d --name "$SVT-$1" --label "stack-land-svc=$SVT" \
     --label "stack-land-svc-at=$(date +%s)" "${A[@]}" >/dev/null 2>"$SVD/err" </dev/null \
     || { echo "@@SETUP service-start-failed $1: $(tail -n 1 "$SVD/err" | cut -c1-160)"; exit 3; }
@@ -2417,16 +2436,18 @@ svc_port_step() { local s="$1" var n p hp   # CI's own step, with the service's 
       hp=$(docker port "$SVT-$n" "$p/tcp" 2>/dev/null | head -n 1); hp=${hp##*:}
       [ -n "$hp" ] || { echo "no host port for service $n:$p"; exit 3; }
       export "$var=$hp"; done <"${s%.sh}.bind"
-    export GITHUB_ENV="$SVD/gh.env"; cd "$W" && bash -eo pipefail "$s" ) >"$SVD/step.log" 2>&1 \
+    export GITHUB_ENV="$SVD/gh.env"; cd "$W" \
+      && timeout -k @GRACE@ @TIMEOUT@ bash -eo pipefail "$s" ) >"$SVD/step.log" 2>&1 \
     || { echo "@@SETUP service-step-failed: $(tail -n 1 "$SVD/step.log" | cut -c1-160)"; exit 3; }; }
 svc_env() { local s k v; : >"$SVD/gh.env"
   for s in "$SVD"/step-*.sh; do [ -e "$s" ] && svc_port_step "$s"; done
   while IFS='=' read -r k v; do case "$k" in ""|*[!A-Za-z0-9_]*|[0-9]*) continue;; esac; export "$k=$v"
   done <"$SVD/gh.env"; }
-svc_up() { local n; rm -rf "$SVD"; mkdir -p "$SVD"
-  python - "$SVD" @WORKFLOW@ <<'SVCPY' || exit 3
+svc_up() { local n rc; rm -rf "$SVD"; mkdir -p "$SVD"
+  python - "$SVD" @WORKFLOW@ <<'SVCPY'
 @PY@
 SVCPY
+  rc=$?; [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] || echo "@@SETUP service-definition-failed"; exit 3; }
   [ -s "$SVD/names" ] || return 0          # this CI defines no service containers
   { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; } \
     || { echo "@@SETUP no-container-runtime"; exit 3; }
@@ -2442,8 +2463,9 @@ def services_script(py_cond="true", wanted=True):
     if not wanted:
         return ""
     body = SERVICES_SH
+    body = body.replace("@PY@", SERVICES_PY.rstrip("\n"))     # first: its own @REGISTRIES@ is filled below
     for k, v in {"@STALE@": str(SERVICES_STALE_S), "@TIMEOUT@": str(SERVICES_TIMEOUT), "@GRACE@": str(VENV_KILL_GRACE),
-                 "@WORKFLOW@": shlex.quote(SERVICES_WORKFLOW), "@PY@": SERVICES_PY.rstrip("\n")}.items():
+                 "@WORKFLOW@": shlex.quote(SERVICES_WORKFLOW), "@REGISTRIES@": SERVICES_REGISTRIES}.items():
         body = body.replace(k, v)
     return body + (f"if {py_cond}; then svc_up; fi\n" if py_cond != "true" else "svc_up\n")
 
@@ -2582,6 +2604,10 @@ def member_files(st):
     RECORDED one the stack was tested at: every landing gate (head-moved) refuses a member whose head moved since, so
     an overlap read at the recorded head is the overlap of what actually merges."""
     out = {}
+    try:
+        fetch_main_once()       # own_start merge-bases against origin/main: it must be current (once per planning pass)
+    except OSError as e:
+        die(f"cannot read member files: {e}")
     for s in st.get("prs", []):
         start = own_start(st["base"], s["head"])
         rc, text, err = git("diff", "--no-renames", "--name-only", f"{start}...{s['head']}")
@@ -2868,13 +2894,13 @@ SHORT_CHECK_STEP = "Fast guards"
 # job keys sit at indent 2; a step is a `- ` list item at any indent, its `run: |` one level in and its body deeper
 # than that key (dedented by the key's indent + 2). ONE extractor for every workflow step the pre-check runs verbatim.
 STEP_BODY_AWK = r'''/^  [A-Za-z0-9_-]+:[[:space:]]*$/ { injob = ($1 == job ":"); instep = 0; inrun = 0; next }
-injob && /^ +- / { q = "[\"\047]?"   # an optionally quoted step name
-        instep = ($0 ~ ("^ +- name: " q step q "[[:space:]]*(#.*)?$")); inrun = 0; next }
-injob && instep && /^ +run: [|>][-+]?[[:space:]]*$/ { match($0, /^ +/); ind = RLENGTH + 2; inrun = 1; next }
 inrun { if ($0 ~ /^[[:space:]]*$/) { print ""; next }
         match($0, /^ +/)
         if (RSTART && RLENGTH >= ind) { print substr($0, ind + 1); next }
-        inrun = 0 }'''
+        inrun = 0 }
+injob && /^ +- / { q = "[\"\047]?"   # an optionally quoted step name
+        instep = ($0 ~ ("^ +- name: " q step q "[[:space:]]*(#.*)?$")); inrun = 0; next }
+injob && instep && /^ +run: [|>][-+]?[[:space:]]*$/ { match($0, /^ +/); ind = RLENGTH + 2; inrun = 1; next }'''
 # The api-wiring audit is the body of _gate-api-wiring.yml's "Run API wiring audit" step, read from the checkout under
 # test at run time (#258: no copy to drift). The pre-check keeps the SLM app in its own keyed venv, so its dump
 # (the one call carrying SLM_DUMP_FLAG) runs on $SLM_PY; every other `python` is the backend venv's, as in CI.
@@ -4843,9 +4869,10 @@ def member_gates(st, only=None, reconcile=True, green=False):
     require_main_at_base(st, live, resumed)
     had = {}
     members = [s for s in st["prs"] if s["pr"] not in st.get("landed", []) and (only is None or s["pr"] in only)]
-    findings = findings_gates([s["pr"] for s in members])     # one overlapping wait for the stack (#176)
+    early = {s["pr"]: earlier_refusal(s, green) for s in members}      # a member failing these needs no findings wait
+    findings = findings_gates([n for n, e in early.items() if not e[0]])   # one overlapping wait for the stack (#176)
     for s in members:       # a landed member is already on main; one outside `only` is not part of this landing
-        gate, why, f, transient = member_refusal(s, green=green, findings=findings)
+        gate, why, f, transient = member_refusal(s, green=green, findings=findings, early=early[s["pr"]])
         if gate:
             try:
                 die(f"refused by gate {gate}: {why}", INFRA_RC if transient else 1)
@@ -5020,18 +5047,22 @@ def reason_is_verdict(why):
 def findings_gates(prs):
     """{pr: (rc, output)} of `pr-coordinator --findings-gate` for every PR in `prs`, run at once: each waits on its own
     workflow run, so the waits overlap instead of adding up one PR after another (#176)."""
+    coordinator = pc()      # loaded here, once: the workers must not race the lazy import
     def one(n):
-        return n, pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n), timeout=GH_STEP_TIMEOUT)
+        try:
+            return n, coordinator.sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n), timeout=GH_STEP_TIMEOUT)
+        except Exception as e:       # one member's failure must not hide the others' verdicts: the caller re-raises it
+            return n, e
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(prs))) as ex:
         return dict(ex.map(one, prs))
 
 
-def member_refusal(s, green=False, findings=None):
-    """(gate, why, facts, transient) of the first per-member land gate PR `s` fails right now (head-moved, pr-checks,
-    findings-gate), gate None when it passes them all. `transient`: the failure is no gate verdict (the findings gate
-    errored, timed out or could not run; mergeability still UNKNOWN), so it must never justify an eject. The ONE
-    per-member gate, shared by --land and --without. `green` (#259): the stack run is green at this member's head, so
-    its `ci-red` label is stale and is not a refusal."""
+_UNSET = object()
+
+
+def earlier_refusal(s, green=False):
+    """(gate, why, facts, transient) of the per-member gates that run BEFORE the findings gate (head-moved, pr-checks),
+    or (None, "", facts, False) when the member passes both."""
     n, f = s["pr"], pr_facts(s["pr"])
     if f["headRefOid"] != s["head"]:
         return "head-moved", f"#{n} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}", f, False
@@ -5040,8 +5071,23 @@ def member_refusal(s, green=False, findings=None):
         why = [w for w in why if not w.startswith(RED_LABEL)]
     if why:
         return "pr-checks", f"#{n}: " + "; ".join(why), f, not any(reason_is_verdict(w) for w in why)
-    rc, out, _ = (findings or {}).get(n) or pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n),
-                                                       timeout=GH_STEP_TIMEOUT)
+    return None, "", f, False
+
+
+def member_refusal(s, green=False, findings=None, early=_UNSET):
+    """(gate, why, facts, transient) of the first per-member land gate PR `s` fails right now (head-moved, pr-checks,
+    findings-gate), gate None when it passes them all. `transient`: the failure is no gate verdict (the findings gate
+    errored, timed out or could not run; mergeability still UNKNOWN), so it must never justify an eject. The ONE
+    per-member gate, shared by --land and --without. `green` (#259): the stack run is green at this member's head, so
+    its `ci-red` label is stale and is not a refusal."""
+    n = s["pr"]
+    gate, why, f, transient = earlier_refusal(s, green) if early is _UNSET else early
+    if gate:
+        return gate, why, f, transient
+    got = (findings or {}).get(n)
+    if isinstance(got, Exception):
+        raise got                    # the member's own failure, raised where its verdict is read: in member order
+    rc, out, _ = got or pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n), timeout=GH_STEP_TIMEOUT)
     if rc not in (0, 3):
         return "findings-gate", f"#{n}: {out[:200]}", f, rc != 1 or not FINDINGS_VERDICT_RE.search(out)
     return None, "", f, False
@@ -7143,6 +7189,9 @@ def main():
         infra_die(f"stack-land: step timed out: {step_timeout_msg(e)}")
     except ledger_errors() as e:              # the ledger dropped mid-run: retry, never a verdict (#275)
         infra_die(f"stack-land: ledger unavailable: {type(e).__name__}: {e}")
+    except Exception:                         # an uncaught bug is no verdict on the stack: INFRA_RC, with the traceback
+        traceback.print_exc()
+        infra_die("stack-land: uncaught error (traceback above); nothing was decided about the stack")
 
 
 def end_planning_pass():

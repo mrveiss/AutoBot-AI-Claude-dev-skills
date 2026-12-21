@@ -91,6 +91,20 @@ class AuditFromWorkflow(unittest.TestCase):
         self.assertIn("@@SETUP no run body for step 'Run API wiring audit'", r.stdout)
         self.assertEqual(calls, [])
 
+    def test_a_list_item_line_inside_the_run_body_does_not_end_the_extraction(self):
+        text = WORKFLOW.replace('          if python scripts/audit_api_wiring.py --dump-openapi',
+                                '          - not-a-step: a list item written inside the body\n'
+                                '          if python scripts/audit_api_wiring.py --dump-openapi')
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(d)])
+        wf = d / "wf.yml"
+        wf.write_text(text, encoding="utf-8")
+        out = subprocess.run(["awk", "-v", "job=audit", "-v", "step=Run API wiring audit", SL.STEP_BODY_AWK, str(wf)],
+                             capture_output=True, text=True).stdout
+        self.assertIn("- not-a-step: a list item written inside the body", out)
+        self.assertIn("--fail-on-unwired", out)
+        self.assertNotIn("Record that every step passed", out)
+
     def test_the_run_script_carries_no_copy_of_the_audit(self):
         text = SL.precheck_run_script(1, "")
         self.assertNotIn("audit_api_wiring.py", text)

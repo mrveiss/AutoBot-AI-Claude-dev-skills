@@ -190,6 +190,46 @@ class FindingsAtOnce(unittest.TestCase):
         self.assertEqual(sorted(got), [1, 2, 3])               # all three waited at the barrier together
         self.assertEqual(got[2], (0, "ok 2", ""))
 
+    def test_one_members_failure_does_not_hide_the_others_and_raises_in_member_order(self):
+        def sh_rc(_exe, _flag, n, **kw):
+            if n in ("2", "3"):
+                raise RuntimeError(f"gate {n} broke")
+            return (0, "ok", "")
+        pcm = mock.Mock()
+        pcm.sh_rc.side_effect = sh_rc
+        with mock.patch.object(SL, "pc", return_value=pcm):
+            got = SL.findings_gates([1, 2, 3])
+        self.assertEqual(got[1], (0, "ok", ""))
+        self.assertIsInstance(got[2], RuntimeError)
+        self.assertIsInstance(got[3], RuntimeError)
+        facts = {"headRefOid": "h", "labels": []}
+        with mock.patch.object(SL, "pr_facts", return_value=facts), mock.patch.object(SL, "check_pr", return_value=[]):
+            self.assertIsNone(SL.member_refusal({"pr": 1, "head": "h"}, findings=got)[0])
+            with self.assertRaisesRegex(RuntimeError, "gate 2"):
+                SL.member_refusal({"pr": 2, "head": "h"}, findings=got)
+
+    def test_the_coordinator_module_is_loaded_before_the_workers_start(self):
+        loads = []
+        pcm = mock.Mock()
+        pcm.sh_rc.return_value = (0, "ok", "")
+        with mock.patch.object(SL, "pc", side_effect=lambda: (loads.append(1), pcm)[1]):
+            SL.findings_gates([1, 2, 3])
+        self.assertEqual(len(loads), 1)
+
+    def test_a_member_that_fails_an_earlier_gate_gets_no_findings_wait(self):
+        st = {"prs": [{"pr": 1, "head": "h"}, {"pr": 2, "head": "h"}], "landed": []}
+        facts = {"headRefOid": "h", "labels": []}
+        waited = []
+        with mock.patch.object(SL, "reconcile_merged"), mock.patch.object(SL, "live_main", return_value="m"), \
+                mock.patch.object(SL, "require_main_at_base"), mock.patch.object(SL, "pr_facts", return_value=facts), \
+                mock.patch.object(SL, "check_pr",
+                                  side_effect=lambda n, f, metadata: ["ledger hold"] if n == 1 else []), \
+                mock.patch.object(SL, "findings_gates", side_effect=lambda prs: (waited.extend(prs), {})[1]), \
+                mock.patch.object(SL, "pc"), mock.patch.object(SL, "satellite_problem", return_value=(None,)):
+            rc, _ = code_of(SL.member_gates, st)
+        self.assertEqual(waited, [2])
+        self.assertEqual(rc, 1)
+
     def test_member_refusal_uses_the_prefetched_result_and_does_not_call_again(self):
         facts = {"headRefOid": "h", "labels": []}
         with mock.patch.object(SL, "pr_facts", return_value=facts), \
@@ -202,3 +242,27 @@ class FindingsAtOnce(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NarrowedInfra(unittest.TestCase):
+    def test_only_reachability_errors_are_ledger_unavailable(self):
+        import redis
+        errs = SL.ledger_errors()
+        self.assertTrue(issubclass(redis.exceptions.ConnectionError, errs))
+        self.assertTrue(issubclass(redis.exceptions.TimeoutError, errs))
+        self.assertFalse(issubclass(redis.exceptions.ResponseError, errs))
+        self.assertFalse(issubclass(redis.exceptions.DataError, errs))
+
+    def test_an_uncaught_exception_exits_infra_with_a_traceback_never_a_verdict(self):
+        err = io.StringIO()
+        with mock.patch.object(SL, "dispatch", side_effect=KeyError("boom")), mock.patch.object(SL, "build_parser"), \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            SL.main()
+        self.assertEqual(cm.exception.code, SL.INFRA_RC)
+        self.assertIn("KeyError", err.getvalue())
+        self.assertIn("uncaught error", err.getvalue())
+
+    def test_a_pr_text_alone_is_not_an_unavailable_github(self):
+        self.assertFalse(SL.GITHUB_UNAVAILABLE_RE.search("#5: PR title says the request timed out"))
+        self.assertTrue(SL.GITHUB_UNAVAILABLE_RE.search("gh api repos/o/r/pulls/5 failed: HTTP 502 Bad Gateway"))
+        self.assertTrue(SL.GITHUB_UNAVAILABLE_RE.search("API rate limit exceeded; resets at 12:00"))

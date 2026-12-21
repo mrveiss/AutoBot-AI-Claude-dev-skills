@@ -4,6 +4,7 @@ when the run ends; a host without a container runtime is a SETUP verdict. Real b
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import importlib.machinery, importlib.util, os, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
+from unittest import mock
 
 PATH = str(Path(__file__).resolve().parents[1] / "stack-land")
 loader = importlib.machinery.SourceFileLoader("stack_land_svc", PATH)
@@ -158,6 +159,51 @@ class Services(Base):
         self.assertEqual(r.returncode, 3)
         self.assertIn("@@SETUP service-option-refused --privileged", r.stdout)
         self.assertFalse(any(c.startswith("run ") for c in self.calls()))
+
+    def test_a_line_break_in_an_option_cannot_become_a_second_docker_argument(self):
+        opts = ('options: >-\n          --health-cmd "redis-cli ping"\n          --health-interval 5s\n'
+                '          --health-retries 10')
+        self.workflow(CI.replace(opts, 'options: "--health-cmd=x\\n--privileged"'))     # YAML escape: a real LF
+        r = self.run_script(SL.services_script())
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("@@SETUP service-definition-refused options (control character)", r.stdout)
+        self.assertFalse(any(c.startswith("run ") for c in self.calls()))
+
+    def test_a_line_break_in_an_env_value_cannot_mount_the_host(self):
+        self.workflow(CI.replace("REDIS_MODE: standalone", 'REDIS_MODE: "v\\n-v /:/h"'))
+        r = self.run_script(SL.services_script())
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("@@SETUP service-definition-refused redis (control character)", r.stdout)
+        self.assertFalse(any(c.startswith("run ") for c in self.calls()))
+
+    def test_a_trailing_line_break_in_the_image_is_refused(self):
+        self.workflow(CI.replace("image: registry.example/ci-redis:7-alpine", 'image: "ci-redis:7\\n"'))
+        r = self.run_script(SL.services_script())
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("@@SETUP service-definition-refused", r.stdout)
+
+    def test_the_image_registry_can_be_pinned(self):
+        pinned = SL.services_script().replace('REGISTRIES = [r for r in "".split(",") if r]',
+                                              'REGISTRIES = [r for r in "ghcr.io".split(",") if r]')
+        self.assertNotEqual(pinned, SL.services_script())
+        r = self.run_script(pinned)
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("@@SETUP service-definition-refused redis", r.stdout)
+        self.assertFalse(any(c.startswith("run ") for c in self.calls()))
+
+    def test_the_registry_allowlist_comes_from_the_environment(self):
+        with mock.patch.object(SL, "SERVICES_REGISTRIES", "registry.example"):
+            r = self.run_script(SL.services_script())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_definition_script_that_crashes_is_a_named_setup_verdict(self):
+        self.workflow("jobs: [not, a, mapping\n")
+        r = self.run_script(SL.services_script())
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("@@SETUP service-definition-failed", r.stdout)
+
+    def test_ci_own_step_is_bounded_by_the_services_timeout(self):
+        self.assertIn("timeout -k", SL.SERVICES_SH.split("svc_port_step()")[1].split("svc_env()")[0])
 
     def test_a_stale_labelled_container_is_swept_and_a_fresh_one_is_not(self):
         for name, at in (("old", int(time.time()) - SL.SERVICES_STALE_S - 100), ("new", int(time.time()))):

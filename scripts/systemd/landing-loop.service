@@ -1,0 +1,22 @@
+# systemd --user unit for scripts/landing-loop (#275). Every setting comes from the environment file; no host, account
+# or repository is in this repo:
+#   install -d ~/.config/systemd/user ~/.config/landing-loop
+#   cp scripts/systemd/landing-loop.service ~/.config/systemd/user/
+#   printf 'STACK_LAND_STATE=/abs/state/dir\nLANDING_LOOP_REPO=owner/name\nLANDING_LOOP_CHECKOUT=/abs/checkout\n' \
+#     > ~/.config/landing-loop/loop.env
+#   systemctl --user daemon-reload && systemctl --user enable --now landing-loop.service
+# LANDING_LOOP_BIN in the same file names the script (default the install symlink).
+[Unit]
+Description=Landing loop (stack-land driver)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=%h/.config/landing-loop/loop.env
+ExecStart=/bin/sh -c 'exec "$${LANDING_LOOP_BIN:-$$HOME/.claude/scripts/landing-loop}"'
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

@@ -128,7 +128,12 @@ The python pre-checks (full, guards, targeted pytest groups) also start CI's ser
 time (never copied into `stack-land`), CI's own step that exports a service's host port runs as written, and the
 containers are removed when the run ends. Only health options are passed through from the workflow, so a PR cannot
 choose mounts or privileges. A host without a working container runtime answers `@@SETUP no-container-runtime`, a named
-verdict that ejects nobody. `STACK_LAND_SERVICES_TIMEOUT` (default 240 s) bounds the start and the health wait.
+verdict that ejects nobody. `STACK_LAND_SERVICES_TIMEOUT` (default 240 s) bounds the start and the health wait. The
+`run:` body of CI's port-export step **is executed on the pre-check host** (under the same timeout), so a PR that
+changes that step runs its code there: the host is the trust boundary, as for the PR's own tests. A newline, carriage
+return or NUL in any service name, image, env or option is refused (`@@SETUP service-definition-refused`); set
+`STACK_LAND_SERVICES_REGISTRIES` (comma-separated registry hosts; Docker Hub images have none) to pin where images may
+come from. Unset, any registry is accepted.
 
 `stack-land --build` runs the targeted pre-check by default (opt out with `--no-precheck-targeted REASON`; the
 contradictory pair with `--precheck-targeted` is refused). `SIDE_TEST_HOSTS` (whitespace-separated `user@host=keypath`
@@ -183,13 +188,17 @@ comes from the environment, usually a systemd `EnvironmentFile`.
   marker, any other non-zero is a verdict and does. Variables: `STACK_LAND_STATE`, `LANDING_LOOP_CHECKOUT`,
   `LANDING_LOOP_REPO`, `LANDING_LOOP_STACK_LAND`, `LANDING_LOOP_RETIRE`, `LANDING_LOOP_LOG`, `LANDING_LOOP_BUILD_LOGS`,
   `LANDING_LOOP_SINCE`, `LANDING_LOOP_EXCLUDE_RE`, `LANDING_LOOP_DEP_ORDER`, `LANDING_LOOP_INFLIGHT_MAX`,
-  `LANDING_LOOP_SLEEP`, `LANDING_LOOP_RETIRE_TRIES`, `LANDING_LOOP_RETIRE_WAIT` (defaults in the script header).
+  `LANDING_LOOP_SLEEP`, `LANDING_LOOP_RETIRE_TRIES`, `LANDING_LOOP_RETIRE_WAIT`, `LANDING_LOOP_INFRA_CAP`,
+  `LANDING_LOOP_LAND_TIMEOUT`, `LANDING_LOOP_GH_TIMEOUT` (defaults in the script header). `STACK_LAND_STATE` and
+  `LANDING_LOOP_REPO` are required: no state path or repository is built in. After `LANDING_LOOP_INFRA_CAP` consecutive
+  76s a stack emits an `escalate` event and stops holding a fill slot. `scripts/systemd/landing-loop.service` runs it.
 - `scripts/stack-retire ID REASON` retires one stack under the stack lock (the loop calls it when main moved under a
   green stack). Exit 0 retired, 1 not (lock held).
 - `scripts/ledger-tunnel` forwards the coordinator host's ledger socket to the CI host so both share ONE ledger, and
   `scripts/systemd/ledger-tunnel@.service` runs it as a `systemd --user` unit (`Restart=always`, started at login with
   `loginctl enable-linger`). Variables: `LEDGER_TUNNEL_TARGET` (`user@host`), `LEDGER_TUNNEL_KEY`,
-  `LEDGER_TUNNEL_SOCKET`. The install steps are the unit file's header.
+  `LEDGER_TUNNEL_SOCKET` (required, absolute, the same path on both ends; the far socket is removed only when
+  nothing listens on it). The install steps are the unit file's header.
 
 ## Updating
 

@@ -98,6 +98,37 @@ class Authors(FakeGit):
         self.log = ["a1|me@x|p1"]
         self.assertEqual(ST.check_authors("."), CHECKED_SHA)
 
+    def test_a_failing_branch_diff_leaves_nothing_remote(self):
+        with mock.patch.object(ST, "history_patch", side_effect=ST.Refused("git diff failed")), \
+                mock.patch.object(ST.subprocess, "Popen") as pop, self.assertRaises(ST.Refused):
+            ST.upload(".", "root", "bdir", CHECKED_SHA)
+        pop.assert_not_called()
+        self.assertEqual(self.ssh, [])
+
+    def test_there_is_one_upload_and_its_trap_removes_the_patch_too(self):
+        import re
+        self.assertEqual(len(re.findall(r"^def upload\(", Path(ST.__file__).read_text(encoding="utf-8"), re.M)), 1)
+        calls = []
+
+        class Arc:
+            stdout = io.BytesIO()
+
+            def __init__(self, cmd, **kw):
+                pass
+
+            def wait(self):
+                return 0
+        with mock.patch.object(ST, "history_patch", return_value=b""), mock.patch.object(ST.subprocess, "Popen", Arc), \
+                mock.patch.object(ST.subprocess, "run",
+                                  side_effect=lambda cmd, **kw: (calls.append(cmd), mock.Mock(returncode=0))[1]):
+            ST.upload(".", "root", "bdir", CHECKED_SHA)
+        self.assertIn("bdir.patch", calls[0][-1])      # the cleanup trap names the patch beside the work dir
+
+    def test_pip_args_are_quoted_word_by_word(self):
+        s = ST.remote_script("r", "b", "k", ["q.txt"], ["a_test.py"], 60, "t", "--index-url x; touch /pwn")
+        self.assertIn("pip install -q --index-url 'x;' touch /pwn", s)
+        self.assertNotIn("pip install -q --index-url x; touch", s)
+
     def test_upload_archives_the_checked_sha_not_head(self):
         argv = []
 
