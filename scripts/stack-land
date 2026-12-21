@@ -228,17 +228,31 @@ def clone_scratch():
     shutil.rmtree(tmp, ignore_errors=True)
     rc, _, err = pc().sh_rc("git", "clone", "-q", "--no-checkout", "--reference", str(MAIN_CHECKOUT),
                             "--dissociate", url, str(tmp), timeout=CLONE_STEP_TIMEOUT)
-    if not rc:
-        os.rename(tmp, SCRATCH)
-    else:
+    if rc:
         shutil.rmtree(tmp, ignore_errors=True)
         die(f"scratch clone failed: {err[:300]}")
+    try:
+        os.rename(tmp, SCRATCH)
+    except OSError as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        die(f"scratch clone could not be moved into place ({SCRATCH.name} still present?): {e}")
+
+
+NO_HEAD_RE = re.compile(r"not a git repository|unknown revision|ambiguous argument")
 
 
 def scratch_usable():
-    """A scratch repo whose HEAD resolves. A clone that died mid-way leaves a `.git` that fails this (#271)."""
-    return (SCRATCH / ".git").exists() and pc().sh_rc("git", "-C", str(SCRATCH), "rev-parse", "--verify", "-q",
-                                                      "HEAD", timeout=GIT_STEP_TIMEOUT)[0] == 0
+    """True when the scratch repo's HEAD resolves. False only for a missing `.git`, or a rev-parse that says there is
+    no HEAD (a clone that died mid-way, #271); any other failure dies WITHOUT deleting a repo another run may use."""
+    if not (SCRATCH / ".git").exists():
+        return False
+    rc, _, err = pc().sh_rc("git", "-C", str(SCRATCH), "rev-parse", "--verify", "-q", "HEAD",
+                            timeout=GIT_STEP_TIMEOUT)
+    if rc == 0:
+        return True
+    if rc == 1 and not err.strip() or NO_HEAD_RE.search(err):
+        return False
+    die(f"SETUP INFRA: cannot tell if the scratch repo is usable (rev-parse rc={rc}: {err[:200]}); not deleted.", 4)
 
 
 def ensure_scratch(fetch=True):
@@ -246,6 +260,8 @@ def ensure_scratch(fetch=True):
         dissociate_locked()
         if not scratch_usable():
             shutil.rmtree(SCRATCH, ignore_errors=True)      # a partial clone is a disposable cache, never trusted
+            if SCRATCH.exists():
+                die(f"SETUP INFRA: the partial scratch repo {SCRATCH.name} could not be removed.", 4)
             clone_scratch()
     if fetch:
         git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True,
@@ -2137,7 +2153,11 @@ VENV_TORCH_INDEX = "https://download.pytorch.org/whl/cpu"     # the index setup-
 # `python<floor>` when on PATH and meeting it, else a plain python3 that meets it, else a SETUP verdict (never a member
 # failure for a host-environment reason). One snippet, reused by the venv script and the frontend scan; idempotent.
 PYSEL_SH = r"""if [ -z "${PY3:-}" ]; then
-PYFLOOR=$(head -n 1 .python-version 2>/dev/null | sed -n 's/^[[:space:]]*\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+PYFLOOR=$(head -n 1 .python-version 2>/dev/null | tr -d '[:space:]')
+case "$PYFLOOR" in "") ;; [0-9]*.[0-9]*)
+  PYFLOOR=$(printf '%s' "$PYFLOOR" | sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\)\(\.[0-9][0-9]*\)\{0,1\}$/\1/p')
+  [ -n "$PYFLOOR" ] || { echo "@@SETUP python-floor-unparsable"; exit 3; };;
+  *) echo "@@SETUP python-floor-unparsable"; exit 3;; esac
 pymeets() { local v; v=$("$1" -V 2>&1 | sed -n 's/^Python \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
   [ -n "$v" ] && [ "$(printf '%s\n%s\n' "$PYFLOOR" "$v" | sort -V | head -n 1)" = "$PYFLOOR" ]; }
 PY3=""
@@ -3776,8 +3796,8 @@ def targeted_verdict(out):
     skip = re.search(r"^@@SKIP (\S+)", out, re.M)
     if skip:
         return f"skipped {skip.group(1)}", dirty
-    named = re.search(r"^@@SETUP (flock-missing|requirements-unreadable|python3-missing|python-floor-missing)\b",
-                      out, re.M)
+    named = re.search(r"^@@SETUP (flock-missing|requirements-unreadable|python3-missing|python-floor-missing"
+                      r"|python-floor-unparsable)\b", out, re.M)
     if named:
         return f"skipped {named.group(1)}", dirty
     if re.search(r"^@@SETUP venv-build-timeout", out, re.M):

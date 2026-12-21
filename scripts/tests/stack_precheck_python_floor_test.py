@@ -59,6 +59,19 @@ class PythonFloor(unittest.TestCase):
         self.assertEqual(SL.targeted_verdict(out)[0], "skipped python-floor-missing")
         self.assertEqual(SL.parse_precheck(out)["setup"], ["python-floor-missing"])
 
+    def test_a_3_9_host_is_refused_for_a_3_14_floor_numerically_not_as_strings(self):
+        fake(self.bin / "python3", "3.9.18")                # "3.9" > "3.14" as a string
+        rc, out = self.run_sh("3.14")
+        self.assertEqual((rc, out), (3, "@@SETUP python-floor-missing\n"))
+
+    def test_an_unparsable_floor_is_a_named_setup_verdict_not_a_silent_fallback(self):
+        fake(self.bin / "python3", "3.14.1")
+        for floor in ("cpython-3.14", "3.x", "system"):
+            rc, out = self.run_sh(floor)
+            self.assertEqual((rc, out), (3, "@@SETUP python-floor-unparsable\n"), floor)
+        self.assertEqual(SL.targeted_verdict(out)[0], "skipped python-floor-unparsable")
+        self.assertEqual(self.run_sh("3.14.1"), (0, "PY3=python3\n"))      # a full N.N.N pin parses
+
     def test_no_python_at_all_stays_python3_missing(self):
         self.assertEqual(self.run_sh("3.14"), (3, "@@SETUP python3-missing\n"))
 
@@ -129,6 +142,35 @@ class FailedClone(unittest.TestCase):
                 SL.ensure_scratch(fetch=False)
             self.assertEqual(len(calls), 2)
             self.assertTrue(scratch.exists())
+
+
+    def test_a_rename_failure_is_a_named_die_and_an_unreadable_head_never_deletes(self):
+        class PC:
+            def __init__(self, rev):
+                self.rev = rev
+
+            def sh(self, *a, timeout=None):
+                return "file:///src"
+
+            def sh_rc(self, *a, timeout=None):
+                if a[:2] == ("git", "clone"):
+                    Path(a[-1]).mkdir(parents=True)
+                    return 0, "", ""
+                return self.rev
+
+        with tempfile.TemporaryDirectory() as d:
+            scratch = Path(d) / "scratch"
+            with mock.patch.object(SL, "SCRATCH", scratch), mock.patch.object(SL, "git", return_value=(0, "", "")), \
+                    mock.patch.object(SL.os, "rename", side_effect=OSError("busy")), \
+                    mock.patch.object(SL, "_PC", [PC((0, "", ""))]):
+                with self.assertRaises(SystemExit):         # no .git: clone, then the rename fails: named die
+                    SL.ensure_scratch(fetch=False)
+                self.assertFalse(Path(d, "scratch.cloning").exists())
+            (scratch / ".git").mkdir(parents=True)
+            with mock.patch.object(SL, "SCRATCH", scratch), mock.patch.object(SL, "_PC", [PC((128, "", "fatal: io"))]):
+                with self.assertRaises(SystemExit):         # rev-parse failed for another reason: not deleted
+                    SL.ensure_scratch(fetch=False)
+            self.assertTrue((scratch / ".git").exists())
 
 
 if __name__ == "__main__":
