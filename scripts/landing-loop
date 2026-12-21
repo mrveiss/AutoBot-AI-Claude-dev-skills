@@ -38,6 +38,7 @@ Environment (nothing about a host or an account lives in this repo; a systemd un
   LANDING_LOOP_RETIRE_TRIES / LANDING_LOOP_RETIRE_WAIT   retire attempts (default 6) and seconds between (default 30)
   LANDING_LOOP_INFRA_CAP      consecutive rc 76 results of one stack after which an `escalate` event is emitted and the
                               stack stops holding a fill slot (default 20); the counter is <state>/.infra-<id>
+                              (a deferred `--build` counts under <state>/.infra-build the same way, #291)
   LANDING_LOOP_QUOTA_BACKOFF  seconds every phase (tick, fill, dependabot fill) pauses after a run was refused for
                               GitHub quota, since each retry spends the same quota (default 900 = 15 min, #123)
   LANDING_LOOP_SETUP_RETRY    seconds between probe builds while a host-setup verdict blocks builds (default 3600)
@@ -407,6 +408,11 @@ class Loop:
         return bool(reasons)
 
     def report_build(self, ok, failed, rc, out, tail):
+        for line in re.findall(r"^ESCALATE (.+)$", out, re.M):      # stack-land names a PR that always times out (#291)
+            self.emit(f"EVENT escalate build{tail}: {line}")
+        n = self.infra_streak("build", rc)
+        if n and n % self.cfg.infra_cap == 0:
+            self.emit(f"EVENT escalate build: {n} consecutive deferred builds (rc={rc}){tail}: {last_line(out, '.', 200)}")
         if "dispatched; run" in out:
             self.setup_blocked.clear()
             self.emit(f"EVENT {ok} {last_line(out, 'dispatched; run')}{tail}")

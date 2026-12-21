@@ -39,6 +39,37 @@ class Verdict(unittest.TestCase):
         out = "@@GROUP a rc=2 n=1\n@@GROUP b rc=124 n=1\n@@PYTEST rc=124 seconds=600\n"
         self.assertTrue(SL.targeted_verdict(out)[0].startswith("fail"))
 
+    def test_a_group_at_rc_1_without_a_parsed_failure_is_a_failure(self):
+        out = "@@GROUP a rc=1 n=1\n@@GROUP b rc=124 n=1\n@@PYTEST rc=124 seconds=600\n"
+        self.assertTrue(SL.targeted_verdict(out)[0].startswith("fail"))
+
+    def test_a_vitest_failure_beside_a_pytest_timeout_is_a_failure(self):
+        for vrc in (1, 2):
+            out = TIMEOUT + f"@@VITEST rc={vrc}\n"
+            self.assertTrue(SL.targeted_verdict(out)[0].startswith("fail"), vrc)
+
+    def test_the_kill_rc_137_counts_as_a_timeout(self):
+        out = "@@GROUP a rc=137 n=1\n@@PYTEST rc=137 seconds=600\n"
+        self.assertTrue(SL.targeted_verdict(out)[0].startswith("inconclusive"))
+
+    def test_a_failure_seen_before_the_timeout_is_a_failure(self):
+        out = TIMEOUT.replace("@@PYTEST", "@@FAILBT repo_tests\n@@PYTEST")
+        v, _ = SL.targeted_verdict(out)
+        self.assertEqual(v, "fail repo_tests:failed-before-timeout")
+
+    def test_the_remote_script_scans_the_whole_log_of_a_timed_out_group(self):
+        s = SL.targeted_script(7, ["repo_tests/c_test.py"], "t", "m" * 40, "h" * 40)
+        self.assertIn('[ "$r" -eq 124 ] && grep -qE', s)
+        self.assertIn('"$GL" && echo "@@FAILBT $g"', s)
+        self.assertEqual(subprocess.run(["bash", "-n"], input=s, capture_output=True, text=True).returncode, 0)
+
+    def test_the_progress_pattern_sees_f_and_e_only_in_progress_lines(self):
+        def hit(log):
+            return subprocess.run(["grep", "-qE", SL.TIMEOUT_PROGRESS_FAIL], input=log, text=True).returncode == 0
+        self.assertTrue(hit("....F.....  [ 30%]\n......  [ 49%]\n"))
+        self.assertTrue(hit("E\n"))
+        self.assertFalse(hit("......  [ 49%]\nssss\nFAILED to connect\nF is for fail\n"))
+
     def test_a_vitest_timeout_is_inconclusive_too(self):
         v, _ = SL.targeted_verdict("@@VITEST rc=124\n")
         self.assertTrue(v.startswith("inconclusive: timed out"))
@@ -49,13 +80,18 @@ class Verdict(unittest.TestCase):
 
 class Build(unittest.TestCase):
     def setUp(self):
-        SL.INCONCLUSIVE.clear()
-        self.addCleanup(SL.INCONCLUSIVE.clear)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = mock.patch.object(SL, "STATE", Path(self.tmp.name))
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_a_timed_out_member_is_deferred_not_dropped_as_failed(self):
         res = {1: "pass", 2: "inconclusive: timed out after 600s at 49%", 3: "fail t_test.py::a"}
         with mock.patch.object(SL, "targeted_run", return_value=res), mock.patch("builtins.print") as pr:
-            kept = SL.drop_targeted_failures([(1, "h1"), (2, "h2"), (3, "h3")])
+            dropped = {}
+            kept = SL.drop_targeted_failures([(1, "h1"), (2, "h2"), (3, "h3")], dropped)
+        self.assertEqual(sorted(dropped), [2, 3])
         shown = "\n".join(str(c.args[0]) for c in pr.call_args_list)
         self.assertEqual(kept, [(1, "h1")])
         self.assertIn("DEFERRED #2: precheck inconclusive: timed out after 600s at 49%", shown)
@@ -71,6 +107,31 @@ class Build(unittest.TestCase):
         self.assertIn("build deferred", cm.exception.msg)
         self.assertNotIn("every member failed", cm.exception.msg)
 
+    def test_a_build_with_a_real_failure_beside_a_timeout_is_refused_rc_1(self):
+        res = {1: "fail a::b", 2: "inconclusive: timed out after 600s"}
+        with mock.patch.object(SL, "targeted_run", return_value=res), mock.patch("builtins.print"), \
+                self.assertRaises(SystemExit) as cm:
+            SL.prebuild_prechecks([(1, "h"), (2, "h")], False, False, True)
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("every member failed", cm.exception.msg)
+
+    def test_the_streak_counts_escalates_at_the_cap_and_resets_on_pass_or_fail(self):
+        with mock.patch.object(SL, "INCONCLUSIVE_CAP", 3), mock.patch("builtins.print") as pr:
+            got = [SL.inconclusive_streak(5, "inconclusive: timed out") for _ in range(3)]
+            self.assertEqual(got, [1, 2, 3])
+            self.assertIn("ESCALATE #5", str(pr.call_args_list[-1]))
+            self.assertEqual(pr.call_count, 1)             # only the third announced
+            SL.inconclusive_streak(5, "skipped no-tests")
+            self.assertEqual(SL.inconclusive_streak(5, "inconclusive: x"), 4)
+            SL.inconclusive_streak(5, "pass")
+            self.assertEqual(SL.inconclusive_streak(5, "inconclusive: x"), 1)
+            SL.inconclusive_streak(5, "fail a::b")
+            self.assertEqual(SL.inconclusive_streak(5, "inconclusive: x"), 1)
+
+    def test_the_cap_is_env_backed(self):
+        self.assertEqual(SL.INCONCLUSIVE_CAP, 5)
+        self.assertIn('env_int("STACK_LAND_INCONCLUSIVE_CAP"', (SCRIPTS / "stack-land").read_text(encoding="utf-8"))
+
     def test_a_build_of_only_failures_is_still_refused(self):
         with mock.patch.object(SL, "targeted_run", return_value={1: "fail a::b"}), mock.patch("builtins.print"), \
                 self.assertRaises(SystemExit) as cm:
@@ -84,9 +145,8 @@ class Build(unittest.TestCase):
         with mock.patch.object(SL, "targeted_run", return_value={1: "fail a::b", 2: "inconclusive: timed out"}):
             self.assertEqual(SL.cmd_precheck_targeted([1, 2]), 3)
 
-    def test_landing_loop_reads_the_exit_as_build_deferred(self):
-        self.assertEqual(SL.INFRA_RC, 76)    # landing-loop RC_INFRA: report_build emits `build-deferred` for it
-        self.assertIn("RC_INFRA = 76", (SCRIPTS / "landing-loop").read_text(encoding="utf-8"))
+    def test_the_exit_code_is_the_one_landing_loop_defers_on(self):
+        self.assertEqual(SL.INFRA_RC, 76)    # landing_loop_test: report_build with rc 76 emits `build-deferred`
 
 
 class GuardEveryLane(unittest.TestCase):

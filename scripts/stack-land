@@ -2607,7 +2607,7 @@ def parse_precheck(out):
             "ptail": tag("PTAIL"), "atail": tag("ATAIL"), "busy": tag("BUSY"),
             "fblk": tag("FBLK"), "evid": tag("EVID"), "warn": tag("WARN"),
             "vitest_rc": rc("VITEST"), "vfails": tag("VFAIL"), "halfskip": tag("HALFSKIP"), "partial": tag("PARTIAL"),
-            "npmfail": tag("NPMFAIL")}
+            "npmfail": tag("NPMFAIL"), "failbt": tag("FAILBT")}
 
 
 def own_start(base, head):
@@ -3801,6 +3801,7 @@ for g in $([ "${{#GRP[@]}}" -eq 0 ] || printf '%s\n' "${{!GRP[@]}}" | sort); do
       -rfE >"$GL" 2>&1; r=$?; fi
   echo "@@GROUP $g rc=$r n=${{#G[@]}}"
   grep -E '^(FAILED|ERROR) ' "$GL" | sed 's/^/@@FAIL /'
+  [ "$r" -eq 124 ] && grep -qE '{TIMEOUT_PROGRESS_FAIL}' "$GL" && echo "@@FAILBT $g"
   if [ "$r" -ne 0 ] && [ "$r" -ne 1 ]; then tail -n {TARGETED_GROUP_TAIL} "$GL" | sed "s|^|@@PTAIL [$g] |"; fi
   [ "$r" -gt "$RC" ] && RC=$r
   if [ "$r" -ne 0 ]; then mkdir -p "$E" && mv -f "$GL" "$E/"; else rm -f "$GL"; fi
@@ -4161,12 +4162,19 @@ def targeted_verdict(out):
     return ("skipped no-result" if py is None and vt is None else "pass"), dirty
 
 
+INCONCLUSIVE_CAP = env_int("STACK_LAND_INCONCLUSIVE_CAP", 5)   # consecutive timed-out pre-checks of one PR before an escalation (#291)
+# pytest -q progress line with an F or an E (`..F.  [ 30%]`): a failure that ran before the timeout killed the summary
+TIMEOUT_PROGRESS_FAIL = r"^[.sxXFE]*[FE][.sxXFE]*( +\[ *[0-9]+%\])?$"
+TIMEOUT_RCS = (124, 137)    # `timeout` expired (124), or its `-k` kill (137)
+
+
 def timed_out_only(res, out):
     """True when a targeted run hit its time limit (rc 124) and nothing else went wrong: no failing id, no npm failure
     and no group that ended on another rc (#291). A timeout says nothing about the PR's own code."""
-    others = [r for r in re.findall(r"^@@GROUP \S+ rc=(\d+)", out, re.M) if r not in ("0", "1", "124")]
-    return bool(not res["fails"] and not res["vfails"] and not res["npmfail"] and not others
-                and 124 in (res["pytest_rc"], res["vitest_rc"]))
+    rcs = [int(r) for r in re.findall(r"^@@GROUP \S+ rc=(\d+)", out, re.M)]
+    rcs += [r for r in (res["pytest_rc"], res["vitest_rc"]) if r is not None]
+    return bool(not res["fails"] and not res["vfails"] and not res["npmfail"] and not res["failbt"]
+                and all(r in (0, *TIMEOUT_RCS) for r in rcs) and any(r in TIMEOUT_RCS for r in rcs))
 
 
 def inconclusive_verdict(res):
@@ -4179,7 +4187,9 @@ def failure_ids(res, out):
     """The failing ids of a red targeted run: pytest node ids (space separated), then vitest `<file> > <test>` ids
     (`; ` separated). A runner that failed without naming a test (timeout, crash) is named by its rc."""
     ids = [re.sub(r"^(?:FAILED|ERROR) (\S+).*$", r"\1", f) for f in res["fails"]]
-    broken = [f"{g}:rc={r}" for g, r in re.findall(r"^@@GROUP (\S+) rc=(\d+)", out, re.M) if r not in ("0", "1")]
+    broken = [f"{g}:rc={r}" for g, r in re.findall(r"^@@GROUP (\S+) rc=(\d+)", out, re.M)
+              if r not in ("0", "1") and g not in res["failbt"]]
+    broken += [f"{g}:failed-before-timeout" for g in res["failbt"]]
     parts = []
     if res["pytest_rc"]:
         why = "timeout" if res["pytest_rc"] == 124 else f"rc={res['pytest_rc']}"
@@ -4440,18 +4450,41 @@ def cmd_precheck_targeted(nums):
     return INFRA_RC if any(v.startswith("inconclusive") for v in res) else 0
 
 
-INCONCLUSIVE = {}    # {pr: verdict} of this process's members whose targeted pre-check timed out (#291)
+def inconclusive_streak(n, v):
+    """Consecutive inconclusive pre-checks of PR n, counted in <state>/.inconclusive-<n> (#291): reset by a pass or a
+    failure, kept by a skip. At every INCONCLUSIVE_CAP a `ESCALATE #n` line is printed for the landing loop to name."""
+    marker = STATE / f".inconclusive-{n}"
+    try:
+        if v.startswith("inconclusive"):
+            STATE.mkdir(parents=True, exist_ok=True)
+            try:
+                c = int(marker.read_text(encoding="utf-8")) + 1
+            except (OSError, ValueError):
+                c = 1
+            marker.write_text(str(c), encoding="utf-8")
+            if c % INCONCLUSIVE_CAP == 0:
+                print(f"ESCALATE #{n}: its targeted pre-check timed out {c} builds in a row ({v}); a human looks")
+            return c
+        if v == "pass" or v.startswith("fail"):
+            marker.unlink(missing_ok=True)
+    except OSError as e:     # only the escalation is lost: the verdict itself stands
+        print(f"WARNING #{n}: the inconclusive counter was not kept ({e.__class__.__name__})", file=sys.stderr)
+    return 0
 
 
-def drop_targeted_failures(ok):
-    """--build --precheck-targeted: run the targeted pre-check, drop failing members (DROPPED line), keep the rest."""
+def drop_targeted_failures(ok, dropped=None):
+    """--build --precheck-targeted: run the targeted pre-check, drop failing members (DROPPED line), defer the ones
+    that timed out (DEFERRED line), keep the rest. `dropped`, when given, is filled with {pr: verdict} of every
+    member left out, so the caller can tell a real failure from a deferral."""
     res = targeted_run([n for n, _ in ok], skip_known_red=True)
     for n, v in res.items():
+        inconclusive_streak(n, v)
         if v.startswith("fail"):
             print(f"DROPPED #{n}: precheck {v}")
         elif v.startswith("inconclusive"):      # #291: a timeout is no verdict on the PR: next build, not red
-            INCONCLUSIVE[n] = v
             print(f"DEFERRED #{n}: precheck {v}; it rides the next build")
+        if dropped is not None and v.startswith(("fail", "inconclusive")):
+            dropped[n] = v
     return [(n, h) for n, h in ok if not res[n].startswith(("fail", "inconclusive"))]
 
 
@@ -4461,10 +4494,11 @@ def prebuild_prechecks(ok, dry, precheck, targeted):
     if precheck and not dry:
         precheck_reachable()
     if targeted and not dry:
-        ok = drop_targeted_failures(ok)
-        if not ok and INCONCLUSIVE:
+        dropped = {}
+        ok = drop_targeted_failures(ok, dropped)
+        if not ok and dropped and all(v.startswith("inconclusive") for v in dropped.values()):
             infra_die("build deferred: the targeted pre-check was inconclusive (timed out) for "
-                      + ", ".join(f"#{n}" for n in INCONCLUSIVE) + ". Retry on the next build.")
+                      + ", ".join(f"#{n}" for n in dropped) + ". Retry on the next build.")
         if not ok:
             die("build refused: every member failed the targeted pre-check")
     return ok
