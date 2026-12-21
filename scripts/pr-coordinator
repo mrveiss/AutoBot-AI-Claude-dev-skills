@@ -1888,21 +1888,27 @@ def _inflight_findings_run(n, sha):
     return max(runs, key=lambda r: r["created_at"], default=None)
 
 
-REVIEW_ACTIVITY_PATHS = ("pulls/{n}/reviews|.submitted_at", "pulls/{n}/comments|.updated_at",
-                         "issues/{n}/comments|.updated_at")   # a finding can change with a review, a thread, a comment
+#: (path, timestamp field): a review is activity when SUBMITTED, a thread or PR comment when CREATED. An edit of an old
+#: comment (CodeRabbit rewrites its walkthrough on every push) moves updated_at, not created_at: it is no new finding.
+REVIEW_ACTIVITY_PATHS = (("pulls/{n}/reviews", "submitted_at"), ("pulls/{n}/comments", "created_at"),
+                         ("issues/{n}/comments", "created_at"))
+#: The workflow's own comment and other Actions chatter are not review activity: they would void every reuse.
+ACTIVITY_IGNORED_AUTHORS = ("github-actions[bot]",)
 
 
 def _last_review_activity(n):
     """The newest review / thread-comment / PR-comment timestamp on PR n ('' = none yet), or None when any read fails
-    (unreadable is not 'quiet': the caller must not reuse a verdict on it)."""
+    (unreadable is not 'quiet': the caller must not reuse a verdict on it). Actions' own comments do not count."""
     stamps = []
-    for spec in REVIEW_ACTIVITY_PATHS:
-        path, field = spec.format(n=n).split("|")
-        rc, out, err = sh_rc("gh", "api", f"repos/{REPO}/{path}", "--paginate", "--jq", f".[]|{field}//empty")
+    for path, field in REVIEW_ACTIVITY_PATHS:
+        path = path.format(n=n)
+        rc, out, err = sh_rc("gh", "api", f"repos/{REPO}/{path}", "--paginate", "--jq",
+                             f'.[]|{{u:(.user.login // ""),t:.{field}}}|tojson')
         if rc != 0:
             print(f"#{n} findings gate: review activity unreadable ({path}: {err[:120]}); not reusing a prior run")
             return None
-        stamps += [x for x in out.splitlines() if x.strip()]
+        rows = [json.loads(x) for x in out.splitlines() if x.strip()]
+        stamps += [x["t"] for x in rows if x.get("t") and x.get("u") not in ACTIVITY_IGNORED_AUTHORS]
     return max(stamps, default="")
 
 

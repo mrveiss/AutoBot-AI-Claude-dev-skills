@@ -45,9 +45,17 @@ class Helper(unittest.TestCase):
         self.assertEqual(self.call(100, max_=100).returncode, 1)
         self.assertEqual(self.call(99, max_=100).returncode, 0)
 
+    def test_branch_refresh_exits_non_zero_instead_of_reporting_nothing_behind(self):
+        env = {**self.env, "FAKE_PRS": "150", "GH_PR_LIST_MAX": "100"}
+        r = subprocess.run(["bash", str(SCRIPTS / "branch-refresh")], capture_output=True, text=True, env=env,
+                           encoding="utf-8")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertNotIn("updated:", r.stdout)
+        self.assertIn("open-PR list unavailable", r.stderr)
+
     def test_no_script_keeps_a_fixed_pr_list_limit(self):
         mine = ["backlog-governor.sh", "branch-refresh", "branch-refresh-all", "ci-priority", "ci-watch",
-                "conflict-scan", "drain-parked.sh", "pr-graph", "pr-tag"]
+                "conflict-scan", "drain-parked.sh", "pr-graph", "pr-tag"]   # drain-parked: the open set only
         for name in mine:
             text = (SCRIPTS / name).read_text(encoding="utf-8")
             self.assertNotRegex(text, r"gh pr list[^\n]*--limit", name)

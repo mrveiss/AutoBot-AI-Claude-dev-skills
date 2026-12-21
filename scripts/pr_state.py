@@ -145,9 +145,14 @@ def recorded_ci(d) -> str:
 
 
 # CodeRabbit re-reviews every push and its threads arrive minutes after the commit (#179). A head is READY-eligible only
-# once that review of THIS head has landed (its review, its finished check, or its rate-limit notice at the head).
-# With no signal at all the review may not have started: wait while the head is younger than this, then none is coming.
+# once that review of THIS head has landed: its review, or its CodeRabbit check run finished. A finished check run is
+# authoritative whatever its conclusion (a rate-limited review concludes there too); no comment text is matched.
+# With no signal at all the review may not have started: wait while the head is younger than CR_START_GRACE_S, then
+# none is coming. A check stuck QUEUED / IN_PROGRESS is capped by CR_PENDING_MAX_S so a head is never held forever.
+# Both clocks run from the head commit's committedDate, which can PREDATE the push (a rebased or old commit), so a head
+# pushed late may skip its grace; a held PR never waits longer than CR_PENDING_MAX_S either way.
 CR_START_GRACE_S = int(os.environ.get("LEDGER_CR_START_GRACE_S", "900"))
+CR_PENDING_MAX_S = int(os.environ.get("LEDGER_CR_PENDING_MAX_S", "3600"))
 CR_NAME = "coderabbit"
 CR_DONE_STATES = ("SUCCESS", "FAILURE", "ERROR")
 
@@ -173,38 +178,43 @@ def _head_commit(p) -> dict:
     return next(iter((p.get("headCommit") or {}).get("nodes") or [{}]), {}).get("commit") or {}
 
 
-def _rate_limit_notice(p, made) -> bool:
-    """CodeRabbit posted a rate-limit notice after the head commit: no review is coming for this head."""
-    return any(_cr((c.get("author") or {}).get("login")) and "rate limit" in (c.get("body") or "").lower()
-               and (c.get("createdAt") or "") >= made for c in (p.get("comments") or {}).get("nodes") or [])
+def _cr_states(commit) -> tuple:
+    """(CodeRabbit check states at the head, rollup truncated). A truncated page that shows no CodeRabbit check says
+    nothing: it must never be read as "landed"."""
+    ctx = (commit.get("statusCheckRollup") or {}).get("contexts") or {}
+    states = [x for x in (_cr_context(n or {}) for n in ctx.get("nodes") or []) if x]
+    return states, bool((ctx.get("pageInfo") or {}).get("hasNextPage"))
 
 
 def reviewer_state(p, now=None) -> str:
     """"landed" when CodeRabbit's review of the head of `p` (one GraphQL PR node) has finished: a review naming the
-    head, a finished CodeRabbit check on it, or a rate-limit notice after the head commit. "pending" while it runs, or
-    has shown no sign yet on a head younger than CR_START_GRACE_S."""
+    head, or its finished check run. "pending" while it runs, has shown no sign yet on a head younger than
+    CR_START_GRACE_S, or the rollup page was truncated; never past CR_PENDING_MAX_S of head age."""
     head = p["headRefOid"]
     if any(_cr((r.get("author") or {}).get("login")) and (r.get("commit") or {}).get("oid") == head
            for r in (p.get("reviews") or {}).get("nodes") or []):
         return "landed"
     commit = _head_commit(p)
-    nodes = ((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
-    states = [x for x in (_cr_context(n or {}) for n in nodes) if x]
-    if states:
-        return "pending" if "pending" in states else "landed"
     made = commit.get("committedDate") or ""
-    if not made or _rate_limit_notice(p, made):
+    age = ((now or time.time()) - _epoch_of(made)) if made else CR_PENDING_MAX_S
+    states, truncated = _cr_states(commit)
+    if "landed" in states and "pending" not in states:
         return "landed"
-    return "pending" if (now or time.time()) - _epoch_of(made) < CR_START_GRACE_S else "landed"
+    if age >= CR_PENDING_MAX_S:
+        return "landed"
+    if states or truncated:
+        return "pending"
+    return "pending" if age < CR_START_GRACE_S else "landed"
 
 
 QUERY = ("query($endCursor:String){repository(owner:\"%s\",name:\"%s\")"
          "{pullRequests(states:OPEN,first:%d,after:$endCursor)"
          "{pageInfo{hasNextPage endCursor} nodes{number title headRefOid mergeable isDraft body createdAt "
          "reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}} "
-         "reviews(last:30){nodes{author{login} commit{oid}}} comments(last:10){nodes{author{login} body createdAt}} "
-         "headCommit:commits(last:1){nodes{commit{oid committedDate statusCheckRollup{contexts(first:60){nodes{"
-         "... on StatusContext{context state} ... on CheckRun{name status}}}}}}} "
+         "reviews(last:30){nodes{author{login} commit{oid}}} "
+         "headCommit:commits(last:1){nodes{commit{oid committedDate statusCheckRollup{contexts(first:60){"
+         "pageInfo{hasNextPage} nodes{... on StatusContext{context state} "
+         "... on CheckRun{name status conclusion}}}}}}} "
          "files(first:100){pageInfo{hasNextPage} nodes{path}} "
          "commits(last:50){nodes{commit{oid parents(first:3){nodes{oid}} author{name} committer{name}}}}}}}}")
 

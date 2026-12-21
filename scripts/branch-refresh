@@ -12,6 +12,11 @@ REPO=mrveiss/AutoBot-AI; MAX=${1:-10}; upd=""; conf=""; cancelled=0
 # by the coordinator in landing order; clear with: redis-cli -n 15 DEL claude:hold-updates
 hold=$(redis-cli --no-auth-warning -n 15 GET claude:hold-updates 2>/dev/null)
 [ -n "$hold" ] && { echo "branch-refresh: HOLD set by coordinator — $hold. Not updating anything." >&2; exit 4; }
+# The PR list is read FIRST: a failed or truncated read must end the run non-zero, never fall through to an empty
+# loop that prints "updated: none" as if nothing was behind.
+ROW='.[]|"\(.number) \(.headRefName) \(.baseRefName) \([.labels[].name]|index("land-next")!=null)"'
+PRS=$(gh_pr_list_all "$ROW" --repo $REPO --state open --json number,headRefName,baseRefName,labels) \
+  || { echo "branch-refresh: open-PR list unavailable; nothing updated" >&2; exit 1; }
 while read -r n b base land; do
   [ "$base" != main ] && continue
   case "$b" in release|main|Dev_new_gui|rescued/*) continue;; esac
@@ -33,6 +38,5 @@ while read -r n b base land; do
       done
     fi
   else conf="$conf #$n($behind)"; fi
-ROW='.[]|"\(.number) \(.headRefName) \(.baseRefName) \([.labels[].name]|index("land-next")!=null)"'
-done < <(gh_pr_list_all "$ROW" --repo $REPO --state open --json number,headRefName,baseRefName,labels)
+done <<<"$PRS"
 echo "updated:${upd:- none}"; echo "conflicts (owner must resolve):${conf:- none}"; echo "cancelled non-land-next runs: $cancelled"

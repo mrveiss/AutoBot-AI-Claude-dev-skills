@@ -530,6 +530,10 @@ class FindingsGate(Base):
                       "conclusion": "success", "created_at": "2026-12-21T09:55:00Z", "updated_at": ended,
                       "display_title": "PR #7 @ " + HEAD}]
 
+    @staticmethod
+    def _line(stamp, user="alice"):
+        return json.dumps({"u": user, "t": stamp})
+
     def _activity(self, **by_path):
         """Review-activity feeds by path fragment -> (rc, out); anything else answers as the Base fake does."""
         real = PC.sh_rc
@@ -545,7 +549,7 @@ class FindingsGate(Base):
     def test_a_success_at_the_head_with_no_review_activity_after_it_is_reused(self):
         """#176 AC2: nothing was said since the run ended, so its verdict still holds: nothing is dispatched."""
         self._ended_success()
-        self._activity(**{"pulls/7/reviews": (0, "2026-12-21T09:00:00Z")})
+        self._activity(**{"pulls/7/reviews": (0, self._line("2026-12-21T09:00:00Z"))})
         self.assertEqual(PC.findings_gate_cli(7), 0)
         self.assertEqual(self.posts, [])
 
@@ -553,10 +557,30 @@ class FindingsGate(Base):
         for feed in ("pulls/7/reviews", "pulls/7/comments", "issues/7/comments"):
             self.posts.clear()
             self._ended_success()
-            self._activity(**{feed: (0, "2026-12-21T10:00:01Z")})
+            self._activity(**{feed: (0, self._line("2026-12-21T10:00:01Z"))})
             PC.TICK.clear()
             self.assertEqual(PC.findings_gate_cli(7), 0, feed)     # the fresh dispatch succeeds (Base fake)
             self.assertEqual(self.dispatched(), ["pr-blocking-findings.yml"], feed)
+
+    def test_the_runs_own_comment_does_not_void_the_reuse(self):
+        """Actions' comment lands after the run ends; it is not review activity (#176 AC2)."""
+        self._ended_success()
+        self._activity(**{"issues/7/comments": (0, self._line("2026-12-21T10:00:05Z", "github-actions[bot]"))})
+        self.assertEqual(PC.findings_gate_cli(7), 0)
+        self.assertEqual(self.posts, [])
+
+    def test_an_edit_of_an_old_comment_is_not_new_activity_but_a_new_one_is(self):
+        """The walkthrough is rewritten on every push: the feed reads created_at, so only the creation stamp counts."""
+        self._ended_success()
+        self._activity(**{"issues/7/comments": (0, self._line("2026-12-21T09:00:00Z", "coderabbitai[bot]"))})
+        self.assertIsNotNone(PC._reusable_findings_success(7, HEAD))
+        self._activity(**{"pulls/7/comments": (0, self._line("2026-12-21T10:03:00Z", "coderabbitai[bot]"))})
+        self.assertIsNone(PC._reusable_findings_success(7, HEAD))
+
+    def test_the_feeds_ask_for_creation_and_submission_stamps_not_edit_stamps(self):
+        fields = dict(PC.REVIEW_ACTIVITY_PATHS)
+        self.assertEqual(fields, {"pulls/{n}/reviews": "submitted_at", "pulls/{n}/comments": "created_at",
+                                  "issues/{n}/comments": "created_at"})
 
     def test_an_unreadable_activity_feed_is_not_quiet(self):
         self._ended_success()

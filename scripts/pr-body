@@ -13,6 +13,8 @@ Repo: --repo, else $REPO, else the gh repo of the current directory.
 
 The own issue is `--issue`, else the number in a branch named `issue-<N>-...`. Without either the call is refused:
 a body that cannot be tied to an issue is exactly the cross-write this exists to stop.
+Limit (TOCTOU): `gh pr edit` has no conditional write. `edit` re-reads the body immediately before writing, so a
+concurrent writer can still win inside that one API round trip; the window is narrowed to it, not closed.
 Exit: 0 done | 1 gh failed | 2 refused (reference mismatch, no own issue, empty body, body changed since it was read).
 """
 import argparse, hashlib, json, os, re, subprocess, sys, tempfile
@@ -45,6 +47,9 @@ def check_reference(body, branch, issue):
         found = ", ".join(f"#{n}" for n in named) or "no issue"
         return f"the body's Closes/Refs lines name {found}, not this PR's issue #{own}"
     return ""
+
+
+EMPTY_SHA = hashlib.sha1(b"").hexdigest()    # what `get` reports for an empty body, or after a failed read
 
 
 def sha_of(text):
@@ -103,6 +108,10 @@ def cmd_get(a):
 def cmd_edit(a):
     new = read_body()
     branch, current = fetch(a.pr, a.repo)
+    if a.base_sha == EMPTY_SHA and current.strip():
+        print(f"pr-body: refused: --base-sha is the hash of an EMPTY body but PR {a.pr} has one; the read that "
+              "produced it probably failed", file=sys.stderr)
+        return 2
     if sha_of(current) != a.base_sha:
         print(f"pr-body: refused: PR {a.pr}'s body changed since it was read (now {sha_of(current)[:12]}, "
               f"you read {a.base_sha[:12]}); re-read with `pr-body get` and merge", file=sys.stderr)
@@ -149,6 +158,8 @@ def main(argv=None):
     e.add_argument("pr"), e.add_argument("--base-sha", required=True)
     e.add_argument("--issue"), e.add_argument("--repo", **repo)
     e.set_defaults(fn=cmd_edit)
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")        # bodies carry non-ASCII: never the locale's codec
     a = ap.parse_args(argv)
     a.repo = a.repo or current_repo()
     return a.fn(a)

@@ -133,6 +133,17 @@ class Edit(Base):
         self.assertEqual(r.returncode, 2)
         self.assertEqual(self.calls(), [])
 
+    def test_the_hash_of_an_empty_body_is_refused_while_the_pr_has_a_body(self):
+        r = self.run_pb(["edit", "9", "--base-sha", hashlib.sha1(b"").hexdigest()], "mine\nRefs #77")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("EMPTY body", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_non_ascii_body_survives_the_round_trip(self):
+        r = self.create("Rīga \u2014 naïve\n\nCloses #77\n", extra=())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls()[0][1], "Rīga \u2014 naïve\n\nCloses #77\n")
+
     def test_known_bad_edit_naming_another_issue_is_refused(self):
         r = self.run_pb(["edit", "9", "--base-sha", self.sha("old body\nRefs #77")], "other text\nCloses #22419")
         self.assertEqual(r.returncode, 2)

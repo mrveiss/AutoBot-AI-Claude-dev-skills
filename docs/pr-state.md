@@ -58,13 +58,21 @@ needs no naming. A literal `|` in a cell is written `\|`; an unescaped one is re
 
 CodeRabbit re-reviews every push and its threads arrive minutes after the commit, so an unresolved-thread count read
 before that review is not a verdict. The `coderabbit` blocker holds a PR out of `ready` while that review of the CURRENT
-head has not landed. It has landed when any of these shows (`pr_state.reviewer_state`): a CodeRabbit review naming the
-head commit, a finished CodeRabbit check on it, or a CodeRabbit rate-limit notice posted after the head commit (no
-review is coming). A running CodeRabbit check is pending whatever the head's age. With no signal at all the review
-may not have started: the head is pending while younger than `LEDGER_CR_START_GRACE_S` (900 s), after which none is
-expected. The thread count is read after that, so a thread created after the signature turns the PR back to the
-`threads` bucket. The poller also writes a `pr.threads` event (naming the signer) the poll after a thread opens on an
-approved head.
+head has not landed. It has landed (`pr_state.reviewer_state`) when a CodeRabbit review names the head commit, or its
+CodeRabbit check run has finished: a completed check run is authoritative whatever its conclusion (a rate-limited review
+concludes there too), and no comment text is matched. A running check, a head with no signal yet that is younger than
+`LEDGER_CR_START_GRACE_S` (900 s), and a rollup page truncated without the CodeRabbit check are all pending, but never
+past `LEDGER_CR_PENDING_MAX_S` (3600 s) of head age, so a check stuck QUEUED or IN_PROGRESS cannot hold a PR forever.
+Both clocks run from the head commit's `committedDate`, which can predate the push. The thread count is read after that,
+so a thread created after the signature turns the PR back to the `threads` bucket. The poller also writes a
+`pr.threads` event (naming the signer) the poll after a thread opens on an approved head.
+
+## READY is CI-ready, not CI-green
+
+CI runs only on the landing stack (owner 2026-12-09), so a signed PR waiting to land has no CI yet and `ready` never
+requires a green run. `ledger ready` lists the `ready` PRs whose stack run at the head is not red; a red run still holds
+a PR back. When the snapshot cannot be read it prints the reason and exits 1: an unreadable snapshot is not "nothing
+ready".
 
 ## One definition per fact (#162)
 

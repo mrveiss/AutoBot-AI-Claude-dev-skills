@@ -2,6 +2,7 @@
 cache with an age marker. Fakes only: no redis, no gh, no git."""
 import contextlib, importlib.machinery, importlib.util, io, json, tempfile, types, unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 DOC = SCRIPTS.parent / "docs" / "pr-state.md"
@@ -137,13 +138,12 @@ MADE = "2026-12-21T10:00:00Z"
 NOW = PS._epoch_of(MADE) + 60            # one minute after the head commit
 
 
-def node(contexts=(), reviews=(), comments=(), made=MADE):
+def node(contexts=(), reviews=(), made=MADE, truncated=False):
     """One GraphQL PR node: head `a`, CodeRabbit's signals as GitHub spells them (#179)."""
     return {"headRefOid": HEAD,
             "reviews": {"nodes": [{"author": {"login": a}, "commit": {"oid": o}} for a, o in reviews]},
-            "comments": {"nodes": [{"author": {"login": a}, "body": b, "createdAt": t} for a, b, t in comments]},
-            "headCommit": {"nodes": [{"commit": {"oid": HEAD, "committedDate": made, "statusCheckRollup":
-                                                 {"contexts": {"nodes": list(contexts)}}}}]}}
+            "headCommit": {"nodes": [{"commit": {"oid": HEAD, "committedDate": made, "statusCheckRollup": {
+                "contexts": {"pageInfo": {"hasNextPage": truncated}, "nodes": list(contexts)}}}}]}}
 
 
 class CodeRabbit(Base):
@@ -159,7 +159,7 @@ class CodeRabbit(Base):
 
     def test_a_running_check_is_pending_a_finished_one_landed(self):
         running = [{"context": "CodeRabbit", "state": "PENDING"}]
-        self.assertEqual(PS.reviewer_state(node(running), NOW + 99999), "pending")   # age is moot once it shows
+        self.assertEqual(PS.reviewer_state(node(running), NOW + PS.CR_PENDING_MAX_S - 120), "pending")
         for done in ({"context": "CodeRabbit", "state": "SUCCESS"}, {"name": "CodeRabbit", "status": "COMPLETED"}):
             self.assertEqual(PS.reviewer_state(node([done]), NOW), "landed")
         self.assertEqual(PS.reviewer_state(node([{"name": "CodeRabbit", "status": "IN_PROGRESS"}]), NOW), "pending")
@@ -167,11 +167,24 @@ class CodeRabbit(Base):
     def test_other_checks_say_nothing_about_the_reviewer(self):
         self.assertEqual(PS.reviewer_state(node([{"context": "ci", "state": "SUCCESS"}]), NOW), "pending")
 
-    def test_a_rate_limit_notice_after_the_head_commit_means_no_review_is_coming(self):
-        notice = ("coderabbitai", "Rate limit exceeded, retry in 20 minutes", "2026-12-21T10:01:00Z")
-        self.assertEqual(PS.reviewer_state(node(comments=[notice]), NOW), "landed")
-        old = ("coderabbitai", "rate limit", "2026-12-21T09:00:00Z")
-        self.assertEqual(PS.reviewer_state(node(comments=[old]), NOW), "pending")      # about an earlier head
+    def test_a_finished_check_run_is_authoritative_whatever_its_conclusion(self):
+        """A rate-limited review ends as a completed CodeRabbit CheckRun: no comment text is read (#179)."""
+        for conclusion in ("SUCCESS", "NEUTRAL", "SKIPPED", "FAILURE", "CANCELLED"):
+            done = {"name": "CodeRabbit", "status": "COMPLETED", "conclusion": conclusion}
+            self.assertEqual(PS.reviewer_state(node([done]), NOW), "landed", conclusion)
+
+    def test_a_check_stuck_queued_or_in_progress_is_capped_by_head_age(self):
+        for status in ("QUEUED", "IN_PROGRESS"):
+            stuck = node([{"name": "CodeRabbit", "status": status}])
+            self.assertEqual(PS.reviewer_state(stuck, NOW), "pending")
+            late = PS._epoch_of(MADE) + PS.CR_PENDING_MAX_S
+            self.assertEqual(PS.reviewer_state(stuck, late), "landed")
+
+    def test_a_truncated_rollup_page_without_the_check_is_never_read_as_landed(self):
+        other = [{"context": "ci", "state": "SUCCESS"}]
+        self.assertEqual(PS.reviewer_state(node(other, truncated=True), NOW + PS.CR_START_GRACE_S + 1), "pending")
+        self.assertEqual(PS.reviewer_state(node(other, truncated=True), PS._epoch_of(MADE) + PS.CR_PENDING_MAX_S),
+                         "landed")                                                  # the age cap still ends the wait
 
     def test_no_signal_waits_only_while_the_head_is_young(self):
         self.assertEqual(PS.reviewer_state(node(), NOW), "pending")
@@ -192,6 +205,42 @@ class CodeRabbit(Base):
                "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}, "files": {"nodes": []},
                "commits": {"nodes": []}, **node([{"context": "CodeRabbit", "state": "PENDING"}])}
         self.assertEqual(PS.slim(raw, "ok")["coderabbit"], "pending")
+
+
+class Ready(unittest.TestCase):
+    """`ledger ready`: READY is CI-ready (CI runs only on the landing stack), and an unreadable snapshot is never
+    reported as "nothing ready"."""
+    class R:
+        def hgetall(self, key): return {}
+
+    def run_ready(self, states, note=""):
+        ps = types.SimpleNamespace(pr_states=lambda *a, **k: (states, note))
+        prs = [(str(s.pr), {"state": "OPEN"}) for s in states]
+        out = io.StringIO()
+        with mock.patch.object(LG, "_load_pr_state", return_value=ps), \
+                mock.patch.object(LG, "all_prs", return_value=prs), \
+                mock.patch.object(LG, "row", lambda r, n, d: f"#{n} row"), contextlib.redirect_stdout(out):
+            rc = LG.cmd_ready(self.R(), None)
+        return rc, out.getvalue()
+
+    @staticmethod
+    def st(n, ready="yes", ci="none"):
+        return types.SimpleNamespace(pr=n, ready=ready, ci=ci)
+
+    def test_a_ready_pr_with_no_ci_yet_is_listed_and_a_red_stack_run_holds_it_back(self):
+        rc, out = self.run_ready([self.st(1), self.st(2, ci="green"), self.st(3, ci="red"), self.st(4, ready="no")])
+        self.assertEqual((rc, out.split()), (0, ["#1", "row", "#2", "row"]))
+
+    def test_an_unreadable_snapshot_prints_its_reason_and_is_not_nothing_ready(self):
+        rc, out = self.run_ready([], note="graphql rate limit low (12 left)")
+        self.assertEqual(rc, 1)
+        self.assertIn("graphql rate limit low", out)
+        self.assertIn("not 'nothing ready'", out)
+
+    def test_a_snapshot_with_no_open_prs_says_so_and_is_not_an_error(self):
+        rc, out = self.run_ready([])
+        self.assertEqual(rc, 0)
+        self.assertIn("no open PRs", out)
 
 
 class Output(Base):

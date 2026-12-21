@@ -175,8 +175,8 @@ def _last_key(claim_key: str) -> str:
 
 def _last_owner(r, kind, ident) -> dict:
     """The last owner recorded for a claim whose key is gone; records one `expire` event the first time a lapse is
-    seen (#84).
-    Empty when the claim was released (a deliberate hand-over) or never existed."""
+    seen (#84). A released worktree claim keeps its record (marked `released`, no `expire` event); empty when the
+    claim never existed, or was a released claim of another kind."""
     lkey = f"lg:last:{kind}:{ident}"
     last = r.hgetall(lkey)
     if last and not r.exists(f"lg:claim:{kind}:{ident}") and r.hsetnx(lkey, "lapsed", now()):
@@ -264,7 +264,7 @@ def _lapsed_takeover(r, a, mine) -> tuple:
     prev = last.get("owner", "")
     if not prev or prev == mine:
         return "", ""
-    if alive(r, prev) == "alive" and _worktree_exists(a.id) and (why := _unsafe_to_take(a.id)):
+    if alive(r, prev) == "alive" and (why := _unsafe_to_take(a.id)):
         how = "released" if last.get("released") else "lapsed"
         return (f"{a.kind} {a.id}: claim by {prev} {how} {when(last.get('released') or last.get('lapsed'))} but {prev} "
                 f"is still alive and the worktree is not safe to take: {why}; ask {prev} to push or commit it, "
@@ -309,10 +309,11 @@ def cmd_release(r, a):
         print(f"{a.kind} {a.id}: owned by {cur['owner']}, not {mine} — only the owner releases")
         return 1
     r.delete(key)
-    lkey = f"lg:last:{a.kind}:{a.id}"          # a released claim stays takeable, so it keeps its owner (#84)
+    lkey = f"lg:last:{a.kind}:{a.id}"
     r.delete(lkey)
-    r.hset(lkey, mapping={"owner": mine, "released": now(), "lapsed": now()})   # lapsed: no `expire` for a release
-    r.expire(lkey, LAPSE_MEMORY_S)
+    if a.kind == "worktree":                   # only a worktree claim is takeable after a release (#84): keep its owner
+        r.hset(lkey, mapping={"owner": mine, "released": now(), "lapsed": now()})   # lapsed set: a release is no expiry
+        r.expire(lkey, LAPSE_MEMORY_S)
     ev(r, "release", kind=a.kind, id=a.id, owner=mine)
     print(f"{a.kind} {a.id}: released")
     return 0
@@ -616,11 +617,16 @@ def cmd_ready(r, a):
         print(f"HOLD merges: {hold.get('reason')} (by {hold.get('by')}, expires in {r.ttl('lg:hold:merges') // 60}m)")
     ps = _load_pr_state()
     states, note = ps.pr_states(REPO, lambda n: r.hgetall(f"lg:pr:{n}"), lambda n: pr_owner(r, n))
-    ready = {s.pr for s in states if s.ready == "yes" and s.ci == "green"}   # THE ready: pr_state, not a second copy
+    if not states:                             # an unreadable or empty snapshot is not a negative result
+        print(f"ledger ready: no PR state to judge ({note or 'no open PRs'}); this is not 'nothing ready'")
+        return 1 if note else 0
+    # THE ready: pr_state, not a second copy. READY is CI-ready, and CI runs only on the landing stack, so a signed PR
+    # waiting to land has no CI yet: only a red stack run at the head holds it back.
+    ready = {s.pr for s in states if s.ready == "yes" and s.ci != "red"}
     ok = [(int(n), row(r, n, d)) for n, d in all_prs(r) if d.get("state") == "OPEN" and int(n) in ready]
-    print("\n".join(line for _, line in sorted(ok)) or "nothing ready (needs: ready per `ledger prs`, green stack run)")
+    print("\n".join(line for _, line in sorted(ok)) or "nothing ready (needs: ready per `ledger prs`, no red run)")
     if note:
-        print(f"ledger ready: {note}", file=sys.stderr)
+        print(f"ledger ready: {note}")
     return 0
 
 

@@ -46,12 +46,10 @@ def claim(r, who, ident="wt", steal=None):
 class Lapse(unittest.TestCase):
     def setUp(self):
         self.r = FakeR()
-        self.dir_exists, self.unsafe = True, ""
-        fakes = {"_worktree_exists": lambda ident: self.dir_exists, "_unsafe_to_take": lambda ident: self.unsafe}
-        for name, fake in fakes.items():
-            patch = mock.patch.object(LG, name, fake)
-            patch.start()
-            self.addCleanup(patch.stop)
+        self.unsafe = ""                       # _unsafe_to_take also answers "" for a directory that is gone
+        patch = mock.patch.object(LG, "_unsafe_to_take", lambda ident: self.unsafe)
+        patch.start()
+        self.addCleanup(patch.stop)
         self.addCleanup(setattr, LG, "AS", None)
         claim(self.r, "owner")
         self.r.h.pop("lg:claim:worktree:wt")   # the TTL lapses
@@ -87,11 +85,6 @@ class Lapse(unittest.TestCase):
         self.assertEqual(self.r.events[-1]["type"], "claim")
         self.assertEqual(self.r.events[-1]["prev"], "owner")
         self.assertEqual([e for e in self.r.events if e["type"] == "expire"][0]["owner"], "owner")
-
-    def test_missing_directory_does_not_block(self):
-        self.r.kv["lg:alive:owner"] = str(time.time())
-        self.dir_exists = False
-        self.assertEqual(claim(self.r, "other")[0], 0)
 
     def release(self):
         self.r.kv["lg:alive:owner"] = str(time.time())
