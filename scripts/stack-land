@@ -47,7 +47,7 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
 import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, signal, stat
-import subprocess, sys, tempfile, threading, time, uuid
+import shutil, subprocess, sys, tempfile, threading, time, uuid
 import urllib.parse
 from pathlib import Path
 
@@ -184,20 +184,34 @@ def git(*a, check=False, timeout=None):
     return rc, out, err
 
 
+MISSING_OBJECT = re.compile(r"missing|unable to read|bad object|did not exist|not a valid object|invalid object", re.I)
+
+
 def dissociate_scratch():
     """#193: a scratch repo that still borrows the main checkout's objects (objects/info/alternates) loses them to a
     `git prune` there, because its own refs are invisible to that repo's reachability. Copy the borrowed objects in
-    (repack without -l), then drop the alternates file: the scratch repo is self-contained from then on."""
+    (repack without -l), then drop the alternates file: the scratch repo is self-contained from then on. Under a lock
+    (two runs must not repack at once); a repack that finds an object already pruned deletes the scratch repo, a
+    disposable cache the next clone rebuilds."""
     alt = SCRATCH / ".git" / "objects" / "info" / "alternates"
     if not alt.exists():
         return
-    rc, _, err = pc().sh_rc("git", "-C", str(SCRATCH), "repack", "-a", "-d", "-q", timeout=CLONE_STEP_TIMEOUT)
-    if rc:
-        die(f"scratch repack failed (alternates kept): {err[:300]}")
-    alt.unlink()
+    with open(SCRATCH.parent / "scratch.lock", "a", encoding="utf-8") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if not alt.exists():
+            return
+        rc, _, err = pc().sh_rc("git", "-C", str(SCRATCH), "repack", "-a", "-d", "-q", timeout=CLONE_STEP_TIMEOUT)
+        if rc and MISSING_OBJECT.search(err):
+            print(f"note: the scratch repo borrows objects that were pruned ({err.strip()[:120]}); recloning it")
+            shutil.rmtree(SCRATCH)
+        elif rc:
+            die(f"scratch repack failed (alternates kept): {err[:300]}")
+        else:
+            alt.unlink(missing_ok=True)
 
 
 def ensure_scratch(fetch=True):
+    dissociate_scratch()                  # a legacy borrowed layout is made self-contained, or dropped to be recloned
     if not (SCRATCH / ".git").exists():
         SCRATCH.parent.mkdir(parents=True, exist_ok=True)
         url = pc().sh("git", "-C", str(MAIN_CHECKOUT), "remote", "get-url", "origin", timeout=GIT_STEP_TIMEOUT)
@@ -205,7 +219,6 @@ def ensure_scratch(fetch=True):
                                 "--dissociate", url, str(SCRATCH), timeout=CLONE_STEP_TIMEOUT)
         if rc:
             die(f"scratch clone failed: {err[:300]}")
-    dissociate_scratch()
     if fetch:
         git("fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", check=True,
             timeout=GIT_STEP_TIMEOUT)

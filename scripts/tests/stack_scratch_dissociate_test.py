@@ -46,6 +46,19 @@ class Dissociate(unittest.TestCase):
             self.assertEqual(run("fsck", "--no-dangling", cwd=scratch).returncode, 0)
             self.assertEqual(run("rev-parse", "--verify", "refs/stack-pr/1^{commit}", cwd=scratch).returncode, 0)
 
+    def test_a_repack_that_finds_a_pruned_object_deletes_the_scratch_repo_to_be_recloned(self):
+        class Missing:
+            def sh_rc(self, *a, timeout=None):
+                return 128, "", "fatal: unable to read 1234abcd"
+        with tempfile.TemporaryDirectory() as d:
+            scratch = Path(d) / "scratch"
+            (scratch / ".git/objects/info").mkdir(parents=True)
+            (scratch / ".git/objects/info/alternates").write_text("/gone", encoding="utf-8")
+            with mock.patch.object(SL, "SCRATCH", scratch), mock.patch.object(SL, "_PC", [Missing()]), \
+                    mock.patch("builtins.print"):
+                SL.dissociate_scratch()
+            self.assertFalse(scratch.exists())
+
     def test_a_repo_without_alternates_is_left_alone(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(SL, "SCRATCH", Path(d)):
             SL.dissociate_scratch()
