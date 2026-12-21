@@ -143,6 +143,8 @@ def current_repo():
 
 
 def main(argv=None):
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     repo = dict(default=os.environ.get("REPO", ""), help="OWNER/NAME (default: $REPO, else the cwd's gh repo)")

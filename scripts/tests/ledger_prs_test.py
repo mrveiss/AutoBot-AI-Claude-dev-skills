@@ -147,6 +147,10 @@ def node(contexts=(), reviews=(), made=MADE, truncated=False):
 
 
 class CodeRabbit(Base):
+    def test_a_finished_check_on_a_truncated_rollup_is_not_landed(self):
+        done = [{"context": "CodeRabbit", "state": "SUCCESS"}]
+        self.assertEqual(PS.reviewer_state(node(done, truncated=True), NOW), "pending")
+
     """READY waits for CodeRabbit's review of the signed head to land, then re-reads the threads (#179)."""
     def test_a_review_naming_the_head_has_landed(self):
         self.assertEqual(PS.reviewer_state(node(reviews=[("coderabbitai", HEAD)]), NOW), "landed")

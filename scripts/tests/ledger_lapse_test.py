@@ -50,6 +50,10 @@ class Lapse(unittest.TestCase):
         patch = mock.patch.object(LG, "_unsafe_to_take", lambda ident: self.unsafe)
         patch.start()
         self.addCleanup(patch.stop)
+        self.exists = True
+        patch2 = mock.patch.object(LG, "_worktree_exists", lambda ident: self.exists)
+        patch2.start()
+        self.addCleanup(patch2.stop)
         self.addCleanup(setattr, LG, "AS", None)
         claim(self.r, "owner")
         self.r.h.pop("lg:claim:worktree:wt")   # the TTL lapses
@@ -72,6 +76,19 @@ class Lapse(unittest.TestCase):
         self.assertIn("taken over from owner by other", out)
         self.assertEqual(self.r.hget("lg:claim:worktree:wt", "owner"), "other")
         self.assertEqual((self.r.events[-1]["type"], self.r.events[-1]["prev"]), ("claim", "owner"))
+
+    def test_a_missing_directory_is_taken_over_even_with_a_live_owner(self):
+        self.r.kv["lg:alive:owner"] = str(time.time())
+        self.exists, self.unsafe = False, "dirty"
+        rc, out = claim(self.r, "other")
+        self.assertEqual(rc, 0)
+        self.assertIn("taken over from owner by other", out)
+
+    def test_a_dead_owner_dirty_worktree_is_taken_over_unchecked(self):
+        self.unsafe = "it has uncommitted changes"      # no beat for "owner": the orphan rule skips the check
+        rc, out = claim(self.r, "other")
+        self.assertEqual(rc, 0)
+        self.assertIn("taken over from owner by other", out)
 
     def test_steal_overrides_the_refusal(self):
         self.r.kv["lg:alive:owner"] = str(time.time())

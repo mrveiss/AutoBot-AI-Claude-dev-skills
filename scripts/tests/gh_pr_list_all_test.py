@@ -64,3 +64,15 @@ class Helper(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BranchRefreshAll(unittest.TestCase):
+    def test_a_failed_pr_list_exits_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gh = Path(tmp) / "gh"
+            gh.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+            gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
+            env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}
+            res = subprocess.run(["bash", str(SCRIPTS / "branch-refresh-all"), "--apply"], env=env,
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 1)

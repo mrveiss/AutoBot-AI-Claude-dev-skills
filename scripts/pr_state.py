@@ -198,7 +198,7 @@ def reviewer_state(p, now=None) -> str:
     made = commit.get("committedDate") or ""
     age = ((now or time.time()) - _epoch_of(made)) if made else CR_PENDING_MAX_S
     states, truncated = _cr_states(commit)
-    if "landed" in states and "pending" not in states:
+    if "landed" in states and "pending" not in states and not truncated:
         return "landed"
     if age >= CR_PENDING_MAX_S:
         return "landed"
