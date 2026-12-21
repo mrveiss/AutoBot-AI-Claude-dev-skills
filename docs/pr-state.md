@@ -77,5 +77,7 @@ ready".
 ## One definition per fact (#162)
 
 `pr_state.py` owns the pure definitions the ledger and `pr-coordinator` both use: `covers_head` (which recorded review
-sha covers a head), `approved_sha`, `conflicting`, `mergeability_unknown`, `threads_open`, `recorded_ci`. `ledger ready`
-reads `ready` from `pr_states`; neither script keeps its own copy.
+sha covers a head), `approved_sha`, `conflicting`, `mergeable`, `mergeability_unknown`, `threads_open`, `recorded_ci`,
+`review_gate` (the pure half of `review_ok`: approved / carry / no). `review_ok` in `pr-coordinator` is `review_gate`
+plus the gh-backed carry check and the `ledger carry` write; `stack-land` admission reads `mergeable` from
+`pr_state`. `ledger ready` reads `ready` from `pr_states`; neither script keeps its own copy.

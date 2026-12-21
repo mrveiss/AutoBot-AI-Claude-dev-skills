@@ -382,7 +382,8 @@ class RedLabel(unittest.TestCase):
         saved = {k: getattr(SL, k) for k in names}
         self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
         f = {**self.facts(), "state": "OPEN", "isDraft": False, "baseRefName": "main", "mergeable": "MERGEABLE"}
-        SL._PC[0] = type("PC", (), {"ci_red_read": lambda s: {"5": self.HEAD}, "PREFLIGHT": False, "PER_PR_CI": True,
+        SL._PC[0] = type("PC", (), {"ci_red_read": lambda s: {"5": self.HEAD}, "PREFLIGHT": False,
+                                    "PS": SL.pr_state_mod(), "PER_PR_CI": True,
                                     "_redis": lambda s: type("R", (), {"exists": lambda s, k: False})(),
                                     "review_ok": lambda s, n, f: True, "sh_rc": lambda s, *a, **kw: (0, "", "")})()
         SL.ci_run_ok, SL.context_problems = lambda h: True, lambda h: []
