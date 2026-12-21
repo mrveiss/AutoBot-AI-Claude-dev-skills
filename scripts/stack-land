@@ -2429,16 +2429,33 @@ def parse_precheck(out):
             "npmfail": tag("NPMFAIL")}
 
 
+def own_start(base, head):
+    """The commit a member's OWN changes start at (#263). A member that was synced at build merged main in AFTER the
+    recorded `base` was read, so a diff from `base` would list main's content as the member's own and hold back
+    members that touch nothing a culprit touches. The start is the merge base with the CURRENT origin/main; a member
+    already on main (its head an ancestor) keeps the recorded base."""
+    rc, _, err = git("merge-base", "--is-ancestor", head, "origin/main")
+    if rc == 0:
+        return base
+    if rc != 1:
+        die(f"cannot tell whether {head[:9]} is on main: {err[:120]}")
+    rc, out, err = git("merge-base", head, "origin/main")
+    if rc:
+        die(f"cannot find the merge base of {head[:9]} with main: {err[:120]}")
+    return out.strip()
+
+
 def member_files(st):
-    """{pr: set(files the member changes vs the recorded main base)} from the scratch clone (three-dot diff,
+    """{pr: set(files the member itself changes)} from the scratch clone (three-dot diff from own_start,
     `--no-renames`: a rename names BOTH paths). A failed diff is a die, never a silent empty set. The head is the
     RECORDED one the stack was tested at: every landing gate (head-moved) refuses a member whose head moved since, so
     an overlap read at the recorded head is the overlap of what actually merges."""
     out = {}
     for s in st.get("prs", []):
-        rc, text, err = git("diff", "--no-renames", "--name-only", f"{st['base']}...{s['head']}")
+        start = own_start(st["base"], s["head"])
+        rc, text, err = git("diff", "--no-renames", "--name-only", f"{start}...{s['head']}")
         if rc:
-            die(f"cannot read #{s['pr']}'s changed files ({st['base'][:9]}...{s['head'][:9]}): {err[:120]}")
+            die(f"cannot read #{s['pr']}'s changed files ({start[:9]}...{s['head'][:9]}): {err[:120]}")
         out[s["pr"]] = set(text.split())
     return out
 
@@ -2451,7 +2468,7 @@ def parse_churn(name_status):
 def member_churn(st):
     """[pr] of the members that add, delete or rename files vs the recorded base (they change a population count)."""
     return [s["pr"] for s in st.get("prs", [])
-            if parse_churn(git("diff", "--name-status", f"{st['base']}...{s['head']}")[1])]
+            if parse_churn(git("diff", "--name-status", f"{own_start(st['base'], s['head'])}...{s['head']}")[1])]
 
 
 def attribute(res, files_by_pr, with_blocks=False, tree=None):
