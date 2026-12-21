@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -54,6 +55,20 @@ def gh_json(*args: str) -> list[dict]:
     if out.returncode != 0:
         sys.exit(f"gh failed: {out.stderr.strip()}")
     return json.loads(out.stdout or "[]")
+
+
+#: gh pages through GraphQL up to this ceiling. A result that reaches it may be truncated (#88): refuse it.
+ISSUE_LIMIT = int(os.environ.get("BACKLOG_NEXT_ISSUE_LIMIT", "5000"))
+
+
+def open_issues() -> list[dict]:
+    """Every open issue, or a loud exit when the result reached the ceiling: a ranking over a truncated set is wrong."""
+    issues = gh_json("issue", "list", "--state", "open", "--limit", str(ISSUE_LIMIT),
+                     "--json", "number,title,body,labels,comments")
+    if len(issues) >= ISSUE_LIMIT:
+        sys.exit(f"gh issue list reached its limit ({ISSUE_LIMIT}): the open set may be truncated; "
+                 "raise BACKLOG_NEXT_ISSUE_LIMIT")
+    return issues
 
 
 def kind(issue: dict) -> str:
@@ -110,10 +125,7 @@ def main() -> int:
     ap.add_argument("--why", action="store_true", help="also list what was excluded, and why")
     args = ap.parse_args()
 
-    issues = gh_json(
-        "issue", "list", "--state", "open", "--limit", "600",
-        "--json", "number,title,body,labels,comments",
-    )
+    issues = open_issues()
     open_numbers = {i["number"] for i in issues}
 
     ready, skipped = [], []
