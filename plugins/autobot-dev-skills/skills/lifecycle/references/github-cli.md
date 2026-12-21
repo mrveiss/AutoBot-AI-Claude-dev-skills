@@ -64,7 +64,10 @@ gh pr list --state open
 gh pr diff [number]
 
 # Create (always target main)
-gh pr create --base main --title "..." --body-file <file>
+# body on stdin; never a shared body.md
+~/.claude/scripts/pr-body create --base main --head <branch> --title "..." <<'EOF'
+<body>
+EOF
 
 # Review (landing: PR coordinator, see pr.md Step 5)
 gh pr review <number> --comment --body "..."

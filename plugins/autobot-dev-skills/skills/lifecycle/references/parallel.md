@@ -300,8 +300,8 @@ for ISSUE in "${ISSUES[@]}"; do
         git push -u origin "$BRANCH" 2>/dev/null || echo "Already pushed"
 
         # Create PR
-        BODY_FILE=$(mktemp)
-        cat > "$BODY_FILE" <<EOB
+        # pr-body takes the body on stdin: no shared or reused file name (#82)
+        ~/.claude/scripts/pr-body create --base main --head "$BRANCH" --title "$(git log -1 --pretty=%s)" <<EOB
 ## Thinking Path
 Implements #${ISSUE}, developed in a parallel worktree by an automated agent.
 
@@ -313,12 +313,9 @@ No local runs; CI is the gate (see `session-lifecycle.md` (No local test runs)).
 
 ## Model Used
 <model id>
+
+Refs #${ISSUE}
 EOB
-        gh pr create \
-            --base main \
-            --title "$(git log -1 --pretty=%s)" \
-            --body-file "$BODY_FILE" || echo "PR may already exist"
-        rm -f "$BODY_FILE"
 
         cd - >/dev/null
     fi
