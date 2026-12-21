@@ -583,12 +583,16 @@ class CallSites(unittest.TestCase):
         self.assertTrue(any(o.startswith("WARNING: 20261213-1000: not superseded") for o in out))
 
 
+GHOST_TEXT = "has not been queued yet"
+
+
 class GhostRun(unittest.TestCase):                                  # #266
     ST = {"id": "g1", "run_id": 77, "branch": "stack/g1", "tip": "t", "prs": [], "landed": []}
 
     def setUp(self):
         self.calls, self.retired = [], []
-        self.made, self.jobs = "2020-01-01T00:00:00Z", "0"
+        self.made, self.jobs, self.status = "2020-01-01T00:00:00Z", "0", "completed"
+        self.cancel_says, self.force_says = "Cannot cancel a workflow run that is completed", GHOST_TEXT
         saved = {k: getattr(SL, k) for k in ("gh_api", "load", "save", "retire_stack", "stack_tips", "warn_out",
                                               "retire_under_lock")}
         self.addCleanup(lambda: [setattr(SL, k, v) for k, v in saved.items()])
@@ -600,9 +604,11 @@ class GhostRun(unittest.TestCase):                                  # #266
     def gh_api(self, path, *a):
         self.calls.append((path, a))
         if path.endswith("/cancel"):
-            return 1, "", "Cannot cancel a workflow run that is completed"
+            return 1, "", self.cancel_says
         if path.endswith("/force-cancel"):
-            return 1, "", "has not been queued yet"
+            return 1, "", self.force_says
+        if "--jq" in a and a[-1] == ".status":
+            return 0, self.status, ""
         return (0, self.jobs, "") if "/jobs" in path else (0, self.made, "")
 
     def test_a_queued_run_with_no_jobs_past_the_threshold_is_a_ghost_and_retires_its_stack(self):
@@ -615,6 +621,19 @@ class GhostRun(unittest.TestCase):                                  # #266
         said = " ".join(str(c.args[0]) for c in pr.call_args_list)
         self.assertIn("Cannot cancel", said)
         self.assertIn("has not been queued yet", said)
+
+    def test_a_ghost_whose_cancels_fail_and_that_is_still_queued_keeps_its_stack(self):
+        self.cancel_says = self.force_says = "HTTP 502"
+        self.status = "queued"
+        with mock.patch("builtins.print"), mock.patch("sys.stderr"):
+            SL.retire_ghost("g1")
+        self.assertEqual(self.retired, [])
+
+    def test_a_ghost_that_reads_back_completed_retires_even_with_other_cancel_text(self):
+        self.cancel_says = self.force_says = "HTTP 409"
+        with mock.patch("builtins.print"):
+            SL.retire_ghost("g1")
+        self.assertEqual(self.retired, [("ghost run 77", 77)])
 
     def test_a_young_run_is_untouched(self):
         self.made = datetime.datetime.now(datetime.timezone.utc).isoformat()

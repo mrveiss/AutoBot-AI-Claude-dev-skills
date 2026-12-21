@@ -4431,15 +4431,33 @@ def run_is_ghost(st, status):
         return False
 
 
+GHOST_NOT_QUEUED = "has not been queued yet"      # GitHub's answer for a run it never created jobs for (#266)
+
+
+def ghost_is_gone(rid, answers):
+    """True when run `rid` can no longer conclude: re-read after both cancels it is neither queued nor running, or a
+    cancel answered the known `not queued yet` text. An unreadable run is not gone: the stack stays."""
+    if any(GHOST_NOT_QUEUED in a for a in answers):
+        return True
+    rc, out, _ = gh_api(f"repos/{REPO}/actions/runs/{rid}", "--jq", ".status")
+    return not rc and out.strip() not in ("", "queued", "in_progress", "waiting", "pending", "requested")
+
+
 def retire_ghost(sid):
     """Cancel, then force-cancel, a ghost run (both answers logged), record `ghost_run` and retire the stack with the
     reason `ghost run <id>` so its members are buildable again (#266). Under the stack lock."""
     def go():
         st = load(sid)
         rid = st["run_id"]
+        answers = []
         for verb in ("cancel", "force-cancel"):
             rc, out, err = gh_api(f"repos/{REPO}/actions/runs/{rid}/{verb}", "-X", "POST")
-            print(f"  ghost run {rid}: {verb} -> rc={rc} {(out or err).strip()[:160]}")
+            answers.append((out or err).strip())
+            print(f"  ghost run {rid}: {verb} -> rc={rc} {answers[-1][:160]}")
+        if not ghost_is_gone(rid, answers):
+            print(f"WARNING: ghost run {rid} is still queued after cancel and force-cancel; stack {sid} is KEPT",
+                  file=sys.stderr)
+            return
         st["ghost_run"] = rid
         save(st)
         warn_out(retire_stack(st, stack_tips(st), f"ghost run {rid}"))
