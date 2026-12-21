@@ -123,6 +123,13 @@ own requirement files (one backend venv, one SLM venv, as CI keeps two), built o
 The standalone `--precheck-targeted` therefore pip-installs the PR's requirement files into a keyed venv on the host,
 which is the same trust level as pytest running the PR's code there.
 
+The python pre-checks (full, guards, targeted pytest groups) also start CI's service containers, the way CI's
+`services:` do: the images, versions, env and health options are read from the `ci.yml` of the tree under test at run
+time (never copied into `stack-land`), CI's own step that exports a service's host port runs as written, and the
+containers are removed when the run ends. Only health options are passed through from the workflow, so a PR cannot
+choose mounts or privileges. A host without a working container runtime answers `@@SETUP no-container-runtime`, a named
+verdict that ejects nobody. `STACK_LAND_SERVICES_TIMEOUT` (default 240 s) bounds the start and the health wait.
+
 `stack-land --build` runs the targeted pre-check by default (opt out with `--no-precheck-targeted REASON`; the
 contradictory pair with `--precheck-targeted` is refused). `SIDE_TEST_HOSTS` (whitespace-separated `user@host=keypath`
 entries) spreads the members over several pre-check hosts; each host runs the same busy guard, and the run is refused

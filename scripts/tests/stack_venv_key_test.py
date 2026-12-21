@@ -180,14 +180,16 @@ class VenvKey(unittest.TestCase):
 
     def test_the_build_budget_fits_inside_the_ssh_slack_checked_per_run_not_at_import(self):
         self.assertLessEqual(SL.VENV_BUILD_TIMEOUT + SL.NODE_BUILD_TIMEOUT + SL.TARGETED_OVERHEAD
-                             + SL.TARGETED_SSH_MARGIN, SL.TARGETED_SSH_SLACK)       # the margin stays unused
+                             + 2 * SL.SERVICES_TIMEOUT + SL.TARGETED_SSH_MARGIN,
+                             SL.TARGETED_SSH_SLACK)       # the margin stays unused
         floor = (2 * SL.TARGETED_FETCH_TIMEOUT + (SL.VENV_STEPS + SL.NODE_VENV_STEPS) * SL.VENV_KILL_GRACE)
         self.assertGreaterEqual(SL.TARGETED_OVERHEAD, floor)
         SL.check_targeted_budget()
         with mock.patch.object(SL, "VENV_BUILD_TIMEOUT", 590), self.assertRaises(SystemExit) as e:
             SL.targeted_one(7)
         self.assertEqual(e.exception.code, 2)
-        slack = SL.VENV_BUILD_TIMEOUT + SL.NODE_BUILD_TIMEOUT + SL.TARGETED_OVERHEAD    # fits, but leaves no margin
+        slack = (SL.VENV_BUILD_TIMEOUT + SL.NODE_BUILD_TIMEOUT + SL.TARGETED_OVERHEAD
+                 + 2 * SL.SERVICES_TIMEOUT)                                              # fits, but leaves no margin
         with mock.patch.object(SL, "TARGETED_SSH_SLACK", slack), self.assertRaises(SystemExit):
             SL.check_targeted_budget()
 

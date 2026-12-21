@@ -2267,7 +2267,10 @@ NODE_WHEEL_BIN = "nodejs_wheel"          # the package whose bin/ directory hold
 NODE_WHEEL_TOOLS = ("node", "npm")       # linked into the PATH dir; npx and corepack are not needed by the tests
 NODE_BUILD_TIMEOUT = env_int("STACK_LAND_NODE_BUILD_TIMEOUT", 300)   # seconds: its OWN budget
 NODE_VENV_STEPS = 3   # `timeout -k` steps of the node build: venv, pip upgrade, the one install
-PRECHECK_SSH_SLACK = 1800 + NODE_BUILD_TIMEOUT   # seconds an ssh call may exceed its test budgets: setup + a cold node
+SERVICES_TIMEOUT = env_int("STACK_LAND_SERVICES_TIMEOUT", 240)    # seconds: pull + start, then the health wait, each
+SERVICES_STALE_S = env_int("STACK_LAND_SERVICES_STALE_S", 21600)  # a labelled container older than this is swept
+# seconds an ssh call may exceed its test budgets: setup + a cold node + the service start and health waits
+PRECHECK_SSH_SLACK = 1800 + NODE_BUILD_TIMEOUT + 2 * SERVICES_TIMEOUT
 NODE_WHEEL_HASHES = (   # manylinux + musllinux, x86_64 + aarch64 (PyPI, nodejs-wheel-binaries 22.20.0)
     "b5c500aa4dc046333ecb0a80f183e069e5c30ce637f1c1a37166b2c0b642dc21",
     "7a2b0989194148f66e9295d8f11bc463bde02cbe276517f4d20a310fb84780ae",
@@ -2310,7 +2313,143 @@ fi
 """
 
 
-def venv_script(budget, slm_cond="true", py_cond="true"):
+# CI's service containers (#205, owner decision 2026-12-21): the pre-check starts throwaway containers for the
+# `services:` of the checkout's own ci.yml, so the python tests meet the same Redis CI gives them. Image, version, env
+# and health options are READ from the workflow at run time (never copied here), a CI step that exports the service's
+# host port into $GITHUB_ENV runs as written, and the containers are removed when the run ends. A host without a
+# container runtime is `@@SETUP no-container-runtime`, a named non-ejecting verdict, never a silent skip. Only health
+# options are passed through from the workflow: a PR-controlled ci.yml never chooses mounts, privileges or networks.
+SERVICES_WORKFLOW = ".github/workflows/ci.yml"
+SERVICES_PY = r"""import re, shlex, sys
+import yaml
+dest, path = sys.argv[1], sys.argv[2]
+REF = re.compile(r"\$\{\{\s*job\.services\.([\w-]+)\.ports\['(\d+)'\]\s*\}\}")
+PORT = re.compile(r"(\d+)(?::(\d+))?")
+HEALTH = re.compile(r"--health-(cmd|interval|timeout|retries|start-period|start-interval)$")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*$")
+IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@-]*$")
+SELF_HOSTED = "runner.environment == 'self-hosted'"
+
+
+def refuse(why):
+    print("@@SETUP service-" + why)
+    sys.exit(3)
+
+
+def options(spec):
+    words, out, i = shlex.split(spec.get("options") or ""), [], 0
+    while i < len(words):
+        flag, _, val = words[i].partition("=")
+        if not HEALTH.match(flag):
+            refuse("option-refused " + flag)
+        out += [words[i]] if val else words[i:i + 2]
+        i += 1 if val else 2
+    return out
+
+
+def run_args(name, spec, ports):
+    if not NAME.match(name) or not IMAGE.match(str(spec.get("image", ""))):
+        refuse("definition-refused " + name)
+    args = []
+    for k, v in (spec.get("env") or {}).items():
+        if "${{" in str(v):
+            print("@@WARN service %s env %s is an expression, not set" % (name, k))
+        else:
+            args += ["-e", "%s=%s" % (k, v)]
+    for p in ports:
+        args += ["-p", "127.0.0.1::%d" % p]
+    return args + options(spec) + [spec["image"]]
+
+
+def write(name, text):
+    with open("%s/%s" % (dest, name), "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def container_ports(spec):
+    return sorted({int(m.group(2) or m.group(1)) for p in spec.get("ports") or [] for m in PORT.finditer(str(p))})
+
+
+def port_steps(i, step):
+    binds = [(k, m.group(1), m.group(2)) for k, v in (step.get("env") or {}).items() for m in [REF.search(str(v))] if m]
+    run, cond = step.get("run") or "", str(step.get("if") or "")
+    if binds and "GITHUB_ENV" in run and cond in ("", SELF_HOSTED):
+        write("step-%s.sh" % i, run)
+        write("step-%s.bind" % i, "".join("%s\t%s\t%s\n" % b for b in binds))
+
+
+names = []
+for job in (yaml.safe_load(open(path, encoding="utf-8")).get("jobs") or {}).values():
+    services = job.get("services") or {}
+    for name, spec in services.items():
+        if name not in names:
+            names.append(name)
+            write("svc-%s.args" % name, "".join(a + "\n" for a in run_args(name, spec, container_ports(spec))))
+    for i, step in enumerate(job.get("steps") or [] if services else []):
+        port_steps("%s-%d" % (len(names), i), step)
+write("names", "".join(n + "\n" for n in names))
+"""
+
+SERVICES_SH = r"""SVT="${W##*/}"; SVD="$W.svc"
+svc_down() { local c
+  for c in $(docker ps -aq --filter "label=stack-land-svc=$SVT" 2>/dev/null); do
+    docker rm -f -v "$c" >/dev/null 2>&1; done
+  rm -rf "$SVD"; }
+svc_sweep() { local c at now; now=$(date +%s)
+  for c in $(docker ps -aq --filter label=stack-land-svc-at 2>/dev/null); do
+    at=$(docker inspect -f '{{index .Config.Labels "stack-land-svc-at"}}' "$c" 2>/dev/null)
+    [ "${at:-$now}" -lt $((now-@STALE@)) ] && docker rm -f -v "$c" >/dev/null 2>&1; done; return 0; }
+svc_ready() { local t=$((SECONDS+@TIMEOUT@)) h
+  while [ "$SECONDS" -lt "$t" ]; do
+    h=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
+      "$SVT-$1" 2>/dev/null)
+    case "$h" in healthy|running) return 0;; unhealthy|exited|dead) return 1;; esac; sleep 1; done; return 1; }
+svc_start() { local A=()
+  mapfile -t A <"$SVD/svc-$1.args"
+  timeout -k @GRACE@ @TIMEOUT@ docker run -d --name "$SVT-$1" --label "stack-land-svc=$SVT" \
+    --label "stack-land-svc-at=$(date +%s)" "${A[@]}" >/dev/null 2>"$SVD/err" </dev/null \
+    || { echo "@@SETUP service-start-failed $1: $(tail -n 1 "$SVD/err" | cut -c1-160)"; exit 3; }
+  svc_ready "$1" || { echo "@@SETUP service-unhealthy $1"; exit 3; }; }
+svc_port_step() { local s="$1" var n p hp   # CI's own step, with the service's host port bound as CI's expression says
+  ( while IFS=$'\t' read -r var n p; do
+      hp=$(docker port "$SVT-$n" "$p/tcp" 2>/dev/null | head -n 1); hp=${hp##*:}
+      [ -n "$hp" ] || { echo "no host port for service $n:$p"; exit 3; }
+      export "$var=$hp"; done <"${s%.sh}.bind"
+    export GITHUB_ENV="$SVD/gh.env"; cd "$W" && bash -eo pipefail "$s" ) >"$SVD/step.log" 2>&1 \
+    || { echo "@@SETUP service-step-failed: $(tail -n 1 "$SVD/step.log" | cut -c1-160)"; exit 3; }; }
+svc_env() { local s k v; : >"$SVD/gh.env"
+  for s in "$SVD"/step-*.sh; do [ -e "$s" ] && svc_port_step "$s"; done
+  while IFS='=' read -r k v; do case "$k" in ""|*[!A-Za-z0-9_]*|[0-9]*) continue;; esac; export "$k=$v"
+  done <"$SVD/gh.env"; }
+svc_up() { local n; rm -rf "$SVD"; mkdir -p "$SVD"
+  python - "$SVD" @WORKFLOW@ <<'SVCPY' || exit 3
+@PY@
+SVCPY
+  [ -s "$SVD/names" ] || return 0          # this CI defines no service containers
+  { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; } \
+    || { echo "@@SETUP no-container-runtime"; exit 3; }
+  svc_sweep
+  while read -r n; do svc_start "$n"; done <"$SVD/names"
+  svc_env; echo "@@SERVICES $(tr '\n' ' ' <"$SVD/names")"; }
+"""
+
+
+def services_script(py_cond="true", wanted=True):
+    """Remote: start CI's service containers (SERVICES_SH) when the python tests will run (`py_cond`); nothing when the
+    run is not a python-suite one (`wanted` False: the short-check, which CI runs without services)."""
+    if not wanted:
+        return ""
+    body = SERVICES_SH
+    for k, v in {"@STALE@": str(SERVICES_STALE_S), "@TIMEOUT@": str(SERVICES_TIMEOUT), "@GRACE@": str(VENV_KILL_GRACE),
+                 "@WORKFLOW@": shlex.quote(SERVICES_WORKFLOW), "@PY@": SERVICES_PY.rstrip("\n")}.items():
+        body = body.replace(k, v)
+    return body + (f"if {py_cond}; then svc_up; fi\n" if py_cond != "true" else "svc_up\n")
+
+
+SVC_STUB = "svc_down() { :; }\n"     # replaced by SERVICES_SH once the services exist; the EXIT traps always call it
+
+
+def venv_script(budget, slm_cond="true", py_cond="true", services=True):
     """Remote shell (VENV_SH): the backend venv, and the SLM venv when `slm_cond` (a shell test) holds, each keyed on
     the requirement files of the CURRENT checkout (cwd) plus the chosen interpreter's `-V` (PYSEL_SH), as
     setup-python-suite hashes them (#200).
@@ -2333,16 +2472,16 @@ def venv_script(budget, slm_cond="true", py_cond="true"):
         par = par.replace(k, v)
     if py_cond != "true":   # no pytest file selected: the node the python tests shell out to is not needed either
         par = f"if {py_cond}; then\n{par}fi\n"
-    return PYSEL_SH + out + par
+    return PYSEL_SH + out + par + services_script(py_cond, services)
 
 
-def precheck_setup_script(ref, tag, slm_cond="true"):
+def precheck_setup_script(ref, tag, slm_cond="true", services=True):
     """Remote part 1: a FULL-HISTORY clone of <ref> from a cached mirror (never git archive: the ratchets need
     merge-base and git ls-files, #102), then the venv cached by a hash of the requirement files."""
     q = shlex.quote
     return f"set -u\nrenice -n {PRECHECK_NICE} $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/{tag}"; {bt_sh()}M="$R/mirror.git"; mkdir -p "$R/work" "$R/venvs"
-{evidence_sweep_script()}trap 'rm -rf "$W" "$BT" "$W.sc.sh" "$W.sc.log"' EXIT
+{evidence_sweep_script()}{SVC_STUB}trap 'svc_down; rm -rf "$W" "$BT" "$W.sc.sh" "$W.sc.log"' EXIT
 [ -d "$M" ] || git clone -q --mirror https://github.com/{REPO}.git "$M" \
   || {{ echo "@@SETUP mirror clone failed"; exit 3; }}
 git -C "$M" fetch -q --prune origin '+refs/heads/*:refs/heads/*' || {{ echo "@@SETUP fetch failed"; exit 3; }}
@@ -2350,7 +2489,7 @@ git clone -q "$M" "$W" && cd "$W" || {{ echo "@@SETUP clone of the mirror failed
 git checkout -q --detach "$(git rev-parse --verify -q origin/{q(ref)} || git rev-parse --verify {q(ref)}^{{commit}})" \\
   || {{ echo "@@SETUP ref {q(ref)} not found"; exit 3; }}
 echo "@@REF $(git rev-parse HEAD)"
-{venv_script(PRECHECK_TIMEOUT, slm_cond)}'''
+{venv_script(PRECHECK_TIMEOUT, slm_cond, services=services)}'''
 
 
 def fblk_function(members=1):
@@ -2669,7 +2808,8 @@ def run_precheck(ref, st=None, short=False):
     base = (st or {}).get("diff_base") or (st or {}).get("base", "")
     run = short_check_run_script(base, members) if short else precheck_run_script(members, base)
     try:
-        rc, out = ssh_run(precheck_setup_script(ref, tag) + run, PRECHECK_TIMEOUT * 2 + PRECHECK_SSH_SLACK)
+        setup = precheck_setup_script(ref, tag, services=not short)
+        rc, out = ssh_run(setup + run, PRECHECK_TIMEOUT * 2 + PRECHECK_SSH_SLACK)
     except subprocess.TimeoutExpired:
         precheck_unreachable("the pre-check timed out")
     res = parse_precheck(out)
@@ -3265,7 +3405,8 @@ TARGETED_SSH_MARGIN = env_int("STACK_LAND_TARGETED_SSH_MARGIN", 60)   # seconds 
 TARGETED_SSH_BASE = -(-(VENV_BUILD_TIMEOUT + TARGETED_OVERHEAD + TARGETED_SSH_MARGIN) // 100) * 100
 # seconds the ssh call may exceed TARGETED_TIMEOUT: the setup, a cold node build, a cold npm ci, vitest's own clock
 TARGETED_SSH_SLACK = (TARGETED_SSH_BASE + NODE_BUILD_TIMEOUT + TARGETED_FE_NODE_TIMEOUT
-                      + TARGETED_FE_EXTRACT_TIMEOUT + TARGETED_FE_INSTALL_TIMEOUT + TARGETED_FE_TIMEOUT)
+                      + TARGETED_FE_EXTRACT_TIMEOUT + TARGETED_FE_INSTALL_TIMEOUT + TARGETED_FE_TIMEOUT
+                      + 2 * SERVICES_TIMEOUT)
 
 
 def env_minutes(name, default, floor):
@@ -3847,7 +3988,7 @@ def targeted_script(n, cands, tag, merge_sha, head_sha, fe_changed=(), refs=((),
     py_cond = TARGETED_PY_COND if fe_changed else "true"
     return f"set -u\nrenice -n {PRECHECK_NICE} $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/targeted-{tag}"; {bt_sh()}M="$R/mirror.git"; export PYTHONDONTWRITEBYTECODE=1
-{evidence_sweep_script()}cleanup() {{ rm -rf "$BT"{fe_cleanup};
+{evidence_sweep_script()}{SVC_STUB}cleanup() {{ svc_down; rm -rf "$BT"{fe_cleanup};
   if [ -d "$W" ]; then git -C "$M" worktree remove "$W" >/dev/null 2>&1 || echo "@@DIRTY $W"; fi
   git -C "$M" worktree prune >/dev/null 2>&1; }}
 trap cleanup EXIT
@@ -3911,12 +4052,12 @@ def check_targeted_budget():
     download base is validated here too (once per run, before anything is sent to the host)."""
     fe_node_dist()
     if (VENV_BUILD_TIMEOUT + NODE_BUILD_TIMEOUT + TARGETED_FE_NODE_TIMEOUT + TARGETED_FE_EXTRACT_TIMEOUT
-            + TARGETED_FE_INSTALL_TIMEOUT + TARGETED_FE_TIMEOUT + TARGETED_OVERHEAD
+            + TARGETED_FE_INSTALL_TIMEOUT + TARGETED_FE_TIMEOUT + TARGETED_OVERHEAD + 2 * SERVICES_TIMEOUT
             + TARGETED_SSH_MARGIN > TARGETED_SSH_SLACK):
         die(f"STACK_LAND_VENV_BUILD_TIMEOUT={VENV_BUILD_TIMEOUT} + node {NODE_BUILD_TIMEOUT}s "
             f"+ fe node {TARGETED_FE_NODE_TIMEOUT}s + extract {TARGETED_FE_EXTRACT_TIMEOUT}s "
             f"+ npm ci {TARGETED_FE_INSTALL_TIMEOUT}s "
-            f"+ vitest {TARGETED_FE_TIMEOUT}s "
+            f"+ vitest {TARGETED_FE_TIMEOUT}s + services 2x{SERVICES_TIMEOUT}s "
             f"+ {TARGETED_OVERHEAD}s overhead (fetches, kill grace) + {TARGETED_SSH_MARGIN}s margin "
             f"exceeds the {TARGETED_SSH_SLACK}s ssh slack over STACK_LAND_TARGETED_TIMEOUT", 2)
 
