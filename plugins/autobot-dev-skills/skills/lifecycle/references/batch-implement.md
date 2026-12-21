@@ -11,6 +11,10 @@ When to use: Full implement→review→merge→close→discover loop for GitHub 
 **Core rule:** Agents commit locally. Main session always pushes.
 **Batch size:** 3 agents max.
 
+**Run sizing (#75):** one issue or PR per agent run. A follow-up round (review fix, CI red) starts a
+FRESH run from a short brief plus the branch state, never a continuation of the finished run.
+Brief the agent to checkpoint at about 60 turns: commit, push, one-paragraph hand-off, stop.
+
 ---
 
 ## Step 0: Umbrella Issue

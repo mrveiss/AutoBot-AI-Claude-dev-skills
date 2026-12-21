@@ -186,6 +186,11 @@ done
 
 ### 9. Spawn Parallel Agents
 
+**Run sizing (#75):** one issue or PR per agent run. A follow-up round (review fix, CI red) starts a
+FRESH run from a short brief plus the branch state, never a continuation of the finished run.
+Brief the agent to checkpoint at about 60 turns: commit, push, one-paragraph hand-off, stop.
+
+
 **CRITICAL: Spawn all agents in a SINGLE response** to maximize parallelism.
 
 ```python

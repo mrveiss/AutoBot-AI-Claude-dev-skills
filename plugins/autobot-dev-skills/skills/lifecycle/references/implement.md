@@ -46,6 +46,11 @@ ledger iam <session> && ledger claim worktree issue-<n> --ttl 168h
 - Commit incrementally inside the worktree — never `git stash` (it is shared repo-wide).
 
 ## Step 4 — Implement
+
+**Run sizing (#75):** one issue or PR per agent run. A follow-up round (review fix, CI red) starts a
+FRESH run from a short brief plus the branch state, never a continuation of the finished run.
+Brief the agent to checkpoint at about 60 turns: commit, push, one-paragraph hand-off, stop.
+
 - <8 files: Read → Edit → verify syntax → next file. No subagents (implementer sessions; the merge/review session delegates by model tier).
 - ≥8 files or genuinely parallel work: subagents.
 - Tests: CI runs them; read the diff after each task and fix what it shows before continuing.
