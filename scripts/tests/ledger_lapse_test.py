@@ -1,5 +1,7 @@
-"""ledger claim (#84): a worktree claim that lapsed while its owner is alive and the directory exists is refused to
-another session; a lapse records one `expire` event; an owner that is gone loses it. Fake redis; no network."""
+"""ledger claim (#84): a lapsed or released worktree claim is takeable (owner decision 2026-12-21), but while the
+previous owner is alive and the directory exists only after the worktree is checked: clean, or its branch pushed with
+the remote at the local head. The take-over names the previous owner in the ledger; a lapse records one `expire`
+event; an owner that is gone loses the claim. Fake redis for the claim paths; real git for the safety check."""
 import argparse, contextlib, importlib.machinery, importlib.util, io, shutil, subprocess, sys, tempfile, time
 import types, unittest
 from pathlib import Path
@@ -44,23 +46,38 @@ def claim(r, who, ident="wt", steal=None):
 class Lapse(unittest.TestCase):
     def setUp(self):
         self.r = FakeR()
-        self.dir_exists = True
-        LG._worktree_exists = lambda ident: self.dir_exists
+        self.dir_exists, self.unsafe = True, ""
+        fakes = {"_worktree_exists": lambda ident: self.dir_exists, "_unsafe_to_take": lambda ident: self.unsafe}
+        for name, fake in fakes.items():
+            patch = mock.patch.object(LG, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.addCleanup(setattr, LG, "AS", None)
         claim(self.r, "owner")
         self.r.h.pop("lg:claim:worktree:wt")   # the TTL lapses
 
-    def test_expired_claim_with_live_owner_and_directory_is_refused(self):
+    def test_expired_claim_with_live_owner_and_an_unsafe_worktree_is_refused(self):
         self.r.kv["lg:alive:owner"] = str(time.time())
+        self.unsafe = "it has uncommitted changes and branch x is not pushed at its local head"
         rc, out = claim(self.r, "other")
         self.assertEqual(rc, 1)
         self.assertIn("owner", out)
+        self.assertIn("not safe to take: it has uncommitted changes", out)
         self.assertEqual([e["type"] for e in self.r.events].count("expire"), 1)
         claim(self.r, "other")
         self.assertEqual([e["type"] for e in self.r.events].count("expire"), 1)   # one event per lapse
 
+    def test_expired_claim_with_live_owner_and_a_safe_worktree_is_taken_and_names_the_previous_owner(self):
+        self.r.kv["lg:alive:owner"] = str(time.time())
+        rc, out = claim(self.r, "other")                     # self.unsafe == "": clean, or pushed at the local head
+        self.assertEqual(rc, 0)
+        self.assertIn("taken over from owner by other", out)
+        self.assertEqual(self.r.hget("lg:claim:worktree:wt", "owner"), "other")
+        self.assertEqual((self.r.events[-1]["type"], self.r.events[-1]["prev"]), ("claim", "owner"))
+
     def test_steal_overrides_the_refusal(self):
         self.r.kv["lg:alive:owner"] = str(time.time())
+        self.unsafe = "dirty"
         self.assertEqual(claim(self.r, "other", steal="agreed")[0], 0)
 
     def test_expired_claim_with_gone_owner_succeeds_and_records_prev(self):
@@ -68,6 +85,7 @@ class Lapse(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(self.r.hget("lg:claim:worktree:wt", "owner"), "other")
         self.assertEqual(self.r.events[-1]["type"], "claim")
+        self.assertEqual(self.r.events[-1]["prev"], "owner")
         self.assertEqual([e for e in self.r.events if e["type"] == "expire"][0]["owner"], "owner")
 
     def test_missing_directory_does_not_block(self):
@@ -75,12 +93,27 @@ class Lapse(unittest.TestCase):
         self.dir_exists = False
         self.assertEqual(claim(self.r, "other")[0], 0)
 
-    def test_released_claim_is_a_deliberate_handover(self):
+    def release(self):
         self.r.kv["lg:alive:owner"] = str(time.time())
         claim(self.r, "owner")
         LG.AS = "owner"
         LG.cmd_release(self.r, argparse.Namespace(kind="worktree", id="wt"))
-        self.assertEqual(claim(self.r, "other")[0], 0)
+
+    def test_released_claim_is_takeable_when_the_worktree_is_safe_and_names_who_released(self):
+        self.release()
+        rc, out = claim(self.r, "other")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.r.events[-1]["prev"], "owner")
+        expired = [e["type"] for e in self.r.events].count("expire")
+        self.assertEqual(expired, 1, "only setUp's lapse: a release is not one")
+
+    def test_released_claim_over_an_unsafe_worktree_is_refused_naming_the_releaser(self):
+        self.release()
+        self.unsafe = "it has uncommitted changes and branch x is not pushed at its local head"
+        rc, out = claim(self.r, "other")
+        self.assertEqual(rc, 1)
+        self.assertIn("owner released", out)
+        self.assertIn("not safe to take", out)
 
     def test_who_names_the_lapse(self):
         self.r.kv["lg:alive:owner"] = str(time.time())
@@ -89,6 +122,13 @@ class Lapse(unittest.TestCase):
             LG.cmd_who(self.r, argparse.Namespace(kind="worktree", id="wt"))
         self.assertIn("lapsed", out.getvalue())
         self.assertIn("alive", out.getvalue())
+
+    def test_who_names_the_release(self):
+        self.release()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            LG.cmd_who(self.r, argparse.Namespace(kind="worktree", id="wt"))
+        self.assertIn("released", out.getvalue())
 
 
 class WorktreeExists(unittest.TestCase):
@@ -127,6 +167,56 @@ class WorktreeExists(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertTrue(self.check("anything"))
         self.assertIn("LEDGER_REPO_ROOT", err.getvalue())
+
+
+class UnsafeToTake(unittest.TestCase):
+    """_unsafe_to_take against real git: clean is safe; dirty is safe only when the branch is on origin at the local
+    head; an unreadable remote or a detached HEAD is a reason, never a pass."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        ident = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        self.git = lambda *a, cwd=None: subprocess.run(["git", *ident, *a], cwd=cwd or self.repo, check=True,
+                                                       capture_output=True)
+        self.repo, self.origin = self.tmp / "repo", self.tmp / "origin.git"
+        self.git("init", "-q", "--bare", str(self.origin), cwd=self.tmp)
+        self.git("init", "-q", "-b", "main", str(self.repo), cwd=self.tmp)
+        self.git("remote", "add", "origin", str(self.origin))
+        self.git("commit", "-q", "--allow-empty", "-m", "i")
+        self.git("push", "-q", "origin", "main")
+        self.wt = self.tmp / "wt-live"
+        self.git("worktree", "add", "-q", str(self.wt), "-b", "feat")
+        patch = mock.patch.object(LG, "WORKTREE_REPO_ROOT", str(self.repo))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_clean_worktree_is_safe_even_when_unpushed(self):
+        self.assertEqual(LG._unsafe_to_take("wt-live"), "")
+
+    def test_a_dirty_unpushed_worktree_is_not_safe(self):
+        (self.wt / "f.txt").write_text("work", encoding="utf-8")
+        why = LG._unsafe_to_take("wt-live")
+        self.assertIn("uncommitted changes", why)
+        self.assertIn("branch feat is not pushed", why)
+
+    def test_a_dirty_worktree_whose_branch_is_pushed_at_the_local_head_is_safe(self):
+        self.git("push", "-q", "origin", "feat", cwd=self.wt)
+        (self.wt / "f.txt").write_text("work", encoding="utf-8")
+        self.assertEqual(LG._unsafe_to_take("wt-live"), "")
+
+    def test_a_dirty_worktree_pushed_behind_its_local_head_is_not_safe(self):
+        self.git("push", "-q", "origin", "feat", cwd=self.wt)
+        self.git("commit", "-q", "--allow-empty", "-m", "local only", cwd=self.wt)
+        (self.wt / "f.txt").write_text("work", encoding="utf-8")
+        self.assertIn("not pushed at its local head", LG._unsafe_to_take("wt-live"))
+
+    def test_a_dirty_worktree_with_an_unreadable_remote_is_not_safe(self):
+        self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"))
+        (self.wt / "f.txt").write_text("work", encoding="utf-8")
+        self.assertIn("remote could not be read", LG._unsafe_to_take("wt-live"))
+
+    def test_a_missing_directory_has_nothing_to_lose(self):
+        self.assertEqual(LG._unsafe_to_take("no-such-worktree"), "")
 
 
 if __name__ == "__main__":

@@ -189,10 +189,9 @@ def _last_owner(r, kind, ident) -> dict:
 WORKTREE_REPO_ROOT = os.environ.get("LEDGER_REPO_ROOT", "")
 
 
-def _worktree_exists(ident: str) -> bool:
-    """True when a worktree of the repository (LEDGER_REPO_ROOT, else the current directory's) is `ident`, as a
-    directory name or a full path, and that directory exists on disk. Fails closed: when git cannot answer, the
-    directory is assumed to exist, so the claim is refused rather than handed to a second session (#84)."""
+def _worktree_paths():
+    """Every worktree path of the repository (LEDGER_REPO_ROOT, else the current directory's), or None when git cannot
+    answer (printed): callers fail closed on None, so a claim is refused, not handed to a second session (#84)."""
     cmd = ["git"] + (["-C", WORKTREE_REPO_ROOT] if WORKTREE_REPO_ROOT else []) + ["worktree", "list", "--porcelain"]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -201,25 +200,81 @@ def _worktree_exists(ident: str) -> bool:
     if res.returncode:
         print(f"ledger: git worktree list failed ({res.stderr.strip()[:100]}); set LEDGER_REPO_ROOT. "
               "Assuming the directory exists.", file=sys.stderr)
-        return True
-    paths = [Path(line[9:]) for line in res.stdout.splitlines() if line.startswith("worktree ")]
-    return any((p.name == ident or str(p) == ident) and p.exists() for p in paths)
+        return None
+    return [Path(line[9:]) for line in res.stdout.splitlines() if line.startswith("worktree ")]
 
 
-def _lapsed_refusal(r, a, mine) -> str:
-    """Why a worktree claim over a lapsed one is refused: the last owner is alive and the directory exists (#84)."""
+def _worktree_dir(ident: str, paths):
+    return next((p for p in paths if (p.name == ident or str(p) == ident) and p.exists()), None)
+
+
+def _worktree_exists(ident: str) -> bool:
+    """True when a worktree of the repository is `ident` (directory name or full path) and its directory exists. Fails
+    closed: when git cannot answer, the directory is assumed to exist (#84)."""
+    paths = _worktree_paths()
+    return True if paths is None else _worktree_dir(ident, paths) is not None
+
+
+def _git_in(path, *args):
+    try:
+        res = subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True, check=False, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, "", str(e)
+    return res.returncode, res.stdout.strip(), res.stderr.strip()
+
+
+def _unpushed(path) -> str:
+    """'' when the worktree's branch is on origin at exactly the local head; else why not."""
+    rc, branch, _ = _git_in(path, "branch", "--show-current")
+    rc2, head, _ = _git_in(path, "rev-parse", "HEAD")
+    if rc or rc2 or not branch:
+        return "its HEAD is detached or unreadable, so nothing names it on the remote"
+    rc, out, err = _git_in(path, "ls-remote", "origin", f"refs/heads/{branch}")
+    remote = out.split()[0] if out else ""
+    if rc:
+        return f"the remote could not be read ({err[:80]})"
+    if remote == head:
+        return ""
+    return f"branch {branch} is not pushed at its local head ({head[:9]}; remote {remote[:9] or 'none'})"
+
+
+def _unsafe_to_take(ident: str) -> str:
+    """'' when a worktree can change hands without losing work: it is clean, or its branch is pushed with the remote at
+    the local head. Otherwise why not (owner decision 2026-12-21 on #84). Fails closed: unreadable state is a reason."""
+    paths = _worktree_paths()
+    if paths is None:
+        return "git could not list the worktrees"
+    path = _worktree_dir(ident, paths)
+    if path is None:
+        return ""
+    rc, status, err = _git_in(path, "status", "--porcelain")
+    if rc:
+        return f"git status failed ({err[:80]})"
+    unpushed = "" if not status else _unpushed(path)
+    return f"it has uncommitted changes and {unpushed}" if unpushed else ""
+
+
+def _lapsed_takeover(r, a, mine) -> tuple:
+    """(refusal, prev) for a claim over a lapsed or released worktree claim (#84, owner decision 2026-12-21: takeable).
+    `prev` is the previous owner to name in the ledger. A previous owner who is still alive with the directory present
+    gets the take-over only after the worktree is checked: clean, or branch pushed with remote == local head."""
     last = _last_owner(r, a.kind, a.id) if a.kind == "worktree" and not a.steal else {}
     prev = last.get("owner", "")
-    if prev and prev != mine and alive(r, prev) == "alive" and _worktree_exists(a.id):
-        return (f"{a.kind} {a.id}: claim by {prev} lapsed {when(last.get('lapsed'))} but {prev} is still alive and "
-                "the directory exists; --steal REASON only with their agreement")
-    return ""
+    if not prev or prev == mine:
+        return "", ""
+    if alive(r, prev) == "alive" and _worktree_exists(a.id) and (why := _unsafe_to_take(a.id)):
+        how = "released" if last.get("released") else "lapsed"
+        return (f"{a.kind} {a.id}: claim by {prev} {how} {when(last.get('released') or last.get('lapsed'))} but {prev} "
+                f"is still alive and the worktree is not safe to take: {why}; ask {prev} to push or commit it, "
+                "or --steal REASON with their agreement"), prev
+    return "", prev
 
 
 def cmd_claim(r, a):
     key, mine, t = f"lg:claim:{a.kind}:{a.id}", me(r), now()
     cur = r.hgetall(key)
-    if not cur and (why := _lapsed_refusal(r, a, mine)):
+    why, prev = ("", "") if cur else _lapsed_takeover(r, a, mine)
+    if why:
         print(why)
         return 1
     if cur and cur.get("owner") != mine and not a.steal:
@@ -235,8 +290,10 @@ def cmd_claim(r, a):
     r.hset(last, "owner", mine)
     r.expire(last, max(LAPSE_MEMORY_S, ttl))
     stolen = bool(cur) and cur.get("owner") != mine
-    ev(r, "steal" if stolen else "claim", kind=a.kind, id=a.id, owner=mine, prev=cur.get("owner") if stolen else None, reason=a.steal)
-    print(f"{a.kind} {a.id}: {'stolen from ' + cur['owner'] + ' by' if stolen else 'claimed by'} {mine} (ttl {a.ttl})")
+    before = cur.get("owner") if stolen else prev
+    ev(r, "steal" if stolen else "claim", kind=a.kind, id=a.id, owner=mine, prev=before, reason=a.steal)
+    taken = f"stolen from {cur['owner']} by" if stolen else (f"taken over from {prev} by" if prev else "claimed by")
+    print(f"{a.kind} {a.id}: {taken} {mine} (ttl {a.ttl})")
     return 0
 
 
@@ -249,7 +306,11 @@ def cmd_release(r, a):
     if cur["owner"] != mine:
         print(f"{a.kind} {a.id}: owned by {cur['owner']}, not {mine} — only the owner releases")
         return 1
-    r.delete(key, f"lg:last:{a.kind}:{a.id}")   # a release is deliberate: it leaves no lapse record
+    r.delete(key)
+    lkey = f"lg:last:{a.kind}:{a.id}"          # a released claim stays takeable, so it keeps its owner (#84)
+    r.delete(lkey)
+    r.hset(lkey, mapping={"owner": mine, "released": now(), "lapsed": now()})   # lapsed: no `expire` for a release
+    r.expire(lkey, LAPSE_MEMORY_S)
     ev(r, "release", kind=a.kind, id=a.id, owner=mine)
     print(f"{a.kind} {a.id}: released")
     return 0
@@ -260,7 +321,8 @@ def _unclaimed(r, a) -> str:
     if not last:
         return "unclaimed"
     owner = last.get("owner", "")
-    return f"unclaimed (claim by {owner} lapsed {when(last.get('lapsed'))}, owner {alive(r, owner)})"
+    how = f"released {when(last.get('released'))}" if last.get("released") else f"lapsed {when(last.get('lapsed'))}"
+    return f"unclaimed (claim by {owner} {how}, owner {alive(r, owner)})"
 
 
 def cmd_who(r, a):
@@ -372,42 +434,19 @@ def cmd_orphan(r, a):
 
 
 # ---- PR state -----------------------------------------------------------------------------------
-def approved_sha(d) -> str:
-    """The head the approve covers now: the carried head if a clean-merge carry is recorded, else the reviewed one."""
-    return d.get("carried_sha") or d.get("review_sha") or ""
-
-
-def current(d) -> bool:
-    head = d.get("head") or ""
-    return bool(head and any(s and head.startswith(s) for s in (d.get("review_sha"), d.get("carried_sha"))))
-
-
-def ci_label(d) -> str:
-    """`stale` when the CI result was recorded for an older head than the approved one: the approve (or its carry)
-    came after the poller last saw the PR, so that result says nothing about the approved head (not red/incomplete)."""
-    ci, ci_sha, ap = d.get("ci", "?"), d.get("ci_sha") or "", approved_sha(d)
-    if d.get("review_verdict") != "approve" or not ci_sha or not ap or ci_sha.startswith(ap) or ap.startswith(ci_sha):
-        return ci
-    approved_ts = max(float(d.get("review_ts") or 0), float(d.get("carried_ts") or 0))
-    return "stale" if float(d.get("ci_ts") or 0) < approved_ts else ci
-
-
-def has_threads(d) -> bool:
-    t = d.get("threads", "0")
-    return t == "100+" or int(t or 0) > 0
-
-
 def _thread_cell(d) -> str:
-    cell = f" threads={d['threads']}(cr{d.get('threads_coderabbit', '0')})" if has_threads(d) else ""
+    cell = (f" threads={d['threads']}(cr{d.get('threads_coderabbit', '0')})"
+            if _load_pr_state().threads_open(d.get("threads", "0")) else "")
     return cell + (" conflict" if d.get("mergeable") == "CONFLICTING" else "")
 
 
 def row(r, n, d) -> str:
-    rv = d.get("review_verdict")
-    mark = "" if current(d) else " STALE"
-    carried = "+carried" if rv and d.get("carried_sha") and current(d) else ""
-    review = f"{rv}@{approved_sha(d)[:9]}{carried}{mark}" if rv else "-"
-    ci = ci_label(d)
+    ps, rv = _load_pr_state(), d.get("review_verdict")
+    current = bool(ps.covers_head(d, d.get("head") or ""))
+    mark = "" if current else " STALE"
+    carried = "+carried" if rv and d.get("carried_sha") and current else ""
+    review = f"{rv}@{ps.approved_sha(d)[:9]}{carried}{mark}" if rv else "-"
+    ci = ps.recorded_ci(d)
     line = (f"#{n:<6} {d.get('state', '?'):<6} {ci:<8} head={d.get('head', '')[:9]:<9} review={review:<26} "
             f"batch={d.get('batch', '-'):<4} merger={d.get('merger', '-'):<14} owner={pr_owner(r, n) or '-'}")
     line += _thread_cell(d)
@@ -573,10 +612,13 @@ def cmd_ready(r, a):
     hold = r.hgetall("lg:hold:merges")
     if hold:
         print(f"HOLD merges: {hold.get('reason')} (by {hold.get('by')}, expires in {r.ttl('lg:hold:merges') // 60}m)")
-    ok = [(int(n), row(r, n, d)) for n, d in all_prs(r)
-          if d.get("state") == "OPEN" and ci_label(d) == "green" and d.get("review_verdict") == "approve"
-          and current(d)]
-    print("\n".join(line for _, line in sorted(ok)) or "nothing ready (needs: green CI + approve naming the current head)")
+    ps = _load_pr_state()
+    states, note = ps.pr_states(REPO, lambda n: r.hgetall(f"lg:pr:{n}"), lambda n: pr_owner(r, n))
+    ready = {s.pr for s in states if s.ready == "yes" and s.ci == "green"}   # THE ready: pr_state, not a second copy
+    ok = [(int(n), row(r, n, d)) for n, d in all_prs(r) if d.get("state") == "OPEN" and int(n) in ready]
+    print("\n".join(line for _, line in sorted(ok)) or "nothing ready (needs: ready per `ledger prs`, green stack run)")
+    if note:
+        print(f"ledger ready: {note}", file=sys.stderr)
     return 0
 
 
@@ -945,6 +987,17 @@ def update_pr(r, p) -> None:
         _pr_events(r, n, old, new, head, ci)
 
 
+def _new_threads(old, new) -> bool:
+    """More unresolved threads than the previous poll recorded: a thread opened after the head was signed (#179)."""
+    ps = _load_pr_state()
+    if not ps.threads_open(new["threads"]):
+        return False
+    before = old.get("threads", "0")
+    if not ps.threads_open(before):
+        return True
+    return "100+" not in (new["threads"], before) and int(new["threads"]) > int(before)
+
+
 def _names(fails) -> set:
     return set(filter(None, (fails or "").split(",")))
 
@@ -955,6 +1008,9 @@ def _pr_events(r, n, old, new, head, ci) -> None:
     if old["head"] != head:
         stale = "stale" if old.get("review_sha") and not head.startswith(old["review_sha"]) else None
         ev(r, "pr.head_moved", pr=n, head=head[:9], prev=old["head"][:9], review=stale, **who)
+    if _new_threads(old, new) and old.get("review_verdict") == "approve":
+        ev(r, "pr.threads", pr=n, head=head[:9], threads=new["threads"], coderabbit=new["threads_coderabbit"],
+           signer=old.get("reviewer"), review=(old.get("carried_sha") or old.get("review_sha") or "")[:9], **who)
     if old.get("ci") != ci and ci in ("green", "red"):
         ev(r, f"pr.{ci}", pr=n, head=head[:9], fails=new.get("fails"), **who)
     elif ci == "red" and old.get("head") == head and _names(old.get("fails")) != _names(new["fails"]):

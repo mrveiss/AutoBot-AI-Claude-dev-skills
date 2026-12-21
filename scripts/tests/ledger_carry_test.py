@@ -7,6 +7,7 @@ PATH = str(Path(__file__).resolve().parents[1] / "ledger")
 loader = importlib.machinery.SourceFileLoader("ledger_under_test", PATH)
 LG = importlib.util.module_from_spec(importlib.util.spec_from_loader("ledger_under_test", loader))
 loader.exec_module(LG)
+PS = LG._load_pr_state()      # the one definition of current / ci label (#162): ledger calls it, no copy
 A, B, M = "a" * 40, "b" * 40, "c" * 40
 
 
@@ -41,7 +42,7 @@ class Carry(Base):
         self.assertEqual(LG.record_carry(r, "7", A, B, M), "")
         d = r.hgetall("lg:pr:7")
         self.assertEqual((d["carried_sha"], d["carried_from"], d["carried_main_parent"]), (B, A, M))
-        self.assertTrue(LG.current(d))
+        self.assertTrue(PS.covers_head(d, d["head"]))
         self.assertEqual(r.events[-1]["type"], "review.carried")
         self.assertEqual((r.events[-1]["approved"], r.events[-1]["main_parent"]), (A[:9], M[:9]))
 
@@ -59,7 +60,7 @@ class Carry(Base):
         self.assertEqual(LG.record_carry(r, "7", B, "e" * 40, M), "")
 
     def test_without_carry_a_moved_head_is_stale(self):
-        self.assertFalse(LG.current({"head": B, "review_sha": A, "review_verdict": "approve"}))
+        self.assertFalse(PS.covers_head({"review_sha": A, "review_verdict": "approve"}, B))
 
     def test_new_review_clears_the_carry(self):
         r = FakeR(review_verdict="approve", review_sha=A, head=B)
@@ -176,24 +177,24 @@ class StaleCi(Base):
                 "review_sha": B, "review_ts": "200", **kw}
 
     def test_result_for_an_older_head_than_the_approved_one_is_stale(self):
-        self.assertEqual(LG.ci_label(self.d()), "stale")
-        self.assertEqual(LG.ci_label(self.d(ci="incomplete")), "stale")
+        self.assertEqual(PS.recorded_ci(self.d()), "stale")
+        self.assertEqual(PS.recorded_ci(self.d(ci="incomplete")), "stale")
         self.assertIn(" stale ", LG.row(FakeR(), 7, self.d()))
         self.assertNotIn("fails:", LG.row(FakeR(), 7, self.d(fails="smoke-test")))
 
     def test_result_at_the_approved_head_keeps_its_state(self):
-        self.assertEqual(LG.ci_label(self.d(ci_sha=B)), "red")
+        self.assertEqual(PS.recorded_ci(self.d(ci_sha=B)), "red")
 
     def test_ci_newer_than_the_approve_is_not_stale(self):
-        self.assertEqual(LG.ci_label(self.d(ci_ts="300")), "red")
+        self.assertEqual(PS.recorded_ci(self.d(ci_ts="300")), "red")
 
     def test_ci_older_than_the_carried_head_is_stale(self):
         d = self.d(review_sha=A, carried_sha=B, carried_ts="200")
-        self.assertEqual(LG.ci_label(d), "stale")
-        self.assertEqual(LG.ci_label({**d, "ci_sha": B}), "red")
+        self.assertEqual(PS.recorded_ci(d), "stale")
+        self.assertEqual(PS.recorded_ci({**d, "ci_sha": B}), "red")
 
     def test_no_approve_no_stale(self):
-        self.assertEqual(LG.ci_label(self.d(review_verdict="blocked")), "red")
+        self.assertEqual(PS.recorded_ci(self.d(review_verdict="blocked")), "red")
 
 
 class RealLoader(unittest.TestCase):

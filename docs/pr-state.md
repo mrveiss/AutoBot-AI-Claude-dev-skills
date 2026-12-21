@@ -11,7 +11,7 @@ commits); every row shows the snapshot age.
 
 | Field | Source of record |
 |---|---|
-| head, mergeable, threads, draft | GitHub, one GraphQL query for all open PRs |
+| head, mergeable, threads, draft, coderabbit | GitHub, one GraphQL query for all open PRs |
 | review | ledger review log (`lg:pr:<n>` review_* / carried_*); `+sync` verified by `stack-land` `pure_sync_merge` |
 | ci | stack-land stack state files (`stacks/<id>.json`) and the stack run they name |
 | proofs | `pr-coordinator` `proof_status` |
@@ -27,10 +27,11 @@ commits); every row shows the snapshot age.
 | mergeable | mergeable, conflicting, conflicting-gen-only |
 | proofs | ok, missing, unsigned |
 | ready | yes, no |
-| bucket | ready, review, conflict, threads, proofs, draft, unknown |
+| bucket | ready, review, conflict, threads, coderabbit, proofs, draft, unknown |
 | unknown reasons | snapshot-unavailable, proof-check-failed, mergeable-unknown, run-unreadable, no-run-recorded |
 
-`ready` = review is approve/+carried/+sync, threads 0, proofs ok, mergeable, not draft. `bucket` is `ready` or the
+`ready` = review is approve/+carried/+sync, threads 0, CodeRabbit's review of the head landed, proofs ok, mergeable,
+not draft. `bucket` is `ready` or the
 first blocker kind in the order above. Rows are sorted ready first, then by bucket, then PR number.
 `--json` emits one `PRState` object per PR (adds `ci_jobs`, `blockers`, `review_sha`, `age_s`, `title`) and validates
 against `pr_state.validate`.
@@ -52,3 +53,21 @@ Filters: `--bucket`, `--owner`, `--batch`, `--attention`. `--refresh` bypasses t
 `proofs=ok` needs every row holds or out-of-scope. out-of-scope (an AC the PR honestly does not meet) needs the
 follow-up issue (`#N`) in the Argument cell; the legacy "holds at <sha> as OUT OF SCOPE" is read as out-of-scope and
 needs no naming. A literal `|` in a cell is written `\|`; an unescaped one is reported as such, not as a cell count.
+
+## CodeRabbit's review of the head (#179)
+
+CodeRabbit re-reviews every push and its threads arrive minutes after the commit, so an unresolved-thread count read
+before that review is not a verdict. The `coderabbit` blocker holds a PR out of `ready` while that review of the CURRENT
+head has not landed. It has landed when any of these shows (`pr_state.reviewer_state`): a CodeRabbit review naming the
+head commit, a finished CodeRabbit check on it, or a CodeRabbit rate-limit notice posted after the head commit (no
+review is coming). A running CodeRabbit check is pending whatever the head's age. With no signal at all the review
+may not have started: the head is pending while younger than `LEDGER_CR_START_GRACE_S` (900 s), after which none is
+expected. The thread count is read after that, so a thread created after the signature turns the PR back to the
+`threads` bucket. The poller also writes a `pr.threads` event (naming the signer) the poll after a thread opens on an
+approved head.
+
+## One definition per fact (#162)
+
+`pr_state.py` owns the pure definitions the ledger and `pr-coordinator` both use: `covers_head` (which recorded review
+sha covers a head), `approved_sha`, `conflicting`, `mergeability_unknown`, `threads_open`, `recorded_ci`. `ledger ready`
+reads `ready` from `pr_states`; neither script keeps its own copy.

@@ -24,8 +24,10 @@ def commit(oid, bot=False, parents=1):
     return {"oid": oid, "parents": [H("0")] * parents, "author": who, "committer": who}
 
 
-def pr(n, head="a", commits=None, mergeable="MERGEABLE", threads="0", proofs="ok", draft=False, files=("x.py",)):
-    return {"number": n, "title": "Unit & Integration Tests gate", "head": H(head), "mergeable": mergeable,
+def pr(n, head="a", commits=None, mergeable="MERGEABLE", threads="0", proofs="ok", draft=False, files=("x.py",),
+       coderabbit=None):
+    extra = {"coderabbit": coderabbit} if coderabbit else {}
+    return {**extra, "number": n, "title": "Unit & Integration Tests gate", "head": H(head), "mergeable": mergeable,
             "draft": draft, "threads": threads, "files": list(files), "proofs": proofs,
             "commits": commits if commits is not None else [commit(H(head))]}
 
@@ -128,6 +130,68 @@ class Fields(Base):
         self.assertEqual((bad.ready, bad.blockers, bad.bucket), ("no", every, "review"))
         unk = self.state(pr(1, mergeable="UNKNOWN"))
         self.assertEqual((unk.ready, unk.bucket), ("no", "unknown"))
+
+
+HEAD = H("a")
+MADE = "2026-12-21T10:00:00Z"
+NOW = PS._epoch_of(MADE) + 60            # one minute after the head commit
+
+
+def node(contexts=(), reviews=(), comments=(), made=MADE):
+    """One GraphQL PR node: head `a`, CodeRabbit's signals as GitHub spells them (#179)."""
+    return {"headRefOid": HEAD,
+            "reviews": {"nodes": [{"author": {"login": a}, "commit": {"oid": o}} for a, o in reviews]},
+            "comments": {"nodes": [{"author": {"login": a}, "body": b, "createdAt": t} for a, b, t in comments]},
+            "headCommit": {"nodes": [{"commit": {"oid": HEAD, "committedDate": made, "statusCheckRollup":
+                                                 {"contexts": {"nodes": list(contexts)}}}}]}}
+
+
+class CodeRabbit(Base):
+    """READY waits for CodeRabbit's review of the signed head to land, then re-reads the threads (#179)."""
+    def test_a_review_naming_the_head_has_landed(self):
+        self.assertEqual(PS.reviewer_state(node(reviews=[("coderabbitai", HEAD)]), NOW), "landed")
+
+    def test_a_review_of_an_older_head_does_not_count(self):
+        self.assertEqual(PS.reviewer_state(node(reviews=[("coderabbitai", H("9"))]), NOW), "pending")
+
+    def test_someone_elses_review_does_not_count(self):
+        self.assertEqual(PS.reviewer_state(node(reviews=[("alice", HEAD)]), NOW), "pending")
+
+    def test_a_running_check_is_pending_a_finished_one_landed(self):
+        running = [{"context": "CodeRabbit", "state": "PENDING"}]
+        self.assertEqual(PS.reviewer_state(node(running), NOW + 99999), "pending")   # age is moot once it shows
+        for done in ({"context": "CodeRabbit", "state": "SUCCESS"}, {"name": "CodeRabbit", "status": "COMPLETED"}):
+            self.assertEqual(PS.reviewer_state(node([done]), NOW), "landed")
+        self.assertEqual(PS.reviewer_state(node([{"name": "CodeRabbit", "status": "IN_PROGRESS"}]), NOW), "pending")
+
+    def test_other_checks_say_nothing_about_the_reviewer(self):
+        self.assertEqual(PS.reviewer_state(node([{"context": "ci", "state": "SUCCESS"}]), NOW), "pending")
+
+    def test_a_rate_limit_notice_after_the_head_commit_means_no_review_is_coming(self):
+        notice = ("coderabbitai", "Rate limit exceeded, retry in 20 minutes", "2026-12-21T10:01:00Z")
+        self.assertEqual(PS.reviewer_state(node(comments=[notice]), NOW), "landed")
+        old = ("coderabbitai", "rate limit", "2026-12-21T09:00:00Z")
+        self.assertEqual(PS.reviewer_state(node(comments=[old]), NOW), "pending")      # about an earlier head
+
+    def test_no_signal_waits_only_while_the_head_is_young(self):
+        self.assertEqual(PS.reviewer_state(node(), NOW), "pending")
+        self.assertEqual(PS.reviewer_state(node(), PS._epoch_of(MADE) + PS.CR_START_GRACE_S + 1), "landed")
+
+    def test_a_signed_pr_with_a_pending_review_is_not_ready_until_it_lands_and_leaves_no_threads(self):
+        waiting = self.state(pr(1, coderabbit="pending"))
+        self.assertEqual((waiting.ready, waiting.blockers, waiting.bucket), ("no", ["coderabbit"], "coderabbit"))
+        arrived = self.state(pr(1, coderabbit="landed", threads="1"))     # the thread created after the signature
+        self.assertEqual((arrived.ready, arrived.blockers, arrived.bucket), ("no", ["threads"], "threads"))
+        self.assertEqual(self.state(pr(1, coderabbit="landed", threads="0")).ready, "yes")
+
+    def test_a_snapshot_cached_before_the_field_existed_is_not_held(self):
+        self.assertEqual(self.state(pr(1)).ready, "yes")
+
+    def test_slim_carries_the_reviewer_state(self):
+        raw = {"number": 1, "title": "t", "headRefOid": HEAD, "mergeable": "MERGEABLE", "isDraft": False,
+               "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}, "files": {"nodes": []},
+               "commits": {"nodes": []}, **node([{"context": "CodeRabbit", "state": "PENDING"}])}
+        self.assertEqual(PS.slim(raw, "ok")["coderabbit"], "pending")
 
 
 class Output(Base):
