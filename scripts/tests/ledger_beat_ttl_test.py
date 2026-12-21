@@ -99,6 +99,15 @@ class BeatTtl(unittest.TestCase):
         self.assertEqual(self.r.hget("lg:claim:pr:1", "owner"), "owner-a")
         self.assertEqual(self.r.ttl("lg:claim:pr:1"), 2 * 3600)
 
+    def test_beat_renews_the_lapse_record_so_a_long_claim_still_names_its_owner(self):
+        self.claim("owner-a", "1", "1d")
+        for hour in range(20, 141, 20):           # 7 beats: the claim lives 140h, past the 7-day memory's first 6 days
+            self.r.t = hour * 3600
+            self.beat("owner-a")
+        self.assertEqual(self.r.hget("lg:claim:pr:1", "owner"), "owner-a")
+        self.assertEqual(self.r.ttl("lg:last:pr:1"), LG.LAPSE_MEMORY_S)   # un-renewed it would have 28h left
+        self.assertEqual(self.r.hget("lg:last:pr:1", "owner"), "owner-a")
+
     def test_without_beat_claim_expires(self):
         self.claim("owner-a", "1", "4h")
         self.r.t = 5 * 3600

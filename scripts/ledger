@@ -164,9 +164,64 @@ def cmd_whoami(r, a):
     return 0
 
 
+#: How long the record of a claim's last owner outlives the claim itself, so a lapse is still visible (#84).
+LAPSE_MEMORY_S = int(os.environ.get("LEDGER_LAPSE_MEMORY_S", str(7 * 86400)))
+
+
+def _last_key(claim_key: str) -> str:
+    """The lapse record of a claim key: lg:claim:<kind>:<id> -> lg:last:<kind>:<id>."""
+    return claim_key.replace("lg:claim:", "lg:last:", 1)
+
+
+def _last_owner(r, kind, ident) -> dict:
+    """The last owner recorded for a claim whose key is gone; records one `expire` event the first time a lapse is
+    seen (#84).
+    Empty when the claim was released (a deliberate hand-over) or never existed."""
+    lkey = f"lg:last:{kind}:{ident}"
+    last = r.hgetall(lkey)
+    if last and not r.exists(f"lg:claim:{kind}:{ident}") and r.hsetnx(lkey, "lapsed", now()):
+        ev(r, "expire", kind=kind, id=ident, owner=last.get("owner"))
+        last = r.hgetall(lkey)
+    return last
+
+
+#: Repository whose worktrees `claim worktree` checks; empty = the repository of the current directory.
+WORKTREE_REPO_ROOT = os.environ.get("LEDGER_REPO_ROOT", "")
+
+
+def _worktree_exists(ident: str) -> bool:
+    """True when a worktree of the repository (LEDGER_REPO_ROOT, else the current directory's) is `ident`, as a
+    directory name or a full path, and that directory exists on disk. Fails closed: when git cannot answer, the
+    directory is assumed to exist, so the claim is refused rather than handed to a second session (#84)."""
+    cmd = ["git"] + (["-C", WORKTREE_REPO_ROOT] if WORKTREE_REPO_ROOT else []) + ["worktree", "list", "--porcelain"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError as e:
+        res = subprocess.CompletedProcess(cmd, 127, "", str(e))
+    if res.returncode:
+        print(f"ledger: git worktree list failed ({res.stderr.strip()[:100]}); set LEDGER_REPO_ROOT. "
+              "Assuming the directory exists.", file=sys.stderr)
+        return True
+    paths = [Path(line[9:]) for line in res.stdout.splitlines() if line.startswith("worktree ")]
+    return any((p.name == ident or str(p) == ident) and p.exists() for p in paths)
+
+
+def _lapsed_refusal(r, a, mine) -> str:
+    """Why a worktree claim over a lapsed one is refused: the last owner is alive and the directory exists (#84)."""
+    last = _last_owner(r, a.kind, a.id) if a.kind == "worktree" and not a.steal else {}
+    prev = last.get("owner", "")
+    if prev and prev != mine and alive(r, prev) == "alive" and _worktree_exists(a.id):
+        return (f"{a.kind} {a.id}: claim by {prev} lapsed {when(last.get('lapsed'))} but {prev} is still alive and "
+                "the directory exists; --steal REASON only with their agreement")
+    return ""
+
+
 def cmd_claim(r, a):
     key, mine, t = f"lg:claim:{a.kind}:{a.id}", me(r), now()
     cur = r.hgetall(key)
+    if not cur and (why := _lapsed_refusal(r, a, mine)):
+        print(why)
+        return 1
     if cur and cur.get("owner") != mine and not a.steal:
         print(f"{a.kind} {a.id}: claimed by {cur['owner']} since {when(cur.get('since'))} — {cur.get('note', '')}; --steal REASON only with their agreement")
         return 1
@@ -175,6 +230,10 @@ def cmd_claim(r, a):
     note = a.note or cur.get("note", "")
     r.hset(key, mapping={"owner": mine, "note": note, "since": since, "heartbeat": t, "ttl": ttl})
     r.expire(key, ttl)
+    last = _last_key(key)
+    r.delete(last)
+    r.hset(last, "owner", mine)
+    r.expire(last, max(LAPSE_MEMORY_S, ttl))
     stolen = bool(cur) and cur.get("owner") != mine
     ev(r, "steal" if stolen else "claim", kind=a.kind, id=a.id, owner=mine, prev=cur.get("owner") if stolen else None, reason=a.steal)
     print(f"{a.kind} {a.id}: {'stolen from ' + cur['owner'] + ' by' if stolen else 'claimed by'} {mine} (ttl {a.ttl})")
@@ -190,17 +249,29 @@ def cmd_release(r, a):
     if cur["owner"] != mine:
         print(f"{a.kind} {a.id}: owned by {cur['owner']}, not {mine} — only the owner releases")
         return 1
-    r.delete(key)
+    r.delete(key, f"lg:last:{a.kind}:{a.id}")   # a release is deliberate: it leaves no lapse record
     ev(r, "release", kind=a.kind, id=a.id, owner=mine)
     print(f"{a.kind} {a.id}: released")
     return 0
 
 
+def _unclaimed(r, a) -> str:
+    last = _last_owner(r, a.kind, a.id)
+    if not last:
+        return "unclaimed"
+    owner = last.get("owner", "")
+    return f"unclaimed (claim by {owner} lapsed {when(last.get('lapsed'))}, owner {alive(r, owner)})"
+
+
 def cmd_who(r, a):
+    """Print who holds a claim. NOT read-only: for an unclaimed key with a lapse record, the first `who` (or `claim`)
+    to see it writes the one `expire` event and stamps the record `lapsed`; a repeat writes nothing (#84)."""
     key = f"lg:claim:{a.kind}:{a.id}"
     cur = r.hgetall(key)
     print(f"{a.kind} {a.id}: " + (f"{cur['owner']} since {when(cur.get('since'))}, heartbeat {when(cur.get('heartbeat'))}, "
-                                  f"expires in {r.ttl(key) // 60}m, owner {alive(r, cur['owner'])} — {cur.get('note', '')}" if cur else "unclaimed"))
+                                  f"expires in {r.ttl(key) // 60}m, owner {alive(r, cur['owner'])} — "
+                                  f"{cur.get('note', '')}"
+                                  if cur else _unclaimed(r, a)))
     return 0
 
 
@@ -243,6 +314,7 @@ def _renew_once(p, key, mine, t) -> bool:
     left = None if ttl else p.ttl(key)  # a legacy claim keeps what it has: never shortened, never given an expiry
     p.multi()
     p.hset(key, "heartbeat", t)
+    p.expire(_last_key(key), max(LAPSE_MEMORY_S, int(ttl or 0)))   # a claim alive past the memory still names its owner
     if ttl or left != -1:
         p.expire(key, int(ttl) if ttl else max(left, CLAIM_TTL_DEFAULT))
     p.execute()

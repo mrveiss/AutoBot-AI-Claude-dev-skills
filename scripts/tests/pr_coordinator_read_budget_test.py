@@ -71,11 +71,14 @@ class ReadBudgetTest(unittest.TestCase):
         buf = io.StringIO()
         with mock.patch.object(PC, "READ_BUDGET_SECS", 0), mock.patch.object(PC, "READ_WORKERS", 2), \
                 mock.patch.object(PC, "main_sha"), mock.patch.object(PC, "share_required_contexts"), \
-                mock.patch.object(PC, "LOW_QUOTA", False), mock.patch.object(PC, "_would_gate", return_value=True), \
+                mock.patch.object(PC, "LOW_QUOTA", False), \
+                mock.patch.object(PC, "_would_gate", return_value=True) as would_gate, \
                 mock.patch.object(PC, "_prefetch_pr", slow), redirect_stdout(buf):
             r = mock.Mock()
             r.hgetall.return_value = {}
             PC.prefetch_reads(prs, r, {}, set(), {}, log)
+        # (p, r, rv, deps, open_now): no `seen`
+        self.assertTrue(all(len(c.args) == 5 for c in would_gate.call_args_list))
         out = buf.getvalue()
         self.assertIn("read phase: 6 PRs", out)
         self.assertIn("read phase done", out)
