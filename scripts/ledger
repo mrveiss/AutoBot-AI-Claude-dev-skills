@@ -907,16 +907,57 @@ def cmd_events(r, a):
     return 0
 
 
+CURSOR_PREFIX = "lg:cursor:"
+
+
+def _stream_pos(r, last) -> int:
+    """How many events were ever added up to and including id `last` (entries-added minus those after it)."""
+    after = len(r.xrange(STREAM, min="(" + last, max="+"))
+    return int(r.xinfo_stream(STREAM).get("entries-added", 0)) - after
+
+
+def save_cursor(r, name, eid):
+    """Advance the name's saved position to `eid`; called only after that event was printed and flushed."""
+    if name:
+        r.hset(CURSOR_PREFIX + name, mapping={"id": eid, "pos": _stream_pos(r, eid)})
+
+
+def _trimmed_note(r, cur) -> str:
+    """'N events trimmed since last watch' when MAXLEN trimming overtook the saved cursor, else ''."""
+    first = r.xrange(STREAM, count=1)
+    if not first or first[0][0] <= cur["id"]:
+        return ""
+    info = r.xinfo_stream(STREAM)
+    lost = int(info.get("entries-added", 0)) - int(info.get("length", 0)) - int(cur.get("pos", 0))
+    return f"{max(lost, 1)} events trimmed since last watch"
+
+
+def start_cursor(r, name):
+    """(stream id to read from, one-line notice or ''). No saved cursor: start from now and say so."""
+    cur = r.hgetall(CURSOR_PREFIX + name) if name else {}
+    if not cur.get("id"):
+        return "$", (f"no saved position for {name}: watching from now" if name else "")
+    return cur["id"], _trimmed_note(r, cur)
+
+
+def _watch_batch(r, a, entries, prs):
+    for eid, e in entries:
+        if relevant(e, a.for_, prs) and e.get("by") != a.for_:
+            print(fmt(e), flush=True)
+        save_cursor(r, a.for_, eid)
+
+
 def cmd_watch(r, a):
-    last, prs, refreshed = "$", set(), 0.0
+    last, note = start_cursor(r, a.for_)
+    if note:
+        print(note, flush=True)
+    prs, refreshed = set(), 0.0
     while True:
         if a.for_ and time.time() - refreshed > 60:
             prs, refreshed = mine_prs(r, a.for_), time.time()
         for _, entries in r.xread({STREAM: last}, block=30000, count=50) or []:
-            for eid, e in entries:
-                last = eid
-                if relevant(e, a.for_, prs) and e.get("by") != a.for_:
-                    print(fmt(e), flush=True)
+            _watch_batch(r, a, entries, prs)
+            last = entries[-1][0]
 
 
 # ---- the single poller --------------------------------------------------------------------------

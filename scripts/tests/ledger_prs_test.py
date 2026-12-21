@@ -208,7 +208,8 @@ class CodeRabbit(Base):
         raw = {"number": 1, "title": "t", "headRefOid": HEAD, "mergeable": "MERGEABLE", "isDraft": False,
                "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}, "files": {"nodes": []},
                "commits": {"nodes": []}, **node([{"context": "CodeRabbit", "state": "PENDING"}])}
-        self.assertEqual(PS.slim(raw, "ok")["coderabbit"], "pending")
+        with mock.patch.object(PS.time, "time", return_value=NOW):     # slim reads the wall clock
+            self.assertEqual(PS.slim(raw, "ok")["coderabbit"], "pending")
 
 
 class Ready(unittest.TestCase):
