@@ -11,8 +11,8 @@
                                                GUARD_TESTS) from a PR-head worktree on the EXISTING mirror, venv keyed
                                                on that checkout's requirements (the PR numbers are the operator's;
                                                --build runs it only for the stack's admitted members);
-                                               `pass | fail <nodeids> | skipped <reason>` per PR. With --build it
-                                               drops failing members (`DROPPED #N: precheck fail ...`) and continues
+                                               `pass | fail <nodeids> | inconclusive: timed out ... | skipped <reason>` per PR.
+                                               With --build it drops failing members (`DROPPED #N: precheck fail ...`) and continues
   stack-land --build [--precheck-targeted] N.. targeted pre-check is the DEFAULT of --build (the flag is a no-op; opt
                                                out with --no-precheck-targeted REASON, never together with the flag).
                                                SIDE_TEST_HOSTS="user@host=keypath ..." (whitespace separated) spreads
@@ -4149,6 +4149,8 @@ def targeted_verdict(out):
     if re.search(r"^@@SETUP venv build failed", out, re.M):
         return "skipped venv-build-failed", dirty
     py, vt = res["pytest_rc"], res["vitest_rc"]
+    if timed_out_only(res, out):
+        return inconclusive_verdict(res), dirty
     if py or vt or res["npmfail"]:
         return "fail " + failure_ids(res, out), dirty
     if res["partial"] and {h.split()[0] for h in res["halfskip"]} == {"path-ref-too-many"} and py == 0:
@@ -4157,6 +4159,20 @@ def targeted_verdict(out):
     if res["halfskip"]:   # a half that could not run, or was over its cap, is never a pass
         return f"skipped {res['halfskip'][0].split()[0]}", dirty
     return ("skipped no-result" if py is None and vt is None else "pass"), dirty
+
+
+def timed_out_only(res, out):
+    """True when a targeted run hit its time limit (rc 124) and nothing else went wrong: no failing id, no npm failure
+    and no group that ended on another rc (#291). A timeout says nothing about the PR's own code."""
+    others = [r for r in re.findall(r"^@@GROUP \S+ rc=(\d+)", out, re.M) if r not in ("0", "1", "124")]
+    return bool(not res["fails"] and not res["vfails"] and not res["npmfail"] and not others
+                and 124 in (res["pytest_rc"], res["vitest_rc"]))
+
+
+def inconclusive_verdict(res):
+    """`inconclusive: timed out after Ns at P%` (P from the last pytest progress line kept in the tail, omitted when none)."""
+    pct = re.findall(r"\[\s*(\d+)%\]", "\n".join(res["ptail"]))
+    return f"inconclusive: timed out after {TARGETED_TIMEOUT}s" + (f" at {pct[-1]}%" if pct else "")
 
 
 def failure_ids(res, out):
@@ -4237,6 +4253,8 @@ def report_targeted(n, out, verdict, dirty):
     """What one targeted run prints: the loud frontend half-skip, an ejection's block, remote warnings, dirty trees."""
     if verdict.startswith("skipped fe-"):
         print(fe_skip_message(n, out, verdict), file=sys.stderr)
+    if verdict.startswith("inconclusive"):
+        print(f"#{n} INCONCLUSIVE: {verdict.split(': ', 1)[1]} (not a failure; the member is deferred)")
     if verdict.startswith("fail"):
         res = parse_precheck(out)
         for line in res["ptail"]:
@@ -4416,7 +4434,13 @@ def targeted_run(nums, skip_known_red=False):
 
 def cmd_precheck_targeted(nums):
     """Standalone: always runs the tests (a known-red record is never a verdict here, only a --build's shortcut)."""
-    return 3 if any(v.startswith("fail") for v in targeted_run(nums).values()) else 0
+    res = targeted_run(nums).values()
+    if any(v.startswith("fail") for v in res):
+        return 3
+    return INFRA_RC if any(v.startswith("inconclusive") for v in res) else 0
+
+
+INCONCLUSIVE = {}    # {pr: verdict} of this process's members whose targeted pre-check timed out (#291)
 
 
 def drop_targeted_failures(ok):
@@ -4425,7 +4449,10 @@ def drop_targeted_failures(ok):
     for n, v in res.items():
         if v.startswith("fail"):
             print(f"DROPPED #{n}: precheck {v}")
-    return [(n, h) for n, h in ok if not res[n].startswith("fail")]
+        elif v.startswith("inconclusive"):      # #291: a timeout is no verdict on the PR: next build, not red
+            INCONCLUSIVE[n] = v
+            print(f"DEFERRED #{n}: precheck {v}; it rides the next build")
+    return [(n, h) for n, h in ok if not res[n].startswith(("fail", "inconclusive"))]
 
 
 def prebuild_prechecks(ok, dry, precheck, targeted):
@@ -4435,6 +4462,9 @@ def prebuild_prechecks(ok, dry, precheck, targeted):
         precheck_reachable()
     if targeted and not dry:
         ok = drop_targeted_failures(ok)
+        if not ok and INCONCLUSIVE:
+            infra_die("build deferred: the targeted pre-check was inconclusive (timed out) for "
+                      + ", ".join(f"#{n}" for n in INCONCLUSIVE) + ". Retry on the next build.")
         if not ok:
             die("build refused: every member failed the targeted pre-check")
     return ok
