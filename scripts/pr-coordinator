@@ -805,6 +805,7 @@ def owner_of(r, lg, pr):
 
 
 MAX_CANCELS = 50   # 1 POST/s stays under the ~80/min write limit; 25 could not drain a 175-run queue (2026-11-18)
+RECENT_FILE = "recent-cancels.json"
 RECENT = {}   # run id -> epoch of our cancel; a cancelled run stays in_progress for minutes
 
 
@@ -838,9 +839,27 @@ def pr_event_sweep(runs, prs, log):
 
 def load_recent():
     """Fill RECENT from the last pass's recent-cancels.json (entries younger than 10 minutes)."""
-    path = STATE / "recent-cancels.json"
-    if path.exists():
-        RECENT.update({k: v for k, v in json.loads(path.read_text(encoding="utf-8")).items() if time.time() - v < 600})
+    RECENT.update(_recent_on_disk())
+
+
+def _recent_on_disk():
+    """recent-cancels.json entries younger than 10 minutes; an absent or unreadable file reads as empty."""
+    try:
+        disk = json.loads((STATE / RECENT_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in disk.items() if isinstance(v, (int, float)) and time.time() - v < 600}
+
+
+def save_recent():
+    """Merge RECENT into recent-cancels.json under a lock: the pass, the degraded tick and --sweep-pr-events all write
+    it, so each re-reads the file and keeps the newest timestamp per id instead of overwriting the others' (#85)."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / f".{RECENT_FILE}.lock", "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        merged = _recent_on_disk()
+        merged.update({k: max(v, merged.get(k, 0)) for k, v in RECENT.items() if time.time() - v < 600})
+        write_atomic(STATE / RECENT_FILE, json.dumps(merged))
 
 
 def preboard_failures(res):
@@ -1392,7 +1411,6 @@ def dispatch_gate(n, p, base, seen, log, attention, sync=True):
     is never refused or synced for CI's sake; CI is required only to update main, and the stack run is that gate).
     '' = go. 'conflict' (mergeable CONFLICTING: one attention item per head) / 'unknown' (wait): no CI of any kind
     until the conflicts are resolved. 'bad-base' = base_sha is not an ancestor of the head: refused (pr-context fails).
-    'ci-full-label' = a dependabot PR whose ci:full label could not be added (#86).
     `sync=False` skips the mergeability checks: a release promotion head is a main commit that stays exactly that."""
     sha = p["headRefOid"]
     if sync and p.get("mergeable") == "CONFLICTING":
@@ -1402,8 +1420,6 @@ def dispatch_gate(n, p, base, seen, log, attention, sync=True):
     if sync and p.get("mergeable") == "UNKNOWN":
         log.append(f"#{n} dispatch waits: mergeability UNKNOWN, next tick")
         return "unknown"
-    if label := ensure_ci_full(n, p, log, attention):
-        return label
     if not base_is_ancestor(sha, base, seen):
         log.append(f"ATTENTION #{n} dispatch refused: base_sha {str(base)[:9]} is not an ancestor of head {sha[:9]}")
         return "bad-base"
@@ -1411,12 +1427,15 @@ def dispatch_gate(n, p, base, seen, log, attention, sync=True):
 
 
 def dispatch_workflow(n, p, wf, ref, key, base, digest, seen, log, attention, paced=False, sync=True):
-    """One POST .../dispatches: 'ok' | 'unavailable' (422/404) | 'error' | 'deferred' | a dispatch_gate refusal.
+    """One POST .../dispatches: 'ok' | 'unavailable' (422/404) | 'error' | 'deferred' | a dispatch_gate refusal |
+    'ci-full-label' (a dependabot PR's suite dispatch whose ci:full label could not be added, #86).
     Key written only on success. Every dispatch path funnels here, so dispatch_gate holds for all of them."""
     sha = p["headRefOid"]
     gate = dispatch_gate(n, p, base, seen, log, attention, sync)
     if gate:
         return gate
+    if wf in SUITE_WORKFLOWS and (label := ensure_ci_full(n, p, log, attention)):   # only the held suite needs it
+        return label
     if yields_to_priority(n) and PREFLIGHT and wf == "ci.yml" and tier_declared(ref):
         return "deferred"                             # landing priority: no key written, the next free tick dispatches
     if not pace_take(n, exempt=not paced):
@@ -1555,7 +1574,7 @@ def _dispatch_all(n, p, ref, base, runs, generation, seen, log, attention):
         if verdict != "go":
             continue
         res = dispatch_workflow(n, p, wf, ref, key, base, dg, seen, log, attention, paced=True)
-        if res in ("bad-base", "conflict", "unknown"):
+        if res in ("bad-base", "conflict", "unknown", "ci-full-label"):
             return True                               # gate refused: the rest wait for the next tick
         if res == "unavailable" and wf == SUITE_WORKFLOWS[0]:
             return _unavailable(n, p, seen, log, attention)
@@ -2506,7 +2525,7 @@ INFRA_PATTERNS = [re.compile(x) for x in (
     r"Failed to connect to \S+ port \d+.*(timed out|Connection refused|Could not connect to server)",
     r"unable to access '[^']*':.*Could not connect to server", r"RPC failed; curl \d+",
     r"protocol error: bad pack header", r"fatal: .*Connection reset by peer",
-    r"##\[error\](Internal )?Server Error", r"##\[error\].*\bHTTP (50[0-4])\b",    # a GitHub 5xx on any job (#61)
+    r"(?m)^##\[error\]Server Error\s*$",     # GitHub's own 5xx on a step (#61); an app's HTTP 500 is a code failure
     r"failed to set up container networking", r"Cannot connect to the Docker daemon")]
 # Test-failure evidence anywhere in the tail vetoes an infra verdict.
 CODE_FAILURE = re.compile(r"^FAILED \S+::|\b\d+ failed\b|AssertionError|No export is defined on the .* mock|error TS\d+|"
@@ -3844,7 +3863,6 @@ def main():
     STATE.mkdir(parents=True, exist_ok=True)
     seen_path = STATE / "notified.json"
     seen = json.loads(seen_path.read_text(encoding="utf-8")) if seen_path.exists() else {}
-    recent_path = STATE / "recent-cancels.json"
     load_recent()
     if r.exists("lg:hold:trainmaster"):
         print("trainmaster active — train rules apply; pr-coordinator reports only")
@@ -3921,7 +3939,7 @@ def main():
     if not DRY:
         housekeeping(seen, open_nums)
         write_atomic(seen_path, json.dumps(seen))
-        write_atomic(recent_path, json.dumps(RECENT))
+        save_recent()
         sh("redis-cli", "--no-auth-warning", "-n", "15", "DEL", "claude:landing-order")
         if eligible:
             sh("redis-cli", "--no-auth-warning", "-n", "15", "RPUSH", "claude:landing-order", *map(str, eligible))
@@ -3961,7 +3979,7 @@ def sweep_pr_events_cli():
     log = []
     pr_event_sweep(actions_runs(), rest_open_prs(), log)
     if not DRY:
-        write_atomic(STATE / "recent-cancels.json", json.dumps(RECENT))
+        save_recent()
     for line in log or ["no pull_request-event run active"]:
         print("ACTION", line)
     return 0
@@ -3972,14 +3990,13 @@ def degraded_tick(err):
     every other open PR's runs are cancelled. No pages, no slot moves, no merges until GraphQL returns."""
     r = ledger_client()
     STATE.mkdir(parents=True, exist_ok=True)
-    recent_path = STATE / "recent-cancels.json"
     load_recent()
     held = {int(k.rsplit(":", 1)[1]) for k in r.scan_iter("lg:hold:ci-slot:*")}
     prs, log = rest_open_prs(), []
     sweep_runs(actions_runs(), prs, lambda p: "" if p["number"] in held else "rule2: no CI slot (FIFO, degraded tick)",
                set(), "rule2: no CI slot (FIFO, degraded tick)", log)
     if not DRY:
-        write_atomic(recent_path, json.dumps(RECENT))
+        save_recent()
     print(f"DEGRADED tick ({err[:80]}): slots held={sorted(held)}")
     for line in log:
         print("ACTION", line)

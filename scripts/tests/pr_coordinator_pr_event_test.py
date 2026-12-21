@@ -54,10 +54,11 @@ class Sweep(unittest.TestCase):
         with mock.patch.object(PC, "cutover_done", return_value=True), \
                 mock.patch.object(PC, "actions_runs", return_value=runs), \
                 mock.patch.object(PC, "rest_open_prs", return_value=[pr(1, "issue-1")]), \
-                mock.patch.object(PC, "take_pass_lock") as lock, mock.patch.object(PC, "write_atomic"), \
+                mock.patch.object(PC, "take_pass_lock") as lock, mock.patch.object(PC, "save_recent") as save, \
                 mock.patch.object(PC, "load_recent"):
             self.assertEqual(PC.run_cli(["--sweep-pr-events"]), 0)
         lock.assert_not_called()
+        save.assert_called_once_with()   # merge-on-write, never a plain overwrite
         self.assertEqual(self.cancelled[0][1], "30")
 
 

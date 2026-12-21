@@ -51,9 +51,32 @@ class CiFull(unittest.TestCase):
 
     def test_failed_label_add_refuses_the_dispatch(self):
         self.label_rc, att = 1, []
-        self.assertEqual(PC.dispatch_gate(9, mkpr(), BASE, {}, [], att), "ci-full-label")
+        res = PC.dispatch_workflow(9, mkpr(), "ci.yml", "dependabot/pip/x", "k", BASE, "", {}, [], att)
+        self.assertEqual(res, "ci-full-label")
         self.assertEqual(self.events, ["label"])
         self.assertEqual(att[0]["kind"], "gh-failed")
+
+    def test_only_the_suite_dispatch_adds_the_label(self):
+        for wf in PC.META_WORKFLOWS + (PC.FINDINGS_WORKFLOW,):
+            self.events.clear()
+            PC.dispatch_workflow(9, mkpr(), wf, "dependabot/pip/x", "k", BASE, "", {}, [], [])
+            self.assertEqual(self.events, ["dispatch"], wf)
+        self.assertEqual(PC.dispatch_gate(9, mkpr(), BASE, {}, [], []), "")
+        self.assertEqual(self.events, ["dispatch"])   # the shared gate never labels
+
+    def test_one_failed_label_gives_one_page_through_dispatch_ci(self):
+        self.label_rc, att, log = 1, [], []
+        p = {**mkpr(), "baseRefName": "main", "title": "t", "body": "b", "isCrossRepository": False, "alive": "a"}
+        with mock.patch.object(PC, "PER_PR_CI", True), mock.patch.object(PC, "dispatch_enabled", return_value=True), \
+                mock.patch.object(PC, "cutover_state", return_value=True), \
+                mock.patch.object(PC, "dispatch_ref", return_value="dependabot/pip/x"), \
+                mock.patch.object(PC, "merge_base", return_value=BASE), \
+                mock.patch.object(PC, "dispatched_runs", return_value=[]), \
+                mock.patch.object(PC, "sh", return_value=HEAD):
+            PC.TICK.clear()
+            PC.dispatch_ci(9, p, {}, log, att)
+        self.assertEqual([a["kind"] for a in att], ["gh-failed"])
+        self.assertEqual(self.events, ["label"])
 
     def test_other_author_or_already_labelled_is_untouched(self):
         self.dispatch(mkpr("mrveiss"))
