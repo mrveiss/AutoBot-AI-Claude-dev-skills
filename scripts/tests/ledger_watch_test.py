@@ -1,5 +1,6 @@
 """ledger watch (#276): a saved per-name cursor (`lg:cursor:<name>`), advanced only after the print, so events raised
 between watches are shown, a watch killed mid-batch re-prints, and MAXLEN trimming past the cursor is reported."""
+from redis.exceptions import ConnectionError as RedisConnectionError, ResponseError
 import contextlib, importlib.machinery, importlib.util, io, types, unittest
 from pathlib import Path
 
@@ -29,7 +30,7 @@ class FakeR:
     def pipeline(self): return Pipe(self)
     def xinfo_stream(self, s):
         if not self.n:
-            raise KeyError("no such key")
+            raise ResponseError("no such key")
         info = {"length": len(self.entries), "last-generated-id": f"{self.n}-0"}
         return info if self.old_server else dict(info, **{"entries-added": self.added})
     def xrange(self, s, min="-", max="+", count=None):
@@ -94,6 +95,21 @@ class Watch(unittest.TestCase):
         self.r.recreate(); self.r.add(type="fresh", by="x")
         out = run(self.r)
         self.assertIn("stream reset", out); self.assertIn("fresh", out)
+
+    def test_connection_error_propagates_and_does_not_reset_the_cursor(self):
+        self.r.h[LG.CURSOR_PREFIX + "me"] = {"id": "3-0", "pos": "3"}
+        def boom(s): raise RedisConnectionError("down")
+        self.r.xinfo_stream = boom
+        with self.assertRaises(RedisConnectionError):
+            run(self.r)
+        self.assertEqual(self.r.h[LG.CURSOR_PREFIX + "me"], {"id": "3-0", "pos": "3"})
+
+    def test_stream_deleted_between_print_and_save_skips_the_save(self):
+        self.r.add(type="e", by="x")
+        self.r.h[LG.CURSOR_PREFIX + "me"] = {"id": "0-0", "pos": "0"}
+        self.r.recreate()
+        LG.save_cursor(self.r, "me", "1-0")
+        self.assertEqual(self.r.h[LG.CURSOR_PREFIX + "me"]["id"], "0-0")
 
     def test_stream_deleted_is_reported_as_reset(self):
         self.r.h[LG.CURSOR_PREFIX + "me"] = {"id": "3-0", "pos": "3"}

@@ -918,9 +918,10 @@ def _id_key(i) -> tuple:
 
 def _stream_info(r) -> dict:
     """XINFO of the event stream, {} while the stream does not exist."""
+    from redis.exceptions import ResponseError
     try:
         return r.xinfo_stream(STREAM)
-    except Exception:       # redis-py raises ResponseError for a missing key; any read failure means no stream
+    except ResponseError:       # a missing key; a connection or timeout error must propagate, not read as "gone"
         return {}
 
 
@@ -937,9 +938,14 @@ def _stream_pos(r, last) -> int | None:
 
 def save_cursor(r, name, eid):
     """Save the name's position at `eid`; called once per batch, only after the batch's last print was flushed."""
-    if name:
+    from redis.exceptions import ResponseError
+    if not name:
+        return
+    try:
         pos = _stream_pos(r, eid)
-        r.hset(CURSOR_PREFIX + name, mapping={"id": eid, **({} if pos is None else {"pos": pos})})
+    except ResponseError:       # stream deleted between print and save: skip; the next start says "reset"
+        return
+    r.hset(CURSOR_PREFIX + name, mapping={"id": eid, **({} if pos is None else {"pos": pos})})
 
 
 def _trimmed_note(r, cur, info) -> str:
