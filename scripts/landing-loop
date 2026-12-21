@@ -33,6 +33,7 @@ Environment (nothing about a host or an account lives in this repo; a systemd un
   LANDING_LOOP_RETIRE_TRIES / LANDING_LOOP_RETIRE_WAIT   retire attempts (default 6) and seconds between (default 30)
   LANDING_LOOP_INFRA_CAP      consecutive rc 76 results of one stack after which an `escalate` event is emitted and the
                               stack stops holding a fill slot (default 20); the counter is <state>/.infra-<id>
+  LANDING_LOOP_KILL_GRACE     seconds to read a killed run's last output before its pipe is closed (default 10)
   LANDING_LOOP_LAND_TIMEOUT / LANDING_LOOP_GH_TIMEOUT   seconds a stack-land / a gh or retire call may run (default
                               10800 / 120); a timeout is rc 76 (retried), never a verdict
 """
@@ -90,6 +91,7 @@ class Config:
         self.infra_cap = number(env, "LANDING_LOOP_INFRA_CAP", 20)
         self.land_timeout = number(env, "LANDING_LOOP_LAND_TIMEOUT", 10800, float)
         self.gh_timeout = number(env, "LANDING_LOOP_GH_TIMEOUT", 120, float)
+        self.kill_grace = number(env, "LANDING_LOOP_KILL_GRACE", 10, float)
 
 
 def land_decision(rc):
@@ -153,9 +155,30 @@ class Ops:
             out, _ = p.communicate(timeout=self.cfg.land_timeout)
             return p.returncode, out
         except subprocess.TimeoutExpired:
+            return RC_INFRA, self.reap_group(p, cmd)
+        finally:
+            if p.poll() is None:        # any other exception (KeyboardInterrupt ...) must not leave the child running
+                self.kill_group(p)
+                p.wait()
+
+    @staticmethod
+    def kill_group(p):
+        try:
             os.killpg(p.pid, signal.SIGKILL)
-            out, _ = p.communicate()
-            return RC_INFRA, f"{out}landing-loop: {Path(cmd[0]).name} timed out after {self.cfg.land_timeout:g}s\n"
+        except ProcessLookupError:
+            pass
+
+    def reap_group(self, p, cmd):
+        """Kill the group after a timeout and collect what it printed. A descendant that left the group (setsid) can
+        still hold the pipe: the second read is bounded by LANDING_LOOP_KILL_GRACE, then the pipe is closed and the
+        partial output kept."""
+        self.kill_group(p)
+        try:
+            out, _ = p.communicate(timeout=self.cfg.kill_grace)
+        except subprocess.TimeoutExpired as e:
+            out = e.output if isinstance(e.output, str) else (e.output or b"").decode("utf-8", "replace")
+            p.stdout.close()
+        return f"{out}landing-loop: {Path(cmd[0]).name} timed out after {self.cfg.land_timeout:g}s\n"
 
     def stack_land(self, args):
         return self.run([self.cfg.stack_land, *args], self.cfg.log)

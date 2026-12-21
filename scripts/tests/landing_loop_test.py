@@ -404,6 +404,34 @@ class LoopMain(LoopBase):
         self.assertEqual(rc, LOOP.RC_INFRA)
         self.assertIn("timed out", text)
 
+    def test_a_descendant_that_left_the_group_cannot_hold_the_read_forever(self):
+        fake = Path(self.tmp.name) / "fake-land2"
+        fake.write_text("#!/bin/sh\necho partial\nsetsid sleep 30 &\nsleep 30\n", encoding="utf-8")
+        fake.chmod(0o755)
+        self.cfg.land_timeout, self.cfg.kill_grace = 1, 1
+        t0 = time.time()
+        rc, text = LOOP.Ops(self.cfg).run([str(fake)], Path(self.tmp.name) / "o.log")
+        self.assertLess(time.time() - t0, 15)
+        self.assertEqual(rc, LOOP.RC_INFRA)
+        self.assertIn("partial", text)
+        self.assertIn("timed out", text)
+
+    def test_an_exception_during_the_read_kills_the_child(self):
+        fake = Path(self.tmp.name) / "fake-land3"
+        fake.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+        fake.chmod(0o755)
+        seen = []
+        real = LOOP.subprocess.Popen
+
+        def popen(*a, **kw):
+            seen.append(real(*a, **kw))
+            return seen[-1]
+        with mock.patch.object(LOOP.subprocess, "Popen", popen), \
+                mock.patch.object(real, "communicate", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                LOOP.Ops(self.cfg).run([str(fake)], Path(self.tmp.name) / "o.log")
+        self.assertIsNotNone(seen[0].poll())      # reaped: the child is not left running
+
     def test_a_config_error_exits_2_which_the_unit_does_not_restart(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(LOOP.main([]), 2)
