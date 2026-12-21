@@ -152,6 +152,155 @@ class GreenStack(LoopBase):
         self.assertTrue(self.done(sid))
 
 
+class QuotaBackoff(LoopBase):
+    """#123: a run refused for GitHub quota pauses every phase for LANDING_LOOP_QUOTA_BACKOFF (default 15 min)."""
+    QUOTA = "GitHub core rate limit exceeded; resets 10:00 (in 600s)"
+
+    def setUp(self):
+        super().setUp()
+        self.now = 1000.0
+        self.loop = LOOP.Loop(self.cfg, self.ops, self.events.append, clock=lambda: self.now)
+
+    def refuse(self, rc=LOOP.RC_INFRA, text=QUOTA, sid="20261221-1000"):
+        self.stack(sid)
+        self.ops.states[11] = "completed success"
+        self.ops.land_results[sid] = (rc, text)
+        self.loop.once()
+        self.ops.calls.clear()
+        self.events.clear()
+
+    def test_the_default_is_fifteen_minutes_and_env_backed(self):
+        self.assertEqual(self.cfg.quota_backoff, 900)
+        cfg = LOOP.Config({"STACK_LAND_STATE": "/s", "LANDING_LOOP_REPO": "o/r", "LANDING_LOOP_QUOTA_BACKOFF": "30"})
+        self.assertEqual(cfg.quota_backoff, 30)
+
+    def test_a_quota_refusal_pauses_every_phase_until_the_backoff_ends(self):
+        self.refuse()
+        self.now += 599
+        self.assertEqual(self.loop.once(), 0)
+        self.assertEqual(self.ops.calls, [])
+        self.assertIn("EVENT quota-backoff", self.events[0])
+
+    def test_the_loop_resumes_after_the_backoff(self):
+        self.refuse()
+        self.now += 601
+        self.ops.land_results["20261221-1000"] = (0, "LANDED: [1]")
+        self.ops.build_results = [(1, "SKIPPED")]
+        self.loop.once()
+        self.assertIn(("--land", "20261221-1000"), self.ops.calls)
+
+    def test_an_infra_refusal_without_the_quota_text_does_not_back_off(self):
+        self.refuse(text="stack lock held by another build/land/split")
+        self.assertEqual(self.loop.quota_until, 0.0)
+
+    def test_a_non_infra_exit_with_the_quota_text_does_not_back_off(self):
+        self.refuse(rc=1, text=self.QUOTA)
+        self.assertEqual(self.loop.quota_until, 0.0)
+
+    def test_a_refusal_inside_tick_stops_the_same_passes_fill_and_dependabot_fill(self):
+        self.cfg.dep_order = ["7"]
+        self.ops.prs = [{"number": 5, "isDraft": False, "author": {"login": "a"}, "mergeable": "MERGEABLE"}]
+        self.refuse_once()
+        self.assertFalse(any(c[0] == "--build" for c in self.ops.calls))
+
+    def refuse_once(self):
+        self.stack("20261221-1000")
+        self.ops.states[11] = "completed success"
+        self.ops.land_results["20261221-1000"] = (LOOP.RC_INFRA, self.QUOTA)
+        self.loop.once()
+
+    def test_a_reset_time_shorter_than_the_backoff_wins(self):
+        self.refuse_once()
+        self.assertEqual(self.loop.quota_until, 1000.0 + 600)
+
+    def test_a_reset_time_longer_than_the_backoff_is_capped(self):
+        self.refuse(text="GitHub core rate limit exceeded; resets 10:00 (in 5000s)")
+        self.assertEqual(self.loop.quota_until, 1000.0 + 900)
+
+    def test_a_quota_refused_build_starts_the_backoff(self):
+        self.ops.prs = [{"number": 5, "isDraft": False, "author": {"login": "a"}, "mergeable": "MERGEABLE"}]
+        self.ops.build_results = [(LOOP.RC_INFRA, self.QUOTA)]
+        self.loop.fill()
+        self.assertEqual(self.loop.quota_until, 1000.0 + 600)       # the reset time in the text is shorter
+
+
+class HostSetupVerdict(LoopBase):
+    """#281: a build refused for a host-only reason escalates once and is probed, not retried every tick."""
+    NO_RT = "PRECHECK FAILED (sidepiece setup): no-container-runtime"
+
+    def setUp(self):
+        super().setUp()
+        self.now = 1000.0
+        self.loop = LOOP.Loop(self.cfg, self.ops, self.events.append, clock=lambda: self.now)
+        self.ops.prs = [{"number": 5, "isDraft": False, "author": {"login": "a"}, "mergeable": "MERGEABLE"}]
+
+    def builds(self):
+        return sum(c[0] == "--build" for c in self.ops.calls)
+
+    def test_one_escalate_then_no_further_build_inside_the_retry_window(self):
+        self.ops.build_results = [(3, self.NO_RT)]
+        for _ in range(3):
+            self.loop.fill()
+        self.assertEqual(sum("EVENT escalate" in e for e in self.events), 1)
+        self.assertIn("no-container-runtime", self.events[0])
+        self.assertFalse(any("build-failed" in e for e in self.events))
+        self.assertEqual(self.builds(), 1)
+
+    def test_one_probe_after_the_retry_window_escalates_no_second_time(self):
+        self.assertEqual(self.cfg.setup_retry, 3600)
+        self.ops.build_results = [(3, self.NO_RT), (3, self.NO_RT)]
+        self.loop.fill()
+        self.now += 3601
+        self.loop.fill()
+        self.loop.fill()
+        self.assertEqual(self.builds(), 2)
+        self.assertEqual(sum("EVENT escalate" in e for e in self.events), 1)
+
+    def test_a_successful_probe_clears_the_block(self):
+        self.ops.build_results = [(3, self.NO_RT), (0, "dispatched; run 9"), (0, "dispatched; run 10")]
+        self.loop.fill()
+        self.now += 3601
+        self.loop.fill()
+        self.assertEqual(self.loop.setup_blocked, {})
+        self.loop.fill()
+        self.assertEqual(self.builds(), 3)
+
+    def test_the_dependabot_fill_is_also_held(self):
+        self.cfg.dep_order = ["7"]
+        self.ops.build_results = [(3, self.NO_RT)]
+        self.loop.fill()
+        self.loop.dep_fill()
+        self.assertEqual(self.builds(), 1)
+
+    def test_tick_still_lands_a_green_stack_while_setup_blocked(self):
+        self.ops.build_results = [(3, self.NO_RT)]
+        self.loop.fill()
+        self.stack("20261221-1000")
+        self.ops.states[11] = "completed success"
+        self.ops.land_results["20261221-1000"] = (0, "LANDED: [1]")
+        self.loop.tick()
+        self.assertIn(("--land", "20261221-1000"), self.ops.calls)
+        self.assertTrue(self.done("20261221-1000"))
+
+    def test_only_host_reasons_block_the_tree_derived_ones_are_build_failures(self):
+        for why in ("no-container-runtime", "flock-missing", "python3-missing"):
+            self.assertEqual(LOOP.host_setup_reasons(f"PRECHECK FAILED (sidepiece setup): {why}"), [why])
+        for why in ("python-floor-unparsable", "python-floor-missing", "requirements-unreadable", "fetch failed",
+                    "mirror clone failed", "venv build failed", "service-unhealthy db"):
+            self.assertEqual(LOOP.host_setup_reasons(f"PRECHECK FAILED (sidepiece setup): {why}"), [], why)
+        self.ops.build_results = [(3, "PRECHECK FAILED (sidepiece setup): python-floor-unparsable")]
+        self.loop.fill()
+        self.assertIn("build-failed", self.events[0])
+        self.assertEqual(self.loop.setup_blocked, {})
+
+    def test_a_multi_reason_verdict_blocks_on_its_host_reason_only(self):
+        self.ops.build_results = [(3, "PRECHECK FAILED (sidepiece setup): no-container-runtime; fetch failed")]
+        self.loop.fill()
+        self.assertEqual(list(self.loop.setup_blocked), ["no-container-runtime"])
+        self.assertEqual(sum("EVENT escalate" in e for e in self.events), 1)
+        self.assertFalse(any("build-failed" in e for e in self.events))
+
+
 class OtherStacks(LoopBase):
     def test_a_red_stack_is_partial_landed_and_done(self):
         self.stack("20261221-1200")
