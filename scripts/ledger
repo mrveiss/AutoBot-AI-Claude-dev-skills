@@ -239,8 +239,9 @@ def _unpushed(path) -> str:
 
 
 def _unsafe_to_take(ident: str) -> str:
-    """'' when a worktree can change hands without losing work: it is clean, or its branch is pushed with the remote at
-    the local head. Otherwise why not (owner decision 2026-12-21 on #84). Fails closed: unreadable state is a reason."""
+    """'' when a worktree can change hands without losing work: it is clean AND its branch is pushed with the remote at
+    the local head. A dirty tree is never takeable, whatever its push state: uncommitted work lives nowhere else.
+    Otherwise why not (owner decision 2026-12-21 on #84). Fails closed: unreadable state is a reason."""
     paths = _worktree_paths()
     if paths is None:
         return "git could not list the worktrees"
@@ -250,8 +251,9 @@ def _unsafe_to_take(ident: str) -> str:
     rc, status, err = _git_in(path, "status", "--porcelain")
     if rc:
         return f"git status failed ({err[:80]})"
-    unpushed = "" if not status else _unpushed(path)
-    return f"it has uncommitted changes and {unpushed}" if unpushed else ""
+    if status:
+        return "it has uncommitted changes"
+    return _unpushed(path)
 
 
 def _lapsed_takeover(r, a, mine) -> tuple:

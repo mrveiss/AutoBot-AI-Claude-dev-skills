@@ -170,8 +170,8 @@ class WorktreeExists(unittest.TestCase):
 
 
 class UnsafeToTake(unittest.TestCase):
-    """_unsafe_to_take against real git: clean is safe; dirty is safe only when the branch is on origin at the local
-    head; an unreadable remote or a detached HEAD is a reason, never a pass."""
+    """_unsafe_to_take against real git: safe only when clean AND the branch is on origin at the local head; a dirty
+    tree is never safe; an unreadable remote or a detached HEAD is a reason, never a pass."""
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
@@ -190,29 +190,26 @@ class UnsafeToTake(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def test_a_clean_worktree_is_safe_even_when_unpushed(self):
-        self.assertEqual(LG._unsafe_to_take("wt-live"), "")
-
-    def test_a_dirty_unpushed_worktree_is_not_safe(self):
-        (self.wt / "f.txt").write_text("work", encoding="utf-8")
-        why = LG._unsafe_to_take("wt-live")
-        self.assertIn("uncommitted changes", why)
-        self.assertIn("branch feat is not pushed", why)
-
-    def test_a_dirty_worktree_whose_branch_is_pushed_at_the_local_head_is_safe(self):
+    def test_a_clean_worktree_pushed_at_its_local_head_is_safe(self):
         self.git("push", "-q", "origin", "feat", cwd=self.wt)
-        (self.wt / "f.txt").write_text("work", encoding="utf-8")
         self.assertEqual(LG._unsafe_to_take("wt-live"), "")
 
-    def test_a_dirty_worktree_pushed_behind_its_local_head_is_not_safe(self):
+    def test_a_clean_but_unpushed_worktree_is_not_safe(self):
+        self.assertIn("branch feat is not pushed", LG._unsafe_to_take("wt-live"))
+
+    def test_a_dirty_worktree_is_never_safe_whatever_its_push_state(self):
+        (self.wt / "f.txt").write_text("work", encoding="utf-8")
+        self.assertEqual(LG._unsafe_to_take("wt-live"), "it has uncommitted changes")        # unpushed
+        self.git("push", "-q", "origin", "feat", cwd=self.wt)
+        self.assertEqual(LG._unsafe_to_take("wt-live"), "it has uncommitted changes")        # pushed at the local head
+
+    def test_a_clean_worktree_pushed_behind_its_local_head_is_not_safe(self):
         self.git("push", "-q", "origin", "feat", cwd=self.wt)
         self.git("commit", "-q", "--allow-empty", "-m", "local only", cwd=self.wt)
-        (self.wt / "f.txt").write_text("work", encoding="utf-8")
         self.assertIn("not pushed at its local head", LG._unsafe_to_take("wt-live"))
 
-    def test_a_dirty_worktree_with_an_unreadable_remote_is_not_safe(self):
+    def test_a_clean_worktree_with_an_unreadable_remote_is_not_safe(self):
         self.git("remote", "set-url", "origin", str(self.tmp / "gone.git"))
-        (self.wt / "f.txt").write_text("work", encoding="utf-8")
         self.assertIn("remote could not be read", LG._unsafe_to_take("wt-live"))
 
     def test_a_missing_directory_has_nothing_to_lose(self):
