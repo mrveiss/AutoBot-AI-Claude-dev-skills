@@ -204,6 +204,44 @@ class QuotaBackoff(LoopBase):
         self.assertEqual(self.loop.quota_until, 1000.0 + 900)
 
 
+class HostSetupVerdict(LoopBase):
+    """#281: a build refused for a host-configuration reason escalates once and is not retried every tick."""
+    NO_RT = "PRECHECK FAILED (sidepiece setup): no-container-runtime"
+
+    def setUp(self):
+        super().setUp()
+        self.ops.prs = [{"number": 5, "isDraft": False, "author": {"login": "a"}, "mergeable": "MERGEABLE"}]
+
+    def test_one_escalate_then_no_further_build(self):
+        self.ops.build_results = [(3, self.NO_RT)]
+        self.loop.fill()
+        self.loop.fill()
+        self.loop.fill()
+        self.assertEqual(sum("EVENT escalate" in e for e in self.events), 1)
+        self.assertIn("no-container-runtime", self.events[0])
+        self.assertFalse(any("build-failed" in e for e in self.events))
+        self.assertEqual(sum(c[0] == "--build" for c in self.ops.calls), 1)
+
+    def test_the_dependabot_fill_is_also_held(self):
+        self.cfg.dep_order = ["7"]
+        self.ops.build_results = [(3, self.NO_RT)]
+        self.loop.fill()
+        self.loop.dep_fill()
+        self.assertEqual(sum(c[0] == "--build" for c in self.ops.calls), 1)
+
+    def test_the_rule_covers_any_named_host_reason_not_one_string(self):
+        for why in ("flock-missing", "python3-missing", "python-floor-unparsable", "requirements-unreadable"):
+            self.assertEqual(LOOP.host_setup_reasons(f"PRECHECK FAILED (sidepiece setup): {why}"), [why])
+
+    def test_a_transient_setup_reason_is_a_plain_build_failure(self):
+        for why in ("fetch failed", "mirror clone failed", "venv build failed", "service-unhealthy db"):
+            self.assertEqual(LOOP.host_setup_reasons(f"PRECHECK FAILED (sidepiece setup): {why}"), [])
+        self.ops.build_results = [(3, "PRECHECK FAILED (sidepiece setup): fetch failed")]
+        self.loop.fill()
+        self.assertIn("build-failed", self.events[0])
+        self.assertEqual(self.loop.setup_blocked, set())
+
+
 class OtherStacks(LoopBase):
     def test_a_red_stack_is_partial_landed_and_done(self):
         self.stack("20261221-1200")

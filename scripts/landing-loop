@@ -13,6 +13,9 @@ What the loop decides comes from stack-land's EXIT CODE, never from refusal text
   2   (--partial) failed jobs re-run once     -> no marker, re-checked later
   76 + "rate limit" in its text -> a QUOTA refusal (stack-land's GITHUB_UNAVAILABLE_RE, pr_state's "GitHub <quota>
                                                  rate limit exceeded"): the loop backs off LANDING_LOOP_QUOTA_BACKOFF s
+  a build whose text says "PRECHECK FAILED (sidepiece setup): <reason>" with a host-configuration reason (a bare name
+  `no-…` or `…-missing|-unparsable|-unreadable`, e.g. no-container-runtime): ONE `escalate` event, then no build is
+  tried until the loop is restarted, since a retry cannot change it (#281)
   any other non-zero is a verdict about the stack -> done marker; its PRs are rebuilt by the next fill
 Two refusals still read stack-land's own printed hint, because the hint IS the instruction: `--land ID --without N,M`
 (a green stack with a member gone ineligible) and `refused by gate main-moved` (retire the stack so it is rebuilt).
@@ -52,6 +55,8 @@ QUOTA_BACKOFF_ENV = "LANDING_LOOP_QUOTA_BACKOFF"
 QUOTA_BACKOFF_DEFAULT = 900  # seconds (15 min, #123)
 # the text stack-land (GITHUB_UNAVAILABLE_RE) and pr_state print for a quota refusal
 QUOTA_RE = re.compile(r"rate limit", re.I)
+SETUP_RE = re.compile(r"PRECHECK FAILED \(sidepiece setup\): (.+)")
+HOST_SETUP_RE = re.compile(r"^(?:no-[a-z0-9-]+|[a-z0-9-]+-(?:missing|unparsable|unreadable))$")
 RETRY_RCS = (RC_SATELLITE_PENDING, RC_INFRA)
 LAND_TIMEOUT_DEFAULTS = {"STACK_LAND_GIT_TIMEOUT": "300", "STACK_LAND_PUSH_TIMEOUT": "300",
                          "STACK_LAND_UNHOLD_TIMEOUT": "120", "STACK_LAND_GH_TIMEOUT": "600"}
@@ -120,6 +125,12 @@ def partial_decision(rc):
 def quota_refusal(rc, text):
     """True when a stack-land run was refused for GitHub quota: infra exit status AND the rate-limit text."""
     return rc == RC_INFRA and bool(QUOTA_RE.search(text or ""))
+
+
+def host_setup_reasons(text):
+    """The host-configuration reasons of a `PRECHECK FAILED (sidepiece setup)` verdict: named, retry cannot fix them."""
+    reasons = [x.strip() for m in SETUP_RE.findall(text or "") for x in m.split(";")]
+    return [x for x in reasons if HOST_SETUP_RE.match(x)]
 
 
 def without_hint(sid, text):
@@ -247,6 +258,7 @@ class Loop:
         self.cfg, self.ops, self.emit, self.clock = cfg, ops, emit, clock
         self.inflight = 0
         self.quota_until = 0.0
+        self.setup_blocked = set()      # host-setup reasons already escalated: no build until a restart (#281)
 
     def note_quota(self, sid, rc, out):
         """A quota refusal starts (or extends) the back-off: every phase skips until it ends (#123)."""
@@ -354,7 +366,7 @@ class Loop:
         self.mark_done(sid)
 
     def fill(self):
-        if self.inflight >= self.cfg.inflight_max:
+        if self.inflight >= self.cfg.inflight_max or self.setup_blocked:
             return
         cands = select_candidates(self.ops.open_prs(), self.cfg.exclude)
         if not cands:
@@ -363,13 +375,22 @@ class Loop:
         rc, out = self.ops.build(["--precheck-targeted", *map(str, cands)], name)
         self.report_build("built", "build-failed", rc, out, f" log={self.ops.build_log(name)}")
 
+    def note_setup(self, out, tail):
+        """True when the build was refused for a host-configuration reason: escalate each new reason once."""
+        reasons = host_setup_reasons(out)
+        for reason in dict.fromkeys(reasons):
+            if reason not in self.setup_blocked:
+                self.setup_blocked.add(reason)
+                self.emit(f"EVENT escalate build{tail}: host setup {reason}; no build is retried until restart")
+        return bool(reasons)
+
     def report_build(self, ok, failed, rc, out, tail):
         if "dispatched; run" in out:
             self.emit(f"EVENT {ok} {last_line(out, 'dispatched; run')}{tail}")
         elif rc == RC_INFRA:          # the lock, a slot, the ledger or GitHub was unavailable: retried next tick, named
             self.note_quota("build", rc, out)
             self.emit(f"EVENT build-deferred rc={rc}{tail}: {last_line(out, '.', 200)}")
-        else:
+        elif not self.note_setup(out, tail):
             self.emit(f"EVENT {failed}{tail}: {last_line(out, '.', 200)}")
 
     def dep_in_flight(self, pr):
@@ -386,6 +407,8 @@ class Loop:
     def dep_fill(self):
         """One Dependabot PR per stack, in the configured order; an in-flight one is waited on, never skipped."""
         for pr in self.cfg.dep_order:
+            if self.setup_blocked:
+                return
             state = self.ops.pr_state(pr)
             if state is None:
                 return
