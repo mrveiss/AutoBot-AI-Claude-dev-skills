@@ -52,14 +52,16 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 (STATE/_scratch/repo, objects copied from the main checkout at clone time, #193); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
-import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, signal, stat
-import shutil, subprocess, sys, tempfile, threading, time, uuid
+import argparse, concurrent.futures, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex
+import shutil, signal, stat, subprocess, sys, tempfile, threading, time, uuid
 import urllib.parse
 from pathlib import Path
 
 def die(msg, rc=1):
     print(msg, file=sys.stderr)
-    raise SystemExit(rc)
+    exc = SystemExit(rc)
+    exc.msg = msg           # a worker thread's abort carries the reason itself (abort_of), not only an exit code
+    raise exc
 
 
 # Exit codes a caller (the landing loop) may act on without reading text: 4 = SETUP INFRA (pre-check host, scratch
@@ -2829,8 +2831,10 @@ def run_precheck(ref, st=None, short=False):
 
 
 def refuse_busy(why):
-    die("PRECHECK REFUSED: the pre-check host is at its hardware limit (" + why.strip() + "). Nothing dispatched. "
-        "Retry later, or drop --precheck to dispatch WITHOUT the pre-check.", 5)
+    """A host at its hardware limit is no verdict on a member: INFRA_RC (retryable), at the start of a run and when a
+    worker meets it partway through a pre-check alike."""
+    infra_die("PRECHECK REFUSED: the pre-check host is at its hardware limit (" + why.strip() + "). Nothing "
+              "dispatched. Retry later, or drop --precheck to dispatch WITHOUT the pre-check.")
 
 
 def precheck_reachable():
@@ -4225,9 +4229,9 @@ def guard_one():
 
 
 def abort_of(e):
-    """(exit code, text) of what stopped a worker: a die's SystemExit keeps its code (its text is already printed)."""
+    """(exit code, text) of what stopped a worker: a die's SystemExit keeps its code and carries its message (#275)."""
     if isinstance(e, SystemExit):
-        return (e.code if isinstance(e.code, int) and e.code else 1), f"exit code {e.code}"
+        return (e.code if isinstance(e.code, int) and e.code else 1), getattr(e, "msg", None) or f"exit code {e.code}"
     return 1, f"{type(e).__name__}: {e}"
 
 
@@ -4235,6 +4239,8 @@ def raise_aborted(aborts, unfinished):
     """Leave the pre-check with the first abort's code; every member without a verdict is named (a refusal)."""
     n, code, msg = sorted(aborts)[0]
     print(f"PRECHECK ABORTED at #{n}: {scrub(msg)}; members without a verdict: {unfinished}", file=sys.stderr)
+    if code == INFRA_RC:
+        print(f"PRECHECK ABORT is infrastructure ({INFRA_RC}), not a member failure: retry", file=sys.stderr)
     raise SystemExit(code)
 
 
@@ -4836,10 +4842,10 @@ def member_gates(st, only=None, reconcile=True, green=False):
     resumed = bool(st.get("landed")) and live == st.get("expected_main")
     require_main_at_base(st, live, resumed)
     had = {}
-    for s in st["prs"]:
-        if s["pr"] in st.get("landed", []) or (only is not None and s["pr"] not in only):
-            continue   # resume after a partial landing: this one is already on main (or not part of this landing)
-        gate, why, f, transient = member_refusal(s, green=True) if green else member_refusal(s)
+    members = [s for s in st["prs"] if s["pr"] not in st.get("landed", []) and (only is None or s["pr"] in only)]
+    findings = findings_gates([s["pr"] for s in members])     # one overlapping wait for the stack (#176)
+    for s in members:       # a landed member is already on main; one outside `only` is not part of this landing
+        gate, why, f, transient = member_refusal(s, green=green, findings=findings)
         if gate:
             try:
                 die(f"refused by gate {gate}: {why}", INFRA_RC if transient else 1)
@@ -5011,7 +5017,16 @@ def reason_is_verdict(why):
     return why.startswith("metadata checks at head:") and ":failure" in why
 
 
-def member_refusal(s, green=False):
+def findings_gates(prs):
+    """{pr: (rc, output)} of `pr-coordinator --findings-gate` for every PR in `prs`, run at once: each waits on its own
+    workflow run, so the waits overlap instead of adding up one PR after another (#176)."""
+    def one(n):
+        return n, pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n), timeout=GH_STEP_TIMEOUT)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(prs))) as ex:
+        return dict(ex.map(one, prs))
+
+
+def member_refusal(s, green=False, findings=None):
     """(gate, why, facts, transient) of the first per-member land gate PR `s` fails right now (head-moved, pr-checks,
     findings-gate), gate None when it passes them all. `transient`: the failure is no gate verdict (the findings gate
     errored, timed out or could not run; mergeability still UNKNOWN), so it must never justify an eject. The ONE
@@ -5025,7 +5040,8 @@ def member_refusal(s, green=False):
         why = [w for w in why if not w.startswith(RED_LABEL)]
     if why:
         return "pr-checks", f"#{n}: " + "; ".join(why), f, not any(reason_is_verdict(w) for w in why)
-    rc, out, _ = pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n), timeout=GH_STEP_TIMEOUT)
+    rc, out, _ = (findings or {}).get(n) or pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n),
+                                                       timeout=GH_STEP_TIMEOUT)
     if rc not in (0, 3):
         return "findings-gate", f"#{n}: {out[:200]}", f, rc != 1 or not FINDINGS_VERDICT_RE.search(out)
     return None, "", f, False

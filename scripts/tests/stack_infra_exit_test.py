@@ -82,7 +82,9 @@ class Gates(unittest.TestCase):
 
     def gates(self, refusal):
         with mock.patch.object(SL, "reconcile_merged"), mock.patch.object(SL, "live_main", return_value="m"), \
-                mock.patch.object(SL, "require_main_at_base"), mock.patch.object(SL, "member_refusal",
+                mock.patch.object(SL, "require_main_at_base"), \
+                mock.patch.object(SL, "findings_gates", return_value={}), \
+                mock.patch.object(SL, "member_refusal",
                                                                                   return_value=refusal):
             return code_of(SL.member_gates, dict(self.ST), reconcile=True)
 
@@ -146,6 +148,56 @@ class GithubReads(unittest.TestCase):
 
     def test_a_404_is_a_plain_refusal(self):
         self.assertEqual(self.facts("gh api x failed: HTTP 404: Not Found")[0], 1)
+
+
+class BusyAbort(unittest.TestCase):
+    """A load refusal partway through a pre-check names its reason and is infrastructure, not a member failure."""
+    def test_a_busy_host_is_infra_with_its_reason(self):
+        rc, err = code_of(SL.refuse_busy, "load 9.1 on 4 cpus;")
+        self.assertEqual(rc, SL.INFRA_RC)
+        self.assertIn("hardware limit (load 9.1 on 4 cpus;)", err)
+
+    def test_a_worker_abort_carries_the_dies_message_and_code(self):
+        try:
+            SL.refuse_busy("load 9.1")
+        except SystemExit as e:
+            code, text = SL.abort_of(e)
+        self.assertEqual(code, SL.INFRA_RC)
+        self.assertIn("hardware limit (load 9.1)", text)
+
+    def test_the_abort_report_names_the_reason_and_says_it_is_infrastructure(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            why = "PRECHECK REFUSED: the host is at its hardware limit (load 9)"
+            SL.raise_aborted([(23496, SL.INFRA_RC, why)], [23497])
+        self.assertEqual(cm.exception.code, SL.INFRA_RC)
+        self.assertIn("at its hardware limit (load 9)", err.getvalue())
+        self.assertIn("infrastructure", err.getvalue())
+
+    def test_an_exit_without_a_message_keeps_the_code_text(self):
+        self.assertEqual(SL.abort_of(SystemExit(2)), (2, "exit code 2"))
+
+
+class FindingsAtOnce(unittest.TestCase):
+    """#176: the findings gates of a stack's members overlap; a result is used once, never fetched again."""
+    def test_every_gate_runs_concurrently(self):
+        import threading
+        barrier = threading.Barrier(3, timeout=5)
+        pcm = mock.Mock()
+        pcm.sh_rc.side_effect = lambda *a, **k: (barrier.wait(), (0, "ok " + a[2], ""))[1]
+        with mock.patch.object(SL, "pc", return_value=pcm):
+            got = SL.findings_gates([1, 2, 3])
+        self.assertEqual(sorted(got), [1, 2, 3])               # all three waited at the barrier together
+        self.assertEqual(got[2], (0, "ok 2", ""))
+
+    def test_member_refusal_uses_the_prefetched_result_and_does_not_call_again(self):
+        facts = {"headRefOid": "h", "labels": []}
+        with mock.patch.object(SL, "pr_facts", return_value=facts), \
+                mock.patch.object(SL, "check_pr", return_value=[]), \
+                mock.patch.object(SL, "pc") as pcm:
+            gate = SL.member_refusal({"pr": 7, "head": "h"}, findings={7: (1, "findings gate: failure", "")})[0]
+        self.assertEqual(gate, "findings-gate")
+        pcm.return_value.sh_rc.assert_not_called()
 
 
 if __name__ == "__main__":

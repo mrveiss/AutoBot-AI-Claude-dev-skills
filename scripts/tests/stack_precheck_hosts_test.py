@@ -85,7 +85,7 @@ class Hosts(unittest.TestCase):
             self.answers[h] = (5, "@@BUSY load 30 on 12 cpus;\n")
         with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()) as err:
             self.run_it([1])
-        self.assertEqual(cm.exception.code, 5)
+        self.assertEqual(cm.exception.code, SL.INFRA_RC)
         self.assertIn("host 1: load 30", err.getvalue())
         self.assertIn("host 2: load 30", err.getvalue())
         self.assertEqual(self.ran, [])
@@ -114,7 +114,7 @@ class Hosts(unittest.TestCase):
         self.answers["beta.example"] = (5, "@@BUSY load 30 on 12 cpus;\n")
         with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
             SL.precheck_reachable()
-        self.assertEqual(cm.exception.code, 5)
+        self.assertEqual(cm.exception.code, SL.INFRA_RC)
 
     def test_scrub_removes_every_configured_host_and_user(self):
         text = "ssh ua@alpha.example failed; ub@beta.example too"

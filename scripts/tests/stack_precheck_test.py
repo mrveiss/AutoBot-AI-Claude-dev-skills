@@ -182,7 +182,7 @@ class Busy(unittest.TestCase):
         with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "ssh_run", return_value=busy):
             with self.assertRaises(SystemExit) as cm:
                 SL.precheck_reachable()
-        self.assertEqual(cm.exception.code, 5)
+        self.assertEqual(cm.exception.code, SL.INFRA_RC)
 
     def test_busy_host_refuses_run_and_dispatches_nothing(self):
         busy = (5, "@@BUSY load 20 on 12 cpus;\n")
@@ -190,7 +190,7 @@ class Busy(unittest.TestCase):
                 mock.patch.object(SL, "dispatch_stack") as d:
             with self.assertRaises(SystemExit) as cm:
                 SL.run_precheck("main")
-        self.assertEqual(cm.exception.code, 5)
+        self.assertEqual(cm.exception.code, SL.INFRA_RC)
         d.assert_not_called()
 
     def test_timeout_is_reported_as_timed_out(self):

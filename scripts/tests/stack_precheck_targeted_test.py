@@ -184,7 +184,7 @@ class Verdict(unittest.TestCase):
     def test_busy_refuses(self):
         with self.assertRaises(SystemExit) as cm:
             SL.targeted_verdict("@@BUSY CI runner job active;\n")
-        self.assertEqual(cm.exception.code, 5)
+        self.assertEqual(cm.exception.code, SL.INFRA_RC)
 
 
 class Run(unittest.TestCase):
