@@ -107,8 +107,17 @@ class StackAdmission(unittest.TestCase):
                       " ".join(SL.check_pr(7, dict(FACTS), metadata=True)))   # --land
         self.rows = GREEN
         self.assertEqual(SL.check_pr(7, dict(FACTS), metadata=True), [])
-        self.rows = [GREEN[0], (3, GREEN[1][1], "completed", "failure")]
+        self.rows = [(3, GREEN[0][1], "completed", "failure")]
         self.assertIn("failure", " ".join(SL.check_pr(7, dict(FACTS), metadata=True)))
+
+    def test_the_findings_context_is_read_only_by_the_land_time_gate_never_by_check_pr(self):
+        """#258: one findings verdict per land, the fresh run of `--findings-gate`; its context is never read here."""
+        self.rows = [GREEN[0]]                          # no findings check-run at all: still no problem from check_pr
+        self.assertEqual(SL.check_pr(7, dict(FACTS), metadata=True), [])
+        self.rows = [GREEN[0], (3, GREEN[1][1], "completed", "failure")]
+        self.assertEqual(SL.check_pr(7, dict(FACTS), metadata=True), [])
+        self.assertNotIn(SL.FINDINGS_CONTEXT, SL.metadata_contexts())
+        self.assertEqual(SL.metadata_contexts(), ("No commit trailers",))
 
 
 class BuildMetadata(unittest.TestCase):
@@ -122,7 +131,7 @@ class BuildMetadata(unittest.TestCase):
         SL.pr_facts = lambda n: self.facts
         SL.gh_api = lambda path, *x: self.calls.append((path,) + x) or (0, "basesha", "")
 
-    def test_ensures_land_next_then_dispatches_both_workflows_at_the_head(self):
+    def test_ensures_land_next_then_dispatches_the_metadata_workflow_at_the_head(self):
         self.assertEqual(SL.dispatch_metadata([(7, "h" * 40)], False), [])
         flat = [" ".join(c) for c in self.calls]
         self.assertTrue(any("--add-label land-next" in c for c in flat))
@@ -130,6 +139,7 @@ class BuildMetadata(unittest.TestCase):
             c = next(c for c in flat if f"{wf}/dispatches" in c)
             self.assertIn("ref=br", c); self.assertIn("inputs[pr_number]=7", c)
             self.assertIn("inputs[head_sha]=" + "h" * 40, c); self.assertIn("inputs[base_sha]=basesha", c)
+        self.assertFalse(any("pr-blocking-findings" in c for c in flat))     # #258: dispatched once, at --land
 
     def test_labelled_pr_is_not_relabelled_and_dry_run_posts_nothing(self):
         self.facts = dict(FACTS)

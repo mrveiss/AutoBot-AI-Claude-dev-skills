@@ -34,7 +34,9 @@
                                                pr-checks, findings-gate): land the others at their own heads,
                                                mark main untested; refused for a member that passes every gate
   --preflight                                  legacy per-PR gate (only meaningful with PR_COORDINATOR_PER_PR_CI=1)
-  stack-land --land ID                         (exit 75 = satellite workflows pending or unreadable: retry)
+  stack-land --land ID                         (exit 75 = satellite workflows pending or unreadable: retry;
+                                               exit 76 = refused for an INFRASTRUCTURE reason, the ledger, GitHub or
+                                               the stack lock was unavailable: retry, never mark the stack done)
   stack-land --land ID                         re-verify everything live, then merge the PRs in order (--admin, see
                                                land_one); a refusal names its gate, `land-next` stays on unmerged PRs
 Owner 2026-12-09 "CI only for PRs landing on main": no per-PR CI. Admission = open, non-draft, mergeable, no hold,
@@ -50,14 +52,59 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 (STATE/_scratch/repo, objects copied from the main checkout at clone time, #193); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
-import argparse, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex, signal, stat
-import shutil, subprocess, sys, tempfile, threading, time, uuid
-import urllib.parse
+import argparse, concurrent.futures, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shlex
+import shutil, signal, stat, subprocess, sys, tempfile, threading, time, uuid
+import traceback, urllib.parse
 from pathlib import Path
 
 def die(msg, rc=1):
     print(msg, file=sys.stderr)
-    raise SystemExit(rc)
+    exc = SystemExit(rc)
+    exc.msg = msg           # a worker thread's abort carries the reason itself (abort_of), not only an exit code
+    raise exc
+
+
+# Exit codes a caller (the landing loop) may act on without reading text: 4 = SETUP INFRA (pre-check host, scratch
+# repo), 75 = satellite workflows pending (EX_TEMPFAIL), 76 = a land/build refused for an INFRASTRUCTURE reason: the
+# ledger, GitHub or the stack lock was unavailable, so nothing was decided about the stack and it must be retried,
+# never marked done (#275). Every other non-zero code is a verdict or a refusal about the stack itself.
+INFRA_RC = 76
+
+
+# GitHub's own failure texts meaning "unavailable", not "this PR is refused": a rate limit, a 5xx, a dropped connection.
+# (pr_state.PRStateError carries only text; a typed `retryable` there would replace this match.)
+GITHUB_UNAVAILABLE_RE = re.compile(
+    r"rate limit|^gh api \S+ failed: .*?(?:HTTP 5\d\d|timed? ?out|connection (?:reset|refused)|unreachable)",
+    re.I | re.S)
+
+
+def infra_die(msg):
+    """A refusal caused by infrastructure, never by the stack: exits INFRA_RC with a non-empty reason."""
+    die(msg or "infrastructure unavailable (no detail given)", INFRA_RC)
+
+
+def ledger_errors():
+    """The exceptions that mean the shared ledger cannot be reached (redis' own; a refused or reset socket)."""
+    try:
+        import redis
+    except ImportError:
+        return (ConnectionError, TimeoutError)
+    # only the reachability classes: any other RedisError (a response or data error) is a bug to see, not "unavailable"
+    return (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, ConnectionError, TimeoutError)
+
+
+def ledger_probe():
+    """One PING before a build/land/split: an unreachable ledger is INFRA_RC, never an empty refusal (#275). The ix
+    helper that opens the connection exits with a TEXT code (`ix: redis-stack-server not found ...`) when it cannot
+    reach or start a ledger; that text becomes the reason."""
+    try:
+        pc()._redis().ping()
+    except SystemExit as e:
+        if isinstance(e.code, int):
+            raise
+        infra_die(f"ledger unavailable: {e.code}")
+    except ledger_errors() as e:
+        infra_die(f"ledger unavailable: {type(e).__name__}: {e}")
 
 
 def _env_number(kind, name, default, fallback=None):
@@ -560,7 +607,7 @@ def pr_facts(n):
     try:
         return ps.pr_record(REPO, n)
     except ps.PRStateError as e:
-        die(f"#{n}: {e}")
+        (infra_die if GITHUB_UNAVAILABLE_RE.search(str(e)) else die)(f"#{n}: {e}")
 
 
 def required_contexts():
@@ -607,14 +654,23 @@ def ci_run_ok(head):
     return bool(not rc and out)
 
 
-METADATA_WORKFLOWS = ("no-commit-trailers.yml", "pr-blocking-findings.yml")   # the per-PR metadata merge gates
+# The per-PR metadata gate that runs at --build and is READ at --land. pr-blocking-findings.yml is NOT here (#258): the
+# findings can change after the build, so the one verdict is the fresh run `pr-coordinator --findings-gate` makes at
+# land time (member_refusal); a build-time dispatch and a read of its context would be a second, staler copy of it.
+METADATA_WORKFLOWS = ("no-commit-trailers.yml",)
+FINDINGS_CONTEXT = "No open blocks-merge issues reference this PR"   # the check-run of pr-blocking-findings.yml
+
+
+def metadata_contexts():
+    """pr-coordinator's PREFLIGHT_EXTRA without the findings context: that one is judged at land time only."""
+    return tuple(c for c in pc().PREFLIGHT_EXTRA if c != FINDINGS_CONTEXT)
 
 
 def metadata_problems(head):
-    """Per-PR metadata contexts (pr-coordinator PREFLIGHT_EXTRA: no commit trailers, no open blocks-merge issues) not
-    green at this head. ONE implementation, pr-coordinator's preflight_failures (the same check the pre-flight gate
-    used); --build dispatches the two workflows, --land requires them green (owner 2026-12-09, stack runs only)."""
-    return pc().preflight_failures(check_rows(head), pc().PREFLIGHT_EXTRA)
+    """Per-PR metadata contexts (no commit trailers) not green at this head. ONE implementation, pr-coordinator's
+    preflight_failures (the same check the pre-flight gate used); --build dispatches METADATA_WORKFLOWS,
+    --land requires them green (owner 2026-12-09, stack runs only) and runs the findings gate itself (#258)."""
+    return pc().preflight_failures(check_rows(head), metadata_contexts())
 
 
 def check_pr(n, facts=None, metadata=False):
@@ -2053,25 +2109,6 @@ PRECHECK_SSH_CONNECT_TIMEOUT = env_int("PRECHECK_SSH_CONNECT_TIMEOUT", 15)   # s
 PRECHECK_GUARD_TIMEOUT = env_int("PRECHECK_GUARD_TIMEOUT", 60)   # seconds for the remote guard call
 PATH_RE = re.compile(r"[\w./@-]+\.(?:py|ts|vue|txt|json|ya?ml|md|sh)\b")
 
-# The audit step is the body of .github/workflows/_gate-api-wiring.yml "Run API wiring audit", with `python` = the venv.
-AUDIT_STEP = r'''
-mkdir -p data logs static config
-export PYTHONPATH="$PWD:$PWD/autobot-backend:${PYTHONPATH:-}"
-if python scripts/audit_api_wiring.py --dump-openapi openapi.json; then
-  SLM_ARGS=()
-  export PYTHONPATH="$PWD:$PWD/autobot-slm-backend:${PYTHONPATH:-}"
-  if "$SLM_PY" scripts/audit_api_wiring.py --dump-slm-openapi slm_openapi.json; then
-    SLM_ARGS=(--slm-openapi slm_openapi.json)
-  else echo "NOTE: SLM app build failed - auditing against autobot-backend routes only"; fi
-  python scripts/audit_api_wiring.py --openapi openapi.json "${SLM_ARGS[@]}" \
-    --baseline scripts/api_wiring_baseline.txt --dead-surface --fail-on-unwired
-else
-  echo "NOTE: app build failed - falling back to the static (heuristic) audit, as ci.yml does"
-  python scripts/audit_api_wiring.py
-fi
-'''
-
-
 _HOST = threading.local()      # the pre-check host this thread talks to; unset = the first configured one (#268)
 
 
@@ -2235,7 +2272,12 @@ NODE_WHEEL_BIN = "nodejs_wheel"          # the package whose bin/ directory hold
 NODE_WHEEL_TOOLS = ("node", "npm")       # linked into the PATH dir; npx and corepack are not needed by the tests
 NODE_BUILD_TIMEOUT = env_int("STACK_LAND_NODE_BUILD_TIMEOUT", 300)   # seconds: its OWN budget
 NODE_VENV_STEPS = 3   # `timeout -k` steps of the node build: venv, pip upgrade, the one install
-PRECHECK_SSH_SLACK = 1800 + NODE_BUILD_TIMEOUT   # seconds an ssh call may exceed its test budgets: setup + a cold node
+SERVICES_TIMEOUT = env_int("STACK_LAND_SERVICES_TIMEOUT", 240)    # seconds: pull + start, then the health wait, each
+# allowlist of image registries; "" = unpinned (only the characters of a host list survive into the remote script)
+SERVICES_REGISTRIES = re.sub(r"[^A-Za-z0-9_.:,-]", "", os.environ.get("STACK_LAND_SERVICES_REGISTRIES", ""))
+SERVICES_STALE_S = env_int("STACK_LAND_SERVICES_STALE_S", 21600)  # a labelled container older than this is swept
+# seconds an ssh call may exceed its test budgets: setup + a cold node + the service start and health waits
+PRECHECK_SSH_SLACK = 1800 + NODE_BUILD_TIMEOUT + 2 * SERVICES_TIMEOUT
 NODE_WHEEL_HASHES = (   # manylinux + musllinux, x86_64 + aarch64 (PyPI, nodejs-wheel-binaries 22.20.0)
     "b5c500aa4dc046333ecb0a80f183e069e5c30ce637f1c1a37166b2c0b642dc21",
     "7a2b0989194148f66e9295d8f11bc463bde02cbe276517f4d20a310fb84780ae",
@@ -2278,7 +2320,160 @@ fi
 """
 
 
-def venv_script(budget, slm_cond="true", py_cond="true"):
+# CI's service containers (#205, owner decision 2026-12-21): the pre-check starts throwaway containers for the
+# `services:` of the checkout's own ci.yml, so the python tests meet the same Redis CI gives them. Image, version, env
+# and health options are READ from the workflow at run time (never copied here), a CI step that exports the service's
+# host port into $GITHUB_ENV runs as written, and the containers are removed when the run ends. A host without a
+# container runtime is `@@SETUP no-container-runtime`, a named non-ejecting verdict, never a silent skip. Only health
+# options are passed through from the workflow: a PR-controlled ci.yml never chooses mounts, privileges or networks.
+SERVICES_WORKFLOW = ".github/workflows/ci.yml"
+SERVICES_PY = r"""import re, shlex, sys
+import yaml
+dest, path = sys.argv[1], sys.argv[2]
+REF = re.compile(r"\$\{\{\s*job\.services\.([\w-]+)\.ports\['(\d+)'\]\s*\}\}")
+PORT = re.compile(r"(\d+)(?::(\d+))?")
+HEALTH = re.compile(r"--health-(cmd|interval|timeout|retries|start-period|start-interval)$")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@-]*")
+REGISTRIES = [r for r in "@REGISTRIES@".split(",") if r]    # an allowlist of image registries; empty = no pin
+SELF_HOSTED = "runner.environment == 'self-hosted'"
+
+
+def refuse(why):
+    print("@@SETUP service-" + why)
+    sys.exit(3)
+
+
+def clean(text, what):
+    # args are NUL-delimited on disk; a line break or NUL in a PR-controlled value would be a second docker arg
+    if any(c in str(text) for c in "\n\r\0"):
+        refuse("definition-refused " + what + " (control character)")
+    return str(text)
+
+
+def image_ok(image):
+    head = image.split("/")[0]
+    registry = head if "/" in image and ("." in head or ":" in head or head == "localhost") else "docker.io"
+    return bool(IMAGE.fullmatch(image)) and (not REGISTRIES or registry in REGISTRIES)   # docker.io = implicit Hub
+
+
+def options(spec):
+    words, out, i = shlex.split(clean(spec.get("options") or "", "options")), [], 0
+    while i < len(words):
+        flag, _, val = words[i].partition("=")
+        if not HEALTH.match(flag):
+            refuse("option-refused " + flag)
+        out += [words[i]] if val else words[i:i + 2]
+        i += 1 if val else 2
+    return out
+
+
+def run_args(name, spec, ports):
+    if not NAME.fullmatch(clean(name, "name")) or not image_ok(clean(spec.get("image", ""), name)):
+        refuse("definition-refused " + name)
+    args = []
+    for k, v in (spec.get("env") or {}).items():
+        if "${{" in str(v):
+            print("@@WARN service %s env %s is an expression, not set" % (name, k))
+        else:
+            args += ["-e", "%s=%s" % (clean(k, name), clean(v, name))]
+    for p in ports:
+        args += ["-p", "127.0.0.1::%d" % p]
+    return args + options(spec) + [spec["image"]]
+
+
+def write(name, text):
+    with open("%s/%s" % (dest, name), "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def container_ports(spec):
+    return sorted({int(m.group(2) or m.group(1)) for p in spec.get("ports") or [] for m in PORT.finditer(str(p))})
+
+
+def port_steps(i, step):
+    binds = [(k, m.group(1), m.group(2)) for k, v in (step.get("env") or {}).items() for m in [REF.search(str(v))] if m]
+    run, cond = step.get("run") or "", str(step.get("if") or "")
+    if binds and "GITHUB_ENV" in run and cond in ("", SELF_HOSTED):
+        write("step-%s.sh" % i, run)
+        write("step-%s.bind" % i, "".join("%s\t%s\t%s\n" % b for b in binds))
+
+
+names = []
+for job in (yaml.safe_load(open(path, encoding="utf-8")).get("jobs") or {}).values():
+    services = job.get("services") or {}
+    for name, spec in services.items():
+        if name not in names:
+            names.append(name)
+            write("svc-%s.args" % name, "".join(a + "\0" for a in run_args(name, spec, container_ports(spec))))
+    for i, step in enumerate(job.get("steps") or [] if services else []):
+        port_steps("%s-%d" % (len(names), i), step)
+write("names", "".join(n + "\n" for n in names))
+"""
+
+SERVICES_SH = r"""SVT="${W##*/}"; SVD="$W.svc"
+svc_down() { local c
+  for c in $(docker ps -aq --filter "label=stack-land-svc=$SVT" 2>/dev/null); do
+    docker rm -f -v "$c" >/dev/null 2>&1; done
+  rm -rf "$SVD"; }
+svc_sweep() { local c at now; now=$(date +%s)
+  for c in $(docker ps -aq --filter label=stack-land-svc-at 2>/dev/null); do
+    at=$(docker inspect -f '{{index .Config.Labels "stack-land-svc-at"}}' "$c" 2>/dev/null)
+    [ "${at:-$now}" -lt $((now-@STALE@)) ] && docker rm -f -v "$c" >/dev/null 2>&1; done; return 0; }
+svc_ready() { local t=$((SECONDS+@TIMEOUT@)) h
+  while [ "$SECONDS" -lt "$t" ]; do
+    h=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
+      "$SVT-$1" 2>/dev/null)
+    case "$h" in healthy|running) return 0;; unhealthy|exited|dead) return 1;; esac; sleep 1; done; return 1; }
+svc_start() { local A=()
+  mapfile -d '' -t A <"$SVD/svc-$1.args"
+  timeout -k @GRACE@ @TIMEOUT@ docker run -d --name "$SVT-$1" --label "stack-land-svc=$SVT" \
+    --label "stack-land-svc-at=$(date +%s)" "${A[@]}" >/dev/null 2>"$SVD/err" </dev/null \
+    || { echo "@@SETUP service-start-failed $1: $(tail -n 1 "$SVD/err" | cut -c1-160)"; exit 3; }
+  svc_ready "$1" || { echo "@@SETUP service-unhealthy $1"; exit 3; }; }
+svc_port_step() { local s="$1" var n p hp   # CI's own step, with the service's host port bound as CI's expression says
+  ( while IFS=$'\t' read -r var n p; do
+      hp=$(docker port "$SVT-$n" "$p/tcp" 2>/dev/null | head -n 1); hp=${hp##*:}
+      [ -n "$hp" ] || { echo "no host port for service $n:$p"; exit 3; }
+      export "$var=$hp"; done <"${s%.sh}.bind"
+    export GITHUB_ENV="$SVD/gh.env"; cd "$W" \
+      && timeout -k @GRACE@ @TIMEOUT@ bash -eo pipefail "$s" ) >"$SVD/step.log" 2>&1 \
+    || { echo "@@SETUP service-step-failed: $(tail -n 1 "$SVD/step.log" | cut -c1-160)"; exit 3; }; }
+svc_env() { local s k v; : >"$SVD/gh.env"
+  for s in "$SVD"/step-*.sh; do [ -e "$s" ] && svc_port_step "$s"; done
+  while IFS='=' read -r k v; do case "$k" in ""|*[!A-Za-z0-9_]*|[0-9]*) continue;; esac; export "$k=$v"
+  done <"$SVD/gh.env"; }
+svc_up() { local n rc; rm -rf "$SVD"; mkdir -p "$SVD"
+  python - "$SVD" @WORKFLOW@ <<'SVCPY'
+@PY@
+SVCPY
+  rc=$?; [ "$rc" -eq 0 ] || { [ "$rc" -eq 3 ] || echo "@@SETUP service-definition-failed"; exit 3; }
+  [ -s "$SVD/names" ] || return 0          # this CI defines no service containers
+  { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; } \
+    || { echo "@@SETUP no-container-runtime"; exit 3; }
+  svc_sweep
+  while read -r n; do svc_start "$n"; done <"$SVD/names"
+  svc_env; echo "@@SERVICES $(tr '\n' ' ' <"$SVD/names")"; }
+"""
+
+
+def services_script(py_cond="true", wanted=True):
+    """Remote: start CI's service containers (SERVICES_SH) when the python tests will run (`py_cond`); nothing when the
+    run is not a python-suite one (`wanted` False: the short-check, which CI runs without services)."""
+    if not wanted:
+        return ""
+    body = SERVICES_SH
+    body = body.replace("@PY@", SERVICES_PY.rstrip("\n"))     # first: its own @REGISTRIES@ is filled below
+    for k, v in {"@STALE@": str(SERVICES_STALE_S), "@TIMEOUT@": str(SERVICES_TIMEOUT), "@GRACE@": str(VENV_KILL_GRACE),
+                 "@WORKFLOW@": shlex.quote(SERVICES_WORKFLOW), "@REGISTRIES@": SERVICES_REGISTRIES}.items():
+        body = body.replace(k, v)
+    return body + (f"if {py_cond}; then svc_up; fi\n" if py_cond != "true" else "svc_up\n")
+
+
+SVC_STUB = "svc_down() { :; }\n"     # replaced by SERVICES_SH once the services exist; the EXIT traps always call it
+
+
+def venv_script(budget, slm_cond="true", py_cond="true", services=True):
     """Remote shell (VENV_SH): the backend venv, and the SLM venv when `slm_cond` (a shell test) holds, each keyed on
     the requirement files of the CURRENT checkout (cwd) plus the chosen interpreter's `-V` (PYSEL_SH), as
     setup-python-suite hashes them (#200).
@@ -2301,16 +2496,16 @@ def venv_script(budget, slm_cond="true", py_cond="true"):
         par = par.replace(k, v)
     if py_cond != "true":   # no pytest file selected: the node the python tests shell out to is not needed either
         par = f"if {py_cond}; then\n{par}fi\n"
-    return PYSEL_SH + out + par
+    return PYSEL_SH + out + par + services_script(py_cond, services)
 
 
-def precheck_setup_script(ref, tag, slm_cond="true"):
+def precheck_setup_script(ref, tag, slm_cond="true", services=True):
     """Remote part 1: a FULL-HISTORY clone of <ref> from a cached mirror (never git archive: the ratchets need
     merge-base and git ls-files, #102), then the venv cached by a hash of the requirement files."""
     q = shlex.quote
     return f"set -u\nrenice -n {PRECHECK_NICE} $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/{tag}"; {bt_sh()}M="$R/mirror.git"; mkdir -p "$R/work" "$R/venvs"
-{evidence_sweep_script()}trap 'rm -rf "$W" "$BT" "$W.sc.sh" "$W.sc.log"' EXIT
+{evidence_sweep_script()}{SVC_STUB}trap 'svc_down; rm -rf "$W" "$BT" "$W.sc.sh" "$W.sc.log"' EXIT
 [ -d "$M" ] || git clone -q --mirror https://github.com/{REPO}.git "$M" \
   || {{ echo "@@SETUP mirror clone failed"; exit 3; }}
 git -C "$M" fetch -q --prune origin '+refs/heads/*:refs/heads/*' || {{ echo "@@SETUP fetch failed"; exit 3; }}
@@ -2318,7 +2513,7 @@ git clone -q "$M" "$W" && cd "$W" || {{ echo "@@SETUP clone of the mirror failed
 git checkout -q --detach "$(git rev-parse --verify -q origin/{q(ref)} || git rev-parse --verify {q(ref)}^{{commit}})" \\
   || {{ echo "@@SETUP ref {q(ref)} not found"; exit 3; }}
 echo "@@REF $(git rev-parse HEAD)"
-{venv_script(PRECHECK_TIMEOUT, slm_cond)}'''
+{venv_script(PRECHECK_TIMEOUT, slm_cond, services=services)}'''
 
 
 def fblk_function(members=1):
@@ -2354,14 +2549,14 @@ def precheck_run_script(members=1, base=""):
     """Remote part 2: repo_tests AND the api-wiring audit, BOTH always run to completion (no -x, owner: every
     failure in one run). xdist when the venv has it."""
     t = PRECHECK_TIMEOUT
-    return fblk_function(members) + ratchet_base_export(base) + f'''E="$R/evidence/${{W##*/}}"
+    return fblk_function(members) + ratchet_base_export(base) + audit_extract_script() + f'''E="$R/evidence/${{W##*/}}"
 N=""; python -c 'import xdist' 2>/dev/null && N="-n $((($(nproc)+1)/2))"; S=$SECONDS
 timeout {t} nice -n {PRECHECK_NICE} python -m pytest repo_tests -q -p no:cacheprovider --basetemp="$BT" \\
   -rfE $N >"$W.pytest.log" 2>&1; P=$?
 echo "@@PYTEST rc=$P seconds=$((SECONDS-S)) xdist=${{N:-no}}"
 grep -E '^(FAILED|ERROR) ' "$W.pytest.log" | sed 's/^/@@FAIL /'
 tail -n {PRECHECK_TAIL} "$W.pytest.log" | sed 's/^/@@PTAIL /'; S=$SECONDS
-( {AUDIT_STEP} ) >"$W.audit.log" 2>&1 ; A=$?
+{audit_run_script()}
 echo "@@AUDIT rc=$A seconds=$((SECONDS-S))"; tail -n {PRECHECK_TAIL} "$W.audit.log" | sed 's/^/@@ATAIL /'
 if [ $P -ne 0 ] || [ $A -ne 0 ]; then
   mkdir -p "$E" && mv -f "$W.pytest.log" "$W.audit.log" "$E/" && echo "@@EVID $E" \\
@@ -2387,16 +2582,37 @@ def parse_precheck(out):
             "npmfail": tag("NPMFAIL")}
 
 
+def own_start(base, head):
+    """The commit a member's OWN changes start at (#263). A member that was synced at build merged main in AFTER the
+    recorded `base` was read, so a diff from `base` would list main's content as the member's own and hold back
+    members that touch nothing a culprit touches. The start is the merge base with the CURRENT origin/main; a member
+    already on main (its head an ancestor) keeps the recorded base."""
+    rc, _, err = git("merge-base", "--is-ancestor", head, "origin/main")
+    if rc == 0:
+        return base
+    if rc != 1:
+        die(f"cannot tell whether {head[:9]} is on main: {err[:120]}")
+    rc, out, err = git("merge-base", head, "origin/main")
+    if rc:
+        die(f"cannot find the merge base of {head[:9]} with main: {err[:120]}")
+    return out.strip()
+
+
 def member_files(st):
-    """{pr: set(files the member changes vs the recorded main base)} from the scratch clone (three-dot diff,
+    """{pr: set(files the member itself changes)} from the scratch clone (three-dot diff from own_start,
     `--no-renames`: a rename names BOTH paths). A failed diff is a die, never a silent empty set. The head is the
     RECORDED one the stack was tested at: every landing gate (head-moved) refuses a member whose head moved since, so
     an overlap read at the recorded head is the overlap of what actually merges."""
     out = {}
+    try:
+        fetch_main_once()       # own_start merge-bases against origin/main: it must be current (once per planning pass)
+    except OSError as e:
+        die(f"cannot read member files: {e}")
     for s in st.get("prs", []):
-        rc, text, err = git("diff", "--no-renames", "--name-only", f"{st['base']}...{s['head']}")
+        start = own_start(st["base"], s["head"])
+        rc, text, err = git("diff", "--no-renames", "--name-only", f"{start}...{s['head']}")
         if rc:
-            die(f"cannot read #{s['pr']}'s changed files ({st['base'][:9]}...{s['head'][:9]}): {err[:120]}")
+            die(f"cannot read #{s['pr']}'s changed files ({start[:9]}...{s['head'][:9]}): {err[:120]}")
         out[s["pr"]] = set(text.split())
     return out
 
@@ -2409,7 +2625,7 @@ def parse_churn(name_status):
 def member_churn(st):
     """[pr] of the members that add, delete or rename files vs the recorded base (they change a population count)."""
     return [s["pr"] for s in st.get("prs", [])
-            if parse_churn(git("diff", "--name-status", f"{st['base']}...{s['head']}")[1])]
+            if parse_churn(git("diff", "--name-status", f"{own_start(st['base'], s['head'])}...{s['head']}")[1])]
 
 
 def attribute(res, files_by_pr, with_blocks=False, tree=None):
@@ -2620,7 +2836,8 @@ def run_precheck(ref, st=None, short=False):
     base = (st or {}).get("diff_base") or (st or {}).get("base", "")
     run = short_check_run_script(base, members) if short else precheck_run_script(members, base)
     try:
-        rc, out = ssh_run(precheck_setup_script(ref, tag) + run, PRECHECK_TIMEOUT * 2 + PRECHECK_SSH_SLACK)
+        setup = precheck_setup_script(ref, tag, services=not short)
+        rc, out = ssh_run(setup + run, PRECHECK_TIMEOUT * 2 + PRECHECK_SSH_SLACK)
     except subprocess.TimeoutExpired:
         precheck_unreachable("the pre-check timed out")
     res = parse_precheck(out)
@@ -2640,8 +2857,10 @@ def run_precheck(ref, st=None, short=False):
 
 
 def refuse_busy(why):
-    die("PRECHECK REFUSED: the pre-check host is at its hardware limit (" + why.strip() + "). Nothing dispatched. "
-        "Retry later, or drop --precheck to dispatch WITHOUT the pre-check.", 5)
+    """A host at its hardware limit is no verdict on a member: INFRA_RC (retryable), at the start of a run and when a
+    worker meets it partway through a pre-check alike."""
+    infra_die("PRECHECK REFUSED: the pre-check host is at its hardware limit (" + why.strip() + "). Nothing "
+              "dispatched. Retry later, or drop --precheck to dispatch WITHOUT the pre-check.")
 
 
 def precheck_reachable():
@@ -2672,14 +2891,39 @@ def cmd_precheck_only(ref):
 SHORT_CHECK_WORKFLOW = ".github/workflows/ci.yml"
 SHORT_CHECK_JOB = "short-check"
 SHORT_CHECK_STEP = "Fast guards"
-# job keys sit at indent 2, steps at `    - `, a step's `run: |` at indent 6, its body at indent >= 8 (dedented by 8).
-SHORT_CHECK_AWK = r'''/^  [A-Za-z0-9_-]+:[[:space:]]*$/ { injob = ($1 == job ":"); instep = 0; inrun = 0; next }
-injob && /^    - / { q = "[\"\047]?"   # an optionally quoted step name
-        instep = ($0 ~ ("^    - name: " q step q "[[:space:]]*(#.*)?$")); inrun = 0; next }
-injob && instep && /^      run: [|>][-+]?[[:space:]]*$/ { inrun = 1; next }
+# job keys sit at indent 2; a step is a `- ` list item at any indent, its `run: |` one level in and its body deeper
+# than that key (dedented by the key's indent + 2). ONE extractor for every workflow step the pre-check runs verbatim.
+STEP_BODY_AWK = r'''/^  [A-Za-z0-9_-]+:[[:space:]]*$/ { injob = ($1 == job ":"); instep = 0; inrun = 0; next }
 inrun { if ($0 ~ /^[[:space:]]*$/) { print ""; next }
-        if ($0 ~ /^        /) { sub(/^        /, ""); print; next }
-        inrun = 0 }'''
+        match($0, /^ +/)
+        if (RSTART && RLENGTH >= ind) { print substr($0, ind + 1); next }
+        inrun = 0 }
+injob && /^ +- / { q = "[\"\047]?"   # an optionally quoted step name
+        instep = ($0 ~ ("^ +- name: " q step q "[[:space:]]*(#.*)?$")); inrun = 0; next }
+injob && instep && /^ +run: [|>][-+]?[[:space:]]*$/ { match($0, /^ +/); ind = RLENGTH + 2; inrun = 1; next }'''
+# The api-wiring audit is the body of _gate-api-wiring.yml's "Run API wiring audit" step, read from the checkout under
+# test at run time (#258: no copy to drift). The pre-check keeps the SLM app in its own keyed venv, so its dump
+# (the one call carrying SLM_DUMP_FLAG) runs on $SLM_PY; every other `python` is the backend venv's, as in CI.
+AUDIT_WORKFLOW = ".github/workflows/_gate-api-wiring.yml"
+AUDIT_JOB = "audit"
+AUDIT_STEP_NAME = "Run API wiring audit"
+SLM_DUMP_FLAG = "--dump-slm-openapi"
+
+
+def audit_extract_script():
+    """Remote: the audit step's body into $AS, or a SETUP failure (exit 3) when the workflow has no such step."""
+    q = shlex.quote
+    return f'''AS="$W.audit.sh"
+awk -v job={q(AUDIT_JOB)} -v step={q(AUDIT_STEP_NAME)} {q(STEP_BODY_AWK)} {q(AUDIT_WORKFLOW)} >"$AS"
+grep -q '[^[:space:]]' "$AS" \\
+  || {{ echo "@@SETUP no run body for step '{AUDIT_STEP_NAME}' of job {AUDIT_JOB}"; exit 3; }}
+'''
+
+
+def audit_run_script():
+    """Remote: run the extracted audit body in a subshell with errexit (CI's `bash -e`), the SLM dump on $SLM_PY."""
+    shim = f'python() {{ case "$*" in *{SLM_DUMP_FLAG}*) "$SLM_PY" "$@";; *) command python "$@";; esac; }}'
+    return f'( set -e; {shim}; . "$AS" ) >"$W.audit.log" 2>&1 ; A=$?; rm -f "$AS"'
 
 
 def short_check_run_script(base, members=1):
@@ -2690,7 +2934,7 @@ def short_check_run_script(base, members=1):
     The rc/@@FAIL/@@PTAIL/@@FBLK markers match run_precheck's, so parse and eject are shared."""
     q = shlex.quote
     return fblk_function(members) + f'''E="$R/evidence/${{W##*/}}"; S=$SECONDS; SC="$W.sc.sh"
-awk -v job={q(SHORT_CHECK_JOB)} -v step={q(SHORT_CHECK_STEP)} '{SHORT_CHECK_AWK}' {q(SHORT_CHECK_WORKFLOW)} >"$SC"
+awk -v job={q(SHORT_CHECK_JOB)} -v step={q(SHORT_CHECK_STEP)} '{STEP_BODY_AWK}' {q(SHORT_CHECK_WORKFLOW)} >"$SC"
 grep -q '[^[:space:]]' "$SC" \\
   || {{ echo "@@SETUP no run body for step '{SHORT_CHECK_STEP}' of job {SHORT_CHECK_JOB}"; exit 3; }}
 echo "@@SC lines=$(wc -l <"$SC")"; mkdir -p "$BT"
@@ -3191,7 +3435,8 @@ TARGETED_SSH_MARGIN = env_int("STACK_LAND_TARGETED_SSH_MARGIN", 60)   # seconds 
 TARGETED_SSH_BASE = -(-(VENV_BUILD_TIMEOUT + TARGETED_OVERHEAD + TARGETED_SSH_MARGIN) // 100) * 100
 # seconds the ssh call may exceed TARGETED_TIMEOUT: the setup, a cold node build, a cold npm ci, vitest's own clock
 TARGETED_SSH_SLACK = (TARGETED_SSH_BASE + NODE_BUILD_TIMEOUT + TARGETED_FE_NODE_TIMEOUT
-                      + TARGETED_FE_EXTRACT_TIMEOUT + TARGETED_FE_INSTALL_TIMEOUT + TARGETED_FE_TIMEOUT)
+                      + TARGETED_FE_EXTRACT_TIMEOUT + TARGETED_FE_INSTALL_TIMEOUT + TARGETED_FE_TIMEOUT
+                      + 2 * SERVICES_TIMEOUT)
 
 
 def env_minutes(name, default, floor):
@@ -3773,7 +4018,7 @@ def targeted_script(n, cands, tag, merge_sha, head_sha, fe_changed=(), refs=((),
     py_cond = TARGETED_PY_COND if fe_changed else "true"
     return f"set -u\nrenice -n {PRECHECK_NICE} $$ >/dev/null 2>&1\n" + guard_script() + f'''R="$HOME/{PRECHECK_ROOT}"
 W="$R/work/targeted-{tag}"; {bt_sh()}M="$R/mirror.git"; export PYTHONDONTWRITEBYTECODE=1
-{evidence_sweep_script()}cleanup() {{ rm -rf "$BT"{fe_cleanup};
+{evidence_sweep_script()}{SVC_STUB}cleanup() {{ svc_down; rm -rf "$BT"{fe_cleanup};
   if [ -d "$W" ]; then git -C "$M" worktree remove "$W" >/dev/null 2>&1 || echo "@@DIRTY $W"; fi
   git -C "$M" worktree prune >/dev/null 2>&1; }}
 trap cleanup EXIT
@@ -3837,12 +4082,12 @@ def check_targeted_budget():
     download base is validated here too (once per run, before anything is sent to the host)."""
     fe_node_dist()
     if (VENV_BUILD_TIMEOUT + NODE_BUILD_TIMEOUT + TARGETED_FE_NODE_TIMEOUT + TARGETED_FE_EXTRACT_TIMEOUT
-            + TARGETED_FE_INSTALL_TIMEOUT + TARGETED_FE_TIMEOUT + TARGETED_OVERHEAD
+            + TARGETED_FE_INSTALL_TIMEOUT + TARGETED_FE_TIMEOUT + TARGETED_OVERHEAD + 2 * SERVICES_TIMEOUT
             + TARGETED_SSH_MARGIN > TARGETED_SSH_SLACK):
         die(f"STACK_LAND_VENV_BUILD_TIMEOUT={VENV_BUILD_TIMEOUT} + node {NODE_BUILD_TIMEOUT}s "
             f"+ fe node {TARGETED_FE_NODE_TIMEOUT}s + extract {TARGETED_FE_EXTRACT_TIMEOUT}s "
             f"+ npm ci {TARGETED_FE_INSTALL_TIMEOUT}s "
-            f"+ vitest {TARGETED_FE_TIMEOUT}s "
+            f"+ vitest {TARGETED_FE_TIMEOUT}s + services 2x{SERVICES_TIMEOUT}s "
             f"+ {TARGETED_OVERHEAD}s overhead (fetches, kill grace) + {TARGETED_SSH_MARGIN}s margin "
             f"exceeds the {TARGETED_SSH_SLACK}s ssh slack over STACK_LAND_TARGETED_TIMEOUT", 2)
 
@@ -4010,9 +4255,9 @@ def guard_one():
 
 
 def abort_of(e):
-    """(exit code, text) of what stopped a worker: a die's SystemExit keeps its code (its text is already printed)."""
+    """(exit code, text) of what stopped a worker: a die's SystemExit keeps its code and carries its message (#275)."""
     if isinstance(e, SystemExit):
-        return (e.code if isinstance(e.code, int) and e.code else 1), f"exit code {e.code}"
+        return (e.code if isinstance(e.code, int) and e.code else 1), getattr(e, "msg", None) or f"exit code {e.code}"
     return 1, f"{type(e).__name__}: {e}"
 
 
@@ -4020,6 +4265,8 @@ def raise_aborted(aborts, unfinished):
     """Leave the pre-check with the first abort's code; every member without a verdict is named (a refusal)."""
     n, code, msg = sorted(aborts)[0]
     print(f"PRECHECK ABORTED at #{n}: {scrub(msg)}; members without a verdict: {unfinished}", file=sys.stderr)
+    if code == INFRA_RC:
+        print(f"PRECHECK ABORT is infrastructure ({INFRA_RC}), not a member failure: retry", file=sys.stderr)
     raise SystemExit(code)
 
 
@@ -4617,17 +4864,18 @@ def member_gates(st, only=None, reconcile=True, green=False):
         reconcile_merged(st)
     live = live_main()
     if not live:
-        die("refused by gate main-tip-unreadable: main tip unreadable; re-run --land")
+        infra_die("refused by gate main-tip-unreadable: main tip unreadable; re-run --land")
     resumed = bool(st.get("landed")) and live == st.get("expected_main")
     require_main_at_base(st, live, resumed)
     had = {}
-    for s in st["prs"]:
-        if s["pr"] in st.get("landed", []) or (only is not None and s["pr"] not in only):
-            continue   # resume after a partial landing: this one is already on main (or not part of this landing)
-        gate, why, f, _ = member_refusal(s, green=True) if green else member_refusal(s)
+    members = [s for s in st["prs"] if s["pr"] not in st.get("landed", []) and (only is None or s["pr"] in only)]
+    early = {s["pr"]: earlier_refusal(s, green) for s in members}      # a member failing these needs no findings wait
+    findings = findings_gates([n for n, e in early.items() if not e[0]])   # one overlapping wait for the stack (#176)
+    for s in members:       # a landed member is already on main; one outside `only` is not part of this landing
+        gate, why, f, transient = member_refusal(s, green=green, findings=findings, early=early[s["pr"]])
         if gate:
             try:
-                die(f"refused by gate {gate}: {why}")
+                die(f"refused by gate {gate}: {why}", INFRA_RC if transient else 1)
             except SystemExit as e:
                 e.refused = s["pr"] if only is None else None      # refusal_hint reads it (a plain --land only)
                 raise
@@ -4796,12 +5044,25 @@ def reason_is_verdict(why):
     return why.startswith("metadata checks at head:") and ":failure" in why
 
 
-def member_refusal(s, green=False):
-    """(gate, why, facts, transient) of the first per-member land gate PR `s` fails right now (head-moved, pr-checks,
-    findings-gate), gate None when it passes them all. `transient`: the failure is no gate verdict (the findings gate
-    errored, timed out or could not run; mergeability still UNKNOWN), so it must never justify an eject. The ONE
-    per-member gate, shared by --land and --without. `green` (#259): the stack run is green at this member's head, so
-    its `ci-red` label is stale and is not a refusal."""
+def findings_gates(prs):
+    """{pr: (rc, output)} of `pr-coordinator --findings-gate` for every PR in `prs`, run at once: each waits on its own
+    workflow run, so the waits overlap instead of adding up one PR after another (#176)."""
+    coordinator = pc()      # loaded here, once: the workers must not race the lazy import
+    def one(n):
+        try:
+            return n, coordinator.sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n), timeout=GH_STEP_TIMEOUT)
+        except Exception as e:       # one member's failure must not hide the others' verdicts: the caller re-raises it
+            return n, e
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(prs))) as ex:
+        return dict(ex.map(one, prs))
+
+
+_UNSET = object()
+
+
+def earlier_refusal(s, green=False):
+    """(gate, why, facts, transient) of the per-member gates that run BEFORE the findings gate (head-moved, pr-checks),
+    or (None, "", facts, False) when the member passes both."""
     n, f = s["pr"], pr_facts(s["pr"])
     if f["headRefOid"] != s["head"]:
         return "head-moved", f"#{n} head moved {s['head'][:9]} -> {f['headRefOid'][:9]}", f, False
@@ -4810,7 +5071,23 @@ def member_refusal(s, green=False):
         why = [w for w in why if not w.startswith(RED_LABEL)]
     if why:
         return "pr-checks", f"#{n}: " + "; ".join(why), f, not any(reason_is_verdict(w) for w in why)
-    rc, out, _ = pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n), timeout=GH_STEP_TIMEOUT)
+    return None, "", f, False
+
+
+def member_refusal(s, green=False, findings=None, early=_UNSET):
+    """(gate, why, facts, transient) of the first per-member land gate PR `s` fails right now (head-moved, pr-checks,
+    findings-gate), gate None when it passes them all. `transient`: the failure is no gate verdict (the findings gate
+    errored, timed out or could not run; mergeability still UNKNOWN), so it must never justify an eject. The ONE
+    per-member gate, shared by --land and --without. `green` (#259): the stack run is green at this member's head, so
+    its `ci-red` label is stale and is not a refusal."""
+    n = s["pr"]
+    gate, why, f, transient = earlier_refusal(s, green) if early is _UNSET else early
+    if gate:
+        return gate, why, f, transient
+    got = (findings or {}).get(n)
+    if isinstance(got, Exception):
+        raise got                    # the member's own failure, raised where its verdict is read: in member order
+    rc, out, _ = got or pc().sh_rc(str(S / "pr-coordinator"), "--findings-gate", str(n), timeout=GH_STEP_TIMEOUT)
     if rc not in (0, 3):
         return "findings-gate", f"#{n}: {out[:200]}", f, rc != 1 or not FINDINGS_VERDICT_RE.search(out)
     return None, "", f, False
@@ -5194,7 +5471,8 @@ def land_one(st, s, tree_check=True):
     try:
         why = merge_refusal(s, expected) or regen_land_sync(st, s, expected) or merge_pr(n, s["head"])
     except subprocess.TimeoutExpired as e:
-        return f"#{n} refused by gate step-timeout: {step_timeout_msg(e)}; check #{n} on GitHub before re-running"
+        return InfraProblem(f"#{n} refused by gate step-timeout: {step_timeout_msg(e)}; "
+                            f"check #{n} on GitHub before re-running")
     if why:
         return why
     st["landed"].append(n)                  # merged on GitHub NOW: nothing after this may re-label it as unmerged
@@ -5207,9 +5485,14 @@ def land_one(st, s, tree_check=True):
     except subprocess.TimeoutExpired as e:
         st["expected_main_stale"] = True
         save(st)
-        return f"#{n} merged (recorded), then a step timed out: {step_timeout_msg(e)}; re-run --land to reconcile"
+        return InfraProblem(f"#{n} merged (recorded), then a step timed out: {step_timeout_msg(e)}; "
+                            "re-run --land to reconcile")
     say(f"merged #{n} ({st['expected_main'][:9]})")
     return why
+
+
+class InfraProblem(str):
+    """A land_one problem caused by infrastructure (a timed-out step), not by the stack: --land then exits INFRA_RC."""
 
 
 def land_report(st, problem, restored=(), failed=(), warn=(), slow=()):
@@ -5224,7 +5507,7 @@ def land_report(st, problem, restored=(), failed=(), warn=(), slow=()):
     if problem:
         print(f"STOPPED: {problem}\nlabel `{SLOT_LABEL}` restored on {list(restored)}; merged PRs lose it by "
               "merging. Fix the refusal, then re-run --land (rebuild if main moved).")
-        return 1
+        return INFRA_RC if isinstance(problem, InfraProblem) else 1
     return 1 if failed or warn else 0
 
 
@@ -5327,7 +5610,7 @@ def land_gates(st):
             red = concl if status == "completed" and concl in RED_CONCLUSIONS else None
             return red, ([] if red else land_preconditions(st))
     except subprocess.TimeoutExpired as e:
-        die(f"refused by gate step-timeout: {step_timeout_msg(e)}; nothing merged")
+        infra_die(f"refused by gate step-timeout: {step_timeout_msg(e)}; nothing merged")
 
 
 def freeze_heads(st, had):
@@ -6903,7 +7186,12 @@ def main():
     try:
         return dispatch(ap, ap.parse_args())
     except subprocess.TimeoutExpired as e:    # a bounded step outside --land's own handling: named, not a traceback
-        die(f"stack-land: step timed out: {step_timeout_msg(e)}")
+        infra_die(f"stack-land: step timed out: {step_timeout_msg(e)}")
+    except ledger_errors() as e:              # the ledger dropped mid-run: retry, never a verdict (#275)
+        infra_die(f"stack-land: ledger unavailable: {type(e).__name__}: {e}")
+    except Exception:                         # an uncaught bug is no verdict on the stack: INFRA_RC, with the traceback
+        traceback.print_exc()
+        infra_die("stack-land: uncaught error (traceback above); nothing was decided about the stack")
 
 
 def end_planning_pass():
@@ -6932,7 +7220,7 @@ def plan_build_pass(a):
         print("WARNING: --rebuild-red only applies with --build; ignored", file=sys.stderr)
     running = inflight_stacks()
     if a.build and (why := slot_refusal([st["id"] for st in running])):
-        die(why)
+        infra_die(why)       # every concurrent-stack slot is taken: a later tick retries, it is no verdict on the PRs
     pending = red_pending_stacks()           # concluded red, partial land not yet attempted: members stay deferred
     beside = inflight_members([st for st in running if st["id"] != a.on]) + inflight_members(pending, red=True)
     if a.plan:
@@ -6975,6 +7263,19 @@ def land_variant(a):
     return cmd_land_partial(a.land)
 
 
+def take_lock(a):
+    """The stack lock for --build / --land / --split (None for the rest), then one ledger PING: both unavailable are
+    INFRA_RC, never a refusal about the stack."""
+    if not (a.build or a.land or a.split):
+        return None
+    lock = try_lock()
+    if lock is None:
+        infra_die("stack lock held by another build/land/split; retry when it finishes")
+    _LOCK_HELD.append(1)
+    ledger_probe()
+    return lock
+
+
 def dispatch(ap, a):
     if not (a.plan or a.build or a.status or a.land or a.split or a.precheck_only or a.precheck_targeted):
         ap.error("one of --plan --build --status --land --split --precheck-only --precheck-targeted is required")
@@ -6990,12 +7291,7 @@ def dispatch(ap, a):
     if a.preflight:
         pc().PREFLIGHT = True
     STATE.mkdir(parents=True, exist_ok=True)
-    needs_lock = a.build or a.land or a.split
-    lock = try_lock() if needs_lock else None   # kept open for the whole command: closing it releases the lock
-    if needs_lock and lock is None:
-        die("stack lock held by another build/land/split; retry when it finishes")
-    if lock is not None:
-        _LOCK_HELD.append(1)
+    lock = take_lock(a)    # kept open for the whole command: closing it releases the lock
     if a.precheck_only:
         return cmd_precheck_only(a.precheck_only)
     if a.plan or a.build:

@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""stack-retire ID REASON -- retire one stack (delete its stack/<id> branches, end its evidence) under the stack lock.
+
+The landing loop uses it for a green stack that can never land as built (main moved under it): its PRs are then rebuilt
+by the next fill. Loads the stack-land beside this script (or LANDING_LOOP_STACK_LAND) as a module, nothing copied.
+Exit 0 = retired; 1 = not retired (the stack lock is held by a build/land/split, or the stack is unknown): retry later.
+"""
+import importlib.machinery, importlib.util, os, sys
+from pathlib import Path
+
+
+def load_stack_land():
+    path = os.environ.get("LANDING_LOOP_STACK_LAND") or str(Path(__file__).resolve().parent / "stack-land")
+    loader = importlib.machinery.SourceFileLoader("stack_land_for_retire", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_for_retire", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def retire(sl, sid, reason):
+    """True when the stack was retired; False when the lock was held (retire_under_lock skipped it)."""
+    retired = []
+
+    def go():
+        st = sl.load(sid)
+        warn = sl.retire_stack(st, {st["branch"]: st["tip"]}, reason)
+        for w in warn:
+            print(f"warn: {w}", file=sys.stderr)
+        retired.append(True)
+
+    sl.retire_under_lock(go)
+    return bool(retired)
+
+
+def main(argv):
+    if len(argv) != 2:
+        print("usage: stack-retire ID REASON", file=sys.stderr)
+        return 2
+    if retire(load_stack_land(), argv[0], argv[1]):
+        print(f"retired {argv[0]}")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

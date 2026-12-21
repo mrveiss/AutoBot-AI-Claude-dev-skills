@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# ledger-tunnel -- forward the coordinator host's ledger socket to the CI host (same path) so stack-land there shares
+# ONE ledger. ONE connection attempt per run: the supervisor restarts it (systemd --user, scripts/systemd/
+# ledger-tunnel@.service: Restart=always, started at login), so a dead tunnel never outlives its supervisor (#275).
+#
+# Environment (nothing about a host or an account lives in this repo):
+#   LEDGER_TUNNEL_TARGET   required: ssh destination of the CI host, user@host
+#   LEDGER_TUNNEL_KEY      ssh identity file (default: ssh's own choice)
+#   LEDGER_TUNNEL_SOCKET   required: absolute ledger socket path, the same on both ends (never derived from $HOME: it
+#                          would expand on THIS host and name a path that is wrong on the far one)
+set -u
+target="${LEDGER_TUNNEL_TARGET:?LEDGER_TUNNEL_TARGET is not set (user@host of the CI host)}"
+sock="${LEDGER_TUNNEL_SOCKET:?LEDGER_TUNNEL_SOCKET is not set (absolute socket path, the same on both ends)}"
+case "$sock" in /*) ;; *) echo "ledger-tunnel: LEDGER_TUNNEL_SOCKET must be an absolute path" >&2; exit 2;; esac
+opts=(-o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
+[ -n "${LEDGER_TUNNEL_KEY:-}" ] && opts+=(-i "$LEDGER_TUNNEL_KEY" -o IdentitiesOnly=yes)
+# Far side: make the directory, and unlink the socket only when NOTHING listens on it (a leftover of a dead tunnel). A
+# live listener (the previous tunnel still held by sshd, or a ledger running there) is never unlinked: the forward then
+# fails (ExitOnForwardFailure) and the supervisor retries, which is the honest outcome.
+probe='import os, socket, sys
+p = sys.argv[1]
+if os.path.exists(p):
+    try:
+        socket.socket(socket.AF_UNIX).connect(p)
+    except (ConnectionRefusedError, FileNotFoundError):
+        os.unlink(p)
+'
+q="$(printf '%q' "$sock")"
+prepare="mkdir -p -- \"\$(dirname -- $q)\" && python3 -c $(printf '%q' "$probe") $q"
+ssh "${opts[@]}" "$target" "$prepare" \
+  || echo "ledger-tunnel: could not prepare the remote socket (rc=$?); forwarding" >&2
+exec ssh -N "${opts[@]}" -o ExitOnForwardFailure=yes -R "$sock:$sock" "$target"

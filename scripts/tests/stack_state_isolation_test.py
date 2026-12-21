@@ -1,7 +1,7 @@
 """Guard: no stack test may write the live stack state dir; stack-land honours STACK_LAND_STATE. Leaks are caught by an
 audit hook on this process's own writes (_sandbox), not by file name. Pure."""
 import _sandbox
-import importlib.machinery, importlib.util, os, unittest
+import importlib.machinery, importlib.util, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -42,6 +42,33 @@ class Detector(unittest.TestCase):
         _sandbox._hook("os.rename", ("/tmp/x", str(_sandbox.REAL_STATE / "y")))
         _sandbox._hook("os.remove", (str(_sandbox.REAL_STATE / "z"),))
         self.assertEqual(len(_sandbox.LEAKS), before + 2)
+
+
+class LiveToolInAnotherProcess(unittest.TestCase):
+    """#227: a live stack-land (another process) rewriting `.untested-main` in the state dir is never a suite leak; a
+    write by this process still is. The real state dir is swapped for a temp one: the live one is never touched."""
+    REWRITE = ("import sys; from pathlib import Path; p = Path(sys.argv[1]) / '.untested-main'; "
+               "p.write_text('a'); p.write_text('b')")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        saved = list(_sandbox.LEAKS)
+        self.addCleanup(lambda: _sandbox.LEAKS.__setitem__(slice(None), saved))
+        for name, value in (("_REAL", self.tmp.name), ("REAL_STATE", Path(self.tmp.name))):
+            patcher = mock.patch.object(_sandbox, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_another_process_rewriting_untested_main_is_not_flagged(self):
+        before = list(_sandbox.test_written())
+        subprocess.run([sys.executable, "-c", self.REWRITE, self.tmp.name], check=True)
+        self.assertEqual(_sandbox.test_written(), before)
+
+    def test_this_process_writing_the_same_file_is_flagged(self):
+        (Path(self.tmp.name) / ".untested-main").write_text("x", encoding="utf-8")
+        self.assertEqual([p for _, p in _sandbox.test_written() if p.endswith(".untested-main")],
+                         [str(Path(self.tmp.name) / ".untested-main")])
 
 
 class ZzRealStateUntouchedAfterSuite(unittest.TestCase):

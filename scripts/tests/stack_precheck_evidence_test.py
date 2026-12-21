@@ -122,6 +122,10 @@ class RemoteScripts(unittest.TestCase):
             (b / name).write_text("#!/usr/bin/env bash\n" + body + "\n", encoding="utf-8")
             (b / name).chmod(0o755)
         self.env = {**os.environ, "PATH": f"{b}:{os.environ['PATH']}"}
+        wf = self.tmp / SL.AUDIT_WORKFLOW         # the audit step is read from the checkout's own workflow (#258)
+        wf.parent.mkdir(parents=True)
+        wf.write_text(f"jobs:\n  {SL.AUDIT_JOB}:\n    steps:\n      - name: {SL.AUDIT_STEP_NAME}\n"
+                      "        run: |\n          python scripts/audit_api_wiring.py\n", encoding="utf-8")
 
     def bash(self, script, rc):
         pre = f'R="{self.tmp}/root"; W="$R/work/t1"; BT="$R/bt/t1"; mkdir -p "$R/work" "$R/bt"; cd "{self.tmp}"\n'

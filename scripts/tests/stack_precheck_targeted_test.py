@@ -59,7 +59,7 @@ class Script(unittest.TestCase):
         """#175: pytest's basetemp must not sit on the host tmpfs (/tmp), and the trap removes it on any exit."""
         s = self.script()
         self.assertIn('--basetemp="$BT/$GI"', s)
-        self.assertIn('cleanup() { rm -rf "$BT";', s)
+        self.assertIn('cleanup() { svc_down; rm -rf "$BT";', s)
         self.assertEqual(re.findall(r'--basetemp="([^"]+)"', s), ["$BT/$GI"])   # only that path, never a literal dir
         self.assertIn('W="$R/work/targeted-', s)                                  # $W is on disk under $R/work
 
@@ -184,7 +184,7 @@ class Verdict(unittest.TestCase):
     def test_busy_refuses(self):
         with self.assertRaises(SystemExit) as cm:
             SL.targeted_verdict("@@BUSY CI runner job active;\n")
-        self.assertEqual(cm.exception.code, 5)
+        self.assertEqual(cm.exception.code, SL.INFRA_RC)
 
 
 class Run(unittest.TestCase):

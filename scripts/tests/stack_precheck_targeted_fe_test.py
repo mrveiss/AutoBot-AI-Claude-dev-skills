@@ -231,10 +231,11 @@ class Budget(unittest.TestCase):
     def test_the_npm_ci_budget_is_counted_in_the_ssh_slack(self):
         self.assertEqual(SL.TARGETED_SSH_SLACK, SL.TARGETED_SSH_BASE + SL.NODE_BUILD_TIMEOUT
                          + SL.TARGETED_FE_NODE_TIMEOUT + SL.TARGETED_FE_EXTRACT_TIMEOUT
-                         + SL.TARGETED_FE_INSTALL_TIMEOUT + SL.TARGETED_FE_TIMEOUT)
+                         + SL.TARGETED_FE_INSTALL_TIMEOUT + SL.TARGETED_FE_TIMEOUT + 2 * SL.SERVICES_TIMEOUT)
         self.assertLessEqual(SL.VENV_BUILD_TIMEOUT + SL.NODE_BUILD_TIMEOUT + SL.TARGETED_FE_NODE_TIMEOUT
                              + SL.TARGETED_FE_EXTRACT_TIMEOUT + SL.TARGETED_FE_INSTALL_TIMEOUT
-                             + SL.TARGETED_FE_TIMEOUT + SL.TARGETED_OVERHEAD + SL.TARGETED_SSH_MARGIN,
+                             + SL.TARGETED_FE_TIMEOUT + SL.TARGETED_OVERHEAD + 2 * SL.SERVICES_TIMEOUT
+                             + SL.TARGETED_SSH_MARGIN,
                              SL.TARGETED_SSH_SLACK)
         self.assertEqual(SL.TARGETED_FE_STEPS, 4)                                  # node, tar, npm ci, vitest graces
         SL.check_targeted_budget()
