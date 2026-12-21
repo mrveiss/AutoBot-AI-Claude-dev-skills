@@ -907,16 +907,99 @@ def cmd_events(r, a):
     return 0
 
 
+CURSOR_PREFIX = "lg:cursor:"
+
+
+def _id_key(i) -> tuple:
+    """A stream id as (ms, seq) ints; ids compare by number, never as strings."""
+    ms, _, seq = str(i).partition("-")
+    return int(ms or 0), int(seq or 0)
+
+
+def _stream_info(r) -> dict:
+    """XINFO of the event stream, {} while the stream does not exist."""
+    from redis.exceptions import ResponseError
+    try:
+        return r.xinfo_stream(STREAM)
+    except ResponseError:       # a missing key; a connection or timeout error must propagate, not read as "gone"
+        return {}
+
+
+def _stream_pos(r, last) -> int | None:
+    """Events ever added up to and including id `last`; xrange and xinfo in one MULTI so they agree.
+    None when the server has no `entries-added` (Redis < 7)."""
+    pipe = r.pipeline()
+    pipe.xrange(STREAM, min="(" + last, max="+")
+    pipe.xinfo_stream(STREAM)
+    after, info = pipe.execute()
+    added = info.get("entries-added")
+    return None if added is None else int(added) - len(after)
+
+
+def save_cursor(r, name, eid):
+    """Save the name's position at `eid`; called once per batch, only after the batch's last print was flushed."""
+    from redis.exceptions import ResponseError
+    if not name:
+        return
+    try:
+        pos = _stream_pos(r, eid)
+    except ResponseError:       # stream deleted between print and save: skip; the next start says "reset"
+        return
+    r.hset(CURSOR_PREFIX + name, mapping={"id": eid, **({} if pos is None else {"pos": pos})})
+
+
+def _trimmed_note(r, cur, info) -> str:
+    """'N events trimmed since last watch' when MAXLEN trimming overtook the saved cursor, else ''."""
+    first = r.xrange(STREAM, count=1)
+    if not first or _id_key(first[0][0]) <= _id_key(cur["id"]):
+        return ""
+    added, pos = info.get("entries-added"), cur.get("pos")
+    if added is None or pos is None:
+        return "events trimmed since last watch"
+    lost = max(int(added) - int(info.get("length", 0)) - int(pos), 1)
+    return f"{lost} event{'' if lost == 1 else 's'} trimmed since last watch"
+
+
+def _first_run(r, name, info):
+    """No saved cursor: pin the stream's current last id (never a floating "$") and save it."""
+    last = info.get("last-generated-id", "0-0")
+    if name:
+        pos = info.get("entries-added")
+        r.hset(CURSOR_PREFIX + name, mapping={"id": last, **({} if pos is None else {"pos": pos})})
+    return last, (f"no saved position for {name}: watching from now" if name else "")
+
+
+def start_cursor(r, name):
+    """(concrete stream id to read from, one-line notice or ''). A stream behind the cursor is reported as reset."""
+    cur = r.hgetall(CURSOR_PREFIX + name) if name else {}
+    info = _stream_info(r)
+    if not cur.get("id"):
+        return _first_run(r, name, info)
+    gone = "last-generated-id" not in info or _id_key(cur["id"]) > _id_key(info["last-generated-id"])
+    if gone or (info.get("entries-added") is not None and int(info["entries-added"]) < int(cur.get("pos", 0))):
+        r.hset(CURSOR_PREFIX + name, mapping={"id": "0-0", "pos": 0})
+        return "0-0", "stream reset"
+    return cur["id"], _trimmed_note(r, cur, info)
+
+
+def _watch_batch(r, a, entries, prs):
+    for eid, e in entries:
+        if relevant(e, a.for_, prs) and e.get("by") != a.for_:
+            print(fmt(e), flush=True)
+    save_cursor(r, a.for_, entries[-1][0])
+
+
 def cmd_watch(r, a):
-    last, prs, refreshed = "$", set(), 0.0
+    last, note = start_cursor(r, a.for_)
+    if note:
+        print(note, flush=True)
+    prs, refreshed = set(), 0.0
     while True:
         if a.for_ and time.time() - refreshed > 60:
             prs, refreshed = mine_prs(r, a.for_), time.time()
         for _, entries in r.xread({STREAM: last}, block=30000, count=50) or []:
-            for eid, e in entries:
-                last = eid
-                if relevant(e, a.for_, prs) and e.get("by") != a.for_:
-                    print(fmt(e), flush=True)
+            _watch_batch(r, a, entries, prs)
+            last = entries[-1][0]
 
 
 # ---- the single poller --------------------------------------------------------------------------
