@@ -12,7 +12,7 @@ loader.exec_module(SL)
 
 
 class Lanes(unittest.TestCase):
-    def plan(self, nums, not_ours, mx=8, flaky=(), forks=()):
+    def plan(self, nums, not_ours, mx=8, flaky=(), forks=(), approved=None):
         def ours(prs):
             if prs[0] in flaky:
                 return False, f"#{prs[0]}: pulls/{prs[0]} lookup failed or empty (rc 1)", True
@@ -24,7 +24,9 @@ class Lanes(unittest.TestCase):
         out = io.StringIO()
         patches = dict(pr_facts=mock.Mock(side_effect=lambda n: {"headRefOid": f"{n:040d}", "isCrossRepository": n in forks}),
                        check_pr=mock.Mock(return_value=[]), behind_by=mock.Mock(return_value=0),
-                       stack_ours_why=mock.Mock(side_effect=ours))
+                       stack_ours_why=mock.Mock(side_effect=ours),
+                       pc=mock.Mock(return_value=mock.Mock(fork_approved=mock.Mock(
+                           side_effect=lambda n, h: (approved or {}).get(n) == h))))
         with mock.patch.multiple(SL, **patches), contextlib.redirect_stdout(out):
             ok, _ = SL.plan_prs(nums, mx, lanes=True)
         return [n for n, _ in ok], out.getvalue()
@@ -48,6 +50,20 @@ class Lanes(unittest.TestCase):
         self.assertIn("fork-head #23382 skipped: needs mirror procedure (#295)", out)
         self.assertEqual(SL.LANE, [True])
         self.assertNotIn((23382, f"{23382:040d}"), SL.OURS_MEMO)
+
+    def test_approved_fork_is_packed_but_not_ours_so_the_stack_is_hosted(self):
+        """#299: approved at its current head = normal candidate; a head that moved off its approval stays skipped."""
+        ok, out = self.plan([23382, 7, 23289], {23382}, forks={23382, 7}, approved={23382: f"{23382:040d}", 7: "0" * 40})
+        self.assertEqual(ok, [23382])
+        self.assertIn("fork-head #7 skipped: needs mirror procedure (#295)", out)
+        self.assertNotIn("fork-head #23382", out)
+
+    def test_external_pr_is_never_ours_so_its_stack_routes_hosted(self):
+        """L3.8: stack_ours_why fails closed for a fork head, before any login lookup."""
+        with mock.patch.object(SL, "pr_facts", return_value={"isCrossRepository": True}):
+            ours, why, transient = SL.stack_ours_why([23382])
+        self.assertEqual((ours, transient), (False, False))
+        self.assertIn("L3.8", why)
 
     def test_lookup_error_never_sets_the_lane(self):
         ok, out = self.plan([5, 23289, 23418], set(), flaky={5})
