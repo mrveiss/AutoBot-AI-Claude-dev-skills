@@ -4589,6 +4589,7 @@ def new_stack_state(steps, bases, on, flags):
 
 def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=()):
     refused, seen = [], []
+    nums = admit_fix_only(nums, dry)        # first: no pre-check time is spent on a build a base defect refuses
     LANE.clear()
     OURS_MEMO.clear()
     ok, stop = plan_prs(nums, mx, refused, inflight, seen, report=False, lanes=True)
@@ -4601,7 +4602,6 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=(
     ensure_scratch()
     base = git("rev-parse", "origin/main")[1]
     base_tree = git("rev-parse", "origin/main^{tree}")[1]
-    refuse_base_defect([n for n, _ in ok], dry)
     diff_base = base   # ci.yml requires base_sha on main: a chained run diffs the parent's changes AND its own
     if on:
         base, base_tree = chained_base(on)
@@ -4814,76 +4814,101 @@ def refuse_identical_red(heads, base, dry=False, scoped=True):
 
 
 # ------------------------------------------------------------ base defects (#300): one failure, many stacks
-BASE_DEFECT_FILE = ".base-defect-{}"   # STATE/.base-defect-<sha1 of the signature>: ONE file per signature, no .json suffix
+# A failure no member is attributed for, that the stack right before also had, is on main. Files in STATE (no .json
+# suffix, so never a stack state): `.base-obs-<stack id>` = what one completed stack run showed (written once, by
+# observe_run, from run_info: the one place every completed run is read); `.base-defect-<sig id>` = the open record.
+BASE_DEFECT_FILE = ".base-defect-{}"
+BASE_OBS_FILE = ".base-obs-{}"
+GENERIC_LINE_RE = re.compile(r"process completed with exit code|^##\[|exited with|rate limit|could not resolve|"
+                             r"connection (?:reset|timed out)|no space left|^warning|^notice|npm warn", re.I)
+EXC_LINE_RE = re.compile(r"^[\w.]*(?:Error|Exception)\b: \S.*$")
 ERROR_LINE_RE = re.compile(r"error|failed|failure|traceback|exception", re.I)
+FIX_LINE_RE = re.compile(r"^Fixes-base-defect:\s*([0-9a-f]{12})\s*$", re.M)
+FENCE_RE = re.compile(r"^(`{3,}|~{3,}).*?^\1[ \t]*$", re.M | re.S)
+SIG_PATH_RE = re.compile(r"[\w.-]+(?:/[\w.-]+)+")
+_OBSERVING = set()
 
 
 def normalise_signature(text):
-    """A failure signature with the run-specific noise removed: digits, hex ids and whitespace runs."""
+    """A failure signature with the run-specific noise removed: digits, hex ids, addresses and whitespace runs."""
     text = re.sub(r"\b(?:0x[0-9a-f]+|[0-9a-f]{7,40})\b", "H", text.strip().lower())
     return re.sub(r"\s+", " ", re.sub(r"\d+", "N", text))[:200]
 
 
 def first_error_line(text):
-    """The first line of a job log that reports an error, normalised ("" when none): a signature for a job that names
-    no test id."""
-    for line in ANSI_RE.sub("", text).splitlines():
-        line = LOG_STAMP_RE.sub("", line).strip()
-        if line and ERROR_LINE_RE.search(line):
-            return normalise_signature(line)
-    return ""
+    """The signature line of a job log with no test id, normalised ("" when none): the first exception line
+    (`SomeError: message`), else the first error-ish line that is not generic (exit-code summary, step markers,
+    network or disk noise)."""
+    lines = [LOG_STAMP_RE.sub("", l).strip() for l in ANSI_RE.sub("", text).splitlines()]
+    pick = next((l for l in lines if EXC_LINE_RE.match(l) and not GENERIC_LINE_RE.search(l)), None)
+    pick = pick or next((l for l in lines if l and ERROR_LINE_RE.search(l) and not GENERIC_LINE_RE.search(l)), "")
+    return normalise_signature(pick) if pick else ""
+
+
+def unattributed(j):
+    """True when no member is attributed for failing job `j`: no file named, no case owned, no guard id owned."""
+    return not j.get("who") and all(not c["who"] and not c["slug"] for c in j.get("cases", []))
 
 
 def failure_signatures(jobs):
-    """Sorted `job :: test id` (else `job :: first error line`) of the failing jobs; a job with neither has no
-    signature, so it can never be taken for a recurrence."""
+    """Sorted `job :: test id` (else `job :: first error line`) of the failing jobs NO member is attributed for. A job
+    with an attributed member is that member's failure, not the base's; a job with no id and no error line has none."""
     sigs = set()
-    for j in jobs:
+    for j in (j for j in jobs if unattributed(j)):
         ids = [normalise_signature(c["name"]) for c in j.get("cases", [])] or [j.get("first_error", "")]
         sigs |= {f"{j['name']} :: {i}" for i in ids if i}
     return sorted(sigs)
 
 
-def previous_signatures(st):
-    """The newest OTHER stack state created before `st` that recorded its signatures, or None. Consecutive means the
-    immediately preceding evaluated stack."""
-    older = [x for x in stack_states() if x.get("id") != st["id"] and "signatures" in x
-             and str(x.get("created", "")) < str(st.get("created", "~"))]
-    return older[0] if older else None
+def green_jobs(rows):
+    """Sorted names of the jobs whose every row concluded `success`: a skipped or red row of the name disqualifies."""
+    names = {n for _, n, _ in rows}
+    return sorted(n for n in names if all(c == "success" for _, m, c in rows if m == n))
 
 
 def base_defect_path(sig):
     return STATE / BASE_DEFECT_FILE.format(hashlib.sha1(sig.encode("utf-8")).hexdigest()[:12])
 
 
-def record_base_defect(sig, prev, st):
-    """Create the record of `sig`, or add the stacks' runs to the existing one: one record per signature."""
+def read_obs(sid):
+    """The observation of stack `sid`, None when it has none (or an unreadable one)."""
+    try:
+        return json.loads((STATE / BASE_OBS_FILE.format(sid)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def previous_stack(st):
+    """The state of the stack IMMEDIATELY before `st` (by creation), None for the first. Adjacent means nothing in
+    between: an unobserved or green stack there breaks a recurrence (red, green, red is no recurrence)."""
+    older = [x for x in stack_states() if x.get("id") != st["id"] and str(x.get("created", "")) < str(st["created"])]
+    return older[0] if older else None
+
+
+def record_base_defect(sig, prev, obs):
+    """Create the record of `sig`, or add the two stacks' runs to the existing one: one record per signature."""
     path = base_defect_path(sig)
     try:
         rec = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         rec = {"signature": sig, "runs": []}
-    for x in (prev, st):
+    for x in (prev, obs):
         run = {"stack": x["id"], "run_id": x.get("run_id")}
         if run not in rec["runs"]:
             rec["runs"].append(run)
+    rec["since"] = obs["created"]
     pc().write_atomic(path, json.dumps(rec))
-    return rec
 
 
-def note_base_defects(st, jobs):
-    """Remember the failure signatures of the concluded red stack `st`; a signature the previous stack also failed,
-    with a different member set, is a base defect (no member caused it): record it. Returns the recorded signatures."""
-    sigs = failure_signatures(jobs)
-    st["signatures"] = sigs
-    save(st)
-    prev = previous_signatures(st)
-    if not prev or {s["pr"] for s in prev["prs"]} == {s["pr"] for s in st["prs"]}:
-        return []
-    hits = [g for g in sigs if g in prev["signatures"]]
+def note_recurrence(st, obs):
+    """A signature in `obs` (unattributed: no member caused it) that the immediately previous stack also showed,
+    unattributed, is a base defect: record it. Returns the recorded signatures."""
+    prev = previous_stack(st)
+    pobs = read_obs(prev["id"]) if prev else None
+    hits = [g for g in obs["sigs"] if pobs and g in pobs["sigs"]]
     for g in hits:
-        record_base_defect(g, prev, st)
-        print(f"base defect: `{g}` failed on stacks {prev['id']} and {st['id']} with different members")
+        record_base_defect(g, pobs, obs)
+        print(f"base defect: `{g}` failed unattributed on adjacent stacks {pobs['id']} and {obs['id']}")
     return hits
 
 
@@ -4898,62 +4923,136 @@ def base_defect_records():
     return out
 
 
-FIX_LINE_RE = re.compile(r"^Fixes-base-defect:\s*([0-9a-f]{12})\s*$", re.M)
+def clear_green_base_defects(obs):
+    """Clear every record whose job is green (own conclusion `success`, never skipped) in the completed stack run
+    `obs`, when that run is NEWER than the record's last red stack. CI never runs on main, so a stack run built on
+    the moved base is the only data of the base tip: it clears, whether or not the stack declared the fix."""
+    for p, rec in base_defect_records():
+        job = rec["signature"].split(" :: ", 1)[0]
+        if job in obs["green"] and str(obs["created"]) > str(rec.get("since", "")):
+            p.unlink(missing_ok=True)
+            print(f"base defect cleared (job `{job}` green in stack {obs['id']}): {rec['signature']}")
 
 
-def sig_id(sig):
-    """The id of a signature, as it names its record file and the `Fixes-base-defect:` line."""
-    return base_defect_path(sig).name.removeprefix(".base-defect-")
+def jobs_of_run(rid):
+    """[(id, name, conclusion)] of ALL jobs of workflow run `rid`; None when unreadable."""
+    rc, out, _ = gh_api(f"repos/{REPO}/actions/runs/{rid}/jobs?per_page=100", "--paginate", "--jq",
+                        ".jobs[]|[.id,.name,.conclusion]|@tsv")
+    return None if rc else [tuple((l.split("\t") + ["", ""])[:3]) for l in out.splitlines()]
+
+
+def observed_rows(st):
+    """The job rows of the stack's ci.yml run AND of the satellite runs at its tip (tip_satellites). None when the
+    ci.yml jobs or the satellite runs are unreadable (no observation: it is retried on the next read)."""
+    rows, sats = run_jobs(st), tip_satellites(st)
+    if rows is None or sats is None:
+        return None
+    for r in sats.values():
+        more = jobs_of_run(r["id"]) if r["status"] == "completed" else []
+        if more is None:
+            return None
+        rows += more
+    return rows
+
+
+def observe_run(st, concl):
+    """Write the observation of the completed stack run (once per stack) and act on it: clear the records its green
+    jobs close, and, for a red run, open the records of its unattributed recurring failures."""
+    if (rows := observed_rows(st)) is None:
+        print(f"base-defect observation of {st['id']} skipped: its job rows are unreadable; retried", file=sys.stderr)
+        return
+    jobs = []
+    if any(c in FAIL_CONCLUSIONS for _, _, c in rows):
+        ensure_scratch()
+        files = member_files(st)
+        jobs = attributed_jobs(rows, files, stack_graph(st), tip_files(st), tip_defines(st, files))
+    obs = {"id": st["id"], "created": st["created"], "run_id": st.get("run_id"), "green": green_jobs(rows),
+           "sigs": failure_signatures(jobs) if concl == "failure" else []}
+    pc().write_atomic(STATE / BASE_OBS_FILE.format(st["id"]), json.dumps(obs))
+    clear_green_base_defects(obs)
+    note_recurrence(st, obs)
+
+
+def observe_completed(st, status, concl):
+    """Called from run_info, the one reader of a stack run's conclusion: observe a completed success/failure run once.
+    A re-entrant call (the observation reads runs itself) and a state with no run/tip/created are skipped."""
+    key = st.get("id") if isinstance(st, dict) else None
+    need = ("run_id", "prs", "tip", "created")
+    if not key or key in _OBSERVING or status != "completed" or concl not in ("success", "failure") \
+            or not all(st.get(k) for k in need) or (STATE / BASE_OBS_FILE.format(key)).exists():
+        return
+    _OBSERVING.add(key)
+    try:
+        observe_run(st, concl)
+    except SystemExit:
+        print(f"base-defect observation of {key} failed (see above); retried on the next read", file=sys.stderr)
+    finally:
+        _OBSERVING.discard(key)
+
+
+def sig_files(sig):
+    """Lower-cased path-like tokens of a signature's failure part (the test file of `a/b.py::test`, a module path
+    named in the error line)."""
+    return {t.lower() for t in SIG_PATH_RE.findall(sig.split(" :: ", 1)[-1])}
+
+
+def pr_files(n):
+    """Lower-cased changed files of PR n; None when unreadable."""
+    rc, out, _ = gh_api(f"repos/{REPO}/pulls/{n}/files?per_page=100", "--paginate", "--jq", ".[].filename")
+    return None if rc else {f.lower() for f in out.splitlines()}
+
+
+def touches_signature(files, sig):
+    """True when a changed file is, or lies under or beside, a path the signature's failure names."""
+    return any(f == t or f.startswith(t.rstrip("/") + "/") or f.startswith(t.rsplit(".", 1)[0] + ".")
+               for f in files or () for t in sig_files(sig))
 
 
 def declared_fixes(prs):
-    """{pr: {sig id}} of the `Fixes-base-defect: <sig-id>` lines in the bodies of PRs `prs`."""
+    """{pr: {sig id}} of the `Fixes-base-defect: <sig-id>` lines in the bodies of PRs `prs`, outside fenced blocks."""
     out = {}
     for n in prs:
         rc, body, _ = gh_api(f"repos/{REPO}/pulls/{n}", "--jq", ".body // empty")
-        out[n] = set(FIX_LINE_RE.findall(body if not rc else ""))
+        out[n] = set(FIX_LINE_RE.findall(FENCE_RE.sub("", body) if not rc else ""))
     return out
 
 
-def base_defect_refusal(recs, prs):
-    """"" when `prs` is a fix stack: it holds a PR declaring an open record's id and NOTHING else. Else why not: no
-    declared fix, or the members it rejected (a fix stack admits only the declared fix PRs)."""
-    ids = {p.name.removeprefix(".base-defect-") for p, _ in recs}
-    decl = declared_fixes(prs)
-    fixes = [n for n in prs if decl[n] & ids]
-    if fixes and len(fixes) == len(prs):
+def fix_pr_problem(n, ids, recs):
+    """"" when PR n declares an open record AND changes a file that record's failure names, else the reason."""
+    mine = [(p, r) for p, r in recs if p.name.removeprefix(".base-defect-") in ids]
+    if not mine:
+        return "declares no open base defect"
+    files = pr_files(n)
+    if any(touches_signature(files, r["signature"]) for _, r in mine):
         return ""
+    return "declares a base defect but changes no file its failure names (" + \
+        ", ".join(sorted(t for _, r in mine for t in sig_files(r["signature"]))) + ")"
+
+
+def admit_fix_only(nums, dry=False):
+    """While a base-defect record is open --build builds only a FIX stack: `nums` is narrowed to the PRs that declare
+    an open record AND touch a file its failure names; the rejected candidates are named. No such PR refuses the build
+    (--dry-run reports it): the message names each signature, id and run ids and how to declare a fix."""
+    recs = base_defect_records()
+    if not recs:
+        return nums
+    decl, why = declared_fixes(nums), {}
+    ids = {p.name.removeprefix(".base-defect-") for p, _ in recs}
+    why = {n: fix_pr_problem(n, decl[n] & ids, recs) for n in nums}
+    fixes = [n for n in nums if not why[n]]
+    if fixes:
+        print(f"base defect open: building only the fix PR(s) {['#%d' % n for n in fixes]}; not building "
+              f"{['#%d' % n for n in nums if n not in fixes]}")
+        return fixes
     head = "; ".join(f"`{r['signature']}` id {p.name.removeprefix('.base-defect-')} "
                      f"(runs {', '.join(str(x['run_id']) for x in r['runs'])})" for p, r in recs)
-    how = ("Build a fix stack: member PR(s) whose body has the line `Fixes-base-defect: <id>`, and no other member. "
-           "It clears when a stack run shows that job green, or by hand (human only): "
-           "stack-land --clear-base-defect <id> --reason TEXT")
-    if fixes:
-        return (f"base defect open: {head}. A fix stack admits only the declared fix PR(s) "
-                f"{['#%d' % n for n in fixes]}; rejected members: {['#%d' % n for n in prs if n not in fixes]}")
-    return f"base defect open: {head}. {how}"
-
-
-def refuse_base_defect(prs, dry=False):
-    """While a base-defect record is open --build admits only a FIX stack (base_defect_refusal). --dry-run only
-    reports the refusal."""
-    recs = base_defect_records()
-    if not recs or not (msg := base_defect_refusal(recs, list(prs))):
-        return
+    msg = (f"base defect open: {head}. Build a fix stack: a PR whose body has the line `Fixes-base-defect: <id>` "
+           f"and that changes a file the failure names. Not fixes: {why}. It clears when a stack run shows the job "
+           "green, or by hand (human only): stack-land --clear-base-defect <id> --reason TEXT")
     if not dry:
         die(f"build refused: {msg}")
     print(f"DRY-RUN: would be refused: {msg}")
-
-
-def clear_green_base_defects(rows):
-    """Clear every open record whose job is green in a completed stack run: `rows` are run_jobs rows, and the job
-    must have a row with its OWN conclusion `success` and no failing row of that name."""
-    for p, rec in base_defect_records():
-        job = rec["signature"].split(" :: ", 1)[0]
-        concl = [c for _, n, c in rows if n == job]
-        if concl and all(c == "success" for c in concl):
-            p.unlink(missing_ok=True)
-            print(f"base defect cleared (job `{job}` green in a stack run): {rec['signature']}")
+    return nums
 
 
 def cmd_clear_base_defect(sid, reason):
@@ -5034,7 +5133,9 @@ def run_info(st):
                           '[.status,(.conclusion//""),.head_sha,.html_url]|@tsv')
     if rc or not out:
         die(f"run {st['run_id']} unreadable: {err[:200]}")
-    return out.split("\t")
+    got = out.split("\t")
+    observe_completed(st, got[0], got[1])
+    return got
 
 
 def failing_jobs(rid):
@@ -5187,8 +5288,6 @@ def cmd_status(sid):
         print(untested_line(untested_since()))
     if concl == "success":
         clear_untested(st)
-    if status == "completed" and base_defect_records():
-        clear_green_base_defects(run_jobs(st) or [])
     retire_on_status(sid, status, concl)
     if concl and concl != "success":
         print("RED: the tool only reports; the coordinator decides whom to drop. PR footprints:")
@@ -6563,9 +6662,7 @@ PARTIAL_BLOCKER_LINES = env_int("STACK_LAND_PARTIAL_BLOCKER_LINES", 10)   # over
 
 def run_jobs(st):
     """[(id, name, conclusion)] of ALL jobs of the stack run; None when unreadable."""
-    rc, out, _ = gh_api(f"repos/{REPO}/actions/runs/{st['run_id']}/jobs?per_page=100", "--paginate", "--jq",
-                        ".jobs[]|[.id,.name,.conclusion]|@tsv")
-    return None if rc else [tuple((l.split("\t") + ["", ""])[:3]) for l in out.splitlines()]
+    return jobs_of_run(st["run_id"])
 
 
 def downstream_failures(rows, graph):
@@ -6868,9 +6965,6 @@ def attribute_red_stack(st):
     roots = failed_roots(rows, graph) if graph is not None else set()
     for j in jobs:
         j["failed_root"] = graph is not None and job_key(j["name"], graph) in roots
-    clear_green_base_defects(rows)
-    if jobs and all(j["conclusion"] in CULPRIT_CONCLUSIONS for j in jobs):
-        note_base_defects(st, jobs)
     why, culprits, landable = partial_plan([s["pr"] for s in st["prs"]], files, jobs, st.get("landed", []),
                                            coverage_problem(rows, graph), member_churn(st))
     return why, culprits, landable, files, jobs

@@ -2,7 +2,7 @@
 and kept evidence, a missing path or zero collected tests = setup failure (exit 3), no --paths = today's behaviour.
 The remote script runs for real in bash against a temp tree; ssh itself is mocked."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
-import importlib.machinery, importlib.util, os, subprocess, sys, tempfile, unittest
+import importlib.machinery, importlib.util, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -27,7 +27,8 @@ class Remote(unittest.TestCase):
         # The host runs the script inside its venv, where `python` exists; a dev box may only have `python3`.
         self.bin = self.t / "bin"
         self.bin.mkdir()
-        (self.bin / "python").symlink_to(sys.executable)
+        if shutil.which("python") is None:      # a `python` already on PATH (the venv's) has pytest: never shadow it
+            (self.bin / "python").symlink_to(sys.executable)
 
     def run_paths(self, paths):
         script = (f'R="{self.t}"; W="{self.w}"; BT="{self.t}/bt"; SLM_PY="{sys.executable}"; export PATH="'

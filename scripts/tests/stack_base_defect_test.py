@@ -1,7 +1,7 @@
-"""stack-land treats a failure that recurs across stacks with different members as a base defect (#300): --build
-admits only a fix stack (member PRs declaring `Fixes-base-defect: <id>`, and no other member) while its record is
-open, naming the signature and the run ids; one record serves a signature; a green job in a completed stack run, or
-a reasoned human clear, closes it. A red job of any kind refuses the land (red CI never merges)."""
+"""stack-land treats a failure NO member is attributed for, seen on two ADJACENT stacks, as a base defect (#300):
+--build then builds only a fix stack (PRs declaring `Fixes-base-defect: <id>` and touching a file the failure names);
+one record serves a signature; a green job in a newer completed stack run (ci.yml or satellite), or a reasoned human
+clear, closes it. A red job of any kind refuses the land (red CI never merges)."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import contextlib, importlib.machinery, importlib.util, io, tempfile, unittest
 from pathlib import Path
@@ -11,6 +11,8 @@ PATH = str(Path(__file__).resolve().parents[1] / "stack-land")
 loader = importlib.machinery.SourceFileLoader("stack_land_base_defect", PATH)
 SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_base_defect", loader))
 loader.exec_module(SL)
+TEST_ID = "tests/test_x.py::test_a"
+SIG = f"python-suite :: {TEST_ID}"
 
 
 def stack(sid, prs, run_id, created):
@@ -18,8 +20,9 @@ def stack(sid, prs, run_id, created):
             "tip": "tip" + sid, "landed": []}
 
 
-def job(case="tests/test_x.py::test_a", name="python-suite"):
-    return {"name": name, "conclusion": "failure", "who": {}, "gap": "", "cases": [{"name": case, "who": {}, "slug": {}}]}
+def job(case=TEST_ID, name="python-suite", who=None):
+    c = {"name": case, "who": {n: ["f.py"] for n in who or ()}, "slug": {}}
+    return {"name": name, "conclusion": "failure", "who": dict(c["who"]), "gap": "", "cases": [c]}
 
 
 class FakePC:
@@ -27,91 +30,183 @@ class FakePC:
         Path(path).write_text(text, encoding="utf-8")
 
 
-class BaseDefect(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.d = Path(tmp.name)
-        patches = [mock.patch.object(SL, "STATE", self.d), mock.patch.object(SL, "pc", lambda: FakePC())]
-        for p in patches:
+        for p in (mock.patch.object(SL, "STATE", self.d), mock.patch.object(SL, "pc", lambda: FakePC()),
+                  mock.patch.object(SL, "ensure_scratch", lambda: None),
+                  mock.patch.object(SL, "member_files", lambda st: {}),
+                  mock.patch.object(SL, "stack_graph", lambda st: None),
+                  mock.patch.object(SL, "tip_files", lambda st: set()),
+                  mock.patch.object(SL, "tip_defines", lambda st, f: None)):
             p.start()
             self.addCleanup(p.stop)
 
-    def red(self, sid, prs, run_id, created, jobs):
+    def observe(self, sid, prs, run_id, created, jobs=(), concl="failure", green=()):
+        """Save stack `sid` and observe its completed run: `jobs` fail, jobs named in `green` succeed."""
         st = stack(sid, prs, run_id, created)
         SL.save(st)
-        return SL.note_base_defects(st, jobs)
+        rows = [(i, j["name"], "failure") for i, j in enumerate(jobs)] + [(90 + i, n, "success")
+                                                                          for i, n in enumerate(green)]
+        with mock.patch.object(SL, "observed_rows", lambda s: rows), \
+                mock.patch.object(SL, "attributed_jobs", lambda *a, **k: list(jobs)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            SL.observe_run(st, concl)
 
     def records(self):
         return SL.base_defect_records()
 
     def two_stacks(self):
-        self.red("s1", [1, 2], 111, "1", [job()])
-        self.assertEqual(len(self.red("s2", [2, 3], 222, "2", [job()])), 1)
+        self.observe("s1", [1, 2], 111, "1", [job()])
+        self.observe("s2", [2, 3], 222, "2", [job()])
         return self.records()[0][0].name.removeprefix(".base-defect-")
 
-    def declare(self, **bodies):
-        def api(path, *extra):
-            return 0, bodies.get(f"p{path.rsplit('/', 1)[1]}", ""), ""
-        return mock.patch.object(SL, "gh_api", api)
 
-    def refused(self, prs):
-        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()) as err:
-            SL.refuse_base_defect(prs)
-        self.assertEqual(cm.exception.code, 1)
-        return err.getvalue()
-
-    def test_a_non_fix_stack_is_refused_naming_signature_ids_and_runs(self):
-        sid = self.two_stacks()
-        with self.declare():
-            text = self.refused([7, 8])
-        for want in ("python-suite :: tests/test_x.py::test_a", "111", "222", sid, "Fixes-base-defect: <id>",
-                     "--clear-base-defect"):
-            self.assertIn(want, text)
-
-    def test_a_fix_stack_is_admitted(self):
-        sid = self.two_stacks()
-        with self.declare(p8=f"Closes #1\n\nFixes-base-defect: {sid}\n"):
-            SL.refuse_base_defect([8])
-
-    def test_a_line_for_another_signature_does_not_admit(self):
+class Recurrence(Base):
+    def test_unattributed_failure_on_two_adjacent_stacks_opens_one_record(self):
         self.two_stacks()
-        with self.declare(p8="Fixes-base-defect: 000000000000"):
-            self.refused([8])
-
-    def test_a_fix_stack_refuses_members_beside_the_declared_fix_naming_them(self):
-        sid = self.two_stacks()
-        with self.declare(p8=f"Fixes-base-defect: {sid}"):
-            text = self.refused([8, 9, 10])
-        self.assertIn("rejected members: ['#9', '#10']", text)
-        self.assertIn("['#8']", text)
-
-    def test_same_members_is_a_rebuild_not_a_base_defect(self):
-        self.red("s1", [1, 2], 111, "1", [job()])
-        self.assertEqual(self.red("s2", [1, 2], 222, "2", [job()]), [])
-        self.assertEqual(self.records(), [])
-
-    def test_a_different_failure_is_no_recurrence(self):
-        self.red("s1", [1], 111, "1", [job("tests/test_x.py::test_a")])
-        self.assertEqual(self.red("s2", [2], 222, "2", [job("tests/test_y.py::test_b")]), [])
+        self.assertEqual([r["signature"] for _, r in self.records()], [SIG])
 
     def test_one_record_per_signature_reused_on_recurrence(self):
-        self.red("s1", [1], 111, "1", [job()])
-        self.red("s2", [2], 222, "2", [job()])
-        self.red("s3", [3], 333, "3", [job()])
+        self.two_stacks()
+        self.observe("s3", [3], 333, "3", [job()])
         recs = self.records()
         self.assertEqual(len(recs), 1)
         self.assertEqual([r["run_id"] for r in recs[0][1]["runs"]], [111, 222, 333])
 
-    def test_a_green_job_in_a_completed_run_clears_the_record(self):
-        self.two_stacks()
-        SL.clear_green_base_defects([(1, "python-suite", "failure"), (2, "other", "success")])
-        self.assertEqual(len(self.records()), 1)          # red (or absent) job: still open
-        SL.clear_green_base_defects([(1, "python-suite", "skipped")])
-        self.assertEqual(len(self.records()), 1)          # skipped is not the job's own success
-        SL.clear_green_base_defects([(1, "python-suite", "success")])
+    def test_a_shared_member_who_is_the_culprit_opens_no_record(self):
+        self.observe("s1", [1, 2], 111, "1", [job(who=[2])])
+        self.observe("s2", [2, 3], 222, "2", [job(who=[2])])
         self.assertEqual(self.records(), [])
 
+    def test_an_attributed_culprit_on_either_stack_opens_no_record(self):
+        self.observe("s1", [1, 2], 111, "1", [job()])
+        self.observe("s2", [3, 4], 222, "2", [job(who=[3])])
+        self.assertEqual(self.records(), [])
+
+    def test_red_green_red_is_not_a_recurrence(self):
+        self.observe("s1", [1], 111, "1", [job()])
+        self.observe("s2", [2], 222, "2", [], concl="success", green=["python-suite"])
+        self.observe("s3", [3], 333, "3", [job()])
+        self.assertEqual(self.records(), [])
+
+    def test_an_unobserved_stack_in_between_breaks_adjacency(self):
+        self.observe("s1", [1], 111, "1", [job()])
+        SL.save(stack("s2", [2], 222, "2"))
+        self.observe("s3", [3], 333, "3", [job()])
+        self.assertEqual(self.records(), [])
+
+    def test_a_different_failure_is_no_recurrence(self):
+        self.observe("s1", [1], 111, "1", [job("tests/test_x.py::test_a")])
+        self.observe("s2", [2], 222, "2", [job("tests/test_y.py::test_b")])
+        self.assertEqual(self.records(), [])
+
+    def test_first_error_line_skips_generic_lines_and_prefers_the_exception(self):
+        log = ("2026-12-21T20:00:01.1Z ##[error]Process completed with exit code 1.\n"
+               "2026-12-21T20:00:02.1Z npm warn deprecated x\n"
+               "2026-12-21T20:00:03.1Z ImportError: cannot import name 'cfg' at 0x7f12ab34cd\n")
+        err = SL.first_error_line(log)
+        self.assertEqual(err, "importerror: cannot import name 'cfg' at H")
+        self.assertEqual(SL.first_error_line("##[error]Process completed with exit code 2.\n"), "")
+        j = {"name": "imports", "conclusion": "failure", "cases": [], "first_error": err, "who": {}}
+        self.assertEqual(SL.failure_signatures([j]), [f"imports :: {err}"])
+
+
+class Observation(Base):
+    def test_satellite_runs_are_read_for_signatures_and_clearing(self):
+        sat = {"w1": {"id": 55, "status": "completed"}, "w2": {"id": 56, "status": "in_progress"}}
+        with mock.patch.object(SL, "run_jobs", lambda st: [("1", "python-suite", "success")]), \
+                mock.patch.object(SL, "tip_satellites", lambda st: sat), \
+                mock.patch.object(SL, "jobs_of_run", lambda rid: [("9", "real-torch", "failure")]):
+            rows = SL.observed_rows({"id": "s", "run_id": 1})
+        self.assertEqual(rows, [("1", "python-suite", "success"), ("9", "real-torch", "failure")])
+
+    def test_a_recurring_satellite_failure_opens_a_record_and_its_green_clears_it(self):
+        self.observe("s1", [1], 111, "1", [job(name="real-torch", case="tests/t.py::test_t")])
+        self.observe("s2", [2], 222, "2", [job(name="real-torch", case="tests/t.py::test_t")])
+        self.assertEqual(len(self.records()), 1)
+        self.observe("s3", [3], 333, "3", [], concl="success", green=["real-torch"])
+        self.assertEqual(self.records(), [])
+
+    def test_a_skipped_job_never_clears_and_an_older_green_run_does_not_either(self):
+        self.two_stacks()
+        self.assertEqual(SL.green_jobs([(1, "python-suite", "skipped"), (2, "other", "success")]), ["other"])
+        self.assertEqual(SL.green_jobs([(1, "python-suite", "success"), (2, "python-suite", "skipped")]), [])
+        SL.clear_green_base_defects({"id": "x", "created": "3", "green": []})
+        SL.clear_green_base_defects({"id": "old", "created": "1", "green": ["python-suite"]})
+        self.assertEqual(len(self.records()), 1)
+        SL.clear_green_base_defects({"id": "new", "created": "3", "green": ["python-suite"]})
+        self.assertEqual(self.records(), [])
+
+    def test_run_info_observes_a_completed_run_once_whatever_path_reads_it(self):
+        st = stack("s1", [1], 111, "1")
+        seen = []
+        with mock.patch.object(SL, "gh_api", lambda *a, **k: (0, "completed\tfailure\ttipS1\turl", "")), \
+                mock.patch.object(SL, "observe_run", lambda s, c: (seen.append(c),
+                                                                    (self.d / ".base-obs-s1").write_text("{}"))):
+            SL.run_info(st)
+            SL.run_info(st)
+        self.assertEqual(seen, ["failure"])
+
+    def test_run_info_ignores_an_unfinished_or_infra_run(self):
+        st = stack("s1", [1], 111, "1")
+        for status, concl in (("in_progress", ""), ("completed", "cancelled")):
+            with mock.patch.object(SL, "gh_api", lambda *a, **k: (0, f"{status}\t{concl}\tt\tu", "")), \
+                    mock.patch.object(SL, "observe_run", side_effect=AssertionError("observed")):
+                SL.run_info(st)
+
+
+class FixStack(Base):
+    def api(self, bodies, files):
+        def api(path, *extra):
+            n = path.split("/pulls/")[1].split("/")[0]
+            return 0, (files.get(n, "") if "/files" in path else bodies.get(n, "")), ""
+        return mock.patch.object(SL, "gh_api", api)
+
+    def refused(self, nums, bodies, files):
+        with self.api(bodies, files), self.assertRaises(SystemExit) as cm, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            SL.admit_fix_only(nums)
+        self.assertEqual(cm.exception.code, 1)
+        return err.getvalue()
+
+    def test_a_non_fix_candidate_set_is_refused_naming_signature_ids_and_runs(self):
+        sid = self.two_stacks()
+        text = self.refused([7, 8], {}, {})
+        for want in (SIG, "111", "222", sid, "Fixes-base-defect: <id>", "--clear-base-defect"):
+            self.assertIn(want, text)
+
+    def test_a_fix_pr_beside_unrelated_prs_builds_only_the_fix(self):
+        sid = self.two_stacks()
+        with self.api({"8": f"Fixes-base-defect: {sid}\n"}, {"8": "tests/test_x.py\nREADME.md"}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(SL.admit_fix_only([7, 8, 9]), [8])
+        self.assertIn("not building ['#7', '#9']", out.getvalue())
+
+    def test_a_declaration_that_touches_no_file_the_failure_names_is_refused(self):
+        sid = self.two_stacks()
+        text = self.refused([8], {"8": f"Fixes-base-defect: {sid}"}, {"8": "docs/readme.md"})
+        self.assertIn("changes no file its failure names (tests/test_x.py)", text)
+
+    def test_a_declaration_for_another_id_or_inside_a_fence_does_not_admit(self):
+        sid = self.two_stacks()
+        self.refused([8], {"8": "Fixes-base-defect: 000000000000"}, {"8": "tests/test_x.py"})
+        fenced = f"```\nFixes-base-defect: {sid}\n```\n"
+        self.refused([8], {"8": fenced}, {"8": "tests/test_x.py"})
+
+    def test_no_record_leaves_the_candidates_alone(self):
+        self.assertEqual(SL.admit_fix_only([7, 8]), [7, 8])
+
+    def test_the_refusal_comes_before_any_planning_or_pre_check(self):
+        with mock.patch.object(SL, "admit_fix_only", side_effect=SystemExit(1)), \
+                mock.patch.object(SL, "plan_prs", side_effect=AssertionError("planned")), \
+                self.assertRaises(SystemExit):
+            SL.cmd_build([7], 8, False)
+
+
+class ManualClear(Base):
     def test_manual_clear_refuses_without_a_reason(self):
         sid = self.two_stacks()
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
@@ -131,17 +226,9 @@ class BaseDefect(unittest.TestCase):
         hits = [(f.name, i) for f in scripts.iterdir() if f.is_file() and f.suffix in ("", ".py", ".sh")
                 for i, l in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1)
                 if "cmd_clear_base_defect(" in l or "clear-base-defect" in l]
-        callers = [h for h in hits if h[0] != "stack-land"]
-        self.assertEqual(callers, [], "an automated path must not clear a base defect")
+        self.assertEqual([h for h in hits if h[0] != "stack-land"], [], "an automated path must not clear")
         src = Path(PATH).read_text(encoding="utf-8")
         self.assertEqual(src.count("cmd_clear_base_defect("), 2)    # its definition and the one CLI dispatch
-
-    def test_first_error_line_is_the_signature_of_a_job_with_no_test_id(self):
-        log = "2026-12-21T20:00:01.1Z ##[group]x\n2026-12-21T20:00:02.1Z ImportError: cannot import name 'cfg' at 0x7f12ab34cd\n"
-        err = SL.first_error_line(log)
-        self.assertEqual(err, SL.first_error_line(log.replace("0x7f12ab34cd", "0x7f99ee00aa")))
-        j = {"name": "imports", "conclusion": "failure", "cases": [], "first_error": err}
-        self.assertEqual(SL.failure_signatures([j]), [f"imports :: {err}"])
 
 
 class RedRefusesLand(unittest.TestCase):
