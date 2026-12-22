@@ -173,6 +173,8 @@ class Exempt(unittest.TestCase):
             c = self.COMMITS[a[2].split("/")[-1]]
             return c[3] if a[-1] == ".commit.tree.sha" else "\t".join(c)
         PC.sh = fake
+        PC.sh_rc = lambda *a, **k: (0, fake(*a), "")
+        PC._FACTS.update(d={}, dirty=False)
         self.timeline_ok = True
         PC._force_push_times = lambda n: (self.timeline_ok, self.force.split())
         PC.PROOF_CUTOFF = "2026-11-23T11:36:00Z"
@@ -295,6 +297,9 @@ class PatchIdCarry(unittest.TestCase):
         self.mod.PATCH_GIT, self.mod.PATCH_CACHE = bare, Path(tmp.name, "cache.json")
         self.mod._MAIN_FETCHED.append(1)
         self.mod.sh = lambda *a, **k: self.api.get(a[2].rsplit("/", 1)[-1], "")
+        row = lambda *a, **k: (lambda v: f"{v}\t\t0\ts" if v else "")(self.api.get(a[2].rsplit("/", 1)[-1], ""))
+        self.mod.sh_rc = lambda *a, **k: (0, row(*a), "")
+        self.mod._FACTS.update(d={}, dirty=False)
         self.api = {}
 
     def git_init(self, bare):
@@ -490,14 +495,15 @@ class CutoffEnv(unittest.TestCase):
 
 class InfraRefuses(unittest.TestCase):
     def setUp(self):
-        self.saved = {k: getattr(PC, k) for k in ("head_is_exempt", "sh", "log_tail")}
+        self.saved = {k: getattr(PC, k) for k in ("head_is_exempt", "sh", "sh_rc", "log_tail")}
+        PC._FACTS.update(d={}, dirty=False)
 
     def tearDown(self):
         for k, v in self.saved.items():
             setattr(PC, k, v)
 
     def test_infra_rerun_refuses_barred_head(self):
-        PC.log_tail = lambda job: "Temporary failure resolving 'x'\n##[error]Process completed with exit code 100."
+        PC.sh_rc = lambda *a, **k: (0, "Temporary failure resolving 'x'\n##[error]Process completed with exit code 100.", "")
         calls = []
         PC.sh = lambda *a, **k: (calls.append(a), "")[1]
         PC.head_is_exempt = lambda p: False

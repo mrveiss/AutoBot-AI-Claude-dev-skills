@@ -50,11 +50,14 @@ class InfraClassification(unittest.TestCase):
 
 class InfraRerun(unittest.TestCase):
     """#61 AC3: a red whose log tail is an infra fault is re-run once and reports no red (so it is not paged)."""
+    def setUp(self):
+        PC._FACTS.update(d={}, dirty=False)           # the infra verdict is a persisted fact keyed by job id
+
     def run_infra(self, tail, proof=""):
         p = {"number": 7, "headRefOid": HEAD, "red": ["smoke"], "red_ids": {"smoke": 55}}
         calls, seen, log = [], {}, []
         fake_sh = lambda *a, **k: calls.append(a) or "900"
-        with mock.patch.object(PC, "log_tail", return_value=tail), mock.patch.object(PC, "sh", fake_sh), \
+        with mock.patch.object(PC, "sh_rc", return_value=(0, tail, "")), mock.patch.object(PC, "sh", fake_sh), \
                 mock.patch.object(PC, "proof_status", return_value=proof), mock.patch.object(PC, "DRY", False):
             return PC.infra_rerun(p, seen, log), calls, seen
 

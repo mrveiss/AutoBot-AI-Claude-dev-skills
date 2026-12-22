@@ -42,7 +42,7 @@ class ReadBudgetTest(unittest.TestCase):
 
     def test_walk_persists_commit_facts_and_second_walk_makes_no_calls(self):
         calls, fake = self.chain(5)
-        with mock.patch.object(PC, "sh", fake):
+        with mock.patch.object(PC, "sh_rc", lambda *a, **k: (0, fake(*a), "")):
             self.assertTrue(PC._walk_carries(sha(1), sha(5)))
             first = len(calls)
             PC.facts_flush()

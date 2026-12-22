@@ -74,7 +74,8 @@ class ParseFailures(unittest.TestCase):
         self.assertIsNone(PC.failed_tests(REAL.replace("=== FAILURES ===", "=== SOMETHING ===")))
 
     def test_flake_rerun_refuses_when_the_counts_differ(self):
-        PC.job_log = lambda job, keep=None: REAL.replace("1 failed,", "2 failed,")
+        PC._FACTS.update(d={}, dirty=False)
+        PC.sh_rc = lambda *a, **k: (0, REAL.replace("1 failed,", "2 failed,"), "")
         self.assertIsNone(PC.untouched_failures({"python-suite shard 1/2": 11}, {"src/a.py"}))
 
 
@@ -82,8 +83,8 @@ class FlakeRerun(unittest.TestCase):
     def setUp(self):
         self.calls, self.files, self.path = [], "src/a.py\ntests/a_test.py", "/.github/workflows/ci.yml"
         self.files_rc = 0
+        PC._FACTS.update(d={}, dirty=False)           # persisted facts must not leak between cases (same job id, new log)
         self.log_text = REAL
-        PC.job_log = lambda job, keep=None: self.log_text
         PC.proof_status = lambda p, seen: None
         PC.sh = self.fake_sh
         PC.sh_rc = self.fake_sh_rc
@@ -91,8 +92,16 @@ class FlakeRerun(unittest.TestCase):
         self.log, self.seen, self.att = [], {}, []
 
     def fake_sh_rc(self, *a):
+        """gh reads by URL: job log, PR files, the PR's head, a job's run id, a run's workflow path."""
         self.calls.append(a)
-        return (self.files_rc, self.files if not self.files_rc else "", "")
+        url = next((x for x in a if x.startswith("repos/")), "")
+        if url.endswith("/logs"):
+            return 0, self.log_text, ""
+        if url.endswith("/files"):
+            return self.files_rc, self.files if not self.files_rc else "", ""
+        if url.endswith("/pulls/9"):
+            return 0, "abcdef0123", ""
+        return 0, ("555" if "/actions/jobs/" in url else self.path), ""
 
     def fake_sh(self, *a, **k):
         self.calls.append(a)

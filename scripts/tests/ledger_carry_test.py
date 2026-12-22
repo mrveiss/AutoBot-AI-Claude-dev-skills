@@ -202,7 +202,8 @@ class RealLoader(unittest.TestCase):
     def setUp(self):
         self.mod = LG._load_pr_coordinator()
         self.parents, self.merged_ok, self.main_diff, self.side_diff = f"{A},{M}", True, b"d", b"d"
-        self.mod.sh = self.fake_sh
+        self.mod.sh_rc = lambda *cmd, **kw: (0, self.fake_sh(*cmd), "")
+        self.mod._FACTS.update(d={}, dirty=False)
         self.mod.merges_only_main = lambda others: self.merged_ok
         self.mod._fetch_commit = lambda sha, pr=None: True
         self.mod._merge_diff = lambda args: self.main_diff if len(args) == 2 else self.side_diff
@@ -211,7 +212,9 @@ class RealLoader(unittest.TestCase):
         self.addCleanup(setattr, LG, "_load_pr_coordinator", orig)
 
     def fake_sh(self, *cmd, check=False):
-        return A if cmd[2].endswith(A) else self.parents
+        """The commit-row read: the approved head has no parents, the merge head has `self.parents`."""
+        approved = cmd[2].endswith(A)
+        return "\t".join([A if approved else B, "" if approved else self.parents, "0", "subject"])
 
     def test_clean_merge_returns_main_parent(self):
         self.assertEqual(LG.clean_merge_carry(A, B, "7"), M)
@@ -219,8 +222,10 @@ class RealLoader(unittest.TestCase):
     def test_extra_change_or_foreign_parent_is_not_clean(self):
         self.main_diff = b"extra"
         self.assertEqual(LG.clean_merge_carry(A, B, "7"), "")
+        self.mod._FACTS.update(d={}, dirty=False)           # a commit's parents never change: a new shape is a new test state
         self.main_diff, self.merged_ok = b"d", False
         self.assertEqual(LG.clean_merge_carry(A, B, "7"), "")
+        self.mod._FACTS.update(d={}, dirty=False)
         self.merged_ok, self.parents = True, f"{M},{A}"
         self.assertEqual(LG.clean_merge_carry(A, B, "7"), "")
 
