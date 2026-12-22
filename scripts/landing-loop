@@ -18,6 +18,9 @@ What the loop decides comes from stack-land's EXIT CODE, never from refusal text
   build every LANDING_LOOP_SETUP_RETRY s (default 3600); a successful build clears the block (#281)
   a build (its pre-check runs ~15 min) runs in a background thread; while it runs the loop keeps ticking every
   LANDING_LOOP_SLEEP s, so a finished stack run is landed or partial-landed within one poll interval (#289)
+  a stack whose run is in progress: each job that newly failed is reported once, as `EVENT job-failed`, per (run, job);
+  the seen set is <state>/.failed-seen-<run>.json (written atomically, removed once the run completes or its stack is
+  done or retired, #123)
   any other non-zero is a verdict about the stack -> done marker; its PRs are rebuilt by the next fill
 Two refusals still read stack-land's own printed hint, because the hint IS the instruction: `--land ID --without N,M`
 (a green stack with a member gone ineligible) and `refused by gate main-moved` (retire the stack so it is rebuilt).
@@ -43,6 +46,14 @@ Environment (nothing about a host or an account lives in this repo; a systemd un
                               (a deferred `--build` counts under <state>/.infra-build the same way, #291)
   LANDING_LOOP_QUOTA_BACKOFF  seconds every phase (tick, fill, dependabot fill) pauses after a run was refused for
                               GitHub quota, since each retry spends the same quota (default 900 = 15 min, #123)
+  LANDING_LOOP_ORDER_FILE     the coordinator's order.json, a JSON array of PR numbers (pr-coordinator writes it); the fill
+                              builds the PRs it lists first, in its order, then the rest by PR number (default:
+                              ~/.claude/state/pr-coordinator/order.json, the file pr-coordinator reads, #123); a missing or
+                              unreadable file falls back to PR-number order with one `order-file-unreadable` warning
+                              On the CI host the coordinator's file usually does not exist: without this variable pointing
+                              at a synced copy, the loop warns once per run and builds in PR-number order.
+  LANDING_LOOP_ORDER_MAX_AGE_S  seconds after which the order file counts as stale: PR-number order and one warning
+                              (default 86400)
   LANDING_LOOP_SETUP_RETRY    seconds between probe builds while a host-setup verdict blocks builds (default 3600)
   LANDING_LOOP_KILL_GRACE     seconds to read a killed run's last output before its pipe is closed (default 10)
   LANDING_LOOP_LAND_TIMEOUT / LANDING_LOOP_GH_TIMEOUT   seconds a stack-land / a gh or retire call may run (default
@@ -58,6 +69,13 @@ RC_PARTIAL_RERUN = 2         # `--land --partial`: failed jobs re-run once, re-c
 QUOTA_BACKOFF_ENV = "LANDING_LOOP_QUOTA_BACKOFF"
 QUOTA_BACKOFF_DEFAULT = 900  # seconds (15 min, #123)
 # the text stack-land (GITHUB_UNAVAILABLE_RE) and pr_state print for a quota refusal
+ORDER_FILE_ENV = "LANDING_LOOP_ORDER_FILE"
+ORDER_MAX_AGE_ENV = "LANDING_LOOP_ORDER_MAX_AGE_S"
+ORDER_MAX_AGE_DEFAULT = 86400    # seconds: an order file older than a day is stale
+NOT_FAILED = ("success", "skipped", "neutral")     # job conclusions that are not a failure
+FAILED_JOBS_JQ = (".jobs[] | select(.conclusion != null and (.conclusion | IN(" + ",".join(f'"{c}"' for c in NOT_FAILED)
+                  + ") | not)) | \"\\(.name)\\t\\(.conclusion)\"")
+ORDER_FILE_DEFAULT = ".claude/state/pr-coordinator/order.json"    # pr-coordinator's STATE / "order.json"
 QUOTA_RE = re.compile(r"rate limit", re.I)
 # A verdict only reachable after the sidepiece setup stage passed: a repo-test, guards or short-check verdict (#307).
 LATER_STAGE_RE = re.compile(r"^PRECHECK (?:FAILED(?: \((?:guards|short-check)\))?$|INFRA \(guards\))", re.M)
@@ -117,6 +135,8 @@ class Config:
         self.kill_grace = number(env, "LANDING_LOOP_KILL_GRACE", 10, float)
         self.setup_retry = number(env, SETUP_RETRY_ENV, SETUP_RETRY_DEFAULT, float)
         self.quota_backoff = number(env, QUOTA_BACKOFF_ENV, QUOTA_BACKOFF_DEFAULT, float)
+        self.order_max_age = number(env, ORDER_MAX_AGE_ENV, ORDER_MAX_AGE_DEFAULT, float)
+        self.order_file = Path(env.get(ORDER_FILE_ENV) or Path.home() / ORDER_FILE_DEFAULT)
 
 
 def land_decision(rc):
@@ -170,6 +190,38 @@ def select_candidates(prs, exclude):
     keep = [p["number"] for p in prs if not p["isDraft"] and "dependabot" not in login(p)
             and p.get("mergeable") != "CONFLICTING"]
     return sorted(n for n in keep if not (exclude and exclude.search(str(n))))
+
+
+class StaleOrder(ValueError):
+    """The order file is older than LANDING_LOOP_ORDER_MAX_AGE_S."""
+
+
+def load_order(path, max_age, now):
+    """(order, ignored): the int PR numbers in order.json (a JSON array) and the entries that are not ints.
+    Raises OSError / ValueError (JSONDecodeError is one) for an unreadable, non-array or stale file."""
+    age = now - path.stat().st_mtime
+    if age > max_age:
+        raise StaleOrder(f"stale: {age:.0f}s old, more than {ORDER_MAX_AGE_ENV}={max_age:g}s")
+    order = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(order, list):
+        raise ValueError("must be a JSON array of PR numbers")
+    ints, ignored = [], []
+    for n in order:
+        (ints if isinstance(n, int) and not isinstance(n, bool) else ignored).append(n)
+    return ints, ignored
+
+
+def in_order(cands, order):
+    """cands the order lists come first, in its order; the rest follow in PR-number order."""
+    listed = [n for n in dict.fromkeys(order) if n in set(cands)]
+    return listed + sorted(n for n in cands if n not in set(listed))
+
+
+def write_atomic(path, text):
+    """tmp + os.replace: a reader never sees a half-written file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def stack_prs(st):
@@ -248,6 +300,12 @@ class Ops:
                       '"\\(.status) \\(.conclusion)"')
         return out
 
+    def failed_jobs(self, run):
+        """(name, conclusion) of the jobs of a workflow run that ended in anything but success, skipped or neutral
+        (failure, cancelled, timed_out, ...), None when GitHub could not be read."""
+        out = self.gh("run", "view", str(run), "--repo", self.cfg.repo, "--json", "jobs", "-q", FAILED_JOBS_JQ)
+        return None if out is None else [tuple(l.split("\t", 1)) for l in out.splitlines() if "\t" in l]
+
     def open_prs(self):
         out = self.gh("pr", "list", "--repo", self.cfg.repo, "--state", "open", "--limit", "200", "--json",
                       "number,isDraft,author,mergeable")
@@ -272,10 +330,13 @@ class Ops:
 
 
 class Loop:
-    def __init__(self, cfg, ops, emit=print, clock=time.monotonic):
-        self.cfg, self.ops, self.emit, self.clock = cfg, ops, emit, clock
+    def __init__(self, cfg, ops, emit=print, clock=time.monotonic, wall=time.time):
+        """`clock` is monotonic (back-offs); `wall` is the wall clock a file's mtime is compared with."""
+        self.cfg, self.ops, self.emit, self.clock, self.wall = cfg, ops, emit, clock, wall
         self.inflight = 0
         self.quota_until = 0.0
+        self.order_warned = None        # the condition of the last order-file warning: one condition warns once
+        self.seen_warned = set()        # runs whose seen file was named unreadable / unwritable
         self.setup_blocked = {}         # host-setup reason -> clock of its last probe; escalated once (#281)
 
     def note_quota(self, sid, rc, out):
@@ -346,17 +407,92 @@ class Loop:
     def step(self, f):
         st = json.loads(f.read_text(encoding="utf-8"))
         sid, run = st["id"], st.get("run_id")
-        if not run or self.done_marker(sid).exists():
+        if not run:
             return
-        if st.get("retired") is not None:
-            return self.mark_done(sid)
+        if self.done_marker(sid).exists() or st.get("retired") is not None:
+            self.prune_seen(run)
+            if not self.done_marker(sid).exists():
+                self.mark_done(sid)
+            return
         state = self.ops.run_state(run)
         if state is None or not state.startswith("completed"):
             self.inflight += 1
-        elif state == "completed success":
+            if state is not None:       # an unknown state is not "in progress": report nothing, prune nothing
+                self.report_new_failures(run)
+            return
+        self.prune_seen(run)
+        if state == "completed success":
             self.land_green(sid)
         else:
             self.land_red(sid, run)
+
+    def read_seen(self, run, seen_file):
+        """The job names already reported for a run. A corrupt or malformed file counts as empty, named once per run."""
+        try:
+            seen = json.loads(seen_file.read_text(encoding="utf-8")) if seen_file.exists() else []
+            if isinstance(seen, list) and all(isinstance(j, str) for j in seen):
+                return seen
+            why = "not a list of job names"
+        except (OSError, ValueError) as e:
+            why = type(e).__name__
+        self.warn_once(("read", run), f"WARNING run={run}: failed-job seen set unreadable ({why}), treated as empty")
+        return []
+
+    def warn_once(self, key, msg):
+        if key not in self.seen_warned:
+            self.seen_warned.add(key)
+            self.emit(msg)
+
+    def report_new_failures(self, run):
+        """One `job-failed` event per (run, job), at most once per run unless its seen file is lost or corrupt, in
+        which case jobs already reported may be reported again. The new jobs are recorded in
+        <state>/.failed-seen-<run>.json FIRST, then emitted. If the record cannot be written nothing is emitted, the
+        failure is named once per run, and the next tick retries (the event is late, not repeated)."""
+        failed = self.ops.failed_jobs(run)
+        if failed is None:
+            return                      # GitHub unreadable: nothing was learned, the next tick asks again
+        seen_file = self.cfg.state / f".failed-seen-{run}.json"
+        seen = self.read_seen(run, seen_file)
+        new = [(j, c) for j, c in dict(failed).items() if j not in seen]
+        if not new:
+            return
+        try:
+            write_atomic(seen_file, json.dumps(seen + [j for j, _ in new]))
+        except OSError as e:
+            return self.warn_once(("write", run), f"WARNING run={run}: failed-job seen set not written "
+                                  f"({e.__class__.__name__}), reporting retried next tick")
+        for job, conclusion in new:
+            self.emit(f"EVENT job-failed run={run}: {job} ({conclusion})")
+
+    def prune_seen(self, run):
+        """Drop a finished run's seen set; an unlink that fails is named and the loop goes on."""
+        self.seen_warned -= {("read", run), ("write", run)}
+        try:
+            (self.cfg.state / f".failed-seen-{run}.json").unlink(missing_ok=True)
+        except OSError as e:
+            self.emit(f"WARNING run={run}: failed-job seen set not removed ({e.__class__.__name__})")
+
+    def ordered(self, cands):
+        """cands in order.json order. An unreadable, stale or invalid file warns once and leaves PR-number order;
+        non-int entries are ignored with one warning and the rest keep their order."""
+        try:
+            order, ignored = load_order(self.cfg.order_file, self.cfg.order_max_age, self.wall())
+        except (OSError, ValueError) as e:
+            self.warn_order(("order", "stale" if isinstance(e, StaleOrder) else "unreadable"),
+                            f"EVENT order-file-unreadable {self.cfg.order_file.name}: {type(e).__name__}: {e}; "
+                            "building in PR-number order")
+            return cands
+        if ignored:
+            self.warn_order(("order", "ignored"), f"EVENT order-file-entries-ignored {self.cfg.order_file.name}: not PR numbers: {ignored}")
+        else:
+            self.order_warned = None
+        return in_order(cands, order)
+
+    def warn_order(self, condition, msg):
+        """Warn once per CONDITION (the message text carries an age that changes every tick); a clean read resets."""
+        if condition != self.order_warned:
+            self.order_warned = condition
+            self.emit(msg)
 
     def land_green(self, sid):
         rc, out = self.ops.stack_land(["--land", sid])
@@ -404,6 +540,7 @@ class Loop:
         cands = select_candidates(self.ops.open_prs(), self.cfg.exclude)
         if not cands:
             return self.emit("EVENT idle: no candidates")
+        cands = self.ordered(cands)
         name = f"build-auto-{time.strftime('%H%M%S')}.log"
         rc, out = self.run_build(["--precheck-targeted", *map(str, cands)], name)
         self.report_build("built", "build-failed", rc, out, f" log={self.ops.build_log(name)}")
