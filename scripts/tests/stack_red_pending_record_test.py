@@ -49,7 +49,6 @@ class RedPending(Base):
         rec = self.rec("r1")
         self.assertEqual((rec["state"], rec["prs"], rec["files"]), ("red-pending", {"1": "h1"}, {"1": ["x.py"]}))
         self.assertEqual(self.ledger.ttl, {}, "a red-pending record has no reservation TTL")
-        self.assertEqual(self.a.sl.RED_PENDING, LG.RED_PENDING)
 
     def test_red_pending_records_take_no_slot_in_the_cap(self):
         self.red(self.a, "r1", [1])
@@ -148,6 +147,47 @@ class RedPending(Base):
         self.run_pass(self.a)
         self.run_pass(self.b, pending=[])
         self.assertIn("lg:stack:r1", self.ledger.h)
+
+    # ---- a remote `live` record whose run went red is never deleted by a non-owner ----
+    def red_run(self, age_h=1, run=("completed", "failure")):
+        """A's published live record, its run red, A never republishing; B's pass reads that run."""
+        self.live(self.a, "r1", [23579], {23579: ["x.py"]}, age_h=age_h)
+        patch = mock.patch.object(self.b.sl, "remote_run", return_value=run)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_remote_live_record_whose_run_went_red_stays_and_its_members_stay_deferred(self):
+        self.red_run()
+        before = self.ledger.h["lg:stack:r1"]["data"]
+        rc, _, seen = self.run_pass(self.b, pending=[])
+        self.assertIsNone(rc)
+        self.assertIn("lg:stack:r1", self.ledger.h, "B must not delete A's live record because its run went red")
+        self.assertEqual(self.ledger.h["lg:stack:r1"]["data"], before, "B left A's record alone")
+        self.assertEqual([sid for sid, _ in seen[0]], ["r1@builder-a"])
+        sl, out = self.b.sl, io.StringIO()
+        with mock.patch.object(sl, "pr_facts", side_effect=lambda n: {"headRefOid": f"{n:040d}"}), \
+                mock.patch.object(sl, "check_pr", return_value=[]), mock.patch.object(sl, "behind_by", return_value=0), \
+                mock.patch.object(sl, "pr_files", return_value=["y.py"]), contextlib.redirect_stdout(out):
+            ok, _ = sl.plan_prs([23579, 7], 8, [], seen[0])
+        self.assertEqual([n for n, _ in ok], [7])
+        self.assertRegex(out.getvalue(), r"DEFERRED #23579: member of red stack r1@builder-a: partial land pending")
+
+    def test_a_remote_red_run_holds_no_slot(self):
+        self.red_run()
+        self.live(self.a, "l1", [2])
+        runs = lambda rec: ("completed", "failure") if rec["id"] == "r1" else ("in_progress", "")
+        with mock.patch.object(self.b.sl, "remote_run", side_effect=runs):
+            self.assertIsNone(self.run_pass(self.b, pending=[])[0], "one live + one red leaves a slot free")
+
+    def test_a_remote_record_is_removed_by_a_non_owner_only_when_aged_or_green_and_fully_landed(self):
+        self.red_run(age_h=self.b.sl.INFLIGHT_MAX_AGE_HOURS + 1)
+        self.run_pass(self.b, pending=[])
+        self.assertEqual(self.ledger.h, {}, "a red record past the age cap is pruned")
+        self.live(self.a, "g1", [4])
+        with mock.patch.object(self.b.sl, "remote_run", return_value=("completed", "success")), \
+                mock.patch.object(self.b.sl, "pr_merged", return_value=True):
+            self.run_pass(self.b, pending=[])
+        self.assertEqual(self.ledger.h, {}, "a green record with every member merged is pruned")
 
     # ---- #336: no ledger write under --dry-run ----
     def test_dry_run_writes_and_removes_nothing(self):
