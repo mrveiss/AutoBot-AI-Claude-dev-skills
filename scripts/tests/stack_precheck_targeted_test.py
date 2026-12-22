@@ -176,7 +176,7 @@ class Verdict(unittest.TestCase):
         self.assertEqual(SL.targeted_verdict(FAIL)[0], "fail a/x_test.py::test_one b/y_test.py::TestK::test_two")
         self.assertEqual(SL.targeted_verdict("@@SKIP too-many\n")[0], "skipped too-many")
         self.assertEqual(SL.targeted_verdict("@@SKIP mirror-missing\n")[0], "skipped mirror-missing")
-        self.assertEqual(SL.targeted_verdict("@@PYTEST rc=124 seconds=9\n")[0], "fail timeout")
+        self.assertEqual(SL.targeted_verdict("@@PYTEST rc=124 seconds=9\n")[0], f"inconclusive: timed out after {SL.TARGETED_TIMEOUT}s")
 
     def test_dirty_worktree_reported(self):
         self.assertEqual(SL.targeted_verdict(PASS + "@@DIRTY /w/x\n")[1], ["/w/x"])

@@ -136,7 +136,7 @@ class Verdict(unittest.TestCase):
         self.assertEqual(SL.targeted_verdict(out)[0], "fail src/a.test.ts > t")
 
     def test_a_vitest_run_without_a_named_test_is_named_by_its_rc(self):
-        self.assertEqual(SL.targeted_verdict("@@VITEST rc=124 n=2\n")[0], "fail vitest timeout")
+        self.assertEqual(SL.targeted_verdict("@@VITEST rc=124 n=2\n")[0], f"inconclusive: timed out after {SL.TARGETED_TIMEOUT}s")
         self.assertEqual(SL.targeted_verdict("@@VITEST rc=1 n=2\n")[0], "fail vitest rc=1")
 
     def test_an_unavailable_toolchain_is_fe_unavailable_never_no_tests(self):
@@ -154,7 +154,7 @@ class Verdict(unittest.TestCase):
 
     def test_python_only_verdicts_are_unchanged(self):
         self.assertEqual(SL.targeted_verdict("@@PYTEST rc=0 seconds=1\n")[0], "pass")
-        self.assertEqual(SL.targeted_verdict("@@PYTEST rc=124 seconds=1\n")[0], "fail timeout")
+        self.assertEqual(SL.targeted_verdict("@@PYTEST rc=124 seconds=1\n")[0], f"inconclusive: timed out after {SL.TARGETED_TIMEOUT}s")
         self.assertEqual(SL.targeted_verdict("@@SEL 0\n")[0], "skipped no-result")
 
 
