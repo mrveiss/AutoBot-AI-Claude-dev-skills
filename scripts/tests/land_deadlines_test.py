@@ -1,6 +1,7 @@
 """#185 / #186: one bounded runner, per-step deadlines in --land, ordered progress lines, a detached conflict scan and a
 leased branch delete. Behavioural: real child processes for the runner and the scan, a real bash run of conflict-scan
 against a local origin; gh and the stack state are faked."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import contextlib, importlib.machinery, importlib.util, io, os, shutil, signal, subprocess, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
@@ -154,6 +155,7 @@ class FakePC:
 
 class LandBase(unittest.TestCase):
     def setUp(self):
+        _sandbox.fake_ledger(self, SL)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)

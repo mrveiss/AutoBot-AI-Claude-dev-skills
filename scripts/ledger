@@ -20,6 +20,8 @@ Usage:  ledger iam <name> [--takeover OLD]              register this session's 
         ledger hold <scope> <reason> [--ttl 2h] | ledger unhold <scope> | ledger holds
         scope: pr <n> | pr:<n> | '#<n>' (quoted: an unquoted # starts a shell comment), stored as pr:<n>; ci-slot <n>;
         merges, trainmaster; anything else is refused.  The words after the scope are joined with spaces into the reason
+        ledger stack set <id> <json> | ledger stack del <id> | ledger stacks [--json]   live CI stacks, one record per
+        build (the shared record every builder reads before admitting a build, #323)
         ledger events [-n 20] [--for NAME] | ledger watch [--for NAME]   (watch blocks: run it under a Monitor)
         ledger poll [--loop]                               the single GitHub poller (cron runs it under flock)
 PR state schema, legend and sources of record: docs/pr-state.md (linked from `ledger prs --legend`).
@@ -904,6 +906,44 @@ def cmd_holds(r, a):
     return 0
 
 
+# ---- live stacks (#323) ---------------------------------------------------------------------
+STACK_KEY = "lg:stack:"      # one hash per live stack, field `data` = JSON {id, builder, prs, files, run_id, created}
+
+
+def cmd_stack(r, a):
+    """`stack set ID JSON` records a live stack, `stack del ID` removes it (idempotent)."""
+    if a.action == "del":
+        print(f"stack {a.id}: {'removed' if r.delete(STACK_KEY + a.id) else 'not recorded'}")
+        return 0
+    try:
+        rec = json.loads(a.json or "")
+    except ValueError as e:
+        sys.exit(f"ledger stack set: the record is not JSON: {e}")
+    if not isinstance(rec, dict) or rec.get("id") != a.id or not isinstance(rec.get("prs"), dict):
+        sys.exit("ledger stack set: the record must be a JSON object with the same `id` and a `prs` {pr: head} map")
+    r.hset(STACK_KEY + a.id, mapping={"data": json.dumps(rec), "updated": now()})
+    print(f"stack {a.id}: recorded ({len(rec['prs'])} PRs)")
+    return 0
+
+
+def live_stacks(r) -> list:
+    """The recorded live stacks (parsed `data`), oldest id first."""
+    recs = [json.loads(d["data"]) for k in sorted(r.scan_iter(STACK_KEY + "*")) if (d := r.hgetall(k)) and d.get("data")]
+    return recs
+
+
+def cmd_stacks(r, a):
+    recs = live_stacks(r)
+    if a.json:
+        print(json.dumps(recs))
+        return 0
+    for s in recs:
+        print(f"{s['id']}  by {s.get('builder', '?')}  run {s.get('run_id') or '-'}  PRs {' '.join(sorted(s['prs']))}")
+    if not recs:
+        print("no live stacks")
+    return 0
+
+
 # ---- events -------------------------------------------------------------------------------------
 def mine_prs(r, name) -> set:
     owned = {k.split(":")[-1] for k in r.scan_iter("lg:claim:pr:*") if r.hget(k, "owner") == name}
@@ -1244,6 +1284,8 @@ def main() -> int:
     add("hold", cmd_hold, *HOLD_ARGS)
     add("unhold", cmd_unhold, *UNHOLD_ARGS)
     add("holds", cmd_holds)
+    add("stack", cmd_stack, (("action",), {"choices": ("set", "del")}), (("id",), {}), (("json",), {"nargs": "?"}))
+    add("stacks", cmd_stacks, (("--json",), {"action": "store_true"}))
     add("events", cmd_events, (("-n",), {"type": int, "default": 20}), (("--for",), {"dest": "for_"}))
     add("watch", cmd_watch, (("--for",), {"dest": "for_"}))
     add("poll", cmd_poll, (("--loop",), {"action": "store_true"}))

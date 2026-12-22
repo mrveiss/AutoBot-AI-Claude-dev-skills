@@ -25,6 +25,7 @@ class FakePC:
 
 class Behind(unittest.TestCase):
     def setUp(self):
+        _sandbox.fake_ledger(self, SL)
         self.st = {"id": "s2", "landed": [], "tip": "tip", "base": "base", "tip_tree": "tt",
                    "prs": [{"pr": n, "head": f"h{n}", "tree": f"t{n}"} for n in (11, 12)]}
         self.other = {"id": "s1", "landed": [1, 2],

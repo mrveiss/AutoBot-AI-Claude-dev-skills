@@ -1168,6 +1168,153 @@ def slot_refusal(inflight_ids, limit=None):
             f"{limit} may run concurrently (STACK_LAND_MAX_CONCURRENT)")
 
 
+# ------------------------------------------- the shared record of live stacks (#323, owner decision 2026-12-22)
+# Two processes build stacks for one repo (the landing loop and a coordinator's --build), each with its own STATE dir.
+# Every build records its live stack in the ledger (`lg:stack:<id>`, written by `ledger stack set`); before admitting a
+# build, every builder reads ALL the records, so the slot cap and the PR/file overlap hold across builders. A stack
+# with a state file HERE is judged by that state (the local authority); a record without one is another builder's.
+LIVE_KEY = "lg:stack:"
+
+
+def live_redis():
+    """The ledger connection the live-stack record is kept on (pr-coordinator's one `_redis`)."""
+    return pc()._redis()
+
+
+def builder_id():
+    """Who builds here: STACK_LAND_BUILDER, else this session's ledger name, else the loop's default identity."""
+    if given := (os.environ.get("STACK_LAND_BUILDER") or "").strip():
+        return given
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    return (sid and live_redis().hget("lg:names", sid)) or (f"session-{sid[:8]}" if sid else "landing-loop")
+
+
+def live_records():
+    """Every recorded live stack. An unreachable ledger is INFRA_RC (a build never goes blind), a bad record a warning."""
+    try:
+        r = live_redis()
+        keys = sorted(r.scan_iter(LIVE_KEY + "*"))
+        raws = [(k, r.hget(k, "data")) for k in keys]
+    except SystemExit as e:
+        if isinstance(e.code, int):
+            raise
+        infra_die(f"ledger unavailable (the live-stack record is unreadable): {e.code}")
+    except ledger_errors() as e:
+        infra_die(f"ledger unavailable (the live-stack record is unreadable): {type(e).__name__}: {e}")
+    return [rec for k, raw in raws if (rec := _parse_record(k, raw))]
+
+
+def _parse_record(key, raw):
+    try:
+        rec = json.loads(raw or "")
+        if isinstance(rec, dict) and rec.get("id") and isinstance(rec.get("prs"), dict):
+            return rec
+    except ValueError:
+        pass
+    print(f"WARNING: {key}: live-stack record unreadable, not counted as in flight", file=sys.stderr)
+    return None
+
+
+def remote_run(rec):
+    """(status, conclusion) of a recorded stack's run, None when unreadable. Read-only: no observation is recorded."""
+    try:
+        rc, out, _ = gh_api(f"repos/{REPO}/actions/runs/{rec['run_id']}", "--jq", '[.status,(.conclusion//"")]|@tsv')
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    got = out.split("\t")
+    return None if rc or len(got) < 2 else (got[0], got[1])
+
+
+def remote_live(rec):
+    """True while another builder's recorded stack holds a slot: the same rules as stack_in_flight. An unconcluded run
+    counts; a red one never does; a green one counts while a member is unmerged; an unreadable run (or no run id)
+    counts only inside min(UNREADABLE_RUN_HOURS, INFLIGHT_MAX_AGE_HOURS) of `created`, so a forgotten record cannot
+    hold a slot forever. A missing or unparseable `created` counts as aged."""
+    age = created_age_hours(rec)
+    got = remote_run(rec) if rec.get("run_id") else None
+    if got is None:
+        return age is not None and age < min(UNREADABLE_RUN_HOURS, INFLIGHT_MAX_AGE_HOURS)
+    if got[0] != "completed":
+        return True
+    return got[1] == "success" and not all(pr_merged(int(n)) for n in rec["prs"])
+
+
+def split_records(recs, running_ids):
+    """(other builders' live records, this machine's records that are no longer in flight): a record with a state file
+    here is judged by that state, so one whose stack is not in `running_ids` is stale and to be removed."""
+    mine = {f.stem for f in stack_state_files()}
+    remote = [x for x in recs if x["id"] not in mine and remote_live(x)]
+    stale = [x["id"] for x in recs if x["id"] in mine and x["id"] not in running_ids]
+    return remote, stale
+
+
+def slot_label(rec):
+    return f"{rec['id']}@{rec.get('builder') or '?'}"
+
+
+def remote_members(remote, skip=""):
+    """inflight_members' shape for the other builders' records: [(label, {pr: files})]. Files a record lacks stay an
+    empty set: membership alone still defers the PR."""
+    return [(slot_label(x), {int(n): set((x.get("files") or {}).get(n) or []) for n in x["prs"]})
+            for x in remote if x["id"] != skip]
+
+
+def publish_live(st, members=None):
+    """Record in-flight stack `st` in the ledger; `members` = its {pr: files} when already read. A ledger failure is a
+    named warning: the next build's sync records it again."""
+    files = {str(n): sorted(f) for n, f in (members if members is not None else _member_files_or_none(st)).items()}
+    rec = {"id": st["id"], "builder": builder_id(), "prs": {str(x["pr"]): x["head"] for x in st["prs"]},
+           "files": files, "run_id": st.get("run_id"), "created": st.get("created")}
+    ledger_write(lambda r: r.hset(LIVE_KEY + st["id"], mapping={"data": json.dumps(rec), "updated": str(int(time.time()))}),
+                 f"stack {st['id']}: not recorded in the shared live-stack record")
+
+
+def _member_files_or_none(st):
+    """member_files(st), or with a named warning empty sets when unreadable (membership still defers its PRs)."""
+    try:
+        return member_files(st)
+    except SystemExit as e:
+        print(f"WARNING: stack {st['id']}: member files unreadable ({e}); recorded without them", file=sys.stderr)
+        return {x["pr"]: set() for x in st["prs"]}
+
+
+def unpublish_live(sid):
+    """Remove stack `sid` from the ledger record (idempotent)."""
+    ledger_write(lambda r: r.delete(LIVE_KEY + sid), f"stack {sid}: not removed from the shared live-stack record")
+
+
+def ledger_write(op, what):
+    try:
+        op(live_redis())
+    except SystemExit as e:
+        if isinstance(e.code, int):
+            raise
+        print(f"WARNING: {what}: ledger unavailable: {e.code}", file=sys.stderr)
+    except ledger_errors() as e:
+        print(f"WARNING: {what}: ledger unavailable: {type(e).__name__}: {e}", file=sys.stderr)
+
+
+def ended_for_ledger(st):
+    """True once stack `st` no longer holds a slot by its own state: retired, partially landed or fully landed."""
+    return bool((st.get("retired") or {}).get("done") or st.get("partial_landed")
+                or (st.get("prs") and all(x["pr"] in st.get("landed", []) for x in st["prs"])))
+
+
+def release_live_if_ended(st):
+    """Take an ended stack out of the shared record (every place the local state marks it ended calls this)."""
+    if ended_for_ledger(st):
+        unpublish_live(st["id"])
+
+
+def sync_live(running, members, stale):
+    """Record every in-flight stack of this machine (files from `members`) and drop its stale records."""
+    byid = dict(members)
+    for st in running:
+        publish_live(st, byid.get(st["id"]))
+    for sid in stale:
+        unpublish_live(sid)
+
+
 LOCALE_RE = re.compile(r"(?:^|/)src/i18n/locales/[^/]+\.json$")   # hand-written locale JSON: shared by KEY SET (#220)
 
 
@@ -2887,6 +3034,7 @@ def retire_stack(st, tips, reason, recheck=False):
     """retire_branches, and at that real end of life (every branch gone) the evidence too. Not for a failed
     pre-check."""
     warn = retire_branches(st, tips, reason, **({"recheck": True} if recheck else {}))
+    release_live_if_ended(st)
     return warn + (end_stack(st) if (st.get("retired") or {}).get("done") else [])
 
 
@@ -5444,6 +5592,7 @@ def finish_build(st, dry):
             + "; ".join(bad) + ". Already done (labels stay, workflows ran): " + ("; ".join(done) or "nothing"), 3)
     st["run_id"] = dispatch_stack(st["id"], st["tip"], st.get("diff_base") or st["base"], ours=st["ours"])
     save(st)
+    publish_live(st)
     warn_out(supersede_older(st))
     print(f"stack {st['id']} pushed and dispatched; run {st['run_id']}. Next: stack-land --status {st['id']}")
     return 0
@@ -6460,6 +6609,7 @@ def cmd_land(sid):
             problem = land_cleanup(st, warn, slow)
     finally:
         restored, failed = restore_labels(st, had)
+    release_live_if_ended(st)
     return land_report(st, problem, restored, failed, warn, slow)
 
 
@@ -7215,8 +7365,10 @@ def stack_graph(st):
 def inflight_clash(st, landable):
     """{pr: stack id} of the PRs about to merge that are members of ANOTHER in-flight stack (re-stacked since)."""
     mine = set(landable)
-    return {x["pr"]: o["id"] for o in inflight_stacks((st["id"],)) if o["id"] != st["id"]
-            for x in o["prs"] if x["pr"] in mine}
+    running = inflight_stacks((st["id"],))
+    remote, _ = split_records(live_records(), {o["id"] for o in running} | {st["id"]})
+    others = running + [{"id": slot_label(x), "prs": [{"pr": int(n)} for n in x["prs"]]} for x in remote]
+    return {x["pr"]: o["id"] for o in others if o["id"] != st["id"] for x in o["prs"] if x["pr"] in mine}
 
 
 def land_partial(st, culprits, landable, jobs):
@@ -8038,10 +8190,14 @@ def plan_build_pass(a):
     if a.rebuild_red and not a.build:
         print("WARNING: --rebuild-red only applies with --build; ignored", file=sys.stderr)
     running = inflight_stacks()
-    if a.build and (why := slot_refusal([st["id"] for st in running])):
+    remote, stale = split_records(live_records(), {st["id"] for st in running})
+    if a.build and (why := slot_refusal([st["id"] for st in running] + [slot_label(x) for x in remote])):
         infra_die(why)       # every concurrent-stack slot is taken: a later tick retries, it is no verdict on the PRs
     pending = red_pending_stacks()           # concluded red, partial land not yet attempted: members stay deferred
-    beside = inflight_members([st for st in running if st["id"] != a.on]) + inflight_members(pending, red=True)
+    members = inflight_members(running)
+    if a.build:
+        sync_live(running, members, stale)
+    beside = [m for m in members if m[0] != a.on] + remote_members(remote, a.on) + inflight_members(pending, red=True)
     if a.plan:
         return cmd_plan(a.prs, a.max, beside)
     return cmd_build(a.prs, a.max, a.dry_run, a.precheck and not a.no_precheck, targeted_wanted(a), a.on, beside)

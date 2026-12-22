@@ -114,6 +114,7 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L4.14 | Cancel every pull_request-event run once CI is dispatch-only; pace unparks. | Old branches flood CI | PC |
 | L4.15 | Add ci:full to a dependabot PR before any dispatch. | ci.yml holds its suite otherwise | PC |
 | L4.16 | Force-cancel a refused cancel once; refused both ways = UNCANCELLABLE, no retry. | No retry loop | CC |
+| L4.17 | Every build records its live stack in the ledger (`lg:stack:<id>`, `ledger stacks`); each builder admits a build against the UNION of all builders: slot cap, PR and file overlap. Ledger unreachable = INFRA_RC 76, never a blind build (#323). | Two builders, one repo, one slot cap | SL, LG |
 
 ## 5 Red stack
 

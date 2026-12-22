@@ -39,3 +39,44 @@ sys.addaudithook(_hook)
 def test_written():
     """(event, path) of every write this process made under the real state dir since import."""
     return list(LEAKS)
+
+
+class FakeLedger:
+    """The redis calls the shared live-stack record (#323) makes: hashes under keys, scan, delete. `down` = an
+    exception every call raises (an unreachable ledger)."""
+    def __init__(self):
+        self.h, self.down = {}, None
+
+    def _up(self):
+        if self.down:
+            raise self.down
+
+    def hset(self, k, mapping=None, **kw):
+        self._up()
+        self.h.setdefault(k, {}).update(mapping or {})
+
+    def hget(self, k, f):
+        self._up()
+        return self.h.get(k, {}).get(f)
+
+    def hgetall(self, k):
+        self._up()
+        return dict(self.h.get(k, {}))
+
+    def delete(self, k):
+        self._up()
+        return 1 if self.h.pop(k, None) is not None else 0
+
+    def scan_iter(self, pat):
+        self._up()
+        return [k for k in list(self.h) if k.startswith(pat.rstrip("*"))]
+
+
+def fake_ledger(test, sl):
+    """Point module `sl`'s live-stack record at an in-memory ledger for `test`; returns it."""
+    from unittest import mock
+    ledger = FakeLedger()
+    patch = mock.patch.object(sl, "live_redis", return_value=ledger)
+    patch.start()
+    test.addCleanup(patch.stop)
+    return ledger
