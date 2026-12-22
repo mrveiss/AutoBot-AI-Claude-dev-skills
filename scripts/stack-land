@@ -433,6 +433,7 @@ def regen_wait(proc, limit=None):
     process group id, cannot be reused before the caller kills the group."""
     deadline = time.time() + (REGEN_TIMEOUT if limit is None else limit)
     while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+        refresh_reservation()
         if time.time() >= deadline:
             return False
         time.sleep(0.05)
@@ -1220,8 +1221,11 @@ def slot_refusal(inflight_ids, limit=None):
 # A stack with a state file HERE and a run is judged by that state (the local authority); other records are
 # another builder's.
 CLAIM_TTL_S = env_int("STACK_LAND_CLAIM_TTL_S", 3600)
+CLAIM_REFRESH_S = env_int("STACK_LAND_CLAIM_REFRESH_S", CLAIM_TTL_S // 3)   # how often a long phase re-arms the TTL
 CLAIM_RETIRE_REASON = "live-stack claim refused, never dispatched"
 RESERVED = []       # [id] of this build's slot reservation, until its claim replaces it
+CLAIM_CLOCK = time.monotonic    # the reservation heartbeat's clock (a test swaps it)
+LAST_REFRESH = [0.0]
 
 
 def ledger_module():
@@ -1264,7 +1268,8 @@ def ledger_call(what, fn):
 
 def live_records():
     """Every recorded live stack (INFRA_RC when the ledger cannot be read)."""
-    return ledger_call("the live-stack record is unreadable", ledger_module().live_stacks)
+    return ledger_call("the live-stack record is unreadable",
+                       lambda r: ledger_module().live_stacks(r, reap=not dry().DRY[0]))
 
 
 def remote_run(rec):
@@ -1324,15 +1329,25 @@ def live_record(st, members=None):
             "files": files, "run_id": st.get("run_id"), "created": st.get("created")}
 
 
-def write_live(rec):
-    """Record `rec` unconditionally (the run id of a dispatched stack, a local stack the record lacks)."""
+def write_live(rec, strict=True):
+    """Record `rec` (the run id of a dispatched stack, a local stack the record lacks). Returns whether it was
+    recorded. `strict`: an unreachable ledger or a refusal exits INFRA_RC (no run exists yet); otherwise it is a
+    WARNING and the caller retries (the run is live: its claim must outlive the failure, #333)."""
     if dry().skip(f"record stack {rec['id']} in the shared live-stack record"):
-        return
-    def op(r):
-        with r.pipeline() as p:
-            ledger_module()._write_stack(p, rec, CLAIM_TTL_S)
-            p.execute()
-    ledger_call(f"stack {rec['id']} not recorded in the shared live-stack record", op)
+        return True
+    what = f"stack {rec['id']} not recorded in the shared live-stack record"
+    try:
+        why = ledger_call(what, lambda r: ledger_module().set_stack(r, rec, CLAIM_TTL_S))
+    except SystemExit as e:
+        if strict or not isinstance(e.code, int):
+            raise
+        print(f"WARNING: {what}; retried on the next pass (sync_live)", file=sys.stderr)
+        return False
+    if why and strict:
+        infra_die(f"{what}: {why}")
+    if why:
+        print(f"WARNING: {what}: {why}", file=sys.stderr)
+    return not why
 
 
 def publish_live(st, members=None):
@@ -1356,6 +1371,24 @@ def reserve_slot():
     reserve_live({"id": rid, "builder": builder_id(), "prs": {}, "files": {}, "run_id": None,
                   "created": datetime.datetime.now().isoformat()})
     RESERVED[:] = [rid]
+    LAST_REFRESH[0] = CLAIM_CLOCK()
+
+
+def refresh_reservation(ttl=None):
+    """Re-arm the TTL of this build's slot reservation (#333) so a long build or pre-check keeps it. Called at the long
+    phases' wait points: every CLAIM_REFRESH_S by CLAIM_CLOCK, or at once with an explicit `ttl` (a step whose budget
+    is longer than the default TTL). A stuck build stops calling it and its slot expires. --dry-run reserves nothing."""
+    if not RESERVED or dry().DRY[0]:
+        return
+    now = CLAIM_CLOCK()
+    if ttl is None and now - LAST_REFRESH[0] < CLAIM_REFRESH_S:
+        return
+    LAST_REFRESH[0] = now
+    def op(r):
+        for rid in RESERVED:
+            if not ledger_module().refresh_stack(r, rid, ttl or CLAIM_TTL_S):
+                print(f"WARNING: slot reservation {rid} already lapsed: the claim will be refused", file=sys.stderr)
+    ledger_write(op, "slot reservation not refreshed")
 
 
 def drop_reservation():
@@ -2114,6 +2147,7 @@ def wait_for_synced_head(n, head):
     An unreadable compare (behind_by None) counts as not yet synced."""
     deadline = time.time() + SYNC_WAIT
     while True:
+        refresh_reservation()
         new = pc().sh("gh", "api", f"repos/{REPO}/pulls/{n}", "--jq", ".head.sha").strip()
         if new and new != head and behind_by(new) == 0:
             return new
@@ -5093,12 +5127,13 @@ def gate_precheck(st):
         # Both run to completion (every failure in one go): the full pre-check is NOT a superset of short-check,
         # whose selection (tools/git-hooks/fast_guard_tests.txt) names tests outside repo_tests/. This costs two
         # clones and two venv setups, on purpose: every failure surfaces in one pass.
-        results = []
-        if full:
-            results.append(run_precheck(st["branch"], st))
+        steps = [lambda: run_precheck(st["branch"], st)] * full
         if short:
-            results.append(run_precheck(st["branch"], st, short=True))
-            results.append(run_guards(st))      # dev-skills #196: once per stack, on the tip
+            steps += [lambda: run_precheck(st["branch"], st, short=True), lambda: run_guards(st)]  # dev-skills #196
+        results = []
+        for step in steps:
+            refresh_reservation(CLAIM_TTL_S + PRECHECK_TIMEOUT * 2 + PRECHECK_SSH_SLACK)   # one step's own budget (#333)
+            results.append(step())
         return all(results)
     print("note: sidepiece pre-check not requested (opt-in via --precheck); dispatching", file=sys.stderr)
     return True
@@ -5763,7 +5798,7 @@ def finish_build(st, dry):
             + "; ".join(bad) + ". Already done (labels stay, workflows ran): " + ("; ".join(done) or "nothing"), 3)
     st["run_id"] = dispatch_stack(st["id"], st["tip"], st.get("diff_base") or st["base"], ours=st["ours"])
     save(st)
-    write_live({**claim, "run_id": st["run_id"]})
+    write_live({**claim, "run_id": st["run_id"]}, strict=False)   # the run is live: a failure keeps the claim (#333)
     warn_out(supersede_older(st))
     print(f"stack {st['id']} pushed and dispatched; run {st['run_id']}. Next: stack-land --status {st['id']}")
     return 0
