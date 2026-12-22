@@ -606,16 +606,28 @@ DRAFT_GATE_TEXT = "draft: mark ready for review"   # the #18106 draft gate's err
 def draft_gated(check_id):
     """True when this failed check run's only story is the draft gate (it never ran the work)."""
     if check_id not in _DRAFT_CACHE:
-        notes = sh("gh", "api", f"repos/{REPO}/check-runs/{check_id}/annotations", "--jq", "[.[].message]|join(\"\\n\")")
-        _DRAFT_CACHE[check_id] = bool(notes) and DRAFT_GATE_TEXT in notes
+        _DRAFT_CACHE[check_id] = bool(fact_memo(f"draft-gate:{check_id}", lambda: _draft_gate_read(check_id)))
     return _DRAFT_CACHE[check_id]
+
+
+def _draft_gate_read(check_id):
+    """The draft-gate verdict of a finished check run (its annotations never change), None when the read failed."""
+    rc, notes, _ = sh_rc("gh", "api", f"repos/{REPO}/check-runs/{check_id}/annotations", "--jq",
+                         "[.[].message]|join(\"\\n\")")
+    return None if rc else bool(notes) and DRAFT_GATE_TEXT in notes
 
 
 def contains_fix(head, fix):
     """True when the head already contains the base-defect fix (merged commit sha); an open fix PR (int) is in no head."""
     if not isinstance(fix, str):
         return False
-    return sh("gh", "api", f"repos/{REPO}/compare/{fix}...{head}", "--jq", ".status") in ("ahead", "identical")
+    return fact_memo(f"fix:{fix}:{head}", lambda: _fix_status(head, fix)) in ("ahead", "identical")
+
+
+def _fix_status(head, fix):
+    """compare status of two immutable shas (a persisted fact); None when the read failed."""
+    rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/compare/{fix}...{head}", "--jq", ".status")
+    return out if rc == 0 and out else None
 
 
 
@@ -2005,6 +2017,20 @@ def _main_status(sha):
     return sh("gh", "api", f"repos/{REPO}/compare/{sha}...main", "--jq", ".status") or None
 
 
+def _in_main_now(sha):
+    """True when sha is in main. A False answer holds only while main's tip is the same, so it is persisted per
+    (sha, main tip): a ticks-long wait on one main stops re-asking."""
+    tip = TICK.get("main", "")                 # read once per tick by prefetch_reads; never a new call here
+    if tip and fact_get(f"notmain:{sha}:{tip}"):
+        return False
+    status = read_memo(("main-status", sha), lambda: _main_status(sha))
+    if status in ("ahead", "identical"):
+        return True
+    if tip and status:
+        fact_put(f"notmain:{sha}:{tip}", True)   # an unreadable answer (None) is never kept
+    return False
+
+
 def merges_only_main(others):
     """A merge brings in only main when every non-first parent is already in main. Judged by ancestry,
     not by the commit title: sync bot, update-branch and hand merges word it three different ways.
@@ -2012,8 +2038,7 @@ def merges_only_main(others):
     for sha in others:
         if fact_get("main:" + sha):
             continue
-        status = read_memo(("main-status", sha), lambda: _main_status(sha))
-        if status not in ("ahead", "identical"):
+        if not _in_main_now(sha):
             return False
         fact_put("main:" + sha, True)
     return True
@@ -2252,8 +2277,9 @@ def _clean_merge_carry(approved, head, pr=None):
     `git diff <main-parent>...<approved>` (compared through _normalise_diff, as _same_patch does).
     "" for anything else: that head needs a fresh review."""
     try:
-        parents = sh("gh", "api", f"repos/{REPO}/commits/{head}", "--jq", ".parents|map(.sha)|join(\",\")").split(",")
-        full = sh("gh", "api", f"repos/{REPO}/commits/{approved}", "--jq", ".sha")   # the review sha may be abbreviated
+        head_row, full_row = _commit_row(head), _commit_row(approved)   # persisted commit facts, one gh call ever
+        parents = head_row[1].split(",") if head_row else [""]
+        full = full_row[0] if full_row else ""   # the review sha may be abbreviated
         if len(parents) != 2 or not full or parents[0] != full or not merges_only_main([parents[1]]):
             return ""
         if not (_fetch_commit(head, pr) and _fetch_commit(full, pr)):
@@ -2336,6 +2362,18 @@ def fact_put(key, value):
         if key not in d:
             d[key] = value
             _FACTS["dirty"] = True
+
+
+def fact_memo(key, fn):
+    """A persisted immutable fact (keyed by sha or job id): the stored value, else fn() stored. None = unreadable,
+    never stored; False and [] are answers."""
+    hit = fact_get(key)
+    if hit is not None:
+        return hit
+    value = fn()
+    if value is not None:
+        fact_put(key, value)
+    return value
 
 
 def facts_flush():
@@ -2561,7 +2599,8 @@ def _diff_id(sha, pr=None):
 
 def _same_patch(review_sha, head, pr=None):
     try:
-        full = sh("gh", "api", f"repos/{REPO}/commits/{review_sha}", "--jq", ".sha")   # the review sha may be abbreviated
+        row = _commit_row(review_sha)           # persisted commit fact; the review sha may be abbreviated
+        full = row[0] if row else ""
         if not full:
             return False
         old, new = _diff_id(full, pr), _diff_id(head, pr)
@@ -2604,9 +2643,21 @@ def log_tail(job_id):
     return job_log(job_id, LOG_TAIL_LINES)
 
 
+INFRA_TAG = hashlib.sha1(repr([x.pattern for x in INFRA_PATTERNS] + [CODE_FAILURE.pattern]).encode("utf-8")).hexdigest()[:8]
+
+
 def is_infra_failure(tail):
     """True when the log tail shows a runner/network failure and no test-failure evidence."""
     return bool(tail) and not CODE_FAILURE.search(tail) and any(x.search(tail) for x in INFRA_PATTERNS)
+
+
+def infra_verdict(job_id):
+    """is_infra_failure of a finished job's log tail, a persisted fact (the log never changes; the pattern set is
+    part of the key). An empty log is unreadable: None, never stored."""
+    def read():
+        tail = log_tail(job_id)
+        return is_infra_failure(tail) if tail else None
+    return fact_memo(f"infra:{INFRA_TAG}:{job_id}", read)
 
 
 def infra_rerun(p, seen, log):
@@ -2616,7 +2667,7 @@ def infra_rerun(p, seen, log):
     keys = {c: f"{n}:infra-rerun:{head}:{c}" for c in red}
     if not red or any(k in seen for k in keys.values()) or not all(p["red_ids"].get(c) for c in red):
         return red
-    if not all(is_infra_failure(log_tail(p["red_ids"][c])) for c in red):
+    if not all(infra_verdict(p["red_ids"][c]) for c in red):
         return red
     if proof_status(p, seen):                     # no rerun of a head the proof gate bars (the slot loop reports it)
         return red
@@ -2643,10 +2694,33 @@ def pr_files(n):
     return None if rc else set(out.split())
 
 
+def pr_files_at(n, head):
+    """pr_files persisted per (PR, head): a head's file list never changes. None when gh failed."""
+    def read():
+        files = pr_files(n)
+        return None if files is None else sorted(files)
+    got = fact_memo(f"files:{n}:{head}", read)
+    return None if got is None else set(got)
+
+
+def job_failures(job_id):
+    """failed_tests of a finished job's log, persisted (the log never changes): [] = no usable parse, None = the
+    log was unreadable (never stored)."""
+    def read():
+        text = job_log(job_id)
+        return [list(t) for t in failed_tests(text) or []] if text else None
+    return fact_memo(f"ftests:{job_id}", read)
+
+
 def run_of_job(job_id):
     """(run id, workflow file path) of an Actions job, or (None, None)."""
+    hit = fact_get(f"jobrun:{job_id}")
+    if hit:
+        return tuple(hit)
     out = sh("gh", "api", f"repos/{REPO}/actions/jobs/{job_id}", "--jq", ".run_id").strip()
     path = sh("gh", "api", f"repos/{REPO}/actions/runs/{out}", "--jq", ".path").strip() if out else ""
+    if out and path:
+        fact_put(f"jobrun:{job_id}", [out, path])   # a job never moves to another run
     return out or None, path
 
 
@@ -2693,7 +2767,7 @@ def untouched_failures(red_ids, touched):
         return None
     found = []
     for job in red_ids.values():
-        hits = failed_tests(job_log(job))
+        hits = job_failures(job)
         if not hits or any(f in touched for f, _ in hits):
             return None
         found += [f"{f}::{t}" for f, t in hits]
@@ -2716,7 +2790,7 @@ def flake_rerun(p, seen, log, attention):
     key, shards = f"{n}:flake-rerun:{head}", shard_only_red(red)
     if not shards or key in seen or not all(p["red_ids"].get(c) for c in shards):
         return red
-    tests = untouched_failures({c: p["red_ids"][c] for c in shards}, pr_files(n))
+    tests = untouched_failures({c: p["red_ids"][c] for c in shards}, pr_files_at(n, head))
     run, path = run_of_job(p["red_ids"][shards[0]])
     if not tests or not run or not path.endswith("/ci.yml") or proof_status(p, seen):
         return red
@@ -3997,6 +4071,7 @@ def main():
         sh("redis-cli", "--no-auth-warning", "-n", "15", "DEL", "claude:landing-order")
         if eligible:
             sh("redis-cli", "--no-auth-warning", "-n", "15", "RPUSH", "claude:landing-order", *map(str, eligible))
+    facts_flush()                                  # facts learned after the read phase (serial pass, landing) persist too
     for pos, p in enumerate(prs, 1):
         slot = "SLOT" if p["number"] in slots else ""
         ci = "red" if p["red"] else ("running" if p["active"] else ("none" if not p["total"] else "done"))

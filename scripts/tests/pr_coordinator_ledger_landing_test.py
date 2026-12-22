@@ -236,11 +236,14 @@ class Carry(unittest.TestCase):
         self.carried = []
         PC.sh_rc = lambda *a: self.carried.append(a) or (0, "", "")
         self.parents = {}
+        PC._FACTS.update(d={}, dirty=False)
         PC.sh = self.fake_gh
 
     def fake_gh(self, *a):
+        """The commit-row read (sha, parents, nfiles, subject): an abbreviated review sha resolves to the full one."""
         sha = a[2].rsplit("/", 1)[1]
-        return self.approved if a[-1] == ".sha" else ",".join(self.parents[sha])
+        full = self.approved if self.approved.startswith(sha) else sha
+        return "\t".join([full, ",".join(self.parents.get(full, [])), "1", "s"])
 
     def merge(self, extra=False, main_tip=None):
         main_tip = main_tip or self.main2
@@ -285,8 +288,10 @@ class Carry(unittest.TestCase):
         head = self.merge()
         self.parents[head] = [self.main2, self.approved]               # approved head is not the first parent
         self.assertEqual(PC.clean_merge_carry(self.approved, head), "")
+        PC._FACTS.update(d={}, dirty=False)                            # a commit's parents never change: new shape, new facts
         self.parents[head] = [self.approved]                           # not a merge
         self.assertEqual(PC.clean_merge_carry(self.approved, head), "")
+        PC._FACTS.update(d={}, dirty=False)
         self.parents[head] = [self.approved, self.main2]
         PC.merges_only_main = lambda o: False                          # second parent is not on main
         self.assertEqual(PC.clean_merge_carry(self.approved, head), "")

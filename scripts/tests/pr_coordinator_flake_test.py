@@ -82,6 +82,7 @@ class FlakeRerun(unittest.TestCase):
     def setUp(self):
         self.calls, self.files, self.path = [], "src/a.py\ntests/a_test.py", "/.github/workflows/ci.yml"
         self.files_rc = 0
+        PC._FACTS.update(d={}, dirty=False)           # persisted facts must not leak between cases (same job id, new log)
         self.log_text = REAL
         PC.job_log = lambda job, keep=None: self.log_text
         PC.proof_status = lambda p, seen: None
