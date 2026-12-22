@@ -59,6 +59,8 @@ QUOTA_BACKOFF_ENV = "LANDING_LOOP_QUOTA_BACKOFF"
 QUOTA_BACKOFF_DEFAULT = 900  # seconds (15 min, #123)
 # the text stack-land (GITHUB_UNAVAILABLE_RE) and pr_state print for a quota refusal
 QUOTA_RE = re.compile(r"rate limit", re.I)
+# A verdict only reachable after the sidepiece setup stage passed: a repo-test, guards, short-check or --paths verdict (#307).
+LATER_STAGE_RE = re.compile(r"^PRECHECK (?:FAILED(?: \((?:guards|--paths|short-check)\))?$|INFRA \(guards\))", re.M)
 SETUP_RE = re.compile(r"PRECHECK FAILED \(sidepiece setup\): (.+)")
 # reasons about the build HOST only; python-floor-* and requirements-unreadable come from the merge tree's own files
 # (one bad PR), so they stay plain build failures
@@ -134,6 +136,13 @@ def partial_decision(rc):
 def quota_refusal(rc, text):
     """True when a stack-land run was refused for GitHub quota: infra exit status AND the rate-limit text."""
     return rc == RC_INFRA and bool(QUOTA_RE.search(text or ""))
+
+
+def setup_passed(out):
+    """True when the build text proves the setup stage passed: dispatched, or failed at a later stage (#307)."""
+    if host_setup_reasons(out):
+        return False
+    return "dispatched; run" in out or bool(LATER_STAGE_RE.search(out))
 
 
 def host_setup_reasons(text):
@@ -436,8 +445,9 @@ class Loop:
         n = self.infra_streak("build", rc)
         if n and n % self.cfg.infra_cap == 0:
             self.emit(f"EVENT escalate build: {n} consecutive deferred builds (rc={rc}){tail}: {last_line(out, '.', 200)}")
+        if setup_passed(out):
+            self.setup_blocked.clear()      # setup works; a later-stage failure is another verdict, never a re-hold (#307)
         if "dispatched; run" in out:
-            self.setup_blocked.clear()
             self.emit(f"EVENT {ok} {last_line(out, 'dispatched; run')}{tail}")
         elif rc == RC_INFRA:          # the lock, a slot, the ledger or GitHub was unavailable: retried next tick, named
             self.note_quota("build", rc, out)

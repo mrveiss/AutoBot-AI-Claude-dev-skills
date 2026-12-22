@@ -265,6 +265,34 @@ class HostSetupVerdict(LoopBase):
         self.loop.fill()
         self.assertEqual(self.builds(), 3)
 
+    def test_a_probe_passing_setup_and_failing_the_guards_clears_the_block(self):
+        self.ops.build_results = [(3, self.NO_RT), (3, "PRECHECK FAILED (guards)\nguard x failed"), (0, "dispatched; run 10")]
+        self.loop.fill()
+        self.now += 3601
+        self.loop.fill()
+        self.assertEqual(self.loop.setup_blocked, {})
+        self.assertTrue(any("build-failed" in e for e in self.events))
+        self.loop.fill()
+        self.assertEqual(self.builds(), 3)
+
+    def test_verdicts_that_print_before_or_without_setup_do_not_clear_the_block(self):
+        for out in ("PRECHECK FAILED (setup): --paths x", "PRECHECK FAILED (sidepiece setup): python-floor-3.12",
+                    "PRECHECK ABORTED at #5: merge conflict; members without a verdict: [5]"):
+            self.loop.setup_blocked = {"no-container-runtime": 1000.0}
+            self.loop.report_build("built", "build-failed", 3, out, "")
+            self.assertEqual(list(self.loop.setup_blocked), ["no-container-runtime"], out)
+
+    def test_a_real_setup_failure_still_holds_and_escalates_once(self):
+        self.ops.build_results = [(3, self.NO_RT), (3, self.NO_RT)]
+        self.loop.fill()
+        self.loop.fill()
+        self.assertEqual(list(self.loop.setup_blocked), ["no-container-runtime"])
+        self.now += 3601
+        self.loop.fill()
+        self.loop.fill()
+        self.assertEqual(self.builds(), 2)
+        self.assertEqual(sum("EVENT escalate" in e for e in self.events), 1)
+
     def test_the_dependabot_fill_is_also_held(self):
         self.cfg.dep_order = ["7"]
         self.ops.build_results = [(3, self.NO_RT)]
