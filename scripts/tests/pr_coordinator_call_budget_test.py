@@ -2,7 +2,7 @@
 decision it makes is unchanged. A fake gh counts the calls of a 150-PR fixture through the real fetch_prs,
 prefetch_reads and per-PR pass; the decisions are compared with a golden file recorded from the code before the
 caches existed (fixtures/call_budget_golden.json)."""
-import importlib.machinery, importlib.util, json, os, re, shutil, tempfile, time, unittest
+import importlib.machinery, importlib.util, json, os, re, shutil, subprocess, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -274,6 +274,36 @@ class HelperCalls(unittest.TestCase):
         PC.sh(str(self.helper))
         PC.tick_clock_start()
         self.assertEqual(PC.api_calls(), 0)
+
+
+class ShimRobustness(HelperCalls):
+    """The shim's own dir may be on PATH under another spelling: it still counts once and never loops."""
+    def run_shim(self, path, count):
+        env = {**os.environ, "PATH": path, "PR_COORDINATOR_GH_COUNT_FILE": str(count)}
+        return subprocess.run([shutil.which("bash"), str(PC.GH_COUNT_DIR / "gh"), "api", "x"], capture_output=True, text=True, env=env, timeout=20)
+
+    def test_a_symlinked_shim_dir_on_path_counts_once_and_runs_the_real_gh(self):
+        link, count = self.tmp / "link", self.tmp / "count"
+        link.symlink_to(PC.GH_COUNT_DIR)
+        count.write_text("", encoding="utf-8")
+        p = self.run_shim(f"{link}:{PC.GH_COUNT_DIR}:{self.tmp / 'bin'}", count)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "real-gh api x"))
+        self.assertEqual(len(count.read_bytes()), 1)
+
+    def test_a_trailing_slash_and_dotdot_spelling_counts_once(self):
+        count = self.tmp / "count"
+        count.write_text("", encoding="utf-8")
+        d = str(PC.GH_COUNT_DIR)
+        p = self.run_shim(f"{d}/:{d}/../gh-count:{self.tmp / 'bin'}/", count)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "real-gh api x"))
+        self.assertEqual(len(count.read_bytes()), 1)
+
+    def test_no_real_gh_on_path_exits_127_with_a_message(self):
+        count = self.tmp / "count"
+        count.write_text("", encoding="utf-8")
+        p = self.run_shim(f"{PC.GH_COUNT_DIR}:/nonexistent-dir", count)
+        self.assertEqual(p.returncode, 127)
+        self.assertIn("no real gh", p.stderr)
 
 
 class FactsPruning(unittest.TestCase):
