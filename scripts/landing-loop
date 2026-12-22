@@ -60,7 +60,7 @@ QUOTA_BACKOFF_DEFAULT = 900  # seconds (15 min, #123)
 # the text stack-land (GITHUB_UNAVAILABLE_RE) and pr_state print for a quota refusal
 QUOTA_RE = re.compile(r"rate limit", re.I)
 # A verdict only reachable after the sidepiece setup stage passed: a repo-test, guards, short-check or --paths verdict (#307).
-LATER_STAGE_RE = re.compile(r"^PRECHECK (?:FAILED(?: \((?:guards|--paths|short-check)\))?|INFRA \(guards\))", re.M)
+LATER_STAGE_RE = re.compile(r"^PRECHECK (?:FAILED(?: \((?:guards|--paths|short-check)\))?$|INFRA \(guards\))", re.M)
 SETUP_RE = re.compile(r"PRECHECK FAILED \(sidepiece setup\): (.+)")
 # reasons about the build HOST only; python-floor-* and requirements-unreadable come from the merge tree's own files
 # (one bad PR), so they stay plain build failures
