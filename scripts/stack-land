@@ -1414,6 +1414,22 @@ def left_to_land(st):
     return [x["pr"] for x in st["prs"] if x["pr"] not in st.get("landed", []) and not pr_merged(x["pr"])]
 
 
+def left_heads_all_moved(st, left=None):
+    """True when EVERY PR `st` still has to land has a head moved off its recorded head by the PR's own commits
+    (own_commits_since), so the head-moved gate refuses them all and the green stack can never land (#319). A head
+    still at the record, a bot-only main sync, or an unreadable history (None) is not moved: the stack may land."""
+    left = left_to_land(st) if left is None else left
+    heads = {x["pr"]: x.get("head") for x in st["prs"]}
+    if not left:
+        return False
+    for n in left:
+        old = heads.get(n)
+        new = pr_facts(n).get("headRefOid") if old else None
+        if not new or old == new or own_commits_since(n, old, new) is not True:
+            return False
+    return True
+
+
 def stack_in_flight(st):
     """True for a stack that still occupies a slot: its run is dispatched and not concluded, or concluded GREEN with
     PRs left to land (it may still land, so a new build must not take its PRs or files). Red and retired stacks do not.
@@ -1433,9 +1449,12 @@ def stack_in_flight(st):
     if status == "completed" and concl != "success":
         record_aged_out(st, concl)
         return age_ignored(st, "run concluded " + (concl or "without a conclusion"))   # red: never in flight
-    if not left_to_land(st):
+    left = left_to_land(st)
+    if not left:
         DRAINED.append(st.get("id"))
         return False
+    if status == "completed" and left_heads_all_moved(st, left):
+        return False               # green, but no member can pass head-moved: supersedable by the next build (#319)
     return True    # an unconcluded run, or a green stack with unlanded unmerged PRs, is never aged out
 
 
@@ -7390,14 +7409,19 @@ def retire_if_concluded(st, status, concl, ended=None):
 
 def supersede_one(new, mine, f):
     """Retire the stack in state file `f` if it is strictly older than `new`, shares a PR with it, has landed nothing,
-    is not mid-bisect and its run concluded non-green. A green stack is never superseded: it may still land."""
+    is not mid-bisect and its run concluded non-green. A green stack is superseded only when every PR it has left
+    to land moved by its own commits (left_heads_all_moved, #319); otherwise it may still land and is left alone."""
     old = json.loads(f.read_text(encoding="utf-8"))
     if old["id"] >= new["id"] or (old.get("retired") or {}).get("done") or old.get("landed") \
             or old.get("bisect") or not old.get("run_id") or not mine & {s["pr"] for s in old["prs"]}:
         return []
     status, concl, _, _ = run_info(old)
-    if status != "completed" or concl == "success" or partial_pending(old, (status, concl)):
+    if status != "completed" or partial_pending(old, (status, concl)):
         return []              # a red stack's partial land is attempted first (#230)
+    if concl == "success":
+        if not left_heads_all_moved(old):
+            return []          # a green stack with a member at its recorded head may still land
+        return retire_stack(old, stack_tips(old), f"superseded by stack {new['id']}: every unlanded member's head moved")
     return retire_stack(old, stack_tips(old), f"superseded by stack {new['id']}")
 
 
