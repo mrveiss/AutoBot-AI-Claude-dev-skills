@@ -4602,18 +4602,62 @@ def new_stack_state(steps, bases, on, flags):
             **({"targeted_skipped": TARGETED_SKIP[0]} if TARGETED_SKIP[0] else {})}
 
 
+def lane_abort_marker():
+    """<state>/.lane-infra-abort: the lane ("ours" | "hosted") whose last build aborted for infrastructure (#294)."""
+    return STATE / ".lane-infra-abort"
+
+
+def take_aborted_lane():
+    """True (ours) / False (hosted) for the lane whose last build aborted with INFRA_RC, else None; the marker is
+    consumed, so the preference lasts one cycle and the lanes alternate while the aborts go on (#294)."""
+    marker = lane_abort_marker()
+    try:
+        text = marker.read_text(encoding="utf-8").strip()
+        marker.unlink()
+    except FileNotFoundError:
+        return None
+    return {"ours": True, "hosted": False}.get(text)
+
+
+def plan_preferring_other_lane(nums, mx, refused, inflight, seen):
+    """plan_prs, but after an infrastructure abort of lane L the other lane is tried first (#294): LANE is seeded
+    with it, so its eligible candidates are planned and L's deferred. With none eligible there, the plan is redone
+    with the oldest-candidate rule, so no lane is ever left empty on a free slot."""
+    LANE.clear()
+    aborted = take_aborted_lane()
+    if aborted is not None:
+        LANE.append(not aborted)
+        ok, stop = plan_prs(nums, mx, refused, inflight, seen, report=False, lanes=True)
+        if ok:
+            return ok, stop
+        LANE.clear()
+        refused.clear()
+        seen.clear()
+    return plan_prs(nums, mx, refused, inflight, seen, report=False, lanes=True)
+
+
+def prechecks_noting_lane_abort(ok, dry, precheck, targeted):
+    """prebuild_prechecks, recording the lane in lane_abort_marker() when it aborts with INFRA_RC."""
+    try:
+        return prebuild_prechecks(ok, dry, precheck, targeted)
+    except SystemExit as e:
+        if e.code == INFRA_RC and LANE:
+            lane_abort_marker().parent.mkdir(parents=True, exist_ok=True)
+            lane_abort_marker().write_text("ours" if LANE[0] else "hosted", encoding="utf-8")
+        raise
+
+
 def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=()):
     refused, seen = [], []
     nums = admit_fix_only(nums, dry)        # first: no pre-check time is spent on a build a base defect refuses
-    LANE.clear()
     OURS_MEMO.clear()
-    ok, stop = plan_prs(nums, mx, refused, inflight, seen, report=False, lanes=True)
+    ok, stop = plan_preferring_other_lane(nums, mx, refused, inflight, seen)
     if not ok:
         report_not_considered(nums, seen, mx)
         for n, why in refused:
             print(f"REFUSED #{n}: {why}")
         die(f"build refused: {stop or 'no eligible PR'}")
-    ok = prebuild_prechecks(ok, dry, precheck, targeted)
+    ok = prechecks_noting_lane_abort(ok, dry, precheck, targeted)
     ensure_scratch()
     base = git("rev-parse", "origin/main")[1]
     base_tree = git("rev-parse", "origin/main^{tree}")[1]

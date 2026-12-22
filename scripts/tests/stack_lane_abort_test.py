@@ -1,0 +1,75 @@
+"""#294: after an INFRA_RC abort of lane L the next cycle plans the other lane first, then alternates; with nothing
+eligible there the oldest-candidate rule still decides, so no lane starves."""
+import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
+import contextlib, importlib.machinery, importlib.util, io, tempfile, unittest
+from pathlib import Path
+from unittest import mock
+
+PATH = str(Path(__file__).resolve().parents[1] / "stack-land")
+loader = importlib.machinery.SourceFileLoader("stack_land_lane_abort", PATH)
+SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_lane_abort", loader))
+loader.exec_module(SL)
+
+HOSTED_OLDEST = [23500, 23538, 23540]       # 23500 is a fork PR (hosted lane), the others are ours
+
+
+class LaneAbort(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = mock.patch.object(SL, "STATE", Path(self.tmp.name))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def cycle(self, nums, not_ours, held=()):
+        """One planning cycle as cmd_build does it: (ok PR numbers, output)."""
+        SL.OURS_MEMO.clear()
+        patches = dict(pr_facts=mock.Mock(side_effect=lambda n: {"headRefOid": f"{n:040d}", "isCrossRepository": False}),
+                       check_pr=mock.Mock(side_effect=lambda n, f: ["held"] if n in held else []),
+                       behind_by=mock.Mock(return_value=0),
+                       stack_ours_why=mock.Mock(side_effect=lambda prs: (prs[0] not in not_ours, "x", False)))
+        out = io.StringIO()
+        with mock.patch.multiple(SL, **patches), contextlib.redirect_stdout(out):
+            ok, _ = SL.plan_preferring_other_lane(nums, 8, [], (), [])
+        return [n for n, _ in ok], out.getvalue()
+
+    def abort(self, ok):
+        with mock.patch.object(SL, "prebuild_prechecks", side_effect=SystemExit(SL.INFRA_RC)), \
+                self.assertRaises(SystemExit):
+            SL.prechecks_noting_lane_abort(ok, False, True, True)
+
+    def test_hosted_abort_is_followed_by_an_ours_build_then_the_oldest_rule_again(self):
+        first, _ = self.cycle(HOSTED_OLDEST, {23500})
+        self.assertEqual(first, [23500])                      # oldest candidate sets the hosted lane
+        self.abort(first)
+        second, out = self.cycle(HOSTED_OLDEST, {23500})
+        self.assertEqual(second, [23538, 23540])              # the ours lane builds on the next cycle
+        self.assertIn("DEFERRED #23500", out)
+        third, _ = self.cycle(HOSTED_OLDEST, {23500})
+        self.assertEqual(third, [23500])                      # no abort in between: oldest-candidate rule
+
+    def test_ours_abort_is_followed_by_a_hosted_build(self):
+        first, _ = self.cycle([23538, 23500], {23500})
+        self.assertEqual(first, [23538])
+        self.abort(first)
+        self.assertEqual(self.cycle([23538, 23500], {23500})[0], [23500])
+
+    def test_other_lane_without_an_eligible_candidate_falls_back_to_the_aborted_lane(self):
+        first, _ = self.cycle(HOSTED_OLDEST, {23500})
+        self.abort(first)
+        self.assertEqual(self.cycle([23500, 23538], {23500}, held={23538})[0], [23500])
+
+    def test_order_inside_a_lane_is_unchanged(self):
+        first, _ = self.cycle([23500, 23540, 23538], {23500})
+        self.abort(first)
+        self.assertEqual(self.cycle([23500, 23540, 23538], {23500})[0], [23540, 23538])
+
+    def test_a_non_infra_refusal_leaves_no_preference(self):
+        with mock.patch.object(SL, "prebuild_prechecks", side_effect=SystemExit(1)), self.assertRaises(SystemExit):
+            SL.LANE[:] = [False]
+            SL.prechecks_noting_lane_abort([], False, True, True)
+        self.assertIsNone(SL.take_aborted_lane())
+
+
+if __name__ == "__main__":
+    unittest.main()
