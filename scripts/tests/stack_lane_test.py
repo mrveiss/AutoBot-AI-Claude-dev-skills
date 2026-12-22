@@ -12,7 +12,7 @@ loader.exec_module(SL)
 
 
 class Lanes(unittest.TestCase):
-    def plan(self, nums, not_ours, mx=8, flaky=()):
+    def plan(self, nums, not_ours, mx=8, flaky=(), forks=()):
         def ours(prs):
             if prs[0] in flaky:
                 return False, f"#{prs[0]}: pulls/{prs[0]} lookup failed or empty (rc 1)", True
@@ -22,7 +22,7 @@ class Lanes(unittest.TestCase):
         SL.LANE.clear()
         SL.OURS_MEMO.clear()
         out = io.StringIO()
-        patches = dict(pr_facts=mock.Mock(side_effect=lambda n: {"headRefOid": f"{n:040d}"}),
+        patches = dict(pr_facts=mock.Mock(side_effect=lambda n: {"headRefOid": f"{n:040d}", "isCrossRepository": n in forks}),
                        check_pr=mock.Mock(return_value=[]), behind_by=mock.Mock(return_value=0),
                        stack_ours_why=mock.Mock(side_effect=ours))
         with mock.patch.multiple(SL, **patches), contextlib.redirect_stdout(out):
@@ -41,6 +41,13 @@ class Lanes(unittest.TestCase):
 
     def test_only_not_ours_left_builds_hosted(self):
         self.assertEqual(self.plan([23435], {23435})[0], [23435])
+
+    def test_fork_head_is_skipped_before_the_lane_and_never_packed(self):
+        ok, out = self.plan([23382, 23289, 23418], {23382}, forks={23382})
+        self.assertEqual(ok, [23289, 23418])
+        self.assertIn("fork-head #23382 skipped: needs mirror procedure (#295)", out)
+        self.assertEqual(SL.LANE, [True])
+        self.assertNotIn((23382, f"{23382:040d}"), SL.OURS_MEMO)
 
     def test_lookup_error_never_sets_the_lane(self):
         ok, out = self.plan([5, 23289, 23418], set(), flaky={5})

@@ -1633,6 +1633,9 @@ def plan_prs(nums, mx, refused=None, inflight=(), seen=None, report=True, lanes=
         if seen is not None:
             seen.append(n)
         f = pr_facts(n)
+        if f.get("isCrossRepository"):   # #295: never sets the lane, never packed, never a push-then-fail at dispatch
+            print(f"fork-head #{n} skipped: needs mirror procedure (#295)")
+            continue
         why = check_pr(n, f)
         if why:
             print(f"SKIPPED #{n}: " + "; ".join(why))
