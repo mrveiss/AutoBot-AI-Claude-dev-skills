@@ -65,7 +65,8 @@ class Rerun(unittest.TestCase):
     def setUp(self):
         self.calls = []
         self.tails = {1: INFRA["apt"], 2: INFRA["dns"], 3: CODE["pytest"]}
-        PC.log_tail = lambda job: self.tails[job]
+        PC._FACTS.update(d={}, dirty=False)
+        PC.sh_rc = lambda *a, **k: (0, self.tails[int(a[3].split("/jobs/")[1].split("/")[0])], "")
         PC.sh = lambda *a, **k: (self.calls.append(a), "777")[1]
         PC.DRY = False
         self.log, self.seen = [], {}

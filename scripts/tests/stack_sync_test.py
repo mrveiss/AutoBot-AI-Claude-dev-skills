@@ -219,11 +219,14 @@ class ApproveCarriesUpdateBranchMerge(unittest.TestCase):
         rv = {"review_verdict": "approve", "review_sha": OLD}
         recorded = []
         with mock.patch.object(pc, "_redis") as red, \
-                mock.patch.object(pc, "sh", side_effect=lambda *a: PARENTS if "parents" in " ".join(a) else OLD), \
+                mock.patch.object(pc, "sh"), \
                 mock.patch.object(pc, "_fetch_commit", return_value=True), \
                 mock.patch.object(pc, "merges_only_main", return_value=True), \
                 mock.patch.object(pc, "_merge_diff", return_value="same-diff"), \
-                mock.patch.object(pc, "sh_rc", side_effect=lambda *a, **kw: recorded.append(a) or (0, "", "")):
+                mock.patch.object(pc, "sh_rc", side_effect=lambda *a, **kw: (
+                    (0, f"{OLD if a[2].endswith(OLD) else NEW}\t{'' if a[2].endswith(OLD) else PARENTS}\t0\ts", "") if a[1] == "api"
+                    else recorded.append(a) or (0, "", ""))):
+            pc._FACTS.update(d={}, dirty=False)
             red.return_value.hgetall.return_value = rv
             pc._REVIEW_MEMO.clear()
             self.assertTrue(pc.review_ok(7, {"headRefOid": NEW}))

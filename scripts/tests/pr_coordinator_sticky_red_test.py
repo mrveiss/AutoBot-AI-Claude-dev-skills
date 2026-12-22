@@ -57,7 +57,7 @@ class InfraRerun(unittest.TestCase):
         p = {"number": 7, "headRefOid": HEAD, "red": ["smoke"], "red_ids": {"smoke": 55}}
         calls, seen, log = [], {}, []
         fake_sh = lambda *a, **k: calls.append(a) or "900"
-        with mock.patch.object(PC, "log_tail", return_value=tail), mock.patch.object(PC, "sh", fake_sh), \
+        with mock.patch.object(PC, "sh_rc", return_value=(0, tail, "")), mock.patch.object(PC, "sh", fake_sh), \
                 mock.patch.object(PC, "proof_status", return_value=proof), mock.patch.object(PC, "DRY", False):
             return PC.infra_rerun(p, seen, log), calls, seen
 

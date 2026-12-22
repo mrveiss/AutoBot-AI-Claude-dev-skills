@@ -234,7 +234,7 @@ class Carry(unittest.TestCase):
         PC.PATCH_GIT, PC.DRY = self.repo / ".git", False
         PC._fetch_commit, PC.merges_only_main = (lambda *a, **k: True), (lambda o: True)
         self.carried = []
-        PC.sh_rc = lambda *a: self.carried.append(a) or (0, "", "")
+        PC.sh_rc = lambda *a: (0, self.fake_gh(*a), "") if a[1] == "api" else (self.carried.append(a) or (0, "", ""))
         self.parents = {}
         PC._FACTS.update(d={}, dirty=False)
         PC.sh = self.fake_gh

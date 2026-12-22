@@ -267,7 +267,7 @@ class LaneRunsNeverCancelled(Base):
 class InfraRerun(Base):
     def test_infra_rerun_stays_ungated(self):
         p = {"number": 7, "headRefOid": HEAD, "red": ["job"], "red_ids": {"job": 5}, "body": ""}
-        PC.log_tail = lambda _id: "##[error]The runner has received a shutdown signal."
+        PC.sh_rc = lambda *a, **k: (0, "##[error]The runner has received a shutdown signal.", "")
         PC.proof_status = lambda *a: ""
         PC.sh = lambda *a, **k: (self.calls.append(a), "99")[1]
         self.assertEqual(PC.infra_rerun(p, {}, []), [])

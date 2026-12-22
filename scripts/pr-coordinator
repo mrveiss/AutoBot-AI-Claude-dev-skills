@@ -637,28 +637,18 @@ DRAFT_GATE_TEXT = "draft: mark ready for review"   # the #18106 draft gate's err
 def draft_gated(check_id):
     """True when this failed check run's only story is the draft gate (it never ran the work)."""
     if check_id not in _DRAFT_CACHE:
-        _DRAFT_CACHE[check_id] = bool(fact_memo(f"draft-gate:{check_id}", lambda: _draft_gate_read(check_id)))
+        cmd = ("gh", "api", f"repos/{REPO}/check-runs/{check_id}/annotations", "--jq", "[.[].message]|join(\"\\n\")")
+        got = gh_fact(f"draft-gate:{check_id}", cmd, lambda out: DRAFT_GATE_TEXT in out, lambda v: isinstance(v, bool))
+        _DRAFT_CACHE[check_id] = bool(got)
     return _DRAFT_CACHE[check_id]
-
-
-def _draft_gate_read(check_id):
-    """The draft-gate verdict of a finished check run (its annotations never change), None when the read failed."""
-    rc, notes, _ = sh_rc("gh", "api", f"repos/{REPO}/check-runs/{check_id}/annotations", "--jq",
-                         "[.[].message]|join(\"\\n\")")
-    return None if rc else bool(notes) and DRAFT_GATE_TEXT in notes
 
 
 def contains_fix(head, fix):
     """True when the head already contains the base-defect fix (merged commit sha); an open fix PR (int) is in no head."""
     if not isinstance(fix, str):
         return False
-    return fact_memo(f"fix:{fix}:{head}", lambda: _fix_status(head, fix)) in ("ahead", "identical")
-
-
-def _fix_status(head, fix):
-    """compare status of two immutable shas (a persisted fact); None when the read failed."""
-    rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/compare/{fix}...{head}", "--jq", ".status")
-    return out if rc == 0 and out else None
+    cmd = ("gh", "api", f"repos/{REPO}/compare/{fix}...{head}", "--jq", ".status")
+    return gh_fact(f"fix:{fix}:{head}", cmd, str, COMPARE_STATUSES.__contains__) in ("ahead", "identical")
 
 
 
@@ -2045,7 +2035,9 @@ def _in_progress_deadline(run, now, hard, n=0):
 
 
 def _main_status(sha):
-    return sh("gh", "api", f"repos/{REPO}/compare/{sha}...main", "--jq", ".status") or None
+    """compare status of sha...main; None when the read failed or the answer is not a compare status."""
+    rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/compare/{sha}...main", "--jq", ".status")
+    return out if rc == 0 and out in COMPARE_STATUSES else None
 
 
 def _in_main_now(sha):
@@ -2057,7 +2049,7 @@ def _in_main_now(sha):
     status = read_memo(("main-status", sha), lambda: _main_status(sha))
     if status in ("ahead", "identical"):
         return True
-    if tip and status:
+    if tip and status in ("diverged", "behind"):
         fact_put(f"notmain:{sha}:{tip}", True)   # an unreadable answer (None) is never kept
     return False
 
@@ -2430,54 +2422,101 @@ def facts_prune(open_nums):
         for key in gone:
             del d[key]
             used.pop(key, None)
+            _FACTS.setdefault("gone", set()).add(key)
         _FACTS["dirty"] = _FACTS["dirty"] or bool(gone)
         return len(gone)
 
 
-def fact_memo(key, fn):
-    """A persisted immutable fact (keyed by sha or job id): the stored value, else fn() stored. None = unreadable,
-    never stored; False and [] are answers."""
+COMPARE_STATUSES = ("ahead", "behind", "identical", "diverged")   # what `compare` may answer; anything else is an error body
+
+
+def gh_fact(key, cmd, parse, valid):
+    """THE path of every persisted gh read. The stored fact, else `cmd` read with sh_rc: it is parsed and stored only
+    when gh exited 0 AND parse(out) is not None AND valid(value) holds (type and shape). Anything else (a failed
+    call whose stdout holds an error body, a body of the wrong shape) stores nothing and gives None for this tick,
+    so the next tick reads it again. False and [] are answers."""
     hit = fact_get(key)
     if hit is not None:
         return hit
-    value = fn()
-    if value is not None:
-        fact_put(key, value)
+    rc, out, _ = sh_rc(*cmd)
+    value = parse(out) if rc == 0 else None
+    if value is None or not valid(value):
+        return None
+    fact_put(key, value)
     return value
 
 
+@contextlib.contextmanager
+def _facts_file_lock():
+    """Serialises the read-merge-replace of the facts file between processes (ticks, push-and-park --dry)."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "commit-facts.lock", "w", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def _merge_disk_facts(d):
+    """Add the facts another process wrote since this one loaded the file (ours win; ones pruned here stay gone)."""
+    try:
+        disk = json.loads((STATE / FACTS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(disk, dict):
+        return
+    gone, used = _FACTS.setdefault("gone", set()), d.setdefault(FACTS_USED, {})
+    stamps = disk.get(FACTS_USED) or {}
+    for key, value in disk.items():
+        if key == FACTS_USED or key in gone:
+            continue
+        d.setdefault(key, value)
+        if key in stamps:
+            used[key] = max(used.get(key, 0), stamps[key])
+
+
+def _facts_cap(d):
+    """Evict the oldest facts past FACTS_MAX (the stamp table is never one of them)."""
+    for key in [k for k in d if k != FACTS_USED][:max(0, len(d) - FACTS_MAX)]:
+        del d[key]
+        d.get(FACTS_USED, {}).pop(key, None)
+        _FACTS.setdefault("gone", set()).add(key)
+
+
 def facts_flush():
-    """Persist new facts (atomic; best effort). Called after the read phase, also when its budget ran out, so the
-    next tick resumes where this one stopped instead of repeating every walk."""
+    """Persist new facts (atomic; best effort), merged with what a concurrent tick wrote meanwhile. Called after the
+    read phase, also when its budget ran out, so the next tick resumes where this one stopped."""
     with _COUNT_LOCK:
         if not _FACTS["dirty"] or _FACTS["d"] is None:
             return
         d = _FACTS["d"]
-        if len(d) > FACTS_MAX:
-            for k in [k for k in d if k != FACTS_USED][:len(d) - FACTS_MAX]:
-                del d[k]
-                d.get(FACTS_USED, {}).pop(k, None)
-        _FACTS["dirty"] = False
-        text = json.dumps(d)
-    try:
-        STATE.mkdir(parents=True, exist_ok=True)
-        write_atomic(STATE / FACTS_FILE, text)
-    except OSError as exc:
-        print(f"commit-facts not saved: {exc}", file=sys.stderr, flush=True)
+        try:
+            with _facts_file_lock():
+                _merge_disk_facts(d)
+                _facts_cap(d)
+                write_atomic(STATE / FACTS_FILE, json.dumps(d))
+            _FACTS["dirty"] = False
+        except OSError as exc:
+            print(f"commit-facts not saved: {exc}", file=sys.stderr, flush=True)
+
+
+COMMIT_ROW_JQ = '[.sha, (.parents|map(.sha)|join(",")), (.files|length), (.commit.message|split("\n")[0])]|@tsv'
+HEX40 = re.compile(r"[0-9a-f]{40}")
+
+
+def _parse_commit_row(out):
+    rows = tsv_rows(out, 4)
+    return rows[0] if len(rows) == 1 and out.count("\t") >= 3 else None
+
+
+def _valid_commit_row(row):
+    sha, parents, nfiles, _subject = row
+    return bool(HEX40.fullmatch(sha)) and all(HEX40.fullmatch(x) for x in parents.split(",") if x) and nfiles.isdigit()
 
 
 def _commit_row(cur):
     """(sha, parents, nfiles, subject): the persisted fact, else one gh call (a commit never changes)."""
-    row = fact_get(cur)
-    if row:
-        return tuple(row)
-    raw = sh("gh", "api", f"repos/{REPO}/commits/{cur}",
-             "--jq", '[.sha, (.parents|map(.sha)|join(",")), (.files|length), (.commit.message|split("\n")[0])]|@tsv')
-    if not raw:
-        return None
-    row = tuple(tsv_rows(raw, 4)[0])
-    fact_put(cur, list(row))
-    return row
+    row = gh_fact(cur, ("gh", "api", f"repos/{REPO}/commits/{cur}", "--jq", COMMIT_ROW_JQ), _parse_commit_row,
+                  _valid_commit_row)
+    return tuple(row) if row else None
 
 
 def _walk_carries(review_sha, head):
@@ -2706,8 +2745,12 @@ def clean_log(raw, keep=LOG_TAIL_LINES):
     return "\n".join(lines[-keep:] if keep else lines)
 
 
+def _job_log_cmd(job_id):
+    return ("gh", "api", "--allow-escape-sequences", f"repos/{REPO}/actions/jobs/{job_id}/logs")
+
+
 def job_log(job_id, keep=None):
-    return clean_log(sh("gh", "api", "--allow-escape-sequences", f"repos/{REPO}/actions/jobs/{job_id}/logs"), keep)
+    return clean_log(sh(*_job_log_cmd(job_id)), keep)
 
 
 def log_tail(job_id):
@@ -2724,11 +2767,10 @@ def is_infra_failure(tail):
 
 def infra_verdict(job_id):
     """is_infra_failure of a finished job's log tail, a persisted fact (the log never changes; the pattern set is
-    part of the key). An empty log is unreadable: None, never stored."""
-    def read():
-        tail = log_tail(job_id)
-        return is_infra_failure(tail) if tail else None
-    return fact_memo(f"infra:{INFRA_TAG}:{job_id}", read)
+    part of the key). A failed or empty read is None, never stored."""
+    return gh_fact(f"infra:{INFRA_TAG}:{job_id}", _job_log_cmd(job_id),
+                   lambda out: is_infra_failure(clean_log(out, LOG_TAIL_LINES)) if out else None,
+                   lambda v: isinstance(v, bool))
 
 
 def infra_rerun(p, seen, log):
@@ -2765,37 +2807,44 @@ def pr_files(n):
     return None if rc else set(out.split())
 
 
+def _head_is(n, head):
+    """True when PR n's head is still `head` (a file list read just before is then the list AT that head)."""
+    rc, out, _ = sh_rc("gh", "api", f"repos/{REPO}/pulls/{n}", "--jq", ".head.sha")
+    return rc == 0 and out == head
+
+
 def pr_files_at(n, head):
-    """pr_files persisted per (PR, head): a head's file list never changes. None when gh failed."""
-    def read():
-        files = pr_files(n)
-        return None if files is None else sorted(files)
-    got = fact_memo(f"files:{n}:{head}", read)
+    """The PR's paths as a persisted fact per (PR, head): stored only when the head is still `head` after the read.
+    None when unreadable or the head moved (this tick refuses to act on it)."""
+    cmd = ("gh", "api", f"repos/{REPO}/pulls/{n}/files", "--paginate", "--jq", ".[].filename")
+    got = gh_fact(f"files:{n}:{head}", cmd, lambda out: sorted(out.split()), lambda _v: _head_is(n, head))
     return None if got is None else set(got)
 
 
 def job_failures(job_id):
-    """failed_tests of a finished job's log, persisted (the log never changes): [] = no usable parse, None = the
-    log was unreadable (never stored)."""
-    def read():
-        text = job_log(job_id)
-        return [list(t) for t in failed_tests(text) or []] if text else None
-    return fact_memo(f"ftests:{job_id}", read)
+    """failed_tests of a finished job's log, persisted (the log never changes; the parser is part of the key): []
+    = no usable parse, None = the read failed or the log was empty (never stored)."""
+    return gh_fact(f"ftests:{FTESTS_TAG}:{job_id}", _job_log_cmd(job_id),
+                   lambda out: [list(t) for t in failed_tests(clean_log(out, None)) or []] if out else None,
+                   lambda v: isinstance(v, list))
 
 
 def run_of_job(job_id):
-    """(run id, workflow file path) of an Actions job, or (None, None)."""
-    hit = fact_get(f"jobrun:{job_id}")
-    if hit:
-        return tuple(hit)
-    out = sh("gh", "api", f"repos/{REPO}/actions/jobs/{job_id}", "--jq", ".run_id").strip()
-    path = sh("gh", "api", f"repos/{REPO}/actions/runs/{out}", "--jq", ".path").strip() if out else ""
-    if out and path:
-        fact_put(f"jobrun:{job_id}", [out, path])   # a job never moves to another run
-    return out or None, path
+    """(run id, workflow file path) of an Actions job, or (None, ""). Both are persisted facts: a job never moves to
+    another run and a run's workflow path never changes."""
+    run = gh_fact(f"jobrun-id:{job_id}", ("gh", "api", f"repos/{REPO}/actions/jobs/{job_id}", "--jq", ".run_id"),
+                  str, lambda v: v.isdigit())
+    if not run:
+        return None, ""
+    path = gh_fact(f"runpath:{run}", ("gh", "api", f"repos/{REPO}/actions/runs/{run}", "--jq", ".path"),
+                   str, lambda v: v.endswith(".yml"))
+    return run, path or ""
 
 
 SUMMARY_LINE = re.compile(r"^(?:=+ )?(\d+ (?:passed|failed|errors?|skipped)\b.*?) in [\d.]+s\b", re.M)
+# the parser's identity: a change to any of these invalidates every persisted `ftests` fact (v1 = the first parser)
+FTESTS_TAG = hashlib.sha1(repr(["v1"] + [x.pattern for x in (FAILURES_HDR, SECTION_HDR, CASE_HDR, CASE_LOC, SUMMARY_LINE)])
+                          .encode("utf-8")).hexdigest()[:8]
 
 
 def summary_failures(text):

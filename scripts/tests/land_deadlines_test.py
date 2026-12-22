@@ -94,10 +94,10 @@ class Runner(unittest.TestCase):
         self.assertEqual(rb.call_args.args[1], 7)
 
     def test_a_timeout_in_the_clean_merge_carry_is_raised_not_read_as_no_approve(self):
-        with mock.patch.object(PC, "sh", side_effect=subprocess.TimeoutExpired(["gh", "api"], 5)):
+        with mock.patch.object(PC, "sh_rc", side_effect=subprocess.TimeoutExpired(["gh", "api"], 5)):
             with self.assertRaises(subprocess.TimeoutExpired):
                 PC._clean_merge_carry("a" * 40, "b" * 40, 1)
-        with mock.patch.object(PC, "sh", side_effect=ValueError("boom")), mock.patch.object(PC, "_plog"):
+        with mock.patch.object(PC, "sh_rc", side_effect=ValueError("boom")), mock.patch.object(PC, "_plog"):
             self.assertEqual(PC._clean_merge_carry("a" * 40, "b" * 40, 1), "")   # other errors still fail closed
 
     def test_the_ledger_connection_gets_socket_timeouts_from_a_constant(self):
