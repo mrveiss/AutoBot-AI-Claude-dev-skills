@@ -64,6 +64,23 @@ class LaneAbort(unittest.TestCase):
         self.abort(first)
         self.assertEqual(self.cycle([23500, 23540, 23538], {23500})[0], [23540, 23538])
 
+    def test_plan_preview_shows_the_lane_the_next_build_takes_and_keeps_the_marker(self):
+        self.abort(self.cycle(HOSTED_OLDEST, {23500})[0])
+        patches = dict(pr_facts=mock.Mock(side_effect=lambda n: {"headRefOid": f"{n:040d}", "isCrossRepository": False}),
+                       check_pr=mock.Mock(return_value=[]), behind_by=mock.Mock(return_value=0),
+                       stack_ours_why=mock.Mock(side_effect=lambda prs: (prs[0] != 23500, "x", False)),
+                       ensure_scratch=mock.Mock(), fetch_heads=mock.Mock(),
+                       plan_chain=mock.Mock(side_effect=lambda base, ok: (ok, None)),
+                       git=mock.Mock(return_value=(0, "b" * 40)))
+        out = io.StringIO()
+        with mock.patch.multiple(SL, **patches), contextlib.redirect_stdout(out):
+            SL.cmd_plan(HOSTED_OLDEST, 8)
+        self.assertIn("lane: ours (hosted aborted on infra last cycle)", out.getvalue())
+        self.assertIn("PLAN (complete): #23538 #23540", out.getvalue())
+        self.assertTrue(SL.lane_abort_marker().exists())
+        self.assertEqual(self.cycle(HOSTED_OLDEST, {23500})[0], [23538, 23540])     # the build agrees
+        self.assertFalse(SL.lane_abort_marker().exists())
+
     def test_a_non_infra_refusal_leaves_no_preference(self):
         with mock.patch.object(SL, "prebuild_prechecks", side_effect=SystemExit(1)), self.assertRaises(SystemExit):
             SL.LANE[:] = [False]

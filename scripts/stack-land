@@ -1693,8 +1693,7 @@ def plan_chain(base, ok):
 
 def cmd_plan(nums, mx, inflight=()):
     skipped = []
-    LANE.clear()
-    ok, stop = plan_prs(nums, mx, skipped, inflight, lanes=True)
+    ok, stop = plan_preferring_other_lane(nums, mx, skipped, inflight, [], preview=True)
     if ok:
         ensure_scratch()
         base = git("rev-parse", "origin/main")[1]
@@ -4615,33 +4614,39 @@ def lane_abort_marker():
     return STATE / ".lane-infra-abort"
 
 
-def take_aborted_lane():
+def take_aborted_lane(consume=True):
     """True (ours) / False (hosted) for the lane whose last build aborted with INFRA_RC, else None; the marker is
-    consumed, so the preference lasts one cycle and the lanes alternate while the aborts go on (#294)."""
+    consumed (unless the plan preview only peeks), so the preference lasts one cycle and the lanes alternate while
+    the aborts go on (#294)."""
     marker = lane_abort_marker()
     try:
         text = marker.read_text(encoding="utf-8").strip()
-        marker.unlink()
+        if consume:
+            marker.unlink()
     except FileNotFoundError:
         return None
     return {"ours": True, "hosted": False}.get(text)
 
 
-def plan_preferring_other_lane(nums, mx, refused, inflight, seen):
+def plan_preferring_other_lane(nums, mx, refused, inflight, seen, preview=False):
     """plan_prs, but after an infrastructure abort of lane L the other lane is tried first (#294): LANE is seeded
     with it, so its eligible candidates are planned and L's deferred. With none eligible there, the plan is redone
-    with the oldest-candidate rule, so no lane is ever left empty on a free slot."""
+    with the oldest-candidate rule, so no lane is ever left empty on a free slot. `preview` (cmd_plan): the marker
+    is only read, the preference is named in one `lane:` line, and plan_prs reports as a plan does."""
     LANE.clear()
-    aborted = take_aborted_lane()
+    aborted = take_aborted_lane(consume=not preview)
     if aborted is not None:
         LANE.append(not aborted)
-        ok, stop = plan_prs(nums, mx, refused, inflight, seen, report=False, lanes=True)
+        if preview:
+            lanes = ("hosted", "ours") if aborted else ("ours", "hosted")
+            print(f"lane: {lanes[0]} ({lanes[1]} aborted on infra last cycle)")
+        ok, stop = plan_prs(nums, mx, refused, inflight, seen, report=preview, lanes=True)
         if ok:
             return ok, stop
         LANE.clear()
         refused.clear()
         seen.clear()
-    return plan_prs(nums, mx, refused, inflight, seen, report=False, lanes=True)
+    return plan_prs(nums, mx, refused, inflight, seen, report=preview, lanes=True)
 
 
 def prechecks_noting_lane_abort(ok, dry, precheck, targeted):
