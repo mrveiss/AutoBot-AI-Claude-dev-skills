@@ -1693,8 +1693,7 @@ def plan_chain(base, ok):
 
 def cmd_plan(nums, mx, inflight=()):
     skipped = []
-    LANE.clear()
-    ok, stop = plan_prs(nums, mx, skipped, inflight, lanes=True)
+    ok, stop = plan_preferring_other_lane(nums, mx, skipped, inflight, [], preview=True)
     if ok:
         ensure_scratch()
         base = git("rev-parse", "origin/main")[1]
@@ -4467,6 +4466,17 @@ def streak_markers(n):
     return [legacy] + sorted(STATE.glob(f".inconclusive-{n}-*"))
 
 
+def clear_markers(n, keep=None):
+    """Unlink every streak marker of PR n but `keep`. One that fails is named on stderr and the rest still clear."""
+    for old in streak_markers(n):
+        if old == keep:
+            continue
+        try:
+            old.unlink(missing_ok=True)
+        except OSError as e:
+            print(f"WARNING #{n}: streak marker {old.name} not removed ({e.__class__.__name__})", file=sys.stderr)
+
+
 def inconclusive_streak(n, v, head=""):
     """Consecutive inconclusive pre-checks of PR n AT ONE HEAD, counted in <state>/.inconclusive-<n>-<head> (#291, #293):
     a new head starts from zero (the old head's marker and the legacy per-PR one are dropped), reset by a pass or a
@@ -4475,9 +4485,7 @@ def inconclusive_streak(n, v, head=""):
     try:
         if v.startswith("inconclusive"):
             STATE.mkdir(parents=True, exist_ok=True)
-            for old in streak_markers(n):
-                if old != marker:
-                    old.unlink(missing_ok=True)
+            clear_markers(n, keep=marker)
             try:
                 c = int(marker.read_text(encoding="utf-8")) + 1
             except (OSError, ValueError):
@@ -4487,8 +4495,7 @@ def inconclusive_streak(n, v, head=""):
                 print(f"ESCALATE #{n}: its targeted pre-check timed out {c} builds in a row ({v}); a human looks")
             return c
         if v == "pass" or v.startswith("fail"):
-            for old in streak_markers(n):
-                old.unlink(missing_ok=True)
+            clear_markers(n)
     except OSError as e:     # only the escalation is lost: the verdict itself stands
         print(f"WARNING #{n}: the inconclusive counter was not kept ({e.__class__.__name__})", file=sys.stderr)
     return 0
@@ -4602,18 +4609,82 @@ def new_stack_state(steps, bases, on, flags):
             **({"targeted_skipped": TARGETED_SKIP[0]} if TARGETED_SKIP[0] else {})}
 
 
+# A lane-abort marker older than this no longer steers the lane: it is evidence about a build cycles ago (#294).
+LANE_ABORT_TTL_S = env_int("STACK_LAND_LANE_ABORT_TTL_S", 3600)
+
+
+def lane_abort_marker():
+    """<state>/.lane-infra-abort: the lane ("ours" | "hosted") whose last build aborted for infrastructure (#294)."""
+    return STATE / ".lane-infra-abort"
+
+
+def note_lane_abort(ours):
+    """Write the marker atomically (tmp + os.replace): a reader never sees a half-written lane."""
+    marker = lane_abort_marker()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    tmp = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
+    tmp.write_text("ours" if ours else "hosted", encoding="utf-8")
+    os.replace(tmp, marker)
+
+
+def take_aborted_lane(consume=True):
+    """True (ours) / False (hosted) for the lane whose last build aborted with INFRA_RC, else None; the marker is
+    consumed (unless the plan preview only peeks), so the preference lasts one cycle and the lanes alternate while
+    the aborts go on (#294)."""
+    marker = lane_abort_marker()
+    try:
+        fresh = time.time() - marker.stat().st_mtime <= LANE_ABORT_TTL_S
+        text = marker.read_text(encoding="utf-8").strip()
+        if consume or not fresh:
+            marker.unlink()                       # a stale marker is dropped even by a peek: it steers nothing
+    except FileNotFoundError:
+        return None
+    return {"ours": True, "hosted": False}.get(text) if fresh else None
+
+
+def plan_preferring_other_lane(nums, mx, refused, inflight, seen, preview=False, peek=False):
+    """plan_prs, but after an infrastructure abort of lane L the other lane is tried first (#294): LANE is seeded
+    with it, so its eligible candidates are planned and L's deferred. With none eligible there, the plan is redone
+    with the oldest-candidate rule, so no lane is ever left empty on a free slot. `preview` (cmd_plan): the marker
+    is only read, the preference is named in one `lane:` line once it plans, and plan_prs reports as a plan does.
+    `peek` (a --dry-run build): the marker is only read, so a dry run never takes the real build's preference."""
+    LANE.clear()
+    aborted = take_aborted_lane(consume=not (preview or peek))
+    if aborted is not None:
+        LANE.append(not aborted)
+        ok, stop = plan_prs(nums, mx, refused, inflight, seen, report=preview, lanes=True)
+        if ok:
+            if preview:
+                lanes = ("hosted", "ours") if aborted else ("ours", "hosted")
+                print(f"lane: {lanes[0]} ({lanes[1]} aborted on infra last cycle)")
+            return ok, stop
+        LANE.clear()
+        refused.clear()
+        seen.clear()
+    return plan_prs(nums, mx, refused, inflight, seen, report=preview, lanes=True)
+
+
+def prechecks_noting_lane_abort(ok, dry, precheck, targeted):
+    """prebuild_prechecks, recording the lane in lane_abort_marker() when it aborts with INFRA_RC."""
+    try:
+        return prebuild_prechecks(ok, dry, precheck, targeted)
+    except SystemExit as e:
+        if e.code == INFRA_RC and LANE and not dry:
+            note_lane_abort(LANE[0])              # a dry run's abort steers no real build
+        raise
+
+
 def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=()):
     refused, seen = [], []
     nums = admit_fix_only(nums, dry)        # first: no pre-check time is spent on a build a base defect refuses
-    LANE.clear()
     OURS_MEMO.clear()
-    ok, stop = plan_prs(nums, mx, refused, inflight, seen, report=False, lanes=True)
+    ok, stop = plan_preferring_other_lane(nums, mx, refused, inflight, seen, peek=dry)
     if not ok:
         report_not_considered(nums, seen, mx)
         for n, why in refused:
             print(f"REFUSED #{n}: {why}")
         die(f"build refused: {stop or 'no eligible PR'}")
-    ok = prebuild_prechecks(ok, dry, precheck, targeted)
+    ok = prechecks_noting_lane_abort(ok, dry, precheck, targeted)
     ensure_scratch()
     base = git("rev-parse", "origin/main")[1]
     base_tree = git("rev-parse", "origin/main^{tree}")[1]

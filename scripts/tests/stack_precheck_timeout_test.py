@@ -139,6 +139,24 @@ class Build(unittest.TestCase):
             self.assertEqual(SL.inconclusive_streak(5, "inconclusive: x", "aaa"), 1)    # the old head's marker is gone
         self.assertFalse((Path(SL.STATE) / ".inconclusive-5").exists())
 
+    def test_one_marker_that_cannot_be_unlinked_is_named_and_the_rest_still_clear(self):
+        state = Path(SL.STATE)
+        state.mkdir(parents=True, exist_ok=True)
+        bad, good = state / ".inconclusive-5-aaa", state / ".inconclusive-5-bbb"
+        for m in (bad, good):
+            m.write_text("2", encoding="utf-8")
+        real = Path.unlink
+
+        def flaky(self, missing_ok=False):
+            if self.name == bad.name:
+                raise PermissionError("denied")
+            return real(self, missing_ok=missing_ok)
+        with mock.patch.object(Path, "unlink", flaky), mock.patch("sys.stderr") as err:
+            SL.inconclusive_streak(5, "pass")
+        self.assertFalse(good.exists())
+        self.assertTrue(bad.exists())
+        self.assertIn(bad.name, "".join(c.args[0] for c in err.write.call_args_list))
+
     def test_a_pass_clears_the_streak_of_every_head(self):
         with mock.patch("builtins.print"):
             SL.inconclusive_streak(5, "inconclusive: x", "aaa")
