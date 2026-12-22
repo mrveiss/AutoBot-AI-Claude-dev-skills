@@ -67,7 +67,7 @@ is still the one you read.
 
 ## Step 5 — Land and close
 
-The PR coordinator owns every PR and lands it individually, merge commit, never squash: milestone first, then FIFO by submission. At most 2 PRs hold CI; a PR branch is synced with main before its CI run; Claude-edit PRs take the priority lane. Hand the coordinator the PR number + head SHA, then do not push to the head; further fixes go through the coordinator.
+The PR coordinator owns every PR and lands it individually, merge commit, never squash: milestone first, then FIFO by submission. At most 2 PRs hold CI; a PR branch is synced with main before its CI run; Claude-edit PRs take the priority lane. Hand the coordinator the PR number + head SHA, then do not push to the head; further fixes go through the coordinator. Address it with `ledger addr <coordinator ledger name>` (`uds:<socket>`), never a display name: a display name needs a ref that changes on every restart (#301).
 
 **While a trainmaster runs** (only then): the trainmaster batches approved PRs into a merge train and fixes small findings in-train. Never push to a head once it is queued in a train, and never cancel a `train-*` run.
 

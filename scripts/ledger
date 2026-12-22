@@ -3,6 +3,7 @@
 
 Usage:  ledger iam <name> [--takeover OLD]              register this session's name; --takeover moves a DEAD name's claims (#19452)
         ledger sessions | ledger whoami                    name -> session id / messaging socket / liveness; my identity + claims
+        ledger addr <name>                                 SendMessage address (uds:<socket>) of a live ledger name (#301)
         ledger claim <kind> <id> [--note T] [--ttl 4h] [--steal REASON]   kind: pr|branch|worktree|issue|task
         ledger release <kind> <id> | ledger who <kind> <id> | ledger claims [--owner NAME]
         ledger beat [--quiet]                               refresh my claims' heartbeat + mark me alive (activity hook, #19452)
@@ -145,6 +146,24 @@ def cmd_sessions(r, a):
         rows.append(f"{name:<18} {alive(r, name):<10} sid {d.get('sid', '')[:8]:<9} socket {sock:<12} seen {when(d.get('seen'))}"
                     + (f"  (was {prev})" if prev else ""))
     print("\n".join(sorted(rows)) or "no sessions recorded")
+    return 0
+
+
+def cmd_addr(r, a):
+    """`ledger addr <name>`: the SendMessage `to` for a ledger name, `uds:` + its recorded messaging socket (#301).
+    A display name needs a ref that changes on every restart; the socket is stable for the session's life. An alias
+    left by `iam --takeover` resolves to the name that took it over. Exit 1, address not printed, when the session
+    has no recorded socket or no activity beat; an idle one still prints, with its idle time on stderr."""
+    name = r.hgetall("lg:aliases").get(a.name, a.name)
+    d = r.hgetall(f"lg:session:{name}")
+    state = alive(r, name)
+    if not d.get("socket") or state == "no beat":
+        why = state if d.get("socket") else "no messaging socket recorded" if d else "no such session"
+        print(f"not alive: {name} ({why}, last seen {when(d.get('seen'))})", file=sys.stderr)
+        return 1
+    if state != "alive":
+        print(f"warning: {name} is {state}; the message waits until it is active", file=sys.stderr)
+    print(f"uds:{d['socket']}")
     return 0
 
 
@@ -1207,6 +1226,7 @@ def main() -> int:
     add("iam", cmd_iam, (("name",), {}), (("--takeover",), {}))
     add("sessions", cmd_sessions)
     add("whoami", cmd_whoami)
+    add("addr", cmd_addr, (("name",), {}))
     add("claim", cmd_claim, (("kind",), {"choices": KINDS}), (("id",), {}), (("--note",), {}), (("--ttl",), {"default": "4h"}), (("--steal",), {}))
     add("release", cmd_release, (("kind",), {"choices": KINDS}), (("id",), {}))
     add("who", cmd_who, (("kind",), {"choices": KINDS}), (("id",), {}))
