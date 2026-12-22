@@ -2,7 +2,7 @@
 and kept evidence, a missing path or zero collected tests = setup failure (exit 3), no --paths = today's behaviour.
 The remote script runs for real in bash against a temp tree; ssh itself is mocked."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
-import importlib.machinery, importlib.util, os, subprocess, sys, tempfile, unittest
+import importlib.machinery, importlib.util, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -24,10 +24,15 @@ class Remote(unittest.TestCase):
         (self.w / "pkg" / "ok_test.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
         (self.w / "pkg" / "bad_test.py").write_text("def test_bad():\n    assert 1 == 2\n", encoding="utf-8")
         (self.w / "pkg" / "none_test.py").write_text("x = 1\n", encoding="utf-8")
+        # The host runs the script inside its venv, where `python` exists; a dev box may only have `python3`.
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        if shutil.which("python") is None:      # a `python` already on PATH (the venv's) has pytest: never shadow it
+            (self.bin / "python").symlink_to(sys.executable)
 
     def run_paths(self, paths):
         script = (f'R="{self.t}"; W="{self.w}"; BT="{self.t}/bt"; SLM_PY="{sys.executable}"; export PATH="'
-                  f'{Path(sys.executable).parent}:$PATH"; cd "$W"\n' + SL.paths_run_script(paths))
+                  f'{self.bin}:$PATH"; cd "$W"\n' + SL.paths_run_script(paths))
         p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, encoding="utf-8")
         return p.returncode, p.stdout
 
