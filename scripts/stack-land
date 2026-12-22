@@ -143,6 +143,28 @@ SCRATCH = STATE / "_scratch" / "repo"
 MAIN_CHECKOUT = Path(os.environ.get("STACK_LAND_MAIN_CHECKOUT", str(Path.home() / "AutoBot-Ai/AutoBot-AI")))
 MUST_RUN = {"smoke-test", "python-suite"}   # all-skipped is RED for these (same rule as ci-gate)
 SLOT_LABEL = "land-next"
+# Aggregate jobs (#329): they fail only because a shard did ("Fail if any shard failed"), so they are never their own
+# base-defect signature; the failing shards are. Named explicitly, never inferred from a message text.
+DEFAULT_AGGREGATE_JOBS = "coverage-report,python-suite"
+
+
+def aggregate_names(raw):
+    """The aggregate job names of `raw` (comma list). Empty or whitespace is the default, with one warning: an empty
+    set would silently turn the aggregate rule off."""
+    names = frozenset(n.strip() for n in (raw or "").split(",") if n.strip())
+    if names:
+        return names
+    if raw is not None:
+        print(f"warning: STACK_LAND_AGGREGATE_JOBS is empty; using the default {DEFAULT_AGGREGATE_JOBS}", file=sys.stderr)
+    return aggregate_names(DEFAULT_AGGREGATE_JOBS)
+
+
+AGGREGATE_JOBS = aggregate_names(os.environ.get("STACK_LAND_AGGREGATE_JOBS"))
+
+
+def is_aggregate(job):
+    """True for an aggregate job; a reusable-workflow caller prefix (`caller / coverage-report`) is ignored."""
+    return job.rsplit(" / ", 1)[-1].strip() in AGGREGATE_JOBS
 # Per-step deadlines (seconds) for every subprocess of --land (#185). Env-backed: a slow network is tuned, not edited.
 GIT_STEP_TIMEOUT = env_float("STACK_LAND_GIT_TIMEOUT", 60)        # fetch, rev-parse
 PUSH_STEP_TIMEOUT = env_float("STACK_LAND_PUSH_TIMEOUT", 60)      # push --delete
@@ -5192,10 +5214,40 @@ def failure_signatures(jobs):
     """Sorted `job :: test id` (else `job :: first error line`) of the failing jobs NO member is attributed for. A job
     with an attributed member is that member's failure, not the base's; a job with no id and no error line has none."""
     sigs = set()
-    for j in (j for j in jobs if unattributed(j)):
+    for j in (j for j in jobs if unattributed(j) and not is_aggregate(j["name"])):
         ids = [normalise_signature(c["name"]) for c in j.get("cases", [])] or [j.get("first_error", "")]
         sigs |= {f"{j['name']} :: {i}" for i in ids if i}
     return sorted(sigs)
+
+
+def signature_job(sig):
+    """The job name of a `job :: failure` signature."""
+    return sig.split(" :: ", 1)[0]
+
+
+def unrecordable_reason(sig):
+    """Why `sig` can never be a base defect, "" when it can: an aggregate job (attribution goes through its failing
+    shards' signatures), or a signature naming no file (no fix PR could ever change a file it names, so no PR clears it)."""
+    if is_aggregate(signature_job(sig)):
+        return "an aggregate job"
+    return "" if sig_files(sig) else "it names no file"
+
+
+def unattributed_signals(jobs, run_id):
+    """[{job, run_id, why}] of the failures no member is attributed for that a base defect cannot hold (#329), recorded
+    in the observation on the FIRST sight: an aggregate that fails with no failing shard to explain it, and a job whose
+    signature names no file. Not base defects, they block no other build; the partial land of this stack refuses."""
+    real = any(not is_aggregate(j["name"]) for j in jobs)
+    out = []
+    for j in (j for j in jobs if unattributed(j)):
+        sigs = failure_signatures([j])
+        if is_aggregate(j["name"]):
+            why = "" if real else "unattributed aggregate failure: no failing shard explains it"
+        else:
+            why = "" if sigs and all(sig_files(g) for g in sigs) else "unattributed failure: its signature names no file"
+        if why:
+            out.append({"job": j["name"], "run_id": run_id, "why": why})
+    return out
 
 
 def green_jobs(rows):
@@ -5249,7 +5301,13 @@ def note_recurrence(st, obs):
     unattributed, is a base defect: record it. Returns the recorded signatures."""
     prev = previous_stack(st)
     pobs = read_obs(prev["id"]) if prev else None
-    hits = [g for g in obs["sigs"] if pobs and g in pobs["sigs"]]
+    hits = []
+    for g in (g for g in obs["sigs"] if pobs and g in pobs["sigs"]):
+        if why := unrecordable_reason(g):
+            print(f"unattributed failure in job `{signature_job(g)}` on adjacent stacks {pobs['id']} and {obs['id']}: "
+                  f"`{g}` is not recorded as a base defect ({why})")
+        else:
+            hits.append(g)
     for g in hits:
         record_base_defect(g, pobs, obs)
         print(f"base defect: `{g}` failed unattributed on adjacent stacks {pobs['id']} and {obs['id']}")
@@ -5500,7 +5558,10 @@ def observe_run(st, concl, attempt="1"):
         files = member_files(st)
         jobs = attributed_jobs(rows, files, stack_graph(st), tip_files(st), tip_defines(st, files), tip_reach(st, files))
     obs = {"id": st["id"], "created": st["created"], "run_id": st.get("run_id"), "attempt": attempt, "green": green_jobs(rows),
-           "sigs": failure_signatures(jobs) if concl == "failure" else []}
+           "sigs": failure_signatures(jobs) if concl == "failure" else [],
+           "unattributed": unattributed_signals(jobs, st.get("run_id")) if concl == "failure" else []}
+    for u in obs["unattributed"]:
+        print(f"{u['why']}: {u['job']} (run {u['run_id']}, stack {st['id']}); its partial land is refused")
     clear_green_base_defects(obs)
     note_recurrence(st, obs)
     pc().write_atomic(STATE / BASE_OBS_FILE.format(st["id"]), json.dumps(obs))     # LAST: a crash above is retried
@@ -5570,11 +5631,25 @@ def fix_pr_problem(n, ids, recs):
         ", ".join(sorted(t for _, r in mine for t in sig_files(r["signature"]))) + ")"
 
 
+def propose_unclearable_clears(recs):
+    """`recs` without the records no fix PR can ever clear (#329): an aggregate job's, or one whose signature names no
+    file (unrecordable_reason). They block nothing; each is listed with the human-only clear command, never deleted."""
+    keep = []
+    for p, r in recs:
+        if not (why := unrecordable_reason(r["signature"])):
+            keep.append((p, r))
+            continue
+        sid = p.name.removeprefix(".base-defect-")
+        print(f"clearable record {sid}: `{r['signature']}` ({why}; no fix PR can clear it, so it does not block this "
+              f"build). Propose: stack-land --clear-base-defect {sid} --reason TEXT (human only)")
+    return keep
+
+
 def admit_fix_only(nums, dry=False):
     """While a base-defect record is open --build builds only a FIX stack: `nums` is narrowed to the PRs that declare
     an open record AND touch a file its failure names; the rejected candidates are named. No such PR refuses the build
     (--dry-run reports it): the message names each signature, id and run ids and how to declare a fix."""
-    recs = base_defect_records()
+    recs = propose_unclearable_clears(base_defect_records())
     if not recs:
         return nums
     decl, why = declared_fixes(nums), {}
@@ -7536,6 +7611,21 @@ def note_attributed_culprits(st):
         record_culprits(st, sole, files, jobs)
 
 
+def refuse_unattributed_signal(st):
+    """Refuse the partial land of a stack whose observation recorded an unattributed signal (unattributed_signals):
+    names each job and run. The run is read FIRST (run_info observes a completed run once per run id and attempt, a
+    rerun's attempt REPLACING the observation), so a stack nobody has read yet is gated on first sight. A run that is
+    not completed green or red is unread: its stored observation may be a previous attempt's, so it never refuses."""
+    if not st.get("run_id"):
+        return
+    status, concl, _, _ = run_info(st)
+    obs = read_obs(st["id"]) or {}
+    if status != "completed" or concl not in ("success", "failure") or obs.get("run_id") != st["run_id"]:
+        return
+    if got := obs.get("unattributed", []):
+        refuse_partial(st, "; ".join(f"{u['why']}: {u['job']} (run {u['run_id']})" for u in got))
+
+
 def cmd_land_partial(sid):
     """`--land ID --partial` on a red stack: see land_partial; refused when any failure is unattributed or infra."""
     st = load(sid)
@@ -7543,6 +7633,7 @@ def cmd_land_partial(sid):
     if mark := untested_since():
         note_attributed_culprits(st)
         refuse_partial(st, f"{untested_line(mark)}; a second partial land would stack untested trees")
+    refuse_unattributed_signal(st)
     if (stop := split_gate(st, lambda why: refuse_partial(st, why))) is not None:
         return stop
     why, culprits, landable, files, jobs = attribute_red_stack(st)
