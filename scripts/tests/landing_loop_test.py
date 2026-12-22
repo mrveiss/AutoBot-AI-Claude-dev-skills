@@ -275,6 +275,13 @@ class HostSetupVerdict(LoopBase):
         self.loop.fill()
         self.assertEqual(self.builds(), 3)
 
+    def test_verdicts_that_print_before_or_without_setup_do_not_clear_the_block(self):
+        for out in ("PRECHECK FAILED (setup): --paths x", "PRECHECK FAILED (sidepiece setup): python-floor-3.12",
+                    "PRECHECK ABORTED at #5: merge conflict; members without a verdict: [5]"):
+            self.loop.setup_blocked = {"no-container-runtime": 1000.0}
+            self.loop.report_build("built", "build-failed", 3, out, "")
+            self.assertEqual(list(self.loop.setup_blocked), ["no-container-runtime"], out)
+
     def test_a_real_setup_failure_still_holds_and_escalates_once(self):
         self.ops.build_results = [(3, self.NO_RT), (3, self.NO_RT)]
         self.loop.fill()
