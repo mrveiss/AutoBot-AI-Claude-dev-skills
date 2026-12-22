@@ -2,7 +2,7 @@
 gate, so it is not in flight and the next build of those members supersedes it. A member still at its recorded head,
 a bot-only main sync, or an unreadable history keeps the stack in flight (it may still land). Pure: network stubbed."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
-import datetime, importlib.machinery, importlib.util, json, tempfile, unittest
+import datetime, importlib.machinery, importlib.util, io, json, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +25,7 @@ def stack(sid="20261222-1150", heads=None):
 class GreenMoved(unittest.TestCase):
     def setUp(self):
         SL.DRAINED.clear()
+        SL._MOVED_MEMO.clear()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.live, self.own = {23538: NEW, 23540: OLD}, {23538: True}
@@ -70,12 +71,38 @@ class GreenMoved(unittest.TestCase):
             self.assertTrue(SL.stack_in_flight(stack()))
         own.assert_not_called()
 
+    def test_a_gh_error_reading_the_head_keeps_the_stack_in_flight_and_aborts_nothing(self):
+        with mock.patch.object(SL, "pr_facts", side_effect=SystemExit(76)), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertTrue(SL.stack_in_flight(stack()))           # no SystemExit escapes the planning pass
+            self.supersede(stack()).assert_not_called()
+        self.assertIn("head unreadable", err.getvalue())
+
+    def test_the_history_read_is_memoised_for_the_whole_invocation(self):
+        with mock.patch.object(SL, "own_commits_since", return_value=True) as own:
+            for _ in range(3):
+                self.assertFalse(SL.stack_in_flight(stack()))
+        own.assert_called_once()
+
     def test_a_red_stack_is_still_superseded_as_before(self):
         with mock.patch.object(SL, "run_info", return_value=("completed", "failure", "", "")), \
                 mock.patch.object(SL, "partial_pending", return_value=False):
             retire = self.supersede(stack())
         self.assertEqual(retire.call_args.args[2], "superseded by stack 20261222-1300")
 
+
+    def test_a_non_stack_json_in_the_state_dir_is_never_read_as_a_stack(self):
+        state = Path(self.tmp.name)
+        (state / "precheck-red.json").write_text(json.dumps({"abc:def": {"pr": 1}}), encoding="utf-8")
+        for sid in ("20261222-1150", "20261222-115007", "20261222-1150-p2"):
+            (state / f"{sid}.json").write_text(json.dumps(stack(sid)), encoding="utf-8")
+        self.assertEqual([f.name for f in SL.stack_state_files()],      # sorted by file name, precheck-red excluded
+                         sorted(f"{sid}.json" for sid in ("20261222-1150", "20261222-115007", "20261222-1150-p2")))
+        self.assertEqual(SL.PRECHECK_RED_FILE.name in SL.NON_STACK_JSON, True)
+        with mock.patch.object(SL, "retire_stack", return_value=[]):
+            warn = SL.supersede_older(stack("20261222-1300"))
+        self.assertFalse([w for w in warn if "precheck-red" in w])     # was: "precheck-red: not superseded: 'id'"
+        self.assertEqual([s["id"] for s in SL.stack_states() if s["id"] == "precheck-red"], [])
 
 if __name__ == "__main__":
     unittest.main()
