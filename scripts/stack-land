@@ -1414,6 +1414,38 @@ def left_to_land(st):
     return [x["pr"] for x in st["prs"] if x["pr"] not in st.get("landed", []) and not pr_merged(x["pr"])]
 
 
+_MOVED_MEMO = {}             # {(pr, old, new): bool}: own_commits_since for left_heads_all_moved, whole invocation
+
+
+def head_moved_by_own(n, old):
+    """Whether PR n's live head moved off `old` by the PR's own commits (#319). Fail closed: a gh error reading the
+    head (pr_facts raises SystemExit), an unreadable history (None), a bot-only main sync or no move is False, so one
+    blip never aborts a planning pass and never supersedes a stack that may land. A definite answer is memoised for
+    the whole invocation (stack_in_flight runs outside planning passes too, where _OWN_MEMO is off)."""
+    try:
+        new = pr_facts(n).get("headRefOid")
+    except (SystemExit, OSError) as e:
+        print(f"warning: #{n}: head unreadable ({e}); its green stack is kept in flight", file=sys.stderr)
+        return False
+    if not new or new == old:
+        return False
+    key = (n, old, new)
+    if key not in _MOVED_MEMO:
+        got = own_commits_since(n, old, new)
+        if got is None:
+            return False
+        _MOVED_MEMO[key] = got
+    return _MOVED_MEMO[key] is True
+
+
+def left_heads_all_moved(st, left=None):
+    """True when EVERY PR `st` still has to land has a head moved off its recorded head by the PR's own commits
+    (head_moved_by_own), so the head-moved gate refuses them all and the green stack can never land (#319)."""
+    left = left_to_land(st) if left is None else left
+    heads = {x["pr"]: x.get("head") for x in st["prs"]}
+    return bool(left) and all(heads.get(n) and head_moved_by_own(n, heads[n]) for n in left)
+
+
 def stack_in_flight(st):
     """True for a stack that still occupies a slot: its run is dispatched and not concluded, or concluded GREEN with
     PRs left to land (it may still land, so a new build must not take its PRs or files). Red and retired stacks do not.
@@ -1433,9 +1465,12 @@ def stack_in_flight(st):
     if status == "completed" and concl != "success":
         record_aged_out(st, concl)
         return age_ignored(st, "run concluded " + (concl or "without a conclusion"))   # red: never in flight
-    if not left_to_land(st):
+    left = left_to_land(st)
+    if not left:
         DRAINED.append(st.get("id"))
         return False
+    if status == "completed" and left_heads_all_moved(st, left):
+        return False               # green, but no member can pass head-moved: supersedable by the next build (#319)
     return True    # an unconcluded run, or a green stack with unlanded unmerged PRs, is never aged out
 
 
@@ -1526,7 +1561,7 @@ def run_status(st):
 def red_pending_stacks():
     """State dicts of the red stacks with a partial land pending (a bad state file is inflight_stacks' warning)."""
     out = []
-    for f in sorted(STATE.glob("*.json")):
+    for f in stack_state_files():
         try:
             st = json.loads(f.read_text(encoding="utf-8"))
         except ValueError:
@@ -1539,7 +1574,7 @@ def red_pending_stacks():
 def inflight_stacks(exclude=()):
     """State dicts of every in-flight stack. An unreadable state file is a named warning, not a silent skip."""
     out = []
-    for f in sorted(STATE.glob("*.json")):
+    for f in stack_state_files():
         try:
             st = json.loads(f.read_text(encoding="utf-8"))
         except ValueError as e:
@@ -1872,6 +1907,15 @@ def sync_members(prs):
             print(f"SYNCED #{n}: {head[:9]} -> {new[:9]} (update-branch, approve carried)")
         out.append((n, new))
     return out
+
+
+NON_STACK_JSON = {"precheck-red.json"}   # PRECHECK_RED_FILE; every other non-stack record in STATE is a dotfile
+
+
+def stack_state_files(reverse=False):
+    """The stack state files in STATE, sorted by name. precheck-red.json lives there too and is not a stack, so no
+    stack reader parses or warns on it (#319). A new non-stack record belongs in a dotfile, which *.json skips."""
+    return sorted((f for f in STATE.glob("*.json") if f.name not in NON_STACK_JSON), reverse=reverse)
 
 
 def new_id():
@@ -4288,7 +4332,7 @@ def report_targeted(n, out, verdict, dirty):
         print(f"WARNING #{n}: throwaway worktree {w} is DIRTY and was NOT removed (no --force)", file=sys.stderr)
 
 
-PRECHECK_RED_FILE = STATE / "precheck-red.json"       # {head:merge key: {pr, verdict, at, ...}} of attributed failures
+PRECHECK_RED_FILE = STATE / "precheck-red.json"       # {head:merge key: {pr, verdict, at, ...}}; in NON_STACK_JSON
 PRECHECK_RED_TTL_H = env_float("STACK_LAND_PRECHECK_RED_TTL_H", 72)      # a record older than this is ignored (#267)
 
 
@@ -4866,7 +4910,7 @@ def identical_red_stack(heads, base, scoped=True):
     inconclusive one (running, cancelled, infrastructure) is skipped and older stacks are checked. `scoped` False
     leaves a different base to the finish_build check. A state file that cannot be compared is skipped, with a
     warning."""
-    for f in sorted(STATE.glob("*.json"), reverse=True):
+    for f in stack_state_files(reverse=True):
         try:
             st = json.loads(f.read_text(encoding="utf-8"))
             if {s["pr"]: s["head"] for s in st["prs"]} != heads:
@@ -5495,7 +5539,7 @@ def tip_satellites(st):
 def stack_states():
     """Every readable stack state in STATE, newest `created` first."""
     out = []
-    for f in STATE.glob("*.json"):
+    for f in stack_state_files():
         try:
             out.append(json.loads(f.read_text(encoding="utf-8")))
         except (OSError, ValueError):
@@ -5706,7 +5750,7 @@ def landed_stack_heads(st):
     It TRUSTS those state files: a state file is only ever written by stack-land under the stack lock, and a landed PR
     is recorded only after GitHub merged it at that head (land_one); nothing here re-asks GitHub."""
     heads = set()
-    for f in sorted(STATE.glob("*.json")):
+    for f in stack_state_files():
         try:
             o = json.loads(f.read_text(encoding="utf-8"))
         except ValueError:
@@ -7461,14 +7505,19 @@ def retire_if_concluded(st, status, concl, ended=None):
 
 def supersede_one(new, mine, f):
     """Retire the stack in state file `f` if it is strictly older than `new`, shares a PR with it, has landed nothing,
-    is not mid-bisect and its run concluded non-green. A green stack is never superseded: it may still land."""
+    is not mid-bisect and its run concluded non-green. A green stack is superseded only when every PR it has left
+    to land moved by its own commits (left_heads_all_moved, #319); otherwise it may still land and is left alone."""
     old = json.loads(f.read_text(encoding="utf-8"))
     if old["id"] >= new["id"] or (old.get("retired") or {}).get("done") or old.get("landed") \
             or old.get("bisect") or not old.get("run_id") or not mine & {s["pr"] for s in old["prs"]}:
         return []
     status, concl, _, _ = run_info(old)
-    if status != "completed" or concl == "success" or partial_pending(old, (status, concl)):
+    if status != "completed" or partial_pending(old, (status, concl)):
         return []              # a red stack's partial land is attempted first (#230)
+    if concl == "success":
+        if not left_heads_all_moved(old):
+            return []          # a green stack with a member at its recorded head may still land
+        return retire_stack(old, stack_tips(old), f"superseded by stack {new['id']}: every unlanded member's head moved")
     return retire_stack(old, stack_tips(old), f"superseded by stack {new['id']}")
 
 
@@ -7478,7 +7527,7 @@ def supersede_older(new):
     completed). The build holds the exclusive stack lock, so no
     --land runs meanwhile. One unreadable stack is a named warning and the rest go on: the dispatch already happened."""
     mine, warn = {s["pr"] for s in new["prs"]}, []
-    for f in sorted(STATE.glob("*.json")):
+    for f in stack_state_files():
         try:
             warn += supersede_one(new, mine, f)
         except (Exception, SystemExit) as e:
@@ -7594,7 +7643,7 @@ def main_proof(sha):
     The proof is of base+members, not of the base alone: it is sound for attribution because the partial plan only
     ejects a member whose changed file a failing job names, so a failure the base itself caused is never charged to a
     member (the gate-coverage check is not repeated here). A state file or run that cannot be read is skipped."""
-    for f in sorted(STATE.glob("*.json"), reverse=True):
+    for f in stack_state_files(reverse=True):
         try:
             st = json.loads(f.read_text(encoding="utf-8"))
             if recorded_proof(st, sha) or (landed_green(st, sha) and green_at_tip(st)):
