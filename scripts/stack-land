@@ -5593,17 +5593,17 @@ def fix_pr_problem(n, ids, recs):
         ", ".join(sorted(t for _, r in mine for t in sig_files(r["signature"]))) + ")"
 
 
-def propose_aggregate_clears(recs):
-    """`recs` without the records of an aggregate job (#329): no fix PR can clear one, so it blocks nothing. Each is
-    listed with the human-only clear command; nothing here deletes it."""
+def propose_unclearable_clears(recs):
+    """`recs` without the records no fix PR can ever clear (#329): an aggregate job's, or one whose signature names no
+    file (unrecordable_reason). They block nothing; each is listed with the human-only clear command, never deleted."""
     keep = []
     for p, r in recs:
-        if signature_job(r["signature"]) not in AGGREGATE_JOBS:
+        if not (why := unrecordable_reason(r["signature"])):
             keep.append((p, r))
             continue
         sid = p.name.removeprefix(".base-defect-")
-        print(f"clearable aggregate record {sid}: `{r['signature']}` (an aggregate job fails only because a shard did; "
-              f"not blocking this build). Propose: stack-land --clear-base-defect {sid} --reason TEXT (human only)")
+        print(f"clearable record {sid}: `{r['signature']}` ({why}; no fix PR can clear it, so it does not block this "
+              f"build). Propose: stack-land --clear-base-defect {sid} --reason TEXT (human only)")
     return keep
 
 
@@ -5611,7 +5611,7 @@ def admit_fix_only(nums, dry=False):
     """While a base-defect record is open --build builds only a FIX stack: `nums` is narrowed to the PRs that declare
     an open record AND touch a file its failure names; the rejected candidates are named. No such PR refuses the build
     (--dry-run reports it): the message names each signature, id and run ids and how to declare a fix."""
-    recs = propose_aggregate_clears(base_defect_records())
+    recs = propose_unclearable_clears(base_defect_records())
     if not recs:
         return nums
     decl, why = declared_fixes(nums), {}
