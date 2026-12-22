@@ -4461,13 +4461,23 @@ def cmd_precheck_targeted(nums):
     return INFRA_RC if any(v.startswith("inconclusive") for v in res) else 0
 
 
-def inconclusive_streak(n, v):
-    """Consecutive inconclusive pre-checks of PR n, counted in <state>/.inconclusive-<n> (#291): reset by a pass or a
+def streak_markers(n):
+    """Every streak marker of PR n: the per-head `.inconclusive-<n>-<head>` ones and the legacy per-PR `.inconclusive-<n>`."""
+    legacy = STATE / f".inconclusive-{n}"
+    return [legacy] + sorted(STATE.glob(f".inconclusive-{n}-*"))
+
+
+def inconclusive_streak(n, v, head=""):
+    """Consecutive inconclusive pre-checks of PR n AT ONE HEAD, counted in <state>/.inconclusive-<n>-<head> (#291, #293):
+    a new head starts from zero (the old head's marker and the legacy per-PR one are dropped), reset by a pass or a
     failure, kept by a skip. At every INCONCLUSIVE_CAP a `ESCALATE #n` line is printed for the landing loop to name."""
-    marker = STATE / f".inconclusive-{n}"
+    marker = STATE / f".inconclusive-{n}-{head}"
     try:
         if v.startswith("inconclusive"):
             STATE.mkdir(parents=True, exist_ok=True)
+            for old in streak_markers(n):
+                if old != marker:
+                    old.unlink(missing_ok=True)
             try:
                 c = int(marker.read_text(encoding="utf-8")) + 1
             except (OSError, ValueError):
@@ -4477,7 +4487,8 @@ def inconclusive_streak(n, v):
                 print(f"ESCALATE #{n}: its targeted pre-check timed out {c} builds in a row ({v}); a human looks")
             return c
         if v == "pass" or v.startswith("fail"):
-            marker.unlink(missing_ok=True)
+            for old in streak_markers(n):
+                old.unlink(missing_ok=True)
     except OSError as e:     # only the escalation is lost: the verdict itself stands
         print(f"WARNING #{n}: the inconclusive counter was not kept ({e.__class__.__name__})", file=sys.stderr)
     return 0
@@ -4488,8 +4499,9 @@ def drop_targeted_failures(ok, dropped=None):
     that timed out (DEFERRED line), keep the rest. `dropped`, when given, is filled with {pr: verdict} of every
     member left out, so the caller can tell a real failure from a deferral."""
     res = targeted_run([n for n, _ in ok], skip_known_red=True)
+    heads = dict(ok)
     for n, v in res.items():
-        inconclusive_streak(n, v)
+        inconclusive_streak(n, v, heads.get(n, ""))
         if v.startswith("fail"):
             print(f"DROPPED #{n}: precheck {v}")
         elif v.startswith("inconclusive"):      # #291: a timeout is no verdict on the PR: next build, not red
