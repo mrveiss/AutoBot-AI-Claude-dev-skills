@@ -81,6 +81,16 @@ class LaneAbort(unittest.TestCase):
         self.assertEqual(self.cycle(HOSTED_OLDEST, {23500})[0], [23538, 23540])     # the build agrees
         self.assertFalse(SL.lane_abort_marker().exists())
 
+    def test_a_held_stack_lock_exits_76_before_the_build_and_writes_no_marker(self):
+        ap = SL.build_parser()
+        with mock.patch.object(SL, "try_lock", return_value=None), \
+                mock.patch.object(SL, "cmd_build", side_effect=AssertionError("cmd_build reached")) as build, \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
+            SL.dispatch(ap, ap.parse_args(["--build", "23538"]))
+        self.assertEqual(e.exception.code, SL.INFRA_RC)         # lock held is an infra 76 ...
+        build.assert_not_called()                                # ... raised before cmd_build and its wrapper
+        self.assertFalse(SL.lane_abort_marker().exists())        # so it never sets a lane preference
+
     def test_a_non_infra_refusal_leaves_no_preference(self):
         with mock.patch.object(SL, "prebuild_prechecks", side_effect=SystemExit(1)), self.assertRaises(SystemExit):
             SL.LANE[:] = [False]
