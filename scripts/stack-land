@@ -143,6 +143,10 @@ SCRATCH = STATE / "_scratch" / "repo"
 MAIN_CHECKOUT = Path(os.environ.get("STACK_LAND_MAIN_CHECKOUT", str(Path.home() / "AutoBot-Ai/AutoBot-AI")))
 MUST_RUN = {"smoke-test", "python-suite"}   # all-skipped is RED for these (same rule as ci-gate)
 SLOT_LABEL = "land-next"
+# Aggregate jobs (#329): they fail only because a shard did ("Fail if any shard failed"), so they are never their own
+# base-defect signature; the failing shards are. Named explicitly, never inferred from a message text.
+AGGREGATE_JOBS = frozenset(n.strip() for n in os.environ.get("STACK_LAND_AGGREGATE_JOBS",
+                                                             "coverage-report,python-suite").split(",") if n.strip())
 # Per-step deadlines (seconds) for every subprocess of --land (#185). Env-backed: a slow network is tuned, not edited.
 GIT_STEP_TIMEOUT = env_float("STACK_LAND_GIT_TIMEOUT", 60)        # fetch, rev-parse
 PUSH_STEP_TIMEOUT = env_float("STACK_LAND_PUSH_TIMEOUT", 60)      # push --delete
@@ -5192,10 +5196,23 @@ def failure_signatures(jobs):
     """Sorted `job :: test id` (else `job :: first error line`) of the failing jobs NO member is attributed for. A job
     with an attributed member is that member's failure, not the base's; a job with no id and no error line has none."""
     sigs = set()
-    for j in (j for j in jobs if unattributed(j)):
+    for j in (j for j in jobs if unattributed(j) and j["name"] not in AGGREGATE_JOBS):
         ids = [normalise_signature(c["name"]) for c in j.get("cases", [])] or [j.get("first_error", "")]
         sigs |= {f"{j['name']} :: {i}" for i in ids if i}
     return sorted(sigs)
+
+
+def signature_job(sig):
+    """The job name of a `job :: failure` signature."""
+    return sig.split(" :: ", 1)[0]
+
+
+def unrecordable_reason(sig):
+    """Why `sig` can never be a base defect, "" when it can: an aggregate job (attribution goes through its failing
+    shards' signatures), or a signature naming no file (no fix PR could ever change a file it names, so no PR clears it)."""
+    if signature_job(sig) in AGGREGATE_JOBS:
+        return "an aggregate job"
+    return "" if sig_files(sig) else "it names no file"
 
 
 def green_jobs(rows):
@@ -5249,7 +5266,13 @@ def note_recurrence(st, obs):
     unattributed, is a base defect: record it. Returns the recorded signatures."""
     prev = previous_stack(st)
     pobs = read_obs(prev["id"]) if prev else None
-    hits = [g for g in obs["sigs"] if pobs and g in pobs["sigs"]]
+    hits = []
+    for g in (g for g in obs["sigs"] if pobs and g in pobs["sigs"]):
+        if why := unrecordable_reason(g):
+            print(f"unattributed failure in job `{signature_job(g)}` on adjacent stacks {pobs['id']} and {obs['id']}: "
+                  f"`{g}` is not recorded as a base defect ({why})")
+        else:
+            hits.append(g)
     for g in hits:
         record_base_defect(g, pobs, obs)
         print(f"base defect: `{g}` failed unattributed on adjacent stacks {pobs['id']} and {obs['id']}")
@@ -5570,11 +5593,25 @@ def fix_pr_problem(n, ids, recs):
         ", ".join(sorted(t for _, r in mine for t in sig_files(r["signature"]))) + ")"
 
 
+def propose_aggregate_clears(recs):
+    """`recs` without the records of an aggregate job (#329): no fix PR can clear one, so it blocks nothing. Each is
+    listed with the human-only clear command; nothing here deletes it."""
+    keep = []
+    for p, r in recs:
+        if signature_job(r["signature"]) not in AGGREGATE_JOBS:
+            keep.append((p, r))
+            continue
+        sid = p.name.removeprefix(".base-defect-")
+        print(f"clearable aggregate record {sid}: `{r['signature']}` (an aggregate job fails only because a shard did; "
+              f"not blocking this build). Propose: stack-land --clear-base-defect {sid} --reason TEXT (human only)")
+    return keep
+
+
 def admit_fix_only(nums, dry=False):
     """While a base-defect record is open --build builds only a FIX stack: `nums` is narrowed to the PRs that declare
     an open record AND touch a file its failure names; the rejected candidates are named. No such PR refuses the build
     (--dry-run reports it): the message names each signature, id and run ids and how to declare a fix."""
-    recs = base_defect_records()
+    recs = propose_aggregate_clears(base_defect_records())
     if not recs:
         return nums
     decl, why = declared_fixes(nums), {}

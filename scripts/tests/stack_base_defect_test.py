@@ -12,7 +12,7 @@ loader = importlib.machinery.SourceFileLoader("stack_land_base_defect", PATH)
 SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_base_defect", loader))
 loader.exec_module(SL)
 TEST_ID = "tests/test_x.py::test_a"
-SIG = f"python-suite :: {TEST_ID}"
+SIG = f"unit-gate :: {TEST_ID}"
 
 
 def stack(sid, prs, run_id, created):
@@ -20,7 +20,7 @@ def stack(sid, prs, run_id, created):
             "tip": "tip" + sid, "landed": []}
 
 
-def job(case=TEST_ID, name="python-suite", who=None):
+def job(case=TEST_ID, name="unit-gate", who=None):
     c = {"name": case, "who": {n: ["f.py"] for n in who or ()}, "slug": {}}
     return {"name": name, "conclusion": "failure", "who": dict(c["who"]), "gap": "", "cases": [c]}
 
@@ -35,6 +35,7 @@ class Base(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.d = Path(tmp.name)
+        _sandbox.fake_ledger(self, SL)
         for p in (mock.patch.object(SL, "STATE", self.d), mock.patch.object(SL, "pc", lambda: FakePC()),
                   mock.patch.object(SL, "ensure_scratch", lambda: None),
                   mock.patch.object(SL, "member_files", lambda st: {}),
@@ -88,7 +89,7 @@ class Recurrence(Base):
 
     def test_red_green_red_is_not_a_recurrence(self):
         self.observe("s1", [1], 111, "1", [job()])
-        self.observe("s2", [2], 222, "2", [], concl="success", green=["python-suite"])
+        self.observe("s2", [2], 222, "2", [], concl="success", green=["unit-gate"])
         self.observe("s3", [3], 333, "3", [job()])
         self.assertEqual(self.records(), [])
 
@@ -100,7 +101,7 @@ class Recurrence(Base):
 
     def test_a_flaky_red_that_a_rerun_turned_green_is_no_recurrence(self):
         self.observe("s1", [1], 111, "1", [job()], attempt="1")
-        self.observe("s1", [1], 111, "1", [], concl="success", green=["python-suite"], attempt="2")
+        self.observe("s1", [1], 111, "1", [], concl="success", green=["unit-gate"], attempt="2")
         self.assertEqual(SL.read_obs("s1")["attempt"], "2")
         self.observe("s2", [2], 222, "2", [job()])
         self.assertEqual(self.records(), [])
@@ -116,11 +117,11 @@ class Recurrence(Base):
 
     def test_a_green_rerun_of_the_stack_that_opened_the_record_clears_it(self):
         self.two_stacks()
-        self.observe("s2", [2, 3], 222, "2", [], concl="success", green=["python-suite"], attempt="2")
+        self.observe("s2", [2, 3], 222, "2", [], concl="success", green=["unit-gate"], attempt="2")
         self.assertEqual(self.records(), [])
 
-    def test_a_path_less_signature_opens_and_a_later_green_run_clears_it(self):
-        err = job(name="imports", case="importerror: cannot import name 'cfg'")
+    def test_a_signature_naming_a_file_opens_and_a_later_green_run_clears_it(self):
+        err = job(name="imports", case="importerror: cannot import name 'cfg' from 'pkg/mod.py'")
         self.observe("s1", [1], 111, "1", [err])
         self.observe("s2", [2], 222, "2", [err])
         self.assertEqual(len(self.records()), 1)
@@ -143,19 +144,82 @@ class Recurrence(Base):
         self.assertEqual(SL.failure_signatures([j]), [f"imports :: {err}"])
 
 
+def shard(name, case, who=None):
+    return job(case=case, name=name, who=who)
+
+
+class AggregateJobs(Base):
+    """#329: replay runs 51110891265 (stack 1832) and 51111878290 (stack 1837) from the shapes observe_run parses: the
+    aggregate `coverage-report` fails (`digest-mismatch: error`, no test id) beside its failing shard."""
+    AGG = {"name": "coverage-report", "conclusion": "failure", "who": {}, "gap": "", "cases": [],
+           "first_error": "digest-mismatch: error"}
+    SHARD_CAUSE = "tests/parse_cache_test.py::test_no_new_direct_parse"
+    MAIN_CAUSE = "scripts/route_order_scope.py::unconnected_code_gate"
+
+    def replay(self):
+        s1832 = [self.AGG, shard("python-shard", self.SHARD_CAUSE, who=[23608])]
+        s1837 = [self.AGG, shard("python-shard", self.MAIN_CAUSE)]
+        self.observe("1832", [23608], 51110891265, "1", s1832)
+        self.observe("1837", [23609], 51111878290, "2", s1837)
+        self.observe("1838", [23610], 51111878291, "3", s1837)
+
+    def test_an_aggregate_is_never_its_own_signature_and_the_shard_cause_is_attributed(self):
+        self.replay()
+        self.assertEqual(SL.read_obs("1832")["sigs"], [])
+        self.assertEqual(SL.read_obs("1837")["sigs"], [f"python-shard :: {SL.normalise_signature(self.MAIN_CAUSE)}"])
+        self.assertEqual([r["signature"] for _, r in self.records()],
+                         [f"python-shard :: {SL.normalise_signature(self.MAIN_CAUSE)}"])
+
+    def test_the_aggregate_signature_is_refused_even_when_an_old_observation_holds_it(self):
+        sig = "coverage-report :: digest-mismatch: error"
+        for sid, created in (("a1", "1"), ("a2", "2")):
+            st = stack(sid, [1], int(created), created)
+            SL.save(st)
+            SL.pc().write_atomic(self.d / SL.BASE_OBS_FILE.format(sid), json.dumps(
+                {"id": sid, "created": created, "run_id": 1, "green": [], "sigs": [sig]}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            SL.note_recurrence(stack("a2", [1], 2, "2"), SL.read_obs("a2"))
+        self.assertEqual(self.records(), [])
+        self.assertIn("`coverage-report`", out.getvalue())
+        self.assertIn("aggregate job", out.getvalue())
+
+    def test_a_signature_with_no_file_is_never_recorded_and_the_job_is_named(self):
+        err = job(name="imports", case="importerror: cannot import name 'cfg'")
+        self.observe("s1", [1], 111, "1", [err])
+        out = io.StringIO()
+        self.observe("s2", [2], 222, "2", [err])
+        with contextlib.redirect_stdout(out):
+            SL.note_recurrence(stack("s2", [2], 222, "2"), SL.read_obs("s2"))
+        self.assertEqual(self.records(), [])
+        self.assertIn("unattributed failure in job `imports`", out.getvalue())
+
+    def test_existing_aggregate_records_are_proposed_for_clearing_never_deleted(self):
+        sig = "coverage-report :: digest-mismatch: error"
+        path = SL.base_defect_path(sig)
+        SL.pc().write_atomic(path, json.dumps({"signature": sig, "runs": [{"stack": "1832", "run_id": 51110891265}],
+                                               "since": "1", "since_id": "1832"}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(SL.admit_fix_only([5]), [5])
+        self.assertTrue(path.exists())
+        self.assertIn(f"stack-land --clear-base-defect {path.name.removeprefix('.base-defect-')}", out.getvalue())
+        self.assertIn("clearable aggregate record", out.getvalue())
+
+
 class Observation(Base):
     def test_satellite_runs_are_read_for_signatures_and_clearing(self):
         sat = {"w1": {"id": 55, "status": "completed"}}
-        with mock.patch.object(SL, "run_jobs", lambda st: [("1", "python-suite", "success")]), \
+        with mock.patch.object(SL, "run_jobs", lambda st: [("1", "unit-gate", "success")]), \
                 mock.patch.object(SL, "tip_satellites", lambda st: sat), \
                 mock.patch.object(SL, "jobs_of_run", lambda rid: [("9", "real-torch", "failure")]):
             rows = SL.observed_rows({"id": "s", "run_id": 1})
-        self.assertEqual(rows, [("1", "python-suite", "success"), ("9", "real-torch", "failure")])
+        self.assertEqual(rows, [("1", "unit-gate", "success"), ("9", "real-torch", "failure")])
 
     def test_an_incomplete_satellite_run_means_no_observation(self):
         st = stack("s1", [1], 111, "1")
         sat = {"w1": {"id": 55, "status": "completed"}, "w2": {"id": 56, "status": "in_progress"}}
-        with mock.patch.object(SL, "run_jobs", lambda s: [("1", "python-suite", "failure")]), \
+        with mock.patch.object(SL, "run_jobs", lambda s: [("1", "unit-gate", "failure")]), \
                 mock.patch.object(SL, "tip_satellites", lambda s: sat), \
                 mock.patch.object(SL, "jobs_of_run", lambda rid: []), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
@@ -167,7 +231,7 @@ class Observation(Base):
         self.observe("s1", [1], 111, "1", [job()])
         st = stack("s2", [2], 222, "2")
         SL.save(st)
-        with mock.patch.object(SL, "observed_rows", lambda s: [(1, "python-suite", "failure")]), \
+        with mock.patch.object(SL, "observed_rows", lambda s: [(1, "unit-gate", "failure")]), \
                 mock.patch.object(SL, "attributed_jobs", lambda *a, **k: [job()]), \
                 mock.patch.object(SL, "note_recurrence", side_effect=RuntimeError("crash")), \
                 self.assertRaises(RuntimeError):
@@ -196,12 +260,12 @@ class Observation(Base):
 
     def test_a_skipped_job_never_clears_and_an_older_green_run_does_not_either(self):
         self.two_stacks()
-        self.assertEqual(SL.green_jobs([(1, "python-suite", "skipped"), (2, "other", "success")]), ["other"])
-        self.assertEqual(SL.green_jobs([(1, "python-suite", "success"), (2, "python-suite", "skipped")]), [])
+        self.assertEqual(SL.green_jobs([(1, "unit-gate", "skipped"), (2, "other", "success")]), ["other"])
+        self.assertEqual(SL.green_jobs([(1, "unit-gate", "success"), (2, "unit-gate", "skipped")]), [])
         SL.clear_green_base_defects({"id": "x", "created": "3", "green": []})
-        SL.clear_green_base_defects({"id": "old", "created": "1", "green": ["python-suite"]})
+        SL.clear_green_base_defects({"id": "old", "created": "1", "green": ["unit-gate"]})
         self.assertEqual(len(self.records()), 1)
-        SL.clear_green_base_defects({"id": "new", "created": "3", "green": ["python-suite"]})
+        SL.clear_green_base_defects({"id": "new", "created": "3", "green": ["unit-gate"]})
         self.assertEqual(self.records(), [])
 
     def test_two_stacks_of_the_same_second_are_ordered_by_stack_id(self):
@@ -210,9 +274,9 @@ class Observation(Base):
         self.observe("s2", [2, 3], 222, "2", [job()])
         self.assertEqual(len(self.records()), 1)
         self.assertEqual(self.records()[0][1]["since_id"], "s2")
-        SL.clear_green_base_defects({"id": "s1", "created": "2", "green": ["python-suite"]})   # same second as s2
+        SL.clear_green_base_defects({"id": "s1", "created": "2", "green": ["unit-gate"]})   # same second as s2
         self.assertEqual(len(self.records()), 1)
-        SL.clear_green_base_defects({"id": "s2", "created": "2", "green": ["python-suite"]})
+        SL.clear_green_base_defects({"id": "s2", "created": "2", "green": ["unit-gate"]})
         self.assertEqual(self.records(), [])
 
     def test_same_second_stacks_are_adjacent_by_id_and_a_recurrence_opens_a_record(self):
