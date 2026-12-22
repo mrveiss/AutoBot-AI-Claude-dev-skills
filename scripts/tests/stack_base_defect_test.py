@@ -215,6 +215,13 @@ class Observation(Base):
         SL.clear_green_base_defects({"id": "s2", "created": "2", "green": ["python-suite"]})
         self.assertEqual(self.records(), [])
 
+    def test_same_second_stacks_are_adjacent_by_id_and_a_recurrence_opens_a_record(self):
+        self.observe("s1", [1, 2], 111, "5", [job()])
+        self.observe("s2", [2, 3], 222, "5", [job()])       # same `created` second, id after s1
+        self.assertEqual([r["signature"] for _, r in self.records()], [SIG])
+        self.assertEqual(SL.previous_stack({"id": "s2", "created": "5"})["id"], "s1")
+        self.assertIsNone(SL.previous_stack({"id": "s1", "created": "5"}))
+
     def test_run_info_observes_a_completed_run_once_whatever_path_reads_it(self):
         st = stack("s1", [1], 111, "1")
         seen = []

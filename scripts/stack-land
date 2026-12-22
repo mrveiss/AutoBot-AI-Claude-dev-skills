@@ -4893,10 +4893,16 @@ def read_obs(sid):
         return None
 
 
+def stack_order_key(x):
+    """THE order of stacks and base-defect records: (created, stack id). Two stacks made in the same second are told
+    apart by id, so adjacency and clearing never tie (#293). A record's key is (since, since_id)."""
+    return (str(x.get("created", x.get("since", ""))), str(x.get("id", x.get("since_id", ""))))
+
+
 def previous_stack(st):
     """The state of the stack IMMEDIATELY before `st` (by creation), None for the first. Adjacent means nothing in
     between: an unobserved or green stack there breaks a recurrence (red, green, red is no recurrence)."""
-    older = [x for x in stack_states() if x.get("id") != st["id"] and str(x.get("created", "")) < str(st["created"])]
+    older = [x for x in stack_states() if x.get("id") != st["id"] and stack_order_key(x) < stack_order_key(st)]
     return older[0] if older else None
 
 
@@ -4946,7 +4952,7 @@ def clear_green_base_defects(obs):
     the stack declared the fix."""
     for p, rec in base_defect_records():
         job = rec["signature"].split(" :: ", 1)[0]
-        if job in obs["green"] and (str(obs["created"]), str(obs["id"])) >= (str(rec.get("since", "")), str(rec.get("since_id", ""))):
+        if job in obs["green"] and stack_order_key(obs) >= stack_order_key(rec):
             p.unlink(missing_ok=True)
             print(f"base defect cleared (job `{job}` green in stack {obs['id']}): {rec['signature']}")
 
@@ -5423,7 +5429,7 @@ def stack_states():
             out.append(json.loads(f.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             continue
-    return sorted((x for x in out if isinstance(x, dict)), key=lambda x: str(x.get("created", "")), reverse=True)
+    return sorted((x for x in out if isinstance(x, dict)), key=stack_order_key, reverse=True)
 
 
 def fully_landed(x):
