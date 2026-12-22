@@ -210,8 +210,29 @@ def pc():
         loader = importlib.machinery.SourceFileLoader("pr_coordinator", path)
         mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("pr_coordinator", loader))
         loader.exec_module(mod)
+        dry().arm(mod)          # --dry-run (#328): the one guard over every gh/git/ledger/state write
         _PC.append(mod)
     return _PC[0]
+
+
+def dry():
+    """stack_dry_run.py beside this file: the --dry-run guard (DRY flag, write classifier, skip)."""
+    if not _DRY:
+        path = str(Path(__file__).resolve().parent / "stack_dry_run.py")
+        loader = importlib.machinery.SourceFileLoader("stack_dry_run_for_stack", path)
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_dry_run_for_stack", loader))
+        loader.exec_module(mod)
+        _DRY.append(mod)
+    return _DRY[0]
+
+
+_DRY = []
+
+
+def unlink_state(path):
+    """Remove a state file; under --dry-run only report it (#328)."""
+    if not dry().skip(f"remove {Path(path).name}"):
+        Path(path).unlink(missing_ok=True)
 
 
 def gh_limit():
@@ -836,7 +857,7 @@ def prune_culprits():
             print(f"warning: culprit record {p.name} kept, PR state unreadable ({e})", file=sys.stderr)
             continue
         if rec is None or f["state"] != "OPEN" or culprit_expired(n) or head_cleared(n, rec, f["headRefOid"]):
-            p.unlink(missing_ok=True)
+            unlink_state(p)
 
 
 def head_cleared(n, rec, head):
@@ -1154,7 +1175,7 @@ def clear_untested(st):
     """A GREEN stack that was built after the partial land (`verifies_partial`) is the verification: clear the mark."""
     mark = untested_since()
     if mark and st.get("verifies_partial") == mark:
-        (STATE / f".{UNTESTED}").unlink()
+        unlink_state(STATE / f".{UNTESTED}")
         st["proves"] = proven_by_verifier(st, mark)
         save(st)
         print(f"main verified: stack {st['id']} is green after the partial land of {mark}")
@@ -1305,6 +1326,8 @@ def live_record(st, members=None):
 
 def write_live(rec):
     """Record `rec` unconditionally (the run id of a dispatched stack, a local stack the record lacks)."""
+    if dry().skip(f"record stack {rec['id']} in the shared live-stack record"):
+        return
     def op(r):
         with r.pipeline() as p:
             ledger_module()._write_stack(p, rec, CLAIM_TTL_S)
@@ -1319,6 +1342,8 @@ def publish_live(st, members=None):
 
 def reserve_live(rec, replace=""):
     """Admit `rec` atomically (cap and PR overlap, one ledger transaction); a refusal is INFRA_RC naming why."""
+    if dry().skip(f"reserve a slot for stack {rec['id']} in the shared live-stack record"):
+        return
     why = ledger_call(f"stack {rec['id']} not admitted", lambda r: ledger_module().reserve_stack(
         r, rec, MAX_CONCURRENT_STACKS, CLAIM_TTL_S, replace))
     if why:
@@ -1356,6 +1381,8 @@ def claim_stack(st):
 
 def unpublish_live(sid):
     """Remove stack `sid` from the ledger record (idempotent)."""
+    if dry().skip(f"remove stack {sid} from the shared live-stack record"):
+        return
     def op(r):
         with r.pipeline() as p:
             p.srem(ledger_module().STACK_INDEX, sid)
@@ -3588,7 +3615,7 @@ def streak_read():
 def streak_write(count, cause=""):
     """Persist the streak; count 0 clears it."""
     if count == 0:
-        GUARD_STREAK.unlink(missing_ok=True)
+        unlink_state(GUARD_STREAK)
         return
     GUARD_STREAK.parent.mkdir(parents=True, exist_ok=True)
     pc().write_atomic(GUARD_STREAK, json.dumps({"count": count, "cause": cause}))
@@ -4745,7 +4772,7 @@ def clear_markers(n, keep=None):
         if old == keep:
             continue
         try:
-            old.unlink(missing_ok=True)
+            unlink_state(old)
         except OSError as e:
             print(f"WARNING #{n}: streak marker {old.name} not removed ({e.__class__.__name__})", file=sys.stderr)
 
@@ -4763,7 +4790,8 @@ def inconclusive_streak(n, v, head=""):
                 c = int(marker.read_text(encoding="utf-8")) + 1
             except (OSError, ValueError):
                 c = 1
-            marker.write_text(str(c), encoding="utf-8")
+            if not dry().skip(f"write {marker.name}"):
+                marker.write_text(str(c), encoding="utf-8")
             if c % INCONCLUSIVE_CAP == 0:
                 print(f"ESCALATE #{n}: its targeted pre-check timed out {c} builds in a row ({v}); a human looks")
             return c
@@ -4894,6 +4922,8 @@ def lane_abort_marker():
 def note_lane_abort(ours):
     """Write the marker atomically (tmp + os.replace): a reader never sees a half-written lane."""
     marker = lane_abort_marker()
+    if dry().skip(f"write {marker.name}"):
+        return
     marker.parent.mkdir(parents=True, exist_ok=True)
     tmp = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
     tmp.write_text("ours" if ours else "hosted", encoding="utf-8")
@@ -4909,7 +4939,7 @@ def take_aborted_lane(consume=True):
         fresh = time.time() - marker.stat().st_mtime <= LANE_ABORT_TTL_S
         text = marker.read_text(encoding="utf-8").strip()
         if consume or not fresh:
-            marker.unlink()                       # a stale marker is dropped even by a peek: it steers nothing
+            unlink_state(marker)                  # a stale marker is dropped even by a peek: it steers nothing
     except FileNotFoundError:
         return None
     return {"ours": True, "hosted": False}.get(text) if fresh else None
@@ -5334,7 +5364,7 @@ def clear_green_base_defects(obs):
     for p, rec in base_defect_records():
         job = rec["signature"].split(" :: ", 1)[0]
         if job in obs["green"] and stack_order_key(obs) >= stack_order_key(rec):
-            p.unlink(missing_ok=True)
+            unlink_state(p)
             print(f"base defect cleared (job `{job}` green in stack {obs['id']}): {rec['signature']}")
 
 
@@ -5350,7 +5380,7 @@ def prune_base_obs():
     (stack-land itself never deletes a stack state, it only retires it; this follows whoever does.)"""
     for p in STATE.glob(".base-obs-*"):
         if not (STATE / f"{p.name.removeprefix('.base-obs-')}.json").exists() and not p.name.endswith(".tmp"):
-            p.unlink(missing_ok=True)
+            unlink_state(p)
 
 
 def observed_rows(st):
@@ -5583,6 +5613,8 @@ def observe_completed(st, status, concl, attempt="1"):
     if not key or key in _OBSERVING or status != "completed" or concl not in ("success", "failure") \
             or not all(st.get(k) for k in need) or observed_attempt(key) == (st["run_id"], attempt):
         return
+    if dry().skip(f"record the base-defect observation of {key} (run {st['run_id']})"):
+        return                      # a read must not write: the observation is made by the next real read (#328)
     _OBSERVING.add(key)
     try:
         observe_run(st, concl, attempt)
@@ -5678,7 +5710,7 @@ def cmd_clear_base_defect(sid, reason):
         die("--clear-base-defect needs --reason TEXT: the clear is logged with who, when and why")
     for p, rec in base_defect_records():
         if p.name == BASE_DEFECT_FILE.format(sid):
-            p.unlink(missing_ok=True)
+            unlink_state(p)
             when = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             print(f"base defect {sid} cleared by {getpass.getuser()} at {when}: {reason.strip()} "
                   f"(signature {rec['signature']})")
@@ -6449,6 +6481,10 @@ def regen_land_sync(st, s, expected):
 def merge_pr(n, head):
     """None when PR n is merged at `head`, else why not. A merge call that timed out is re-read: it may have landed."""
     reread = merged_despite_error
+    if dry().DRY[0]:
+        print(f"DRY-RUN: would merge #{n} at {head[:9]} (gh pr merge --admin --match-head-commit); a dry run stops "
+              "before the first merge, nothing after it is simulated")
+        raise SystemExit(0)
     try:
         rc, _, err = pc().sh_rc("gh", "pr", "merge", str(n), "--repo", REPO, "--admin", "--merge",
                                 "--match-head-commit", head, timeout=GH_STEP_TIMEOUT)
@@ -6647,6 +6683,8 @@ def start_scan(st, slow):
     outcome never reaches the land's return code. Prints the log path."""
     log = SCAN_LOGS / f"{time.strftime('%Y%m%dT%H%M%S')}-{st['id']}.log"
     env = {**os.environ, "CONFLICT_SCAN_SCRATCH": str(SCAN_SCRATCH), "CONFLICT_SCAN_REFERENCE": str(MAIN_CHECKOUT)}
+    if dry().skip(f"start conflict-scan (log {log.name})"):
+        return
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "w", encoding="utf-8") as lf:
@@ -7820,6 +7858,8 @@ def rerun_run(rid):
     rc, _, err = pc().sh_rc("gh", "run", "rerun", str(rid), "--failed", "--repo", REPO)
     if rc:
         die(f"gh run rerun {rid} failed: {err[:200]}")
+    if dry().DRY[0]:
+        return              # nothing restarted: there is no restart to wait for (#328)
     for _ in range(12):
         if gh_api(f"repos/{REPO}/actions/runs/{rid}", "--jq", ".status")[1] != "completed":
             return
@@ -8409,6 +8449,7 @@ def take_lock(a):
 
 
 def dispatch(ap, a):
+    dry().DRY[0] = a.dry_run is True        # #328: from here every write is reported, not made (stack_dry_run.py)
     if a.clear_base_defect:
         return cmd_clear_base_defect(a.clear_base_defect, a.reason)
     if not (a.plan or a.build or a.status or a.land or a.split or a.precheck_only or a.precheck_targeted):
