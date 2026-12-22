@@ -195,7 +195,6 @@ Scope: the main product repo's PRs. The dev-skills repo follows L6.8.
 | L9.9 | Park dependabot PRs without an owner; report only. | No fixer for bots | PC |
 | L9.10 | Check open sibling PRs on your files (gh pr list --json files) first. | Fold, do not collide | M |
 | L9.11 | Refuse a lapsed worktree claim while its owner lives and the directory exists. | A TTL must not steal | LG |
-| L9.12 | Brief an agent for one issue or PR per run; a follow-up is a fresh run (lifecycle `parallel.md`, #75). | 1.6M-token runs | M |
 
 ## 10 Safety (never)
 
