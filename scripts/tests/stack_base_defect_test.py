@@ -215,8 +215,13 @@ class AggregateJobs(Base):
     def test_an_old_file_less_record_of_a_plain_job_no_longer_blocks_and_is_listed(self):
         path = self.write_record("imports :: importerror: cannot import name 'cfg'")
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            self.assertEqual(SL.admit_fix_only([5]), [5])
+        with contextlib.redirect_stdout(out), mock.patch.object(SL, "declared_fixes", lambda prs: {n: set() for n in prs}), \
+                mock.patch.object(SL, "pr_files", lambda n: set()):
+            try:
+                got = SL.admit_fix_only([5])
+            except SystemExit:
+                got = "build refused"
+        self.assertEqual(got, [5])
         self.assertTrue(path.exists())
         self.assertIn(f"stack-land --clear-base-defect {path.name.removeprefix('.base-defect-')}", out.getvalue())
         self.assertIn("names no file", out.getvalue())
