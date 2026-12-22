@@ -275,6 +275,14 @@ class HostSetupVerdict(LoopBase):
         self.loop.fill()
         self.assertEqual(self.builds(), 3)
 
+    def test_later_stage_verdicts_are_exactly_guards_short_check_and_repo_tests(self):
+        """`--paths` is printed only by stack-land's --precheck-only (cmd_precheck_only); the loop never builds with it (#293)."""
+        for out in ("PRECHECK FAILED", "PRECHECK FAILED (guards)", "PRECHECK FAILED (short-check)", "PRECHECK INFRA (guards)"):
+            self.assertTrue(LOOP.LATER_STAGE_RE.search(out), out)
+        for out in ("PRECHECK FAILED (--paths)", "PRECHECK FAILED (sidepiece setup): x"):
+            self.assertIsNone(LOOP.LATER_STAGE_RE.search(out), out)
+        self.assertNotIn("--paths", LOOP.LATER_STAGE_RE.pattern)
+
     def test_verdicts_that_print_before_or_without_setup_do_not_clear_the_block(self):
         for out in ("PRECHECK FAILED (setup): --paths x", "PRECHECK FAILED (sidepiece setup): python-floor-3.12",
                     "PRECHECK ABORTED at #5: merge conflict; members without a verdict: [5]"):
