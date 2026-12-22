@@ -58,7 +58,7 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
 import argparse, concurrent.futures, datetime, fcntl, getpass, hashlib, importlib.machinery, importlib.util, json, os, re, shlex
-import shutil, signal, stat, subprocess, sys, tarfile, tempfile, threading, time, uuid
+import shutil, signal, stat, subprocess, sys, tempfile, threading, time, uuid
 import traceback, urllib.parse
 from pathlib import Path
 
@@ -5120,82 +5120,105 @@ REACH_BOOT = ("import runpy, sys; root, script = sys.argv[1:3]; sys.path[:0] = [
               "sys.argv = [script] + sys.argv[3:]; runpy.run_path(script, run_name='__main__')")
 
 
-def reach_export(ref, dest, paths):
-    """Write the REGULAR files of `ref` under `paths` into `dest` (git archive from the scratch repo; symlinks, devices
-    and any member name leaving `dest` are skipped, so nothing of a PR tree is ever linked or executed). OSError on a
-    git failure; subprocess.TimeoutExpired past REACH_TIMEOUT."""
+def reach_blobs(ref, prefixes=()):
+    """[(sha, path bytes)] of every regular file of `ref` (git ls-tree -r: every tracked blob, whatever .gitignore or
+    export-ignore say), under `prefixes` when given. Symlinks, submodules and unsafe paths are left out. OSError when the
+    tree cannot be listed or its blobs exceed REACH_TIP_MAX_BYTES (closure unreadable, never partial)."""
     scrub_git_env()
+    r = subprocess.run(["git", "-C", str(SCRATCH), "ls-tree", "-r", "-l", "-z", ref], capture_output=True,
+                       timeout=REACH_TIMEOUT)
+    if r.returncode:
+        raise OSError(f"git ls-tree {ref[:12]} failed: {r.stderr.decode('utf-8', 'replace')[:160]}")
+    blobs, total = [], 0
+    for rec in (x for x in r.stdout.split(b"\0") if x):
+        meta, _, path = rec.partition(b"\t")
+        mode, kind, sha, size = meta.split()
+        parts = path.split(b"/")
+        if kind != b"blob" or mode not in (b"100644", b"100755") or b".." in parts or b".git" in parts:
+            continue
+        if prefixes and not any(path == q or path.startswith(q + b"/") for q in prefixes):
+            continue
+        blobs.append((sha, path))
+        total += int(size)
+    if total > REACH_TIP_MAX_BYTES:
+        raise OSError(f"the tree is {total} bytes, over STACK_LAND_REACH_MAX_BYTES={REACH_TIP_MAX_BYTES}")
+    return blobs
+
+
+def reach_export(ref, dest, prefixes=()):
+    """Write the regular files of `ref` (reach_blobs) into `dest` through `git cat-file --batch`: data only, nothing of
+    a PR tree is linked or executed. OSError on a git failure; subprocess.TimeoutExpired past REACH_TIMEOUT."""
+    blobs = reach_blobs(ref, tuple(os.fsencode(q) for q in prefixes))
     with tempfile.TemporaryFile() as out:
-        r = subprocess.run(["git", "-C", str(SCRATCH), "archive", "--format=tar", ref, "--", *paths],
+        r = subprocess.run(["git", "-C", str(SCRATCH), "cat-file", "--batch"], input=b"".join(s + b"\n" for s, _ in blobs),
                            stdout=out, stderr=subprocess.PIPE, timeout=REACH_TIMEOUT)
         if r.returncode:
-            raise OSError(f"git archive {ref[:12]} failed: {r.stderr.decode('utf-8', 'replace')[:160]}")
+            raise OSError(f"git cat-file of {ref[:12]} failed: {r.stderr.decode('utf-8', 'replace')[:160]}")
         out.seek(0)
-        reach_unpack(tarfile.open(fileobj=out), dest)
-
-
-def reach_unpack(tf, dest):
-    """Write the regular members of tar `tf` under `dest`."""
-    with tf:
-        for m in (m for m in tf if m.isfile()):
-            rel = Path(m.name)
-            if rel.is_absolute() or ".." in rel.parts:
-                continue
-            (Path(dest) / rel).parent.mkdir(parents=True, exist_ok=True)
-            (Path(dest) / rel).write_bytes(tf.extractfile(m).read())
-
-
-def reach_tip_size(tip):
-    """Bytes of every blob of the tip tree; OSError when the tree cannot be listed or exceeds REACH_TIP_MAX_BYTES (the
-    export is then not done: the closure is unreadable, never partial)."""
-    scrub_git_env()
-    r = subprocess.run(["git", "-C", str(SCRATCH), "ls-tree", "-r", "-l", tip], capture_output=True, text=True,
-                       encoding="utf-8", timeout=REACH_TIMEOUT)
-    if r.returncode:
-        raise OSError(f"git ls-tree {tip[:12]} failed: {r.stderr[:160]}")
-    metas = [l.split("\t", 1)[0].split() for l in r.stdout.splitlines()]
-    total = sum(int(m[3]) for m in metas if len(m) == 4 and m[3].isdigit())
-    if total > REACH_TIP_MAX_BYTES:
-        raise OSError(f"the tip tree is {total} bytes, over STACK_LAND_REACH_MAX_BYTES={REACH_TIP_MAX_BYTES}")
+        for sha, path in blobs:
+            head = out.readline().split()
+            if len(head) != 3 or head[0] != sha or head[1] != b"blob":
+                raise OSError(f"git cat-file answered {head!r} for {sha.decode()}")
+            data = out.read(int(head[2]))
+            out.read(1)
+            target = Path(dest) / os.fsdecode(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
 
 
 def reach_interpreter(main):
-    """The interpreter the selector runs under: STACK_LAND_REACH_PYTHON, else python<X.Y> of main's .python-version (the
-    selector's modules refuse an older one), else python3 (which then fails closed on that floor)."""
+    """The interpreter the selector runs under: STACK_LAND_REACH_PYTHON, else python<X.Y> of main's .python-version
+    found on PATH. No fallback (main's modules refuse an older one, and a guessed interpreter is no answer): OSError,
+    so every case stays unattributed, with one named warning per process."""
     if REACH_PYTHON:
         return REACH_PYTHON
     try:
         major, minor = (Path(main) / ".python-version").read_text(encoding="utf-8").strip().split(".")[:2]
-    except (OSError, ValueError):
-        return "python3"
-    return shutil.which(f"python{major}.{minor}") or "python3"
+    except (OSError, ValueError) as e:
+        raise OSError(f"main's .python-version is unreadable ({type(e).__name__})") from e
+    found = shutil.which(f"python{major}.{minor}")
+    if not found:
+        why = f"no python{major}.{minor} on PATH and STACK_LAND_REACH_PYTHON unset: every case stays unattributed"
+        if why not in REACH_WARNED:
+            REACH_WARNED.add(why)
+            print(f"WARNING: import-closure attribution disabled: {why}", file=sys.stderr)
+        raise OSError(why)
+    return found
+
+
+REACH_WARNED = set()
 
 
 def reach_git_index(work):
-    """A throwaway repository over the exported tip, so the selector's `git ls-files` lists its files. Raises OSError."""
+    """A throwaway repository over the exported tip, so the selector's `git ls-files` lists its files. `add -f`, with the
+    attribute files neutralised, lists every exported file even when the tip's .gitignore names it. Raises OSError."""
     scrub_git_env()
-    for argv in (["init", "-q"], ["add", "-A"]):
-        r = subprocess.run(["git", "-C", work, "-c", "core.hooksPath=/dev/null", *argv], capture_output=True,
-                           timeout=REACH_TIMEOUT)
+    attrs = Path(work) / ".git" / "info" / "attributes"
+    for argv in (["init", "-q"], ["add", "-f", "-A"]):
+        r = subprocess.run(["git", "-C", work, "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null",
+                            *argv], capture_output=True, timeout=REACH_TIMEOUT)
         if r.returncode:
             raise OSError(f"git {argv[0]} of the exported tip failed: {r.stderr.decode('utf-8', 'replace')[:160]}")
+        if argv[0] == "init":
+            attrs.parent.mkdir(parents=True, exist_ok=True)
+            attrs.write_bytes(b"")
 
 
 def reach_run(main, work, files, tmp):
     """The test paths main's selector picks for `files` over the exported tip `work`; raises OSError when it did not
     answer (non-zero exit, timeout, `FULL`)."""
     listing = Path(tmp) / "changed"
-    listing.write_bytes("".join(f"{f}\0" for f in sorted(files)).encode("utf-8"))
+    listing.write_bytes(b"".join(os.fsencode(f) + b"\0" for f in sorted(files)))
     argv = [reach_interpreter(main), "-I", "-c", REACH_BOOT, main, f"{main}/{REACH_SELECTOR}", "stack",
             "--files-from", str(listing)]
     env = {k: os.environ[k] for k in REGEN_ENV_KEEP if k in os.environ} | {"HOME": tmp}
     code, err = regen_exec(argv, work, env, tmp, REACH_TIMEOUT)
     if code is None or code:
         raise OSError("selector " + ("timed out" if code is None else f"exited {code}: {err}"))
-    lines = (regen_read(tmp, "out") or b"").decode("utf-8", "replace").split("\n")
-    if "FULL" in lines:
+    lines = (regen_read(tmp, "out") or b"").split(b"\n")
+    if b"FULL" in lines:
         raise OSError("selector answered FULL (whole suite)")
-    return {l for l in lines if l}
+    return {os.fsdecode(l) for l in lines if l}
 
 
 def reach_selections(st, files_by_pr):
@@ -5209,11 +5232,10 @@ def reach_selections(st, files_by_pr):
             for d in (main, work, run):
                 Path(d).mkdir()
             reach_export("origin/main", main, REACH_MAIN_PATHS)
-            reach_tip_size(tip)
-            reach_export(tip, work, ())
+            reach_export(tip, work)
             reach_git_index(work)
             return {pr: reach_run(main, work, fs, run) for pr, fs in files_by_pr.items()}, ""
-    except (OSError, subprocess.SubprocessError, tarfile.TarError) as e:
+    except (OSError, ValueError, subprocess.SubprocessError) as e:    # ValueError: an unencodable name
         return {}, f"import closure unreadable: {type(e).__name__}: {str(e)[:160]}"
 
 

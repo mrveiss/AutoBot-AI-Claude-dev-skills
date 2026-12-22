@@ -3,7 +3,7 @@ attributed to the ONE member whose changed modules main's selector says reach it
 repo_tests guard, FULL, any selector error or timeout leave it unattributed. The selector and its modules come from
 origin/main's tree, the tip's files are data: nothing of the tip is ever executed (marker test)."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
-import importlib.machinery, importlib.util, subprocess, sys, tempfile, unittest
+import importlib.machinery, importlib.util, io, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -91,7 +91,7 @@ class FailClosed(unittest.TestCase):
 
     def run_selections(self):
         with mock.patch.object(SL, "reach_export"), mock.patch.object(SL, "reach_git_index"), \
-                mock.patch.object(SL, "reach_tip_size"):
+                mock.patch.object(SL, "REACH_PYTHON", "python3"):
             return SL.reach_selections({"tip": "t"}, FILES)
 
     def test_a_selector_timeout_is_a_problem_never_an_answer(self):
@@ -125,6 +125,31 @@ class FailClosed(unittest.TestCase):
         self.assertEqual(SL.reach_selections({}, FILES)[0], {})
 
 
+class Interpreter(unittest.TestCase):
+    def test_a_missing_interpreter_is_unattributed_with_one_named_warning(self):
+        with tempfile.TemporaryDirectory() as main:
+            (Path(main) / ".python-version").write_text("3.99\n", encoding="utf-8")
+            with mock.patch.object(SL, "REACH_PYTHON", ""), mock.patch.object(SL.shutil, "which", return_value=None), \
+                    mock.patch.object(SL, "REACH_WARNED", set()), mock.patch.object(sys, "stderr", io.StringIO()) as err:
+                for _ in range(2):
+                    with self.assertRaises(OSError) as ctx:
+                        SL.reach_interpreter(main)
+        self.assertIn("python3.99", str(ctx.exception))
+        self.assertEqual(err.getvalue().count("WARNING: import-closure attribution disabled"), 1)
+
+    def test_no_python3_fallback_reaches_the_selector(self):
+        with mock.patch.object(SL, "REACH_PYTHON", ""), mock.patch.object(SL.shutil, "which", return_value=None), \
+                mock.patch.object(SL, "REACH_WARNED", set()), mock.patch.object(sys, "stderr", io.StringIO()), \
+                mock.patch.object(SL, "reach_export"), mock.patch.object(SL, "reach_git_index"), \
+                mock.patch.object(SL, "regen_exec") as run:
+            with mock.patch.object(SL, "reach_interpreter", wraps=SL.reach_interpreter):
+                with tempfile.TemporaryDirectory() as main:
+                    (Path(main) / ".python-version").write_text("3.99\n", encoding="utf-8")
+                    with self.assertRaises(OSError):
+                        SL.reach_run(main, main, {"a.py"}, main)
+        run.assert_not_called()
+
+
 class Wiring(unittest.TestCase):
     def test_attributed_jobs_threads_reach_into_the_cases(self):
         log = "".join(f"2026-12-15T10:00:01Z {l}\n" for l in [
@@ -143,12 +168,13 @@ class Wiring(unittest.TestCase):
 
 class Isolation(unittest.TestCase):
     """Real git + real subprocess; the selector is a stub in the fake origin/main (never AutoBot's code)."""
-    STUB = ("import subprocess, sys\n"
+    STUB = ("import json, runpy, subprocess, sys, tools, autobot_shared\n"    # each tip shadow would fire if on sys.path
+            
             "files = [f for f in open(sys.argv[sys.argv.index('--files-from') + 1], 'rb').read().decode().split('\\0') if f]\n"
             "import os\n"
-            "files = [f for f in files if os.path.exists(f)]\n"
-            "mods = {f.rsplit('/', 1)[-1][:-3] for f in files if f.endswith('.py')}\n"
             "tracked = subprocess.run(['git', 'ls-files'], capture_output=True, text=True).stdout.split()\n"
+            "files = [f for f in files if os.path.exists(f) and f in tracked]\n"
+            "mods = {f.rsplit('/', 1)[-1][:-3] for f in files if f.endswith('.py')}\n"
             "def hit(t):\n"
             "    text = open(t).read()\n"
             "    return any('import ' + m in text for m in mods) or any(f in text for f in files)\n"
@@ -163,7 +189,7 @@ class Isolation(unittest.TestCase):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
 
-    def make_repo(self, root, marker):
+    def make_repo(self, root, marker, hide=False, odd_name=None):
         self.git(root, "init", "-q")
         self.put(root, ".python-version", "3.10\n")
         self.put(root, "pipeline-scripts/targeted_tests.py", self.STUB)
@@ -182,7 +208,12 @@ class Isolation(unittest.TestCase):
         self.put(root, "singleton_factory.py", "X = 1\n")
         self.put(root, "config/x.yaml", "k: v\n")
         self.put(root, "services/c_test.py", "PATH = 'config/x.yaml'\n  # import singleton_factory\n")
-        self.git(root, "add", "-A")
+        if hide:        # the tip's own rules hide B's file from `git add -A` and from `git archive`
+            self.put(root, ".gitignore", "config/x.yaml\n")
+            self.put(root, ".gitattributes", "config/x.yaml export-ignore\n")
+        if odd_name:
+            (Path(root) / odd_name).write_bytes(b"X = 1\n")
+        self.git(root, "add", "-f", "-A")
         self.git(root, "commit", "-qm", "tip")
         return subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True,
                               check=True).stdout.strip()
@@ -200,11 +231,11 @@ class Isolation(unittest.TestCase):
             self.assertFalse(marker.exists(), "the tip's code ran")
             self.assertEqual(list(scratch_tmp.iterdir()), [], "temp trees left behind")
 
-    def run_scenario(self, members, cap=None):
+    def run_scenario(self, members, cap=None, hide=False, odd_name=None):
         with tempfile.TemporaryDirectory() as base:
             root, marker = Path(base) / "scratch", Path(base) / "marker"
             root.mkdir()
-            tip = self.make_repo(root, marker)
+            tip = self.make_repo(root, marker, hide, odd_name)
             with mock.patch.object(SL, "SCRATCH", root), mock.patch.object(SL, "REACH_PYTHON", sys.executable):
                 with mock.patch.object(SL, "REACH_TIP_MAX_BYTES", cap if cap is not None else SL.REACH_TIP_MAX_BYTES):
                     sel, why = SL.reach_selections({"tip": tip}, members)
@@ -218,6 +249,27 @@ class Isolation(unittest.TestCase):
         self.assertEqual((sel[1] & sel[2]), {"services/c_test.py"})
         self.assertEqual(who, {})
         self.assertIn("#1, #2", note)                                         # never "A only"
+
+    def test_a_tip_gitignore_and_export_ignore_cannot_hide_a_member_file(self):
+        members = {1: {"singleton_factory.py"}, 2: {"config/x.yaml"}}
+        sel, why, (who, note) = self.run_scenario(members, hide=True)
+        self.assertEqual(why, "")
+        self.assertEqual((sel[1] & sel[2]), {"services/c_test.py"})
+        self.assertEqual(who, {})
+        self.assertIn("#1, #2", note)
+
+    def test_a_non_utf8_file_name_is_unattributed_not_a_crash(self):
+        odd = os.fsdecode(b"bad\xff_test.py")
+        sel, why, (who, note) = self.run_scenario({1: {odd, "singleton_factory.py"}}, odd_name=odd)
+        self.assertEqual((sel, who), ({}, {}))
+        self.assertIn("import closure unreadable", note)
+
+    def test_an_unencodable_name_never_escapes_reach_selections(self):
+        with mock.patch.object(SL, "reach_export"), mock.patch.object(SL, "reach_git_index"), \
+                mock.patch.object(SL, "reach_run", side_effect=UnicodeEncodeError("utf-8", "x", 0, 1, "bad")):
+            sel, why = SL.reach_selections({"tip": "t"}, FILES)
+        self.assertEqual(sel, {})
+        self.assertIn("UnicodeEncodeError", why)
 
     def test_a_tip_over_the_size_cap_is_unattributed(self):
         sel, why, (who, note) = self.run_scenario({1: {"singleton_factory.py"}}, cap=1)
