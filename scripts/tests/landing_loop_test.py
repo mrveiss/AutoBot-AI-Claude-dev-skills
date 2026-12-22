@@ -1,7 +1,7 @@
 """#275: the landing loop's tick decisions (land / retry / done), the fill, the Dependabot order, the retire helper and
 the ledger tunnel. Every process is faked; the tunnel test runs the real script against a fake ssh."""
 import _sandbox  # noqa: F401
-import importlib.machinery, importlib.util, json, os, stat, subprocess, tempfile, time, unittest
+import importlib.machinery, importlib.util, json, os, stat, subprocess, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -407,6 +407,54 @@ class Fill(LoopBase):
     def test_no_candidates_is_idle(self):
         self.loop.fill()
         self.assertEqual(self.events, ["EVENT idle: no candidates"])
+
+
+class BuildPolling(LoopBase):
+    """#289: a long-running build never delays landing a stack whose run already finished."""
+    def setUp(self):
+        super().setUp()
+        self.cfg = LOOP.Config({"STACK_LAND_STATE": str(self.state), "LANDING_LOOP_CHECKOUT": self.tmp.name,
+                                "LANDING_LOOP_REPO": "o/r", "LANDING_LOOP_SLEEP": "0.01"})
+        self.ops = SlowBuildOps()
+        self.loop = LOOP.Loop(self.cfg, self.ops, self.events.append)
+        self.ops.prs = [{"number": 5, "isDraft": False, "author": {"login": "a"}, "mergeable": "MERGEABLE"}]
+
+    def test_a_finished_red_run_is_partial_landed_before_the_build_returns(self):
+        self.stack("20261221-1200")
+        self.ops.states[11] = "completed failure"
+        self.ops.partial_results["20261221-1200"] = (1, "refused: every member is a culprit")
+        self.loop.fill()
+        self.assertTrue(self.ops.landed_before_build_returned)
+        self.assertEqual(self.ops.calls[0], ("--build", "--precheck-targeted", "5"))
+        self.assertIn(("--land", "20261221-1200", "--partial"), self.ops.calls)
+        self.assertTrue(self.done("20261221-1200"))
+        self.assertTrue(any(e.startswith("EVENT built") for e in self.events))
+
+    def test_a_build_crash_is_raised_not_swallowed(self):
+        self.ops.build_results = []
+        self.ops.release.set()
+        with self.assertRaises(IndexError):
+            self.loop.fill()
+
+
+class SlowBuildOps(FakeOps):
+    """build() blocks until a land call is made, as a pre-check would block while a stack run finishes."""
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+        self.landed_before_build_returned = False
+        self.build_results = [(0, "dispatched; run 99")]
+
+    def stack_land(self, args):
+        res = super().stack_land(args)
+        self.landed_before_build_returned = not self.release.is_set()
+        self.release.set()
+        return res
+
+    def build(self, args, name):
+        self.calls.append(("--build", *args))
+        self.release.wait(10)
+        return self.build_results.pop(0)
 
 
 class Dependabot(LoopBase):
