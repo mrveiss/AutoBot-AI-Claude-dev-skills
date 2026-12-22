@@ -29,7 +29,8 @@ class FakeOps:
         self.failed = {}
 
     def failed_jobs(self, run):
-        return self.failed.get(run, [])
+        jobs = self.failed.get(run, [])
+        return jobs if jobs is None else [j if isinstance(j, tuple) else (j, "failure") for j in jobs]
 
     def run_state(self, run):
         return self.states.get(run, "in_progress null")
@@ -572,6 +573,75 @@ class FailedJobs(LoopBase):
                 LOOP.write_atomic(final, '["lint", "unit"]')
         self.assertEqual(json.loads(final.read_text(encoding="utf-8")), ["lint"])
 
+    def events_of(self, kind="job-failed"):
+        return [e for e in self.events if kind in e]
+
+    def test_a_corrupt_or_malformed_seen_file_is_empty_and_named_once_per_run(self):
+        self.stack("20261221-1000")
+        for bad in ("{not json", '{"a": 1}', "[1, 2]"):
+            self.seen().write_text(bad, encoding="utf-8")
+            self.events.clear()
+            self.loop.seen_warned.clear()
+            self.assertEqual(len(self.tick_with(["lint"])), 1, bad)
+            self.assertEqual(len(self.events_of("seen set unreadable")), 1, bad)
+        self.seen().write_text("{bad", encoding="utf-8")
+        self.loop.tick()
+        self.loop.tick()
+        self.assertEqual(len(self.events_of("seen set unreadable")), 1)     # one warning per run, not per tick
+
+    def test_a_write_failure_emits_nothing_warns_once_and_the_next_tick_emits_once(self):
+        self.stack("20261221-1000")
+        with mock.patch.object(LOOP, "write_atomic", side_effect=OSError("disk full")):
+            self.assertEqual(self.tick_with(["lint"]), [])
+            self.loop.tick()
+        self.assertEqual(len(self.events_of("not written")), 1)
+        self.assertEqual(len(self.tick_with(["lint"])), 1)
+        self.loop.tick()
+        self.assertEqual(len(self.events_of()), 1)
+
+    def test_an_unknown_run_state_neither_prunes_nor_reports(self):
+        self.stack("20261221-1000")
+        self.tick_with(["lint"])
+        self.ops.states[11] = None
+        self.loop.tick()
+        self.assertTrue(self.seen().exists())
+        self.assertEqual(len(self.events_of()), 1)
+
+    def test_a_completed_then_unknown_run_does_not_re_emit_everything(self):
+        self.stack("20261221-1000")
+        self.tick_with(["lint"])
+        self.ops.states[11] = "completed success"
+        self.ops.land_results["20261221-1000"] = (LOOP.RC_SATELLITE_PENDING, "pending")
+        self.loop.tick()                    # run observed completed: seen set pruned, stack retried later
+        self.ops.states[11] = None
+        self.loop.tick()
+        self.assertEqual(len(self.events_of()), 1)
+
+    def test_cancelled_and_timed_out_jobs_are_reported_with_their_conclusion(self):
+        self.stack("20261221-1000")
+        got = self.tick_with([("build", "cancelled"), ("e2e", "timed_out")])
+        self.assertEqual(len(got), 2)
+        self.assertIn("build (cancelled)", got[0])
+        self.assertIn("e2e (timed_out)", got[1])
+
+    def test_the_gh_query_counts_every_conclusion_but_success_skipped_neutral(self):
+        calls = []
+        ops = LOOP.Ops(self.cfg)
+        ops.gh = lambda *a: calls.append(a) or "lint\tfailure\nbuild\tcancelled"
+        self.assertEqual(ops.failed_jobs(11), [("lint", "failure"), ("build", "cancelled")])
+        argv = calls[0]
+        self.assertEqual(argv[:3], ("run", "view", "11"))
+        for word in ("success", "skipped", "neutral", ".conclusion"):
+            self.assertIn(word, argv[-1])
+        self.assertNotIn("cancelled", argv[-1])
+
+    def test_empty_gh_output_is_no_failed_jobs_and_a_failed_read_is_none(self):
+        ops = LOOP.Ops(self.cfg)
+        ops.gh = lambda *a: ""
+        self.assertEqual(ops.failed_jobs(11), [])
+        ops.gh = lambda *a: None
+        self.assertIsNone(ops.failed_jobs(11))
+
     def seen(self, run=11):
         return self.state / f".failed-seen-{run}.json"
 
@@ -646,6 +716,55 @@ class OrderFile(LoopBase):
     def test_the_default_file_is_the_one_pr_coordinator_reads(self):
         cfg = LOOP.Config({"STACK_LAND_STATE": "/s", "LANDING_LOOP_REPO": "o/r"})
         self.assertEqual(cfg.order_file, Path.home() / ".claude/state/pr-coordinator/order.json")
+
+
+class OrderFileEdges(OrderFile):
+    def order(self, text, age=0):
+        path = self.state / "order.json"
+        path.write_text(text, encoding="utf-8")
+        old = time.time() - age
+        os.utime(path, (old, old))
+
+    def warnings(self):
+        return [e for e in self.events if "order-file" in e]
+
+    def test_a_stale_file_falls_back_to_number_order_with_one_warning(self):
+        self.prs(5, 3, 9)
+        self.order("[9, 5]", age=self.cfg.order_max_age + 60)
+        self.loop.fill()
+        self.assertEqual(self.built(), [3, 5, 9])
+        self.assertEqual(len(self.warnings()), 1)
+        self.assertIn("stale", self.warnings()[0])
+
+    def test_a_fresh_file_just_inside_the_limit_is_used(self):
+        self.prs(5, 3, 9)
+        self.order("[9, 5]", age=self.cfg.order_max_age - 60)
+        self.loop.fill()
+        self.assertEqual(self.built(), [9, 5, 3])
+        self.assertEqual(self.warnings(), [])
+
+    def test_the_max_age_is_a_setting(self):
+        env = {"STACK_LAND_STATE": "/s", "LANDING_LOOP_REPO": "o/r", "LANDING_LOOP_ORDER_MAX_AGE_S": "60"}
+        self.assertEqual(LOOP.Config(env).order_max_age, 60)
+        self.assertEqual(LOOP.Config({**env, "LANDING_LOOP_ORDER_MAX_AGE_S": ""}).order_max_age, 86400)
+
+    def test_a_valid_empty_order_is_number_order_with_no_warning(self):
+        self.prs(5, 3)
+        self.order("[]")
+        self.loop.fill()
+        self.assertEqual(self.built(), [3, 5])
+        self.assertEqual(self.warnings(), [])
+
+    def test_non_int_entries_are_ignored_with_one_warning_and_the_rest_keep_order(self):
+        self.prs(2, 5, 9)
+        self.order('[9, "x", true, 1.5, 5]')
+        self.loop.fill()
+        self.assertEqual(self.built(), [9, 5, 2])
+        self.assertEqual(len(self.warnings()), 1)
+        self.ops.calls.clear()
+        self.ops.build_results = [(0, "dispatched")]
+        self.loop.fill()
+        self.assertEqual(len(self.warnings()), 1)
 
 
 class Contract(unittest.TestCase):
