@@ -264,6 +264,11 @@ class HelperCalls(unittest.TestCase):
         PC.sh_rc(str(self.helper), timeout=20)
         self.assertEqual(PC.api_calls(), 4)
 
+    def test_a_missing_shim_dir_marks_the_summary_never_silently_low(self):
+        self.assertEqual(PC.helper_count_gap(), "")
+        with mock.patch.object(PC, "GH_COUNT_DIR", self.tmp / "absent"):
+            self.assertIn("helper_calls=UNCOUNTED", PC.helper_count_gap())
+
     def test_pr_coordinators_own_gh_call_is_counted_once_not_twice(self):
         PC.tick_clock_start()
         PC.sh("gh", "api", "rate_limit")

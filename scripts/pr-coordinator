@@ -343,6 +343,12 @@ def api_calls():
     return API_CALLS["n"] + helper
 
 
+def helper_count_gap():
+    """A marker on the summary line when helper gh calls cannot be counted: the gh-count shim dir is not installed
+    beside pr-coordinator, so `api_calls=` is a floor, never silently low (#117)."""
+    return "" if GH_COUNT_DIR.is_dir() else f" helper_calls=UNCOUNTED(no {GH_COUNT_DIR.name}/ beside pr-coordinator)"
+
+
 def kill_group(p):
     """SIGKILL the child's whole process group (it is its own session leader): no orphaned grandchild survives."""
     with contextlib.suppress(ProcessLookupError):
@@ -3811,7 +3817,7 @@ def tick_open(prs, seen, log):
 def print_tick(slots, eligible, prs, log):
     wall = time.monotonic() - TICK_START[0]
     print(f"slots={slots} eligible={len(eligible)} open={len(prs)} dry={DRY} "
-          f"wall={wall:.1f}s api_calls={api_calls()}")
+          f"wall={wall:.1f}s api_calls={api_calls()}{helper_count_gap()}")
     for line in log:
         print("ACTION", line)
     print(pace_line())
