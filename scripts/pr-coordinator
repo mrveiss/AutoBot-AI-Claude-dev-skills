@@ -30,7 +30,7 @@ No active trainmaster is assumed; when one is active (ledger hold `trainmaster`)
 Prints the queue + an ATTENTION block (JSON lines) the coordinator session relays to owners.
 State: ~/.claude/state/pr-coordinator/ (notified keys, queue.md). PR state is read through scripts/pr_state.py (L9.5).
 """
-import calendar, contextlib, datetime, fcntl, functools, hashlib, importlib.machinery, importlib.util, json, os, re
+import atexit, calendar, contextlib, datetime, fcntl, functools, hashlib, importlib.machinery, importlib.util, json, os, re
 import signal, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -97,6 +97,8 @@ PASS_PROGRESS_EVERY = 25
 LAND_BUDGET_SECS = int(os.environ.get("PR_COORDINATOR_LAND_BUDGET", "300"))   # landing pass (#137), as PASS_BUDGET_SECS
 READ_DEADLINE = [None]        # monotonic deadline while prefetch_reads runs, else None
 API_CALLS = {"n": 0}          # gh invocations this process made (reported on the tick summary line)
+HELPER_GH = {"file": None}    # byte counter of the gh calls its helper scripts make (api_calls() adds it)
+GH_COUNT_DIR = Path(__file__).resolve().parent / "gh-count"   # holds the `gh` shim that feeds HELPER_GH
 _COUNT_LOCK = threading.Lock()
 TICK_START = [time.monotonic()]
 TICK = {}   # per-process (one tick) memo: main's sha, run lists; cleared by rate_snapshot() at the start of a tick
@@ -314,8 +316,31 @@ def check_read_budget():
 
 
 def _child_env(cmd):
-    """Every git call runs with no credential prompt: a prompt on a closed stdin hangs instead of failing."""
-    return {**os.environ, "GIT_TERMINAL_PROMPT": "0"} if cmd and cmd[0] == "git" else None
+    """Every git call runs with no credential prompt: a prompt on a closed stdin hangs instead of failing. Every
+    other helper (not gh itself, which count_call counts) runs with the gh counter shim first on PATH (#117)."""
+    if cmd and cmd[0] == "git":
+        return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if cmd and cmd[0] != "gh" and HELPER_GH["file"] and GH_COUNT_DIR.is_dir():
+        return {**os.environ, "PATH": f"{GH_COUNT_DIR}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PR_COORDINATOR_GH_COUNT_FILE": HELPER_GH["file"]}
+    return None
+
+
+def helper_count_open():
+    """A fresh counter file for this tick: each gh call a helper script makes appends one byte (scripts/gh-count/gh)."""
+    old = HELPER_GH["file"]
+    fd, HELPER_GH["file"] = tempfile.mkstemp(prefix="pr-coordinator-ghcount-")
+    os.close(fd)
+    if old is None:
+        atexit.register(lambda: Path(HELPER_GH["file"]).unlink(missing_ok=True))
+    else:
+        Path(old).unlink(missing_ok=True)
+
+
+def api_calls():
+    """gh invocations this tick: pr-coordinator's own plus every one its helper scripts made (the summary's api_calls=)."""
+    helper = Path(HELPER_GH["file"]).stat().st_size if HELPER_GH["file"] else 0
+    return API_CALLS["n"] + helper
 
 
 def kill_group(p):
@@ -397,7 +422,7 @@ def sh(*cmd, check=False, timeout=None):
     count_call(cmd)
     timeout = STEP_TIMEOUT[0] if timeout is None else timeout
     if timeout is None:
-        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=_child_env(cmd))
         rc, so, se = p.returncode, p.stdout, p.stderr
     else:
         rc, so, se = run_bounded(cmd, timeout)
@@ -2351,9 +2376,25 @@ def _facts_load():
     return _FACTS["d"]
 
 
+FACTS_USED = "_used"   # inside the facts file: key -> epoch it was last read or written (what facts_prune ages by)
+FACTS_MAX_AGE = int(os.environ.get("PR_COORDINATOR_FACTS_MAX_AGE_DAYS", "14")) * 86400
+FACTS_TOUCH_EVERY = 86400   # a read refreshes a key's stamp at most this often, so a warm tick does not rewrite the file
+
+
+def _facts_touch(d, key, force=False):
+    used, now = d.setdefault(FACTS_USED, {}), int(time.time())
+    if force or now - used.get(key, 0) > FACTS_TOUCH_EVERY:
+        used[key] = now
+        _FACTS["dirty"] = True
+
+
 def fact_get(key):
     with _COUNT_LOCK:
-        return _facts_load().get(key)
+        d = _facts_load()
+        value = d.get(key)
+        if value is not None and key != FACTS_USED:
+            _facts_touch(d, key)
+        return value
 
 
 def fact_put(key, value):
@@ -2361,7 +2402,30 @@ def fact_put(key, value):
         d = _facts_load()
         if key not in d:
             d[key] = value
-            _FACTS["dirty"] = True
+            _facts_touch(d, key, force=True)
+
+
+def _fact_expired(key, used, now, open_nums):
+    """A fact nobody has used for FACTS_MAX_AGE, or one scoped to a PR that is no longer open."""
+    if now - used.get(key, now) > FACTS_MAX_AGE:
+        return True
+    return key.startswith("files:") and int(key.split(":")[1]) not in open_nums
+
+
+def facts_prune(open_nums):
+    """Drop the expired facts (see _fact_expired) so commit-facts.json stays bounded; returns how many went. A fact
+    with no stamp (a file written before stamps existed) is stamped now and ages from here."""
+    with _COUNT_LOCK:
+        d = _facts_load()
+        used, now = d.setdefault(FACTS_USED, {}), int(time.time())
+        for key in [k for k in d if k != FACTS_USED and k not in used]:
+            _facts_touch(d, key, force=True)
+        gone = [k for k in d if k != FACTS_USED and _fact_expired(k, used, now, open_nums)]
+        for key in gone:
+            del d[key]
+            used.pop(key, None)
+        _FACTS["dirty"] = _FACTS["dirty"] or bool(gone)
+        return len(gone)
 
 
 def fact_memo(key, fn):
@@ -2384,8 +2448,9 @@ def facts_flush():
             return
         d = _FACTS["d"]
         if len(d) > FACTS_MAX:
-            for k in list(d)[:len(d) - FACTS_MAX]:
+            for k in [k for k in d if k != FACTS_USED][:len(d) - FACTS_MAX]:
                 del d[k]
+                d.get(FACTS_USED, {}).pop(k, None)
         _FACTS["dirty"] = False
         text = json.dumps(d)
     try:
@@ -3172,14 +3237,14 @@ def rehearse_slots(plan, pmap, unpark_failed, r, seen):
     TICK["gets"]; the serial pass then hits the cache for each read made before that PR's first write."""
     TICK["gets"] = {}
     jobs = [(n, pmap[n], ahead, unpark_failed, r, seen) for n, ahead in plan if not pmap[n].get("unreadable")]
-    t0, calls0 = time.monotonic(), API_CALLS["n"]
+    t0, calls0 = time.monotonic(), api_calls()
     print(f"read-ahead: {len(jobs)} slot PRs, {READ_WORKERS} workers, budget {READ_BUDGET_SECS}s", flush=True)
     READ_DEADLINE[0] = t0 + READ_BUDGET_SECS
     try:
         read_map(_rehearse, jobs)
     finally:
         READ_DEADLINE[0] = None
-    print(f"read-ahead done in {time.monotonic() - t0:.0f}s, {API_CALLS['n'] - calls0} gh calls", flush=True)
+    print(f"read-ahead done in {time.monotonic() - t0:.0f}s, {api_calls() - calls0} gh calls", flush=True)
 
 
 def landing_pass(slots, order, pmap, held, unpark_failed, r, seen, log, attention):
@@ -3746,7 +3811,7 @@ def tick_open(prs, seen, log):
 def print_tick(slots, eligible, prs, log):
     wall = time.monotonic() - TICK_START[0]
     print(f"slots={slots} eligible={len(eligible)} open={len(prs)} dry={DRY} "
-          f"wall={wall:.1f}s api_calls={API_CALLS['n']}")
+          f"wall={wall:.1f}s api_calls={api_calls()}")
     for line in log:
         print("ACTION", line)
     print(pace_line())
@@ -3786,6 +3851,7 @@ def tick_clock_start():
     """The tick's wall clock and gh call counter start here (reported on the summary line)."""
     TICK_START[0] = time.monotonic()
     API_CALLS["n"] = 0
+    helper_count_open()
 
 
 def _has_label(p, name):
@@ -3866,7 +3932,7 @@ def prefetch_reads(prs, r, deps, open_now, seen, log):
         jobs.append((p, rv, _would_gate(p, r, rv, deps, open_now), seen))
     live = [j for j in jobs if not j[0].get("unreadable")]
     print(f"read phase: {len(live)} PRs, {READ_WORKERS} workers, budget {READ_BUDGET_SECS}s", flush=True)
-    t0, calls0 = time.monotonic(), API_CALLS["n"]
+    t0, calls0 = time.monotonic(), api_calls()
     READ_DEADLINE[0] = t0 + READ_BUDGET_SECS
     try:
         for job, (_, err) in zip(live, read_map(_budgeted_prefetch, live)):
@@ -3876,7 +3942,7 @@ def prefetch_reads(prs, r, deps, open_now, seen, log):
         READ_DEADLINE[0] = None
         facts_flush()
     skipped = sum(1 for j in live if str(j[0].get("unreadable", "")).startswith("ReadBudgetSpent"))
-    msg = (f"read phase done in {time.monotonic() - t0:.0f}s, {API_CALLS['n'] - calls0} gh calls, "
+    msg = (f"read phase done in {time.monotonic() - t0:.0f}s, {api_calls() - calls0} gh calls, "
            f"{skipped} PRs skipped" + (" (read budget spent, resumes next tick)" if skipped else ""))
     print(msg, flush=True)
     if skipped:
@@ -4071,6 +4137,7 @@ def main():
         sh("redis-cli", "--no-auth-warning", "-n", "15", "DEL", "claude:landing-order")
         if eligible:
             sh("redis-cli", "--no-auth-warning", "-n", "15", "RPUSH", "claude:landing-order", *map(str, eligible))
+    facts_prune(open_nums)
     facts_flush()                                  # facts learned after the read phase (serial pass, landing) persist too
     for pos, p in enumerate(prs, 1):
         slot = "SLOT" if p["number"] in slots else ""

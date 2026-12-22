@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# gh call counter shim (#117). pr-coordinator puts this directory first on PATH for the helper scripts it runs
+# (ci-gate, ci-cancel, behind-ok, ...), so every gh call a helper makes adds one byte to the file named by
+# PR_COORDINATOR_GH_COUNT_FILE; the tick's `api_calls=` sums that file. Then it runs the real gh, unchanged.
+[ -n "${PR_COORDINATOR_GH_COUNT_FILE:-}" ] && printf '.' >> "$PR_COORDINATOR_GH_COUNT_FILE"
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$here" | paste -sd: -)
+exec gh "$@"

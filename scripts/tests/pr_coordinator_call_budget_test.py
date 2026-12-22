@@ -2,7 +2,7 @@
 decision it makes is unchanged. A fake gh counts the calls of a 150-PR fixture through the real fetch_prs,
 prefetch_reads and per-PR pass; the decisions are compared with a golden file recorded from the code before the
 caches existed (fixtures/call_budget_golden.json)."""
-import importlib.machinery, importlib.util, json, os, re, tempfile, unittest
+import importlib.machinery, importlib.util, json, os, re, shutil, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -81,9 +81,13 @@ class FakeLedger:
 class FakeGh:
     """Counts every gh invocation like count_call does and answers the REST reads the tick makes."""
     def __init__(self):
-        self.by_site = {}
+        self.by_site, self.phase = {}, "main-pass"
+
+    def mark(self, phase):
+        self.phase = phase
 
     def hit(self, site):
+        site = f"{self.phase}:{site}" if self.phase != "main-pass" else site
         self.by_site[site] = self.by_site.get(site, 0) + 1
         PC.count_call(("gh",))
 
@@ -153,8 +157,19 @@ def decisions(prs, log, attention, eligible):
             "log": sorted(line for line in log if not line.startswith("rate-limit"))}
 
 
+SLOTS = [1, 2, 3, 41, 42, 61, 62, 63, 141, 142, 143, 144, 145, 146, 147, 148]   # carry, merge-head, lint-red, plain
+
+
+def slot_phase(prs, seen, log, attention):
+    """The tick's slot phase over SLOTS: the read-ahead rehearsal, then the strict-order landing pass."""
+    pmap, r = {p["number"]: p for p in prs}, FakeR()
+    plan = PC.landing_plan(SLOTS, SLOTS, {}, r)
+    PC.rehearse_slots(plan, pmap, set(), r, seen)
+    PC.landing_pass(SLOTS, SLOTS, pmap, {}, set(), r, seen, log, attention)
+
+
 def run_tick(gh, state, seen):
-    """One dry tick over the fixture through the real read phase and per-PR pass; (decisions, gh calls)."""
+    """One dry tick over the fixture through the real read phase, per-PR pass and slot phase; (decisions, gh calls)."""
     PC.TICK.clear()
     PC._REVIEW_MEMO.clear()
     PC._DRAFT_CACHE.clear()
@@ -170,6 +185,8 @@ def run_tick(gh, state, seen):
         ctx_ = ({}, {p["number"] for p in prs})
         PC.prefetch_reads(prs, FakeR(), ctx_[0], ctx_[1], seen, log)
         PC.pr_pass_all(prs, FakeR(), FakeLedger(), ctx_, seen, log, attention, eligible)
+        gh.mark("slot-phase")
+        slot_phase(prs, seen, log, attention)
         PC.facts_flush()
     return decisions(prs, log, attention, eligible), PC.API_CALLS["n"]
 
@@ -194,6 +211,16 @@ class CallBudget(unittest.TestCase):
         for i, (_, calls, sites) in enumerate(self.ticks(3), 1):
             self.assertLess(calls, BUDGET, f"tick {i}: {calls} gh calls: {sorted(sites.items(), key=lambda x: -x[1])[:6]}")
 
+    def test_the_slot_phase_adds_no_gh_call_in_the_default_config_and_only_changeable_reads_with_per_pr_ci(self):
+        default = self.ticks(1)[0][2]
+        self.assertEqual({k: v for k, v in default.items() if k.startswith("slot-phase:")}, {}, "default config")
+        with mock.patch.object(PC, "PER_PR_CI", True), mock.patch.object(PC, "cutover_state", return_value=True):
+            _, calls, sites = self.ticks(1)[0]
+        slot = {k: v for k, v in sites.items() if k.startswith("slot-phase:")}
+        self.assertEqual(sorted(slot), ["slot-phase:runs"], "the only slot read is the Actions run list: it changes")
+        self.assertLessEqual(slot["slot-phase:runs"], 2 * len(SLOTS))
+        self.assertLess(calls, BUDGET)
+
     def test_the_fixture_exercises_every_repeated_read(self):
         sites = self.ticks(1)[0][2]
         for want in ("graphql", "annotations", "job-log", "job-run", "commit", "compare", "runs"):
@@ -211,6 +238,78 @@ class CallBudget(unittest.TestCase):
         self.assertEqual(cold, golden, "cold tick: every verdict, page and log line")
         for key in ("rows", "eligible"):      # pages and log lines are once per head by design: a warm tick repeats none
             self.assertEqual(warm[key], golden[key], f"warm tick: {key}")
+
+
+class HelperCalls(unittest.TestCase):
+    """The summary's api_calls= includes the gh calls a helper script (ci-gate, ci-cancel, behind-ok) makes."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        (self.tmp / "bin").mkdir()
+        real = self.tmp / "bin" / "gh"
+        real.write_text("#!/bin/sh\necho real-gh \"$@\"\n", encoding="utf-8")
+        real.chmod(0o755)
+        self.helper = self.tmp / "helper"
+        self.helper.write_text("#!/bin/sh\ngh api repos/x/compare/a...b\ngh pr view 5 --json mergeable\n", encoding="utf-8")
+        self.helper.chmod(0o755)
+        env = mock.patch.dict(os.environ, {"PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_a_helpers_gh_calls_show_in_api_calls_and_the_real_gh_still_runs(self):
+        PC.tick_clock_start()
+        out = PC.sh(str(self.helper))
+        self.assertEqual(out.splitlines(), ["real-gh api repos/x/compare/a...b", "real-gh pr view 5 --json mergeable"])
+        self.assertEqual(PC.api_calls(), 2)
+        PC.sh_rc(str(self.helper), timeout=20)
+        self.assertEqual(PC.api_calls(), 4)
+
+    def test_pr_coordinators_own_gh_call_is_counted_once_not_twice(self):
+        PC.tick_clock_start()
+        PC.sh("gh", "api", "rate_limit")
+        self.assertEqual(PC.api_calls(), 1)
+
+    def test_a_new_tick_starts_from_zero(self):
+        PC.tick_clock_start()
+        PC.sh(str(self.helper))
+        PC.tick_clock_start()
+        self.assertEqual(PC.api_calls(), 0)
+
+
+class FactsPruning(unittest.TestCase):
+    """commit-facts.json stays bounded: stale facts and facts of closed PRs are dropped, used ones stay."""
+    def setUp(self):
+        PC._FACTS.update(d={}, dirty=False)
+
+    def test_unused_facts_expire_and_a_read_keeps_a_fact_alive(self):
+        old = int(time.time()) - PC.FACTS_MAX_AGE - 10
+        d = PC._facts_load()
+        d.update({"a" * 40: ["row"], "b" * 40: ["row"], PC.FACTS_USED: {"a" * 40: old, "b" * 40: old}})
+        PC.fact_get("b" * 40)                       # read today: refreshed
+        self.assertEqual(PC.facts_prune({1}), 1)
+        self.assertNotIn("a" * 40, d)
+        self.assertIn("b" * 40, d)
+        self.assertNotIn("a" * 40, d[PC.FACTS_USED])
+
+    def test_files_of_a_closed_pr_go_and_of_an_open_pr_stay(self):
+        PC.fact_put("files:7:" + "a" * 40, ["x.py"])
+        PC.fact_put("files:8:" + "b" * 40, ["y.py"])
+        self.assertEqual(PC.facts_prune({7}), 1)
+        self.assertIsNotNone(PC.fact_get("files:7:" + "a" * 40))
+        self.assertIsNone(PC.fact_get("files:8:" + "b" * 40))
+
+    def test_a_fact_with_no_stamp_is_stamped_not_dropped(self):
+        PC._facts_load()["c" * 40] = ["row"]        # a file written before stamps existed
+        self.assertEqual(PC.facts_prune(set()), 0)
+        self.assertIn("c" * 40, PC._facts_load()[PC.FACTS_USED])
+
+    def test_the_stamp_table_survives_the_size_cap(self):
+        PC.fact_put("k1", 1)
+        with mock.patch.object(PC, "FACTS_MAX", 1), mock.patch.object(PC, "STATE", Path(tempfile.mkdtemp())):
+            PC.fact_put("k2", 2)
+            PC.facts_flush()
+        self.assertIn(PC.FACTS_USED, PC._facts_load())
+        self.assertNotIn("k1", PC._facts_load()[PC.FACTS_USED])
 
 
 if __name__ == "__main__":
