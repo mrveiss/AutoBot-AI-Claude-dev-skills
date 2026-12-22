@@ -155,7 +155,8 @@ class Verdict(unittest.TestCase):
     def test_cmd_land_partial_records_a_refusal_for_an_unattributed_stack_and_for_untested_main(self):
         for mark, plan in (("", ("unattributed failure: j", [], [], {}, [])), ("s0", None)):
             self.saved.clear()
-            patches = dict(load=red(), untested_since=mark, split_gate=None, note_attributed_culprits=None)
+            patches = dict(load=red(), untested_since=mark, split_gate=None, note_attributed_culprits=None,
+                           refuse_unattributed_signal=None)
             with mock.patch.multiple(SL, **{k: mock.Mock(return_value=v) for k, v in patches.items()}), \
                     mock.patch.object(SL, "attribute_red_stack", return_value=plan), mock.patch("builtins.print"):
                 with self.assertRaises(SystemExit):
@@ -200,7 +201,7 @@ class Verdict(unittest.TestCase):
     def test_the_rerun_once_path_records_no_verdict(self):
         st = red()
         with mock.patch.object(SL, "load", return_value=st), mock.patch.object(SL, "untested_since", return_value=""), \
-                mock.patch.object(SL, "split_gate", return_value=2):
+                mock.patch.object(SL, "refuse_unattributed_signal"), mock.patch.object(SL, "split_gate", return_value=2):
             self.assertEqual(SL.cmd_land_partial("s1"), 2)
         self.assertNotIn("partial_verdict", st)
         self.assertEqual(self.saved, [])

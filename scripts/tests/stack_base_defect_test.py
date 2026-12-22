@@ -247,11 +247,38 @@ class UnattributedSignal(AggBase):
     """#329 review: what a base defect cannot hold is a durable signal on the stack's observation, refused at land."""
     FILE_LESS = job(name="imports", case="importerror: cannot import name 'cfg'")
 
-    def land_partial(self, sid):
-        """cmd_land_partial up to the gate after the refusals: reaching it means the land was NOT refused."""
-        with mock.patch.object(SL, "untested_since", lambda: None), \
-                mock.patch.object(SL, "split_gate", lambda *a: self.fail("the partial land was not refused")):
-            SL.cmd_land_partial(sid)
+    def land_partial(self, sid, concl="failure", attempt="1", jobs=(), green=()):
+        """cmd_land_partial with the run read through a faked gh (completed, `concl`, `attempt`): True when it got past
+        the refusals to the split gate (not refused); a refusal raises SystemExit."""
+        rows = [(i, j["name"], "failure") for i, j in enumerate(jobs)] + [(90 + i, n, "success") for i, n in enumerate(green)]
+        reached = type("Reached", (Exception,), {})
+
+        def gate(*a):
+            raise reached()
+        gh = lambda path, *a, **k: (0, f"completed\t{concl}\tsha\turl\t{attempt}", "")
+        with mock.patch.object(SL, "gh_api", gh), mock.patch.object(SL, "observed_rows", lambda s: rows), \
+                mock.patch.object(SL, "attributed_jobs", lambda *a, **k: list(jobs)), \
+                mock.patch.object(SL, "untested_since", lambda: None), mock.patch.object(SL, "split_gate", gate), \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                SL.cmd_land_partial(sid)
+            except reached:
+                return True
+        return False
+
+    def test_the_first_partial_land_of_an_unread_stack_refuses_on_the_signal(self):
+        SL.save(stack("s1", [1], 111, "1"))
+        self.assertIsNone(SL.read_obs("s1"))
+        with self.assertRaises(SystemExit):
+            self.land_partial("s1", jobs=[self.FILE_LESS])
+        self.assertIn("imports", SL.load("s1")["partial_verdict"]["why"])
+
+    def test_a_green_rerun_attempt_replaces_the_observation_so_the_stale_signal_no_longer_refuses(self):
+        self.observe("s1", [1], 111, "1", [self.FILE_LESS])
+        with self.assertRaises(SystemExit):
+            self.land_partial("s1", jobs=[self.FILE_LESS])
+        self.assertTrue(self.land_partial("s1", concl="success", attempt="2", green=["imports"]))
+        self.assertEqual(SL.read_obs("s1")["attempt"], "2")
 
     def test_a_file_less_failure_is_recorded_on_the_first_hit_and_refuses_the_partial_land_until_green(self):
         self.observe("s1", [1], 111, "1", [self.FILE_LESS])
@@ -265,7 +292,7 @@ class UnattributedSignal(AggBase):
         self.assertIn("run 111", why)
         self.observe("s1", [1], 111, "1", [], concl="success", green=["imports"], attempt="2")
         self.assertEqual(SL.read_obs("s1")["unattributed"], [])
-        SL.refuse_unattributed_signal(SL.load("s1"))
+        self.assertTrue(self.land_partial("s1", concl="success", attempt="2", green=["imports"]))
 
     def test_a_red_aggregate_with_only_green_shards_is_an_unattributed_failure_that_refuses_the_land(self):
         self.observe("s1", [1], 111, "1", [self.AGG], green=["python-shard"])

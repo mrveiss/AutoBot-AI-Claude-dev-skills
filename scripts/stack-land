@@ -7613,9 +7613,16 @@ def note_attributed_culprits(st):
 
 def refuse_unattributed_signal(st):
     """Refuse the partial land of a stack whose observation recorded an unattributed signal (unattributed_signals):
-    names each job and run. A green rerun replaces the observation, which clears it."""
-    got = (read_obs(st["id"]) or {}).get("unattributed", [])
-    if got:
+    names each job and run. The run is read FIRST (run_info observes a completed run once per run id and attempt, a
+    rerun's attempt REPLACING the observation), so a stack nobody has read yet is gated on first sight. A run that is
+    not completed green or red is unread: its stored observation may be a previous attempt's, so it never refuses."""
+    if not st.get("run_id"):
+        return
+    status, concl, _, _ = run_info(st)
+    obs = read_obs(st["id"]) or {}
+    if status != "completed" or concl not in ("success", "failure") or obs.get("run_id") != st["run_id"]:
+        return
+    if got := obs.get("unattributed", []):
         refuse_partial(st, "; ".join(f"{u['why']}: {u['job']} (run {u['run_id']})" for u in got))
 
 
@@ -7623,10 +7630,10 @@ def cmd_land_partial(sid):
     """`--land ID --partial` on a red stack: see land_partial; refused when any failure is unattributed or infra."""
     st = load(sid)
     refuse_partial_landed(st)
-    refuse_unattributed_signal(st)
     if mark := untested_since():
         note_attributed_culprits(st)
         refuse_partial(st, f"{untested_line(mark)}; a second partial land would stack untested trees")
+    refuse_unattributed_signal(st)
     if (stop := split_gate(st, lambda why: refuse_partial(st, why))) is not None:
         return stop
     why, culprits, landable, files, jobs = attribute_red_stack(st)
