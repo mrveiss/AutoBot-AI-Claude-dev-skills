@@ -13,7 +13,8 @@ DRY = [False]
 
 # gh is a fail-safe ALLOWLIST: only these (command, subcommand) read forms run under dry-run, anything else is a write.
 GH_READS = {
-    "pr": {"view", "list", "status", "diff", "checks"}, "run": {"view", "list", "watch", "download"},
+    "pr": {"view", "list", "status", "diff", "checks"}, "run": {"view", "list", "watch",
+            "download"},    # download: caller is pr-coordinator read_preboard, which writes only into a TemporaryDirectory
     "issue": {"view", "list", "status"}, "repo": {"view", "list"}, "auth": {"status"},
     "label": {"list"}, "workflow": {"view", "list"}, "release": {"view", "list"}, "search": None,
 }
@@ -22,8 +23,8 @@ GH_VALUE_FLAGS = {"-R", "--repo", "--hostname", "-H", "--header", "-q", "--jq", 
 GH_READ_METHODS = {"GET", "HEAD"}
 FIELD_FLAGS = ("-f", "-F", "--field", "--raw-field")
 MUTATION_RE = re.compile(r"\bmutation\b")
-STRING_RE = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\])*"')
-COMMENT_RE = re.compile(r"#[^\n]*")
+# ONE left-to-right pass, strings first: a `#` inside a string is not a comment, a `mutation` inside either is not code.
+TOKEN_RE = re.compile(r'"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|#[^\n]*')
 LEDGER_READS = {"sessions", "whoami", "addr", "who", "claims", "prs", "holds", "stacks", "events", "watch", "poll"}
 GIT_OPTS_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree"}
 
@@ -88,7 +89,7 @@ def graphql_mutates(args):
         q = read_query_file(q[1:])
     if not q:
         return True
-    q = STRING_RE.sub('""', COMMENT_RE.sub("", q))
+    q = TOKEN_RE.sub(lambda m: '""' if m.group(0)[0] == '"' else "", q)
     return bool(MUTATION_RE.search(q)) or not q.strip()
 
 

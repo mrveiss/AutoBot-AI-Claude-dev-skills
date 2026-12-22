@@ -192,6 +192,8 @@ class WriteGuard(unittest.TestCase):
               ("gh", "api", "graphql", "-f", "query=mutation{x}"),
               ("gh", "api", "graphql", "-f", "query=# c\n  mutation { y }"),
               ("gh", "api", "graphql", "-f", "query=query{a}", "-f", "query=mutation{b}"),
+              ("gh", "api", "graphql", "-f", 'query=query{a(x:"#")} mutation{y}'),
+              ("gh", "api", "graphql", "-f", 'query=query{a(x:"""#""")} mutation{y}'),
               ("gh", "api", "graphql", "-f", "k=v"), ("gh", "api", "graphql", "-F", "query=@/nonexistent-328"),
               ("gh", "api", "graphql", "-F", "query=@-"), ("gh", "api", "graphql", "--input", "f"),
               # an unlisted gh verb is a write (fail-safe allowlist)
