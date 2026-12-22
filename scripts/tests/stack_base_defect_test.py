@@ -204,6 +204,17 @@ class Observation(Base):
         SL.clear_green_base_defects({"id": "new", "created": "3", "green": ["python-suite"]})
         self.assertEqual(self.records(), [])
 
+    def test_two_stacks_of_the_same_second_are_ordered_by_stack_id(self):
+        """The record the newer stack opened is not cleared by a green run of the older one (>= tied on `created`)."""
+        self.observe("s1", [1, 2], 111, "1", [job()])
+        self.observe("s2", [2, 3], 222, "2", [job()])
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(self.records()[0][1]["since_id"], "s2")
+        SL.clear_green_base_defects({"id": "s1", "created": "2", "green": ["python-suite"]})   # same second as s2
+        self.assertEqual(len(self.records()), 1)
+        SL.clear_green_base_defects({"id": "s2", "created": "2", "green": ["python-suite"]})
+        self.assertEqual(self.records(), [])
+
     def test_run_info_observes_a_completed_run_once_whatever_path_reads_it(self):
         st = stack("s1", [1], 111, "1")
         seen = []

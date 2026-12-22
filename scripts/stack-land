@@ -4911,7 +4911,7 @@ def record_base_defect(sig, prev, obs):
         run = {"stack": x["id"], "run_id": x.get("run_id")}
         if run not in rec["runs"]:
             rec["runs"].append(run)
-    rec["since"] = obs["created"]
+    rec["since"], rec["since_id"] = obs["created"], str(obs["id"])
     pc().write_atomic(path, json.dumps(rec))
 
 
@@ -4940,12 +4940,13 @@ def base_defect_records():
 
 def clear_green_base_defects(obs):
     """Clear every record whose job is green (own conclusion `success`, never skipped) in the completed stack run
-    `obs`, when that run is NOT OLDER than the record's last red stack (a green rerun of it clears too). CI never
+    `obs`, when that run is NOT OLDER than the record's last red stack (a green rerun of it clears too). Order is
+    (created, stack id): two stacks made in the same second are told apart by id. CI never
     runs on main, so a stack run built on the moved base is the only data of the base tip: it clears, whether or not
     the stack declared the fix."""
     for p, rec in base_defect_records():
         job = rec["signature"].split(" :: ", 1)[0]
-        if job in obs["green"] and str(obs["created"]) >= str(rec.get("since", "")):
+        if job in obs["green"] and (str(obs["created"]), str(obs["id"])) >= (str(rec.get("since", "")), str(rec.get("since_id", ""))):
             p.unlink(missing_ok=True)
             print(f"base defect cleared (job `{job}` green in stack {obs['id']}): {rec['signature']}")
 
