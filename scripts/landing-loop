@@ -192,17 +192,23 @@ def select_candidates(prs, exclude):
     return sorted(n for n in keep if not (exclude and exclude.search(str(n))))
 
 
+class StaleOrder(ValueError):
+    """The order file is older than LANDING_LOOP_ORDER_MAX_AGE_S."""
+
+
 def load_order(path, max_age, now):
     """(order, ignored): the int PR numbers in order.json (a JSON array) and the entries that are not ints.
     Raises OSError / ValueError (JSONDecodeError is one) for an unreadable, non-array or stale file."""
     age = now - path.stat().st_mtime
     if age > max_age:
-        raise ValueError(f"stale: {age:.0f}s old, more than {ORDER_MAX_AGE_ENV}={max_age:g}s")
+        raise StaleOrder(f"stale: {age:.0f}s old, more than {ORDER_MAX_AGE_ENV}={max_age:g}s")
     order = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(order, list):
         raise ValueError("must be a JSON array of PR numbers")
-    ints = [n for n in order if isinstance(n, int) and not isinstance(n, bool)]
-    return ints, [n for n in order if n not in ints]
+    ints, ignored = [], []
+    for n in order:
+        (ints if isinstance(n, int) and not isinstance(n, bool) else ignored).append(n)
+    return ints, ignored
 
 
 def in_order(cands, order):
@@ -324,11 +330,12 @@ class Ops:
 
 
 class Loop:
-    def __init__(self, cfg, ops, emit=print, clock=time.monotonic):
-        self.cfg, self.ops, self.emit, self.clock = cfg, ops, emit, clock
+    def __init__(self, cfg, ops, emit=print, clock=time.monotonic, wall=time.time):
+        """`clock` is monotonic (back-offs); `wall` is the wall clock a file's mtime is compared with."""
+        self.cfg, self.ops, self.emit, self.clock, self.wall = cfg, ops, emit, clock, wall
         self.inflight = 0
         self.quota_until = 0.0
-        self.order_warned = None        # the last order-file warning, so one condition warns once
+        self.order_warned = None        # the condition of the last order-file warning: one condition warns once
         self.seen_warned = set()        # runs whose seen file was named unreadable / unwritable
         self.setup_blocked = {}         # host-setup reason -> clock of its last probe; escalated once (#281)
 
@@ -437,9 +444,10 @@ class Loop:
             self.emit(msg)
 
     def report_new_failures(self, run):
-        """One `job-failed` event per (run, job), at most once: the new jobs are recorded in
+        """One `job-failed` event per (run, job), at most once per run unless its seen file is lost or corrupt, in
+        which case jobs already reported may be reported again. The new jobs are recorded in
         <state>/.failed-seen-<run>.json FIRST, then emitted. If the record cannot be written nothing is emitted, the
-        failure is named once per run, and the next tick retries (a job is never emitted twice, possibly late)."""
+        failure is named once per run, and the next tick retries (the event is late, not repeated)."""
         failed = self.ops.failed_jobs(run)
         if failed is None:
             return                      # GitHub unreadable: nothing was learned, the next tick asks again
@@ -458,6 +466,7 @@ class Loop:
 
     def prune_seen(self, run):
         """Drop a finished run's seen set; an unlink that fails is named and the loop goes on."""
+        self.seen_warned -= {("read", run), ("write", run)}
         try:
             (self.cfg.state / f".failed-seen-{run}.json").unlink(missing_ok=True)
         except OSError as e:
@@ -467,20 +476,22 @@ class Loop:
         """cands in order.json order. An unreadable, stale or invalid file warns once and leaves PR-number order;
         non-int entries are ignored with one warning and the rest keep their order."""
         try:
-            order, ignored = load_order(self.cfg.order_file, self.cfg.order_max_age, time.time())
+            order, ignored = load_order(self.cfg.order_file, self.cfg.order_max_age, self.wall())
         except (OSError, ValueError) as e:
-            self.warn_order(f"EVENT order-file-unreadable {self.cfg.order_file.name}: {type(e).__name__}: {e}; "
+            self.warn_order(("order", "stale" if isinstance(e, StaleOrder) else "unreadable"),
+                            f"EVENT order-file-unreadable {self.cfg.order_file.name}: {type(e).__name__}: {e}; "
                             "building in PR-number order")
             return cands
         if ignored:
-            self.warn_order(f"EVENT order-file-entries-ignored {self.cfg.order_file.name}: not PR numbers: {ignored}")
+            self.warn_order(("order", "ignored"), f"EVENT order-file-entries-ignored {self.cfg.order_file.name}: not PR numbers: {ignored}")
         else:
             self.order_warned = None
         return in_order(cands, order)
 
-    def warn_order(self, msg):
-        if msg != self.order_warned:
-            self.order_warned = msg
+    def warn_order(self, condition, msg):
+        """Warn once per CONDITION (the message text carries an age that changes every tick); a clean read resets."""
+        if condition != self.order_warned:
+            self.order_warned = condition
             self.emit(msg)
 
     def land_green(self, sid):

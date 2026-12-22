@@ -617,6 +617,12 @@ class FailedJobs(LoopBase):
         self.loop.tick()
         self.assertEqual(len(self.events_of()), 1)
 
+    def test_a_pruned_run_forgets_its_warning_keys(self):
+        self.stack("20261221-1000")
+        self.loop.seen_warned |= {("read", 11), ("write", 11), ("read", 12)}
+        self.loop.prune_seen(11)
+        self.assertEqual(self.loop.seen_warned, {("read", 12)})
+
     def test_cancelled_and_timed_out_jobs_are_reported_with_their_conclusion(self):
         self.stack("20261221-1000")
         got = self.tick_with([("build", "cancelled"), ("e2e", "timed_out")])
@@ -747,6 +753,24 @@ class OrderFileEdges(OrderFile):
         env = {"STACK_LAND_STATE": "/s", "LANDING_LOOP_REPO": "o/r", "LANDING_LOOP_ORDER_MAX_AGE_S": "60"}
         self.assertEqual(LOOP.Config(env).order_max_age, 60)
         self.assertEqual(LOOP.Config({**env, "LANDING_LOOP_ORDER_MAX_AGE_S": ""}).order_max_age, 86400)
+
+    def test_a_growing_age_warns_once_per_condition_not_per_message(self):
+        now = [time.time()]
+        self.loop.wall = lambda: now[0]
+        self.prs(5, 3)
+        self.order("[5]", age=0)
+        now[0] += self.cfg.order_max_age + 100
+        self.loop.fill()
+        self.ops.build_results = [(0, "dispatched")]
+        now[0] += 500                       # the age in the message changes between ticks
+        self.loop.fill()
+        self.assertEqual(len([e for e in self.warnings() if "stale" in e]), 1)
+
+    def test_only_real_ints_are_kept_and_the_rest_are_named(self):
+        self.order("[1, true, 1.0, \"2\", 3]")
+        order, ignored = LOOP.load_order(self.state / "order.json", 10, time.time())
+        self.assertEqual((order, ignored), ([1, 3], [True, 1.0, "2"]))
+        self.assertIs(type(ignored[0]), bool)
 
     def test_a_valid_empty_order_is_number_order_with_no_warning(self):
         self.prs(5, 3)
