@@ -4461,13 +4461,23 @@ def cmd_precheck_targeted(nums):
     return INFRA_RC if any(v.startswith("inconclusive") for v in res) else 0
 
 
-def inconclusive_streak(n, v):
-    """Consecutive inconclusive pre-checks of PR n, counted in <state>/.inconclusive-<n> (#291): reset by a pass or a
+def streak_markers(n):
+    """Every streak marker of PR n: the per-head `.inconclusive-<n>-<head>` ones and the legacy per-PR `.inconclusive-<n>`."""
+    legacy = STATE / f".inconclusive-{n}"
+    return [legacy] + sorted(STATE.glob(f".inconclusive-{n}-*"))
+
+
+def inconclusive_streak(n, v, head=""):
+    """Consecutive inconclusive pre-checks of PR n AT ONE HEAD, counted in <state>/.inconclusive-<n>-<head> (#291, #293):
+    a new head starts from zero (the old head's marker and the legacy per-PR one are dropped), reset by a pass or a
     failure, kept by a skip. At every INCONCLUSIVE_CAP a `ESCALATE #n` line is printed for the landing loop to name."""
-    marker = STATE / f".inconclusive-{n}"
+    marker = STATE / f".inconclusive-{n}-{head}"
     try:
         if v.startswith("inconclusive"):
             STATE.mkdir(parents=True, exist_ok=True)
+            for old in streak_markers(n):
+                if old != marker:
+                    old.unlink(missing_ok=True)
             try:
                 c = int(marker.read_text(encoding="utf-8")) + 1
             except (OSError, ValueError):
@@ -4477,7 +4487,8 @@ def inconclusive_streak(n, v):
                 print(f"ESCALATE #{n}: its targeted pre-check timed out {c} builds in a row ({v}); a human looks")
             return c
         if v == "pass" or v.startswith("fail"):
-            marker.unlink(missing_ok=True)
+            for old in streak_markers(n):
+                old.unlink(missing_ok=True)
     except OSError as e:     # only the escalation is lost: the verdict itself stands
         print(f"WARNING #{n}: the inconclusive counter was not kept ({e.__class__.__name__})", file=sys.stderr)
     return 0
@@ -4488,8 +4499,9 @@ def drop_targeted_failures(ok, dropped=None):
     that timed out (DEFERRED line), keep the rest. `dropped`, when given, is filled with {pr: verdict} of every
     member left out, so the caller can tell a real failure from a deferral."""
     res = targeted_run([n for n, _ in ok], skip_known_red=True)
+    heads = dict(ok)
     for n, v in res.items():
-        inconclusive_streak(n, v)
+        inconclusive_streak(n, v, heads.get(n, ""))
         if v.startswith("fail"):
             print(f"DROPPED #{n}: precheck {v}")
         elif v.startswith("inconclusive"):      # #291: a timeout is no verdict on the PR: next build, not red
@@ -4881,10 +4893,16 @@ def read_obs(sid):
         return None
 
 
+def stack_order_key(x):
+    """THE order of stacks and base-defect records: (created, stack id). Two stacks made in the same second are told
+    apart by id, so adjacency and clearing never tie (#293). A record's key is (since, since_id)."""
+    return (str(x.get("created", x.get("since", ""))), str(x.get("id", x.get("since_id", ""))))
+
+
 def previous_stack(st):
     """The state of the stack IMMEDIATELY before `st` (by creation), None for the first. Adjacent means nothing in
     between: an unobserved or green stack there breaks a recurrence (red, green, red is no recurrence)."""
-    older = [x for x in stack_states() if x.get("id") != st["id"] and str(x.get("created", "")) < str(st["created"])]
+    older = [x for x in stack_states() if x.get("id") != st["id"] and stack_order_key(x) < stack_order_key(st)]
     return older[0] if older else None
 
 
@@ -4899,7 +4917,7 @@ def record_base_defect(sig, prev, obs):
         run = {"stack": x["id"], "run_id": x.get("run_id")}
         if run not in rec["runs"]:
             rec["runs"].append(run)
-    rec["since"] = obs["created"]
+    rec["since"], rec["since_id"] = obs["created"], str(obs["id"])
     pc().write_atomic(path, json.dumps(rec))
 
 
@@ -4928,12 +4946,13 @@ def base_defect_records():
 
 def clear_green_base_defects(obs):
     """Clear every record whose job is green (own conclusion `success`, never skipped) in the completed stack run
-    `obs`, when that run is NOT OLDER than the record's last red stack (a green rerun of it clears too). CI never
+    `obs`, when that run is NOT OLDER than the record's last red stack (a green rerun of it clears too). Order is
+    (created, stack id): two stacks made in the same second are told apart by id. CI never
     runs on main, so a stack run built on the moved base is the only data of the base tip: it clears, whether or not
     the stack declared the fix."""
     for p, rec in base_defect_records():
         job = rec["signature"].split(" :: ", 1)[0]
-        if job in obs["green"] and str(obs["created"]) >= str(rec.get("since", "")):
+        if job in obs["green"] and stack_order_key(obs) >= stack_order_key(rec):
             p.unlink(missing_ok=True)
             print(f"base defect cleared (job `{job}` green in stack {obs['id']}): {rec['signature']}")
 
@@ -5410,7 +5429,7 @@ def stack_states():
             out.append(json.loads(f.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             continue
-    return sorted((x for x in out if isinstance(x, dict)), key=lambda x: str(x.get("created", "")), reverse=True)
+    return sorted((x for x in out if isinstance(x, dict)), key=stack_order_key, reverse=True)
 
 
 def fully_landed(x):

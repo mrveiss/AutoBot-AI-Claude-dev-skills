@@ -128,6 +128,23 @@ class Build(unittest.TestCase):
             SL.inconclusive_streak(5, "fail a::b")
             self.assertEqual(SL.inconclusive_streak(5, "inconclusive: x"), 1)
 
+    def test_the_same_head_accumulates_and_a_new_head_starts_from_zero(self):
+        (Path(SL.STATE) / ".inconclusive-5").write_text("9", encoding="utf-8")      # legacy per-PR key: ignored, dropped
+        with mock.patch("builtins.print"):
+            got = [SL.inconclusive_streak(5, "inconclusive: x", "aaa") for _ in range(3)]
+            self.assertEqual(got, [1, 2, 3])
+            self.assertEqual(SL.inconclusive_streak(5, "inconclusive: x", "bbb"), 1)    # fixed push: fresh streak
+            self.assertEqual(SL.inconclusive_streak(5, "inconclusive: x", "bbb"), 2)
+            self.assertEqual(SL.inconclusive_streak(6, "inconclusive: x", "bbb"), 1)    # other PR untouched
+            self.assertEqual(SL.inconclusive_streak(5, "inconclusive: x", "aaa"), 1)    # the old head's marker is gone
+        self.assertFalse((Path(SL.STATE) / ".inconclusive-5").exists())
+
+    def test_a_pass_clears_the_streak_of_every_head(self):
+        with mock.patch("builtins.print"):
+            SL.inconclusive_streak(5, "inconclusive: x", "aaa")
+            SL.inconclusive_streak(5, "pass", "aaa")
+            self.assertEqual(SL.inconclusive_streak(5, "inconclusive: x", "aaa"), 1)
+
     def test_the_cap_is_env_backed(self):
         self.assertEqual(SL.INCONCLUSIVE_CAP, 5)
         self.assertIn('env_int("STACK_LAND_INCONCLUSIVE_CAP"', (SCRIPTS / "stack-land").read_text(encoding="utf-8"))
