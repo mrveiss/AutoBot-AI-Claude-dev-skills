@@ -371,6 +371,7 @@ class NeedBranch(FakeRemote):
 
 class CallSites(unittest.TestCase):
     def setUp(self):
+        _sandbox.fake_ledger(self, SL, files=True)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         p = mock.patch.object(SL, "STATE", Path(self.tmp.name))
@@ -546,6 +547,7 @@ class CallSites(unittest.TestCase):
                                   side_effect=lambda *a, **k: calls.append("metadata") or []), \
                 mock.patch.object(SL, "dispatch_stack", side_effect=lambda *a, **k: calls.append("stack") or 9), \
                 mock.patch.object(SL, "save"), mock.patch.object(SL, "supersede_older", return_value=[]), \
+                mock.patch.object(SL, "member_files", return_value={1: set()}), \
                 mock.patch.object(SL, "STATE", Path(tempfile.gettempdir())), mock.patch("builtins.print"):
             SL.finish_build(st, False)
         self.assertEqual(calls, ["push", "metadata", "stack"])

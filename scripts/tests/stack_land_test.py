@@ -23,6 +23,7 @@ class FakePC:
 
 class Land(unittest.TestCase):
     def setUp(self):
+        _sandbox.fake_ledger(self, SL)
         self.calls, self.findings, self.merge_fail, self.rc_fail = [], (0, "ok", ""), set(), set()
         self.st = {"id": "s1", "prs": [{"pr": n, "head": f"h{n}", "tree": "t"} for n in (1, 2, 3)], "landed": []}
         saved = {k: getattr(SL, k) for k in ("load", "ensure_scratch", "run_info", "live_main", "pr_facts", "check_pr",
@@ -412,6 +413,7 @@ class RedLabel(unittest.TestCase):
 class Split(unittest.TestCase):
     """Bisecting a red stack: probes are prefixes, strict order, the green prefix lands, the culprit is labelled."""
     def setUp(self):
+        _sandbox.fake_ledger(self, SL)
         self.calls, self.runs, self.landed_subs, self.reruns, self.deleted = [], {}, [], [], []
         names = ("load", "save", "run_info", "failing_jobs", "git", "dispatch_stack", "cmd_land", "_PC", "rerun_run",
                  "main_ci_why", "record_red_head")

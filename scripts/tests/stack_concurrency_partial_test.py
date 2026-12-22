@@ -314,6 +314,7 @@ class StackSlots(unittest.TestCase):
 
 class PartialLandedRefusal(unittest.TestCase):
     def setUp(self):
+        _sandbox.fake_ledger(self, SL)
         p = mock.patch.object(SL, "inflight_stacks", return_value=[])
         p.start()
         self.addCleanup(p.stop)
@@ -344,6 +345,9 @@ class PartialLandedRefusal(unittest.TestCase):
 
 
 class InflightMemberRefusal(unittest.TestCase):
+    def setUp(self):
+        _sandbox.fake_ledger(self, SL)
+
     def test_a_member_re_stacked_into_an_in_flight_stack_is_not_merged_by_the_old_stack(self):
         st = {"id": "old", "base": "m", "landed": [], "prs": [{"pr": 1}, {"pr": 2}]}
         newer = {"id": "new", "prs": [{"pr": 2}, {"pr": 9}]}
@@ -365,6 +369,7 @@ class InflightMemberRefusal(unittest.TestCase):
 
 class PartialLand(unittest.TestCase):
     def setUp(self):
+        _sandbox.fake_ledger(self, SL)
         p = mock.patch.object(SL, "inflight_stacks", return_value=[])
         p.start()
         self.addCleanup(p.stop)
