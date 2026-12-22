@@ -294,7 +294,15 @@ def _filter(tags) -> str:
 
 
 def _keys(res) -> list:
-    return [x for x in res[1:] if isinstance(x, str) and x.startswith(PREFIX)]
+    """Doc keys of an FT.SEARCH reply in either protocol (#313): RESP2 is a flat list `[total, key, key, ...]`; RESP3
+    is a map whose `results` entries carry the key as `id`. Map keys may arrive as bytes when responses are undecoded."""
+    if isinstance(res, dict):
+        rows = res.get("results", res.get(b"results")) or []
+        ids = [row.get("id", row.get(b"id")) if isinstance(row, dict) else row for row in rows]
+    else:
+        ids = list(res[1:])
+    ids = [x.decode() if isinstance(x, bytes) else x for x in ids]
+    return [x for x in ids if isinstance(x, str) and x.startswith(PREFIX)]
 
 
 def _line(doc: dict) -> str:
