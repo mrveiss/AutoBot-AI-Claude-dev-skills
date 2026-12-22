@@ -910,16 +910,20 @@ def cmd_holds(r, a):
 STACK_KEY = "lg:stack:"      # one hash per live stack: `data` = JSON {id, builder, prs, files, run_id, created},
 STACK_INDEX = "lg:stacks"    # `created`/`updated` = epoch seconds; the set of ids is what a reservation WATCHes
 RESERVE_TRIES = 20
+RED_PENDING = "red-pending"  # a record's `state` for a red stack awaiting its partial land (#330): no slot, still claims its PRs
 
 
 def reserve_refusal(rec, others, cap) -> str:
     """"" when `rec` may join the `others` (parsed live records) under `cap` slots, else why not (pure): every slot
-    taken, or one of its PRs already rides in another live stack."""
-    if len(others) >= cap:
-        return f"{len(others)} stack(s) already live ({', '.join(o['id'] for o in others)}); at most {cap} may run"
+    taken, or one of its PRs already rides in another live stack. A red-pending record (#330) holds no slot, so the
+    cap counts the others without it; the PR overlap counts every one."""
+    slots = [o for o in others if o.get("state") != RED_PENDING]
+    if len(slots) >= cap:
+        return f"{len(slots)} stack(s) already live ({', '.join(o['id'] for o in slots)}); at most {cap} may run"
     for o in others:
         if hit := sorted(set(rec.get("prs") or {}) & set(o.get("prs") or {})):
-            return f"#{hit[0]} is a member of live stack {o['id']}"
+            kind = "red-pending" if o.get("state") == RED_PENDING else "live"
+            return f"#{hit[0]} is a member of {kind} stack {o['id']}"
     return ""
 
 
@@ -1056,7 +1060,8 @@ def cmd_stacks(r, a):
         print(json.dumps(recs))
         return 0
     for s in recs:
-        print(f"{s['id']}  by {s.get('builder', '?')}  run {s.get('run_id') or '-'}  PRs {' '.join(sorted(s['prs']))}")
+        print(f"{s['id']}  by {s.get('builder', '?')}  run {s.get('run_id') or '-'}  {s.get('state') or 'live'}  "
+              f"PRs {' '.join(sorted(s['prs']))}")
     if not recs:
         print("no live stacks")
     return 0
