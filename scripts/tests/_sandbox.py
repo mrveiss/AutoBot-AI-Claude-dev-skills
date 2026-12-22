@@ -42,18 +42,18 @@ def test_written():
 
 
 class FakeLedger:
-    """The redis calls the shared live-stack record (#323) makes: hashes under keys, scan, delete. `down` = an
-    exception every call raises (an unreachable ledger)."""
+    """The redis calls the shared live-stack record (#323) makes: hashes, a set, TTLs, and a pipeline with WATCH
+    (execute raises WatchError when a watched key changed since watch). `down` = an exception every call raises (an
+    unreachable ledger); `before_execute` = callbacks run at the start of each execute (a racing builder)."""
     def __init__(self):
-        self.h, self.down = {}, None
+        self.h, self.sets, self.ttl, self.ver, self.down, self.before_execute = {}, {}, {}, {}, None, []
 
     def _up(self):
         if self.down:
             raise self.down
 
-    def hset(self, k, mapping=None, **kw):
-        self._up()
-        self.h.setdefault(k, {}).update(mapping or {})
+    def _bump(self, k):
+        self.ver[k] = self.ver.get(k, 0) + 1
 
     def hget(self, k, f):
         self._up()
@@ -63,20 +63,101 @@ class FakeLedger:
         self._up()
         return dict(self.h.get(k, {}))
 
+    def smembers(self, k):
+        self._up()
+        return set(self.sets.get(k, set()))
+
+    def pipeline(self):
+        self._up()
+        return FakePipe(self)
+
+    def expire_claims(self):
+        """The TTL of every key that has one has passed."""
+        for k in list(self.ttl):
+            self.h.pop(k, None)
+        self.ttl.clear()
+
+    def apply(self, op):
+        name, k, *a = op
+        if name == "sadd" and a[0] not in self.sets.setdefault(k, set()):
+            self.sets[k].add(a[0])
+            self._bump(k)
+        elif name == "srem" and a[0] in self.sets.get(k, set()):
+            self.sets[k].discard(a[0])
+            self._bump(k)
+        elif name == "hset":
+            self.h.setdefault(k, {}).update(a[0])
+        elif name == "hsetnx":
+            self.h.setdefault(k, {}).setdefault(*a)
+        elif name == "delete":
+            self.h.pop(k, None)
+            self.ttl.pop(k, None)
+        elif name == "expire":
+            self.ttl[k] = a[0]
+        elif name == "persist":
+            self.ttl.pop(k, None)
+
     def delete(self, k):
         self._up()
-        return 1 if self.h.pop(k, None) is not None else 0
-
-    def scan_iter(self, pat):
-        self._up()
-        return [k for k in list(self.h) if k.startswith(pat.rstrip("*"))]
+        had = k in self.h
+        self.apply(("delete", k))
+        return 1 if had else 0
 
 
-def fake_ledger(test, sl):
-    """Point module `sl`'s live-stack record at an in-memory ledger for `test`; returns it."""
+class FakePipe:
+    """Reads run at once, writes queue until execute (as redis-py does); execute checks the WATCHed set."""
+    def __init__(self, ledger):
+        self.l, self.q, self.watched = ledger, [], None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def watch(self, k):
+        self.watched = (k, self.l.ver.get(k, 0))
+
+    def unwatch(self):
+        self.watched = None
+
+    def multi(self):
+        pass
+
+    def hget(self, k, f):
+        return self.l.hget(k, f)
+
+    def smembers(self, k):
+        return self.l.smembers(k)
+
+    def execute(self):
+        self.l._up()
+        for cb in list(self.l.before_execute):
+            self.l.before_execute.remove(cb)
+            cb()
+        if self.watched and self.l.ver.get(self.watched[0], 0) != self.watched[1]:
+            from redis.exceptions import WatchError
+            raise WatchError("watched key changed")
+        for op in self.q:
+            self.l.apply(op)
+        self.q.clear()
+
+
+for _name in ("sadd", "srem", "hset", "hsetnx", "delete", "expire", "persist"):
+    def _queue(self, k, *a, _n=_name, **kw):
+        self.q.append((_n, k, *([kw["mapping"]] if "mapping" in kw else a)))
+    setattr(FakePipe, _name, _queue)
+
+
+def fake_ledger(test, sl, files=False):
+    """Point module `sl`'s live-stack record at an in-memory ledger for `test`; returns it. `files`: also give every
+    stack's members empty changed-file sets (a build claims its stack with them before dispatching)."""
     from unittest import mock
     ledger = FakeLedger()
-    patch = mock.patch.object(sl, "live_redis", return_value=ledger)
-    patch.start()
-    test.addCleanup(patch.stop)
+    patches = [mock.patch.object(sl, "live_redis", return_value=ledger)]
+    if files:
+        patches.append(mock.patch.object(sl, "member_files", side_effect=lambda st: {x["pr"]: set() for x in st["prs"]}))
+    for patch in patches:
+        patch.start()
+        test.addCleanup(patch.stop)
     return ledger

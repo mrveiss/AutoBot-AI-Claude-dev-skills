@@ -32,6 +32,9 @@ def fake_git(*a, check=False):
 
 
 class Pass(unittest.TestCase):
+    def setUp(self):
+        _sandbox.fake_ledger(self, SL, files=True)
+
     def test_pass_dispatches(self):
         st = dict(ST, precheck=True)
         with mock.patch.dict(os.environ, ENV), mock.patch.object(SL, "ssh_run", return_value=(0, GREEN)), \

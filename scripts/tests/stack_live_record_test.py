@@ -121,27 +121,93 @@ class Union(Base):
 
 
 class Dispatch(Base):
-    def test_a_dispatched_build_is_recorded_with_its_run_id_files_and_builder(self):
-        st = self.a.stack("s1", [1, 2])
-        with mock.patch.object(self.a.sl, "member_files", return_value={1: {"a.py"}, 2: set()}):
-            self.a.sl.publish_live(st)
-        rec = json.loads(self.ledger.h["lg:stack:s1"]["data"])
-        self.assertEqual((rec["builder"], rec["run_id"], rec["prs"], rec["files"]),
-                         ("builder-a", "99", {"1": "h1", "2": "h2"}, {"1": ["a.py"], "2": []}))
-
-    def test_finish_build_records_the_stack_after_the_run_is_dispatched(self):
-        sl = self.a.sl
-        st = self.a.stack("s1", [1], run_id=None)
+    def build(self, sl, dispatch, save=None, st=None):
+        st = st or self.a.stack("s1", [1], run_id=None)
         st["prs"][0].update(merge_sha="m", tree="t")
         st.update(base="b", ours=False, tip="t", branch="stack/s1")
         with mock.patch.object(sl, "git"), mock.patch.object(sl, "dispatch_metadata", return_value=[]), \
-                mock.patch.object(sl, "dispatch_stack", return_value=77), mock.patch.object(sl, "save"), \
+                mock.patch.object(sl, "dispatch_stack", side_effect=dispatch), \
+                mock.patch.object(sl, "save", side_effect=save), mock.patch.object(sl, "retire_failed_precheck") as retire, \
                 mock.patch.object(sl, "supersede_older", return_value=[]), mock.patch.object(sl, "vet_new_stack"), \
                 mock.patch.object(sl, "gate_precheck", return_value=True), \
-                mock.patch.object(sl, "member_files", return_value={1: set()}), \
+                mock.patch.object(sl, "member_files", return_value={1: {"a.py"}}), \
                 contextlib.redirect_stdout(io.StringIO()):
-            sl.finish_build(st, False)
-        self.assertEqual(json.loads(self.ledger.h["lg:stack:s1"]["data"])["run_id"], 77)
+            return st, retire, sl.finish_build(st, False)
+
+    def rec(self, sid="s1"):
+        return json.loads(self.ledger.h["lg:stack:" + sid]["data"])
+
+    def test_the_claim_is_written_BEFORE_the_run_is_dispatched_then_gets_its_run_id(self):
+        seen = []
+        dispatch = lambda *a, **k: seen.append(self.rec()) or 77
+        self.build(self.a.sl, dispatch)
+        self.assertEqual((seen[0]["run_id"], seen[0]["prs"], seen[0]["files"]), (None, {"1": "h1"}, {"1": ["a.py"]}))
+        self.assertEqual((self.rec()["run_id"], self.rec()["builder"]), (77, "builder-a"))
+        self.assertNotIn("lg:stack:s1", self.ledger.ttl, "a recorded run is permanent until its stack ends")
+
+    def test_a_crash_right_after_dispatch_leaves_a_claim_that_still_holds_a_slot(self):
+        with self.assertRaises(RuntimeError):
+            self.build(self.a.sl, lambda *a, **k: 77, save=[None, RuntimeError("crash")])
+        self.assertIsNone(self.rec()["run_id"])
+        self.assertIn("lg:stack:s1", self.ledger.ttl)
+        self.live(self.a, "s2", [2])
+        rc, err, seen = self.plan_build()
+        self.assertEqual((rc, seen), (76, []))
+
+    def test_a_failed_claim_dispatches_nothing_and_exits_76(self):
+        import redis
+        calls = []
+        self.ledger.down = redis.exceptions.ConnectionError("socket gone")
+        with self.assertRaises(SystemExit) as e:
+            self.build(self.a.sl, lambda *a, **k: calls.append(1) or 77)
+        self.assertEqual(e.exception.code, 76)
+        self.assertEqual(calls, [])
+
+    def test_a_claim_refused_by_the_cap_dispatches_nothing_and_retires_the_branch(self):
+        self.live(self.b, "o1", [8])
+        self.live(self.b, "o2", [9])
+        calls = []
+        with self.assertRaises(SystemExit) as e:
+            self.build(self.a.sl, lambda *a, **k: calls.append(1) or 77)
+        self.assertEqual(e.exception.code, 76)
+        self.assertEqual(calls, [])
+
+    def test_a_member_riding_in_another_live_stack_is_refused_at_the_claim(self):
+        self.live(self.b, "o1", [1])
+        calls = []
+        with self.assertRaises(SystemExit) as e:
+            self.build(self.a.sl, lambda *a, **k: calls.append(1) or 77)
+        self.assertEqual(e.exception.code, 76)
+        self.assertEqual(calls, [])
+
+    def test_a_pr_failing_before_its_claim_replaces_the_reservation_gives_the_slot_back(self):
+        self.a.sl.reserve_slot()
+        self.assertEqual(len(self.ledger.sets["lg:stacks"]), 1)
+        self.a.sl.drop_reservation()
+        self.assertEqual(self.ledger.sets["lg:stacks"], set())
+
+
+class Race(Base):
+    def test_two_builders_racing_for_one_free_slot_exactly_one_wins(self):
+        self.live(self.b, "other", [5])                    # cap 2: one slot is free
+        outcome = {}
+
+        def a_wins_mid_transaction():
+            self.a.sl.reserve_slot()
+            outcome["a"] = "won"
+        self.ledger.before_execute.append(a_wins_mid_transaction)
+        with self.assertRaises(SystemExit) as e:
+            self.b.sl.reserve_slot()
+        self.assertEqual((outcome, e.exception.code), ({"a": "won"}, 76))
+        self.assertEqual(len(self.ledger.sets["lg:stacks"]), 2, "the cap held")
+
+    def test_the_loser_of_a_pr_race_is_refused_not_double_booked(self):
+        claim = lambda sl, sid: sl.reserve_live({"id": sid, "builder": sid, "prs": {"7": "h"}, "files": {},
+                                                 "run_id": None, "created": None})
+        self.ledger.before_execute.append(lambda: claim(self.a.sl, "a1"))
+        with self.assertRaises(SystemExit):
+            claim(self.b.sl, "b1")
+        self.assertEqual(self.ledger.sets["lg:stacks"], {"a1"})
 
 
 class Unreachable(Base):
@@ -167,6 +233,17 @@ class Ending(Base):
         for sid, mark in (("s1", {"landed": [1]}), ("s2", {"partial_landed": {"culprits": [2]}})):
             st = {**self.live(self.a, sid, [1]), **mark}
             self.a.sl.release_live_if_ended(st)
+        self.assertEqual(self.ledger.h, {})
+
+    def test_a_crash_in_the_landing_cleanup_still_releases_a_fully_landed_stack(self):
+        sl = self.a.sl
+        st = {**self.live(self.a, "s1", [1]), "landed": [1]}
+        with mock.patch.object(sl, "load", return_value=st), mock.patch.object(sl, "refuse_partial_landed"), \
+                mock.patch.object(sl, "land_gates", return_value=(None, {})), mock.patch.object(sl, "clear_untested"), \
+                mock.patch.object(sl, "freeze_heads"), mock.patch.object(sl, "restore_labels", return_value=([], [])), \
+                mock.patch.object(sl, "land_cleanup", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                sl.cmd_land("s1")
         self.assertEqual(self.ledger.h, {})
 
     def test_a_live_stack_keeps_its_record(self):
@@ -221,12 +298,30 @@ class Stale(Base):
         self.assertTrue(self.remote(100, ("completed", "success")))
 
     def test_an_unreadable_run_counts_until_the_age_cap_then_stops(self):
-        cap = min(self.b.sl.UNREADABLE_RUN_HOURS, self.b.sl.INFLIGHT_MAX_AGE_HOURS)
+        cap = self.b.sl.INFLIGHT_MAX_AGE_HOURS
         self.assertTrue(self.remote(cap - 1, None))
         self.assertFalse(self.remote(cap + 1, None))
 
-    def test_a_record_with_no_created_stamp_counts_as_aged(self):
-        self.assertFalse(self.remote(1, None, created=None))
+    def test_a_record_with_no_created_stamp_is_never_aged_out_by_the_bad_stamp(self):
+        self.assertTrue(self.remote(1, None, created=None))
+
+    def test_a_claim_with_no_run_id_counts_until_its_ttl_expires(self):
+        a = self.live(self.a, "s1", [1], run_id=None)
+        self.assertEqual(self.ledger.ttl, {"lg:stack:s1": self.a.sl.CLAIM_TTL_S})
+        self.assertTrue(self.b.sl.remote_live(json.loads(self.ledger.h["lg:stack:s1"]["data"])))
+        rc, _, _ = self.fill_cap_and_plan()
+        self.assertEqual(rc, 76)
+        self.ledger.expire_claims()
+        rc, _, _ = self.fill_cap_and_plan()
+        self.assertIsNone(rc)
+
+    def fill_cap_and_plan(self):
+        self.live(self.a, "s2", [2])
+        try:
+            return self.plan_build()
+        finally:
+            self.ledger.h.pop("lg:stack:s2", None)
+            self.ledger.sets["lg:stacks"].discard("s2")
 
 
 class Hygiene(unittest.TestCase):
@@ -244,17 +339,27 @@ class Hygiene(unittest.TestCase):
         with mock.patch.dict("os.environ", {"STACK_LAND_BUILDER": "", "CLAUDE_CODE_SESSION_ID": ""}):
             self.assertEqual(sl.builder_id(), "landing-loop")
 
-    def test_the_ledger_cli_sets_lists_and_deletes_a_record(self):
+    def test_the_ledger_cli_reserves_sets_lists_and_deletes_a_record(self):
         r, out = _sandbox.FakeLedger(), io.StringIO()
-        rec = json.dumps({"id": "s1", "prs": {"1": "h"}, "builder": "b"})
+        ns = lambda **kw: argparse.Namespace(**{"json": None, "cap": 2, "ttl": 60, "replace": None, **kw})
+        rec = lambda i, prs: json.dumps({"id": i, "prs": prs, "builder": "b"})
         with contextlib.redirect_stdout(out):
-            LG.cmd_stack(r, argparse.Namespace(action="set", id="s1", json=rec))
-            LG.cmd_stacks(r, argparse.Namespace(json=True))
-            LG.cmd_stack(r, argparse.Namespace(action="del", id="s1", json=None))
+            LG.cmd_stack(r, ns(action="reserve", id="s1", json=rec("s1", {"1": "h"})))
+            first = r.h["lg:stack:s1"]["created"]
+            LG.cmd_stack(r, ns(action="set", id="s1", json=rec("s1", {"1": "h"})))
+            LG.cmd_stacks(r, ns(json=True))
+        self.assertEqual(r.h["lg:stack:s1"]["created"], first, "created is stamped on the first write only")
+        self.assertRegex(r.h["lg:stack:s1"]["updated"], r"^\d+$")
+        self.assertRegex(first, r"^\d+$")
         self.assertIn('"id": "s1"', out.getvalue())
-        self.assertEqual(r.h, {})
+        with self.assertRaises(SystemExit) as e:                      # a PR already live elsewhere: refused, non-zero
+            LG.cmd_stack(r, ns(action="reserve", id="s2", json=rec("s2", {"1": "h"})))
+        self.assertIn("#1 is a member of live stack s1", str(e.exception))
+        with contextlib.redirect_stdout(out):
+            LG.cmd_stack(r, ns(action="del", id="s1"))
+        self.assertEqual((r.h, r.sets["lg:stacks"]), ({}, set()))
         with self.assertRaises(SystemExit):
-            LG.cmd_stack(r, argparse.Namespace(action="set", id="s1", json='{"id": "other", "prs": {}}'))
+            LG.cmd_stack(r, ns(action="set", id="s1", json='{"id": "other", "prs": {}}'))
 
 
 if __name__ == "__main__":

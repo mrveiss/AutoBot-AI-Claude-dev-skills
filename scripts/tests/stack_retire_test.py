@@ -371,7 +371,7 @@ class NeedBranch(FakeRemote):
 
 class CallSites(unittest.TestCase):
     def setUp(self):
-        _sandbox.fake_ledger(self, SL)
+        _sandbox.fake_ledger(self, SL, files=True)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         p = mock.patch.object(SL, "STATE", Path(self.tmp.name))

@@ -20,7 +20,7 @@ Usage:  ledger iam <name> [--takeover OLD]              register this session's 
         ledger hold <scope> <reason> [--ttl 2h] | ledger unhold <scope> | ledger holds
         scope: pr <n> | pr:<n> | '#<n>' (quoted: an unquoted # starts a shell comment), stored as pr:<n>; ci-slot <n>;
         merges, trainmaster; anything else is refused.  The words after the scope are joined with spaces into the reason
-        ledger stack set <id> <json> | ledger stack del <id> | ledger stacks [--json]   live CI stacks, one record per
+        ledger stack reserve <id> <json> --cap N [--ttl S] [--replace ID] | ledger stack set <id> <json> | ledger stack del <id> | ledger stacks [--json]   live CI stacks, one record per
         build (the shared record every builder reads before admitting a build, #323)
         ledger events [-n 20] [--for NAME] | ledger watch [--for NAME]   (watch blocks: run it under a Monitor)
         ledger poll [--loop]                               the single GitHub poller (cron runs it under flock)
@@ -907,29 +907,103 @@ def cmd_holds(r, a):
 
 
 # ---- live stacks (#323) ---------------------------------------------------------------------
-STACK_KEY = "lg:stack:"      # one hash per live stack, field `data` = JSON {id, builder, prs, files, run_id, created}
+STACK_KEY = "lg:stack:"      # one hash per live stack: `data` = JSON {id, builder, prs, files, run_id, created},
+STACK_INDEX = "lg:stacks"    # `created`/`updated` = epoch seconds; the set of ids is what a reservation WATCHes
+RESERVE_TRIES = 20
 
 
-def cmd_stack(r, a):
-    """`stack set ID JSON` records a live stack, `stack del ID` removes it (idempotent)."""
-    if a.action == "del":
-        print(f"stack {a.id}: {'removed' if r.delete(STACK_KEY + a.id) else 'not recorded'}")
-        return 0
+def reserve_refusal(rec, others, cap) -> str:
+    """"" when `rec` may join the `others` (parsed live records) under `cap` slots, else why not (pure): every slot
+    taken, or one of its PRs already rides in another live stack."""
+    if len(others) >= cap:
+        return f"{len(others)} stack(s) already live ({', '.join(o['id'] for o in others)}); at most {cap} may run"
+    for o in others:
+        if hit := sorted(set(rec.get("prs") or {}) & set(o.get("prs") or {})):
+            return f"#{hit[0]} is a member of live stack {o['id']}"
+    return ""
+
+
+def _stack_rec(r, sid):
+    """The parsed record of stack `sid`, None when its hash expired or is unparseable."""
+    raw = r.hget(STACK_KEY + sid, "data")
     try:
-        rec = json.loads(a.json or "")
-    except ValueError as e:
-        sys.exit(f"ledger stack set: the record is not JSON: {e}")
-    if not isinstance(rec, dict) or rec.get("id") != a.id or not isinstance(rec.get("prs"), dict):
-        sys.exit("ledger stack set: the record must be a JSON object with the same `id` and a `prs` {pr: head} map")
-    r.hset(STACK_KEY + a.id, mapping={"data": json.dumps(rec), "updated": now()})
-    print(f"stack {a.id}: recorded ({len(rec['prs'])} PRs)")
-    return 0
+        rec = json.loads(raw or "")
+    except ValueError:
+        return None
+    return rec if isinstance(rec, dict) and rec.get("id") == sid else None
 
 
 def live_stacks(r) -> list:
-    """The recorded live stacks (parsed `data`), oldest id first."""
-    recs = [json.loads(d["data"]) for k in sorted(r.scan_iter(STACK_KEY + "*")) if (d := r.hgetall(k)) and d.get("data")]
-    return recs
+    """The recorded live stacks (parsed `data`), by id; an id whose hash expired is not live."""
+    return [rec for sid in sorted(r.smembers(STACK_INDEX)) if (rec := _stack_rec(r, sid))]
+
+
+def _write_stack(p, rec, ttl):
+    """Queue the writes of record `rec` on pipeline `p`: its hash (TTL `ttl` while it has no run, none once it has
+    one: a stack's life is then bounded by its run), `created` on the first write only, `updated` always."""
+    key, stamp = STACK_KEY + rec["id"], now()
+    p.sadd(STACK_INDEX, rec["id"])
+    p.hset(key, mapping={"data": json.dumps(rec), "updated": stamp})
+    p.hsetnx(key, "created", stamp)
+    p.expire(key, ttl) if ttl and not rec.get("run_id") else p.persist(key)
+
+
+def reserve_stack(r, rec, cap, ttl, replace="") -> str:
+    """Admit `rec` as a live stack ATOMICALLY: read every other live record, refuse (returns why) when the cap or a PR
+    overlap forbids, else add it in the same WATCH/MULTI transaction (retried when another builder changed the set).
+    `replace` = the id of this builder's own earlier reservation, removed in the same transaction."""
+    from redis.exceptions import WatchError  # the ledger client is redis-py (via ix)
+    with r.pipeline() as p:
+        for _ in range(RESERVE_TRIES):
+            try:
+                p.watch(STACK_INDEX)
+                others = [x for x in live_stacks(p) if x["id"] not in (rec["id"], replace)]
+                if why := reserve_refusal(rec, others, cap):
+                    p.unwatch()
+                    return why
+                p.multi()
+                if replace and replace != rec["id"]:
+                    p.srem(STACK_INDEX, replace)
+                    p.delete(STACK_KEY + replace)
+                _write_stack(p, rec, ttl)
+                p.execute()
+                return ""
+            except WatchError:
+                continue
+    return f"the live-stack record stayed busy through {RESERVE_TRIES} tries"
+
+
+def _stack_record(a):
+    try:
+        rec = json.loads(a.json or "")
+    except ValueError as e:
+        sys.exit(f"ledger stack {a.action}: the record is not JSON: {e}")
+    if not isinstance(rec, dict) or rec.get("id") != a.id or not isinstance(rec.get("prs"), dict):
+        sys.exit(f"ledger stack {a.action}: the record must be a JSON object with the same `id` and a `prs` {{pr: head}} map")
+    return rec
+
+
+def cmd_stack(r, a):
+    """`stack reserve ID JSON --cap N` admits atomically (non-zero when refused), `stack set ID JSON` records or
+    updates unconditionally, `stack del ID` removes (idempotent)."""
+    if a.action == "del":
+        had = r.hget(STACK_KEY + a.id, "data") is not None
+        with r.pipeline() as p:
+            p.srem(STACK_INDEX, a.id)
+            p.delete(STACK_KEY + a.id)
+            p.execute()
+        print(f"stack {a.id}: {'removed' if had else 'not recorded'}")
+        return 0
+    rec = _stack_record(a)
+    if a.action == "reserve":
+        if why := reserve_stack(r, rec, a.cap, a.ttl, a.replace or ""):
+            sys.exit(f"ledger stack reserve: refused: {why}")
+    else:
+        with r.pipeline() as p:
+            _write_stack(p, rec, a.ttl)
+            p.execute()
+    print(f"stack {a.id}: recorded ({len(rec['prs'])} PRs)")
+    return 0
 
 
 def cmd_stacks(r, a):
@@ -1284,7 +1358,8 @@ def main() -> int:
     add("hold", cmd_hold, *HOLD_ARGS)
     add("unhold", cmd_unhold, *UNHOLD_ARGS)
     add("holds", cmd_holds)
-    add("stack", cmd_stack, (("action",), {"choices": ("set", "del")}), (("id",), {}), (("json",), {"nargs": "?"}))
+    add("stack", cmd_stack, (("action",), {"choices": ("reserve", "set", "del")}), (("id",), {}), (("json",), {"nargs": "?"}),
+        (("--cap",), {"type": int, "default": 2}), (("--ttl",), {"type": int, "default": 3600}), (("--replace",), {}))
     add("stacks", cmd_stacks, (("--json",), {"action": "store_true"}))
     add("events", cmd_events, (("-n",), {"type": int, "default": 20}), (("--for",), {"dest": "for_"}))
     add("watch", cmd_watch, (("--for",), {"dest": "for_"}))
