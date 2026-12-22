@@ -118,6 +118,24 @@ class IdenticalRed(unittest.TestCase):
         SL.refuse_identical_red(dict(H), BASE)                       # reported once only
         self.assertEqual(pr.call_count, 1)
 
+    def test_precheck_red_json_beside_the_stacks_prints_no_identical_red_warning(self):     # #287
+        (self.d / "precheck-red.json").write_text(json.dumps({f"{'a' * 40}:{'m' * 40}": {"pr": 62}}),
+                                                  encoding="utf-8")
+        self.run["20261222-1150"] = RED                        # a real id sorts BEFORE precheck-red: it is scanned
+        self.put(stack("20261222-1150", retired={"reason": "run concluded failure", "done": True}))
+        msg = self.refused()                                     # the real red stack is still found and refused
+        self.assertIn("stack 20261222-1150 ran the same members", msg)
+        self.assertNotIn("precheck-red", msg)                    # was: "precheck-red.json: skipped … KeyError: 'prs'"
+
+    def test_a_corrupt_stack_record_still_warns_naming_the_file(self):                       # #287
+        (self.d / "s9.json").write_text('{"id": "s9", "prs": [{"pr": 62}]}', encoding="utf-8")   # no head
+        (self.d / "s8.json").write_text("{not json", encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(SL.identical_red_stack(dict(H), BASE))
+        self.assertIn("WARNING: s9.json: skipped by the identical-red-stack check (KeyError", err.getvalue())
+        self.assertIn("WARNING: s8.json: skipped by the identical-red-stack check (JSONDecodeError", err.getvalue())
+
     def test_a_different_head_or_member_set_is_a_new_build(self):
         self.put(stack("s1", retired={"reason": "run concluded failure"}))
         for heads in ({**H, 62: "d" * 40}, {62: H[62], 262: H[262]}, {**H, 7: "e" * 40}):
