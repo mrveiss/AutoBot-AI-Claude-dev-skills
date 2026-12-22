@@ -53,8 +53,9 @@ class Base(unittest.TestCase):
                                                                           for i, n in enumerate(green)]
         with mock.patch.object(SL, "observed_rows", lambda s: rows), \
                 mock.patch.object(SL, "attributed_jobs", lambda *a, **k: list(jobs)), \
-                contextlib.redirect_stdout(io.StringIO()):
+                contextlib.redirect_stdout(io.StringIO()) as buf:
             SL.observe_run(st, concl, attempt)
+        self.out = buf.getvalue()
 
     def records(self):
         return SL.base_defect_records()
@@ -148,7 +149,7 @@ def shard(name, case, who=None):
     return job(case=case, name=name, who=who)
 
 
-class AggregateJobs(Base):
+class AggBase(Base):
     """#329: replay runs 51110891265 (stack 1832) and 51111878290 (stack 1837) from the shapes observe_run parses: the
     aggregate `coverage-report` fails (`digest-mismatch: error`, no test id) beside its failing shard."""
     AGG = {"name": "coverage-report", "conclusion": "failure", "who": {}, "gap": "", "cases": [],
@@ -156,6 +157,14 @@ class AggregateJobs(Base):
     SHARD_CAUSE = "tests/parse_cache_test.py::test_no_new_direct_parse"
     MAIN_CAUSE = "scripts/route_order_scope.py::unconnected_code_gate"
 
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(SL, "AGGREGATE_JOBS", frozenset({"coverage-report", "python-suite"}))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+
+class AggregateJobs(AggBase):
     def replay(self):
         s1832 = [self.AGG, shard("python-shard", self.SHARD_CAUSE, who=[23608])]
         s1837 = [self.AGG, shard("python-shard", self.MAIN_CAUSE)]
@@ -232,6 +241,84 @@ class AggregateJobs(Base):
                 mock.patch.object(SL, "declared_fixes", lambda prs: {n: set() for n in prs}), \
                 mock.patch.object(SL, "pr_files", lambda n: set()):
             SL.admit_fix_only([5])
+
+
+class UnattributedSignal(AggBase):
+    """#329 review: what a base defect cannot hold is a durable signal on the stack's observation, refused at land."""
+    FILE_LESS = job(name="imports", case="importerror: cannot import name 'cfg'")
+
+    def land_partial(self, sid):
+        """cmd_land_partial up to the gate after the refusals: reaching it means the land was NOT refused."""
+        with mock.patch.object(SL, "untested_since", lambda: None), \
+                mock.patch.object(SL, "split_gate", lambda *a: self.fail("the partial land was not refused")):
+            SL.cmd_land_partial(sid)
+
+    def test_a_file_less_failure_is_recorded_on_the_first_hit_and_refuses_the_partial_land_until_green(self):
+        self.observe("s1", [1], 111, "1", [self.FILE_LESS])
+        got = SL.read_obs("s1")["unattributed"]
+        self.assertEqual([(u["job"], u["run_id"]) for u in got], [("imports", 111)])
+        self.assertEqual(self.records(), [])
+        with self.assertRaises(SystemExit):
+            self.land_partial("s1")
+        why = SL.load("s1")["partial_verdict"]["why"]
+        self.assertIn("imports", why)
+        self.assertIn("run 111", why)
+        self.observe("s1", [1], 111, "1", [], concl="success", green=["imports"], attempt="2")
+        self.assertEqual(SL.read_obs("s1")["unattributed"], [])
+        SL.refuse_unattributed_signal(SL.load("s1"))
+
+    def test_a_red_aggregate_with_only_green_shards_is_an_unattributed_failure_that_refuses_the_land(self):
+        self.observe("s1", [1], 111, "1", [self.AGG], green=["python-shard"])
+        text = self.out
+        self.assertIn("unattributed aggregate failure", text)
+        self.assertIn("coverage-report", text)
+        self.assertEqual([u["job"] for u in SL.read_obs("s1")["unattributed"]], ["coverage-report"])
+        with self.assertRaises(SystemExit):
+            self.land_partial("s1")
+        self.assertIn("coverage-report", SL.load("s1")["partial_verdict"]["why"])
+
+    def test_a_red_aggregate_with_a_failing_shard_is_explained_by_it(self):
+        self.observe("s1", [1], 111, "1", [self.AGG, shard("python-shard", self.SHARD_CAUSE, who=[1])])
+        self.assertEqual(SL.read_obs("s1")["unattributed"], [])
+
+    def test_an_empty_aggregate_env_is_the_default_with_one_warning(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(SL.aggregate_names("  , "), SL.aggregate_names(SL.DEFAULT_AGGREGATE_JOBS))
+        self.assertEqual(err.getvalue().count("STACK_LAND_AGGREGATE_JOBS is empty"), 1)
+        self.assertEqual(SL.aggregate_names("a, b"), frozenset({"a", "b"}))
+
+    def test_a_reusable_workflow_prefix_is_ignored_when_matching_an_aggregate(self):
+        self.assertTrue(SL.is_aggregate("caller / coverage-report"))
+        self.assertTrue(SL.is_aggregate("coverage-report"))
+        self.assertFalse(SL.is_aggregate("coverage-report-extra"))
+        self.assertEqual(SL.failure_signatures([{**self.AGG, "name": "caller / coverage-report"}]), [])
+
+
+class RealNamesReplay(AggBase):
+    """The real job names through the real attribution path (attributed_jobs, parse_job_log): logs are the only input."""
+    LOGS = {
+        "1": "=== FAILURES ===\n___ test_no_new_direct_parse ___\ntests/parse_cache_test.py:12: in test_no_new_direct_parse\n"
+             "E   AssertionError\n=== short test summary info ===\nFAILED tests/parse_cache_test.py::test_no_new_direct_parse\n"
+             "=== 1 failed in 1s ===\nComplete job\n",
+        "2": "=== FAILURES ===\n___ unconnected_code_gate ___\nscripts/route_order_scope.py:3: in unconnected_code_gate\n"
+             "E   AssertionError\n=== short test summary info ===\nFAILED scripts/route_order_scope.py::unconnected_code_gate\n"
+             "=== 1 failed in 1s ===\nComplete job\n",
+        "3": "digest-mismatch: error\n##[error]Process completed with exit code 1.\nComplete job\n",
+        "4": "##[error]upstream failed: python-shard ended 'failure'\nComplete job\n"}
+
+    def run_attribution(self, rows, files):
+        with mock.patch.object(SL, "fetch_job_log", lambda jid: (0, self.LOGS[jid])):
+            return SL.attributed_jobs(rows, files, None, {"tests/parse_cache_test.py", "scripts/route_order_scope.py"})
+
+    def test_the_real_names_attribute_the_member_shard_and_leave_the_main_shard_unattributed(self):
+        rows = [("1", "python-suite shard 2/8", "failure"), ("2", "coverage shard 8/12", "failure"),
+                ("3", "coverage-report", "failure"), ("4", "python-suite", "failure")]
+        jobs = self.run_attribution(rows, {23608: {"tests/parse_cache_test.py"}})
+        self.assertEqual([j["name"] for j in jobs], ["python-suite shard 2/8", "coverage shard 8/12", "coverage-report"])
+        self.assertEqual(jobs[0]["who"], {23608: ["tests/parse_cache_test.py"]})
+        self.assertEqual(SL.failure_signatures(jobs), [f"coverage shard 8/12 :: unconnected_code_gate"])
+        self.assertEqual([u["job"] for u in SL.unattributed_signals(jobs, 1)], ["coverage shard 8/12"])
 
 
 class Observation(Base):
