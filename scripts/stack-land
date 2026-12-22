@@ -2383,6 +2383,9 @@ def dispatch_stack(sid, tip, base, branch=None, ours=False):
     steps); ours routes the jobs to self-hosted runners (see stack_ours)."""
     ref = branch or f"stack/{sid}"
     rc, out, err = post_dispatch(ref, tip, base, ours)
+    if dry().DRY[0]:
+        print(f"DRY-RUN: would dispatch ci.yml on {ref} at {tip[:9]} (no run to poll)")
+        return None
     if rc:
         die(f"dispatch refused: {err[:300]}\n(if this says a required input is not provided, ci.yml needs "
             "`pr_number` optional: see --help notes)")
@@ -6482,8 +6485,8 @@ def merge_pr(n, head):
     """None when PR n is merged at `head`, else why not. A merge call that timed out is re-read: it may have landed."""
     reread = merged_despite_error
     if dry().DRY[0]:
-        print(f"DRY-RUN: would merge #{n} at {head[:9]} (gh pr merge --admin --match-head-commit); a dry run stops "
-              "before the first merge, nothing after it is simulated")
+        print(f"DRY-RUN: would merge #{n} at {head[:9]} (gh pr merge --admin --match-head-commit)")
+        print(f"DRY-RUN: stopping at the first would-be merge (#{n}); later merges are not simulated")
         raise SystemExit(0)
     try:
         rc, _, err = pc().sh_rc("gh", "pr", "merge", str(n), "--repo", REPO, "--admin", "--merge",
@@ -6671,6 +6674,8 @@ def delete_stack_branch(st, warn, slow):
     br = st["branch"]
     r = timed(slow, f"git push --delete {br}", delete_branch, br, st["tip"], PUSH_STEP_TIMEOUT)
     if r is None:
+        return
+    if r[0] == "would-delete":
         return
     if r[0] in ("deleted", "gone"):
         say("branch deleted" if r[0] == "deleted" else "branch already gone")
@@ -8066,6 +8071,9 @@ def delete_branch(br, tip=None, timeout=None):
     """Delete scratch branch `br` on origin: (state, why) with state deleted, gone (already absent: fine), stale (the
     lease on `tip` was rejected: the ref moved, left alone) or failed. A given `tip` leases the delete on that sha."""
     lease = [f"--force-with-lease=refs/heads/{br}:{tip}"] if tip else []
+    if dry().DRY[0]:
+        print(f"DRY-RUN: would delete origin branch {br}")
+        return "would-delete", ""
     rc, _, err = git("push", "origin", *lease, "--delete", br, timeout=timeout)
     if not rc:
         return "deleted", ""
