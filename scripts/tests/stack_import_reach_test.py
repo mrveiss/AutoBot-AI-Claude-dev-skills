@@ -90,7 +90,8 @@ class FailClosed(unittest.TestCase):
         self.assertIn("import closure unreadable", got[0]["why"])
 
     def run_selections(self):
-        with mock.patch.object(SL, "reach_export"), mock.patch.object(SL, "reach_git_index"):
+        with mock.patch.object(SL, "reach_export"), mock.patch.object(SL, "reach_git_index"), \
+                mock.patch.object(SL, "reach_tip_size"):
             return SL.reach_selections({"tip": "t"}, FILES)
 
     def test_a_selector_timeout_is_a_problem_never_an_answer(self):
@@ -144,9 +145,14 @@ class Isolation(unittest.TestCase):
     """Real git + real subprocess; the selector is a stub in the fake origin/main (never AutoBot's code)."""
     STUB = ("import subprocess, sys\n"
             "files = [f for f in open(sys.argv[sys.argv.index('--files-from') + 1], 'rb').read().decode().split('\\0') if f]\n"
-            "mods = {f.rsplit('/', 1)[-1][:-3] for f in files}\n"
+            "import os\n"
+            "files = [f for f in files if os.path.exists(f)]\n"
+            "mods = {f.rsplit('/', 1)[-1][:-3] for f in files if f.endswith('.py')}\n"
             "tracked = subprocess.run(['git', 'ls-files'], capture_output=True, text=True).stdout.split()\n"
-            "print('\\n'.join(t for t in tracked if t.endswith('_test.py') and any('import ' + m in open(t).read() for m in mods)))\n")
+            "def hit(t):\n"
+            "    text = open(t).read()\n"
+            "    return any('import ' + m in text for m in mods) or any(f in text for f in files)\n"
+            "print('\\n'.join(t for t in tracked if t.endswith('_test.py') and hit(t)))\n")
 
     def git(self, root, *a):
         subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True,
@@ -174,6 +180,8 @@ class Isolation(unittest.TestCase):
         self.put(root, "services/a_test.py", "import singleton_factory\n")
         self.put(root, "services/b_test.py", "import unrelated\n")
         self.put(root, "singleton_factory.py", "X = 1\n")
+        self.put(root, "config/x.yaml", "k: v\n")
+        self.put(root, "services/c_test.py", "PATH = 'config/x.yaml'\n  # import singleton_factory\n")
         self.git(root, "add", "-A")
         self.git(root, "commit", "-qm", "tip")
         return subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True,
@@ -188,9 +196,33 @@ class Isolation(unittest.TestCase):
                     mock.patch.object(tempfile, "tempdir", str(scratch_tmp)):
                 sel, why = SL.reach_selections({"tip": tip}, {1: {"singleton_factory.py"}, 2: {"docs/x.md"}})
             self.assertEqual(why, "")
-            self.assertEqual(sel, {1: {"services/a_test.py"}, 2: set()})   # main's stub, over the tip's files
+            self.assertEqual(sel, {1: {"services/a_test.py", "services/c_test.py"}, 2: set()})   # main's stub
             self.assertFalse(marker.exists(), "the tip's code ran")
             self.assertEqual(list(scratch_tmp.iterdir()), [], "temp trees left behind")
+
+    def run_scenario(self, members, cap=None):
+        with tempfile.TemporaryDirectory() as base:
+            root, marker = Path(base) / "scratch", Path(base) / "marker"
+            root.mkdir()
+            tip = self.make_repo(root, marker)
+            with mock.patch.object(SL, "SCRATCH", root), mock.patch.object(SL, "REACH_PYTHON", sys.executable):
+                with mock.patch.object(SL, "REACH_TIP_MAX_BYTES", cap if cap is not None else SL.REACH_TIP_MAX_BYTES):
+                    sel, why = SL.reach_selections({"tip": tip}, members)
+                    reach = SL.tip_reach({"tip": tip}, members)
+                    return sel, why, reach("services/c_test.py")
+
+    def test_a_member_changing_only_a_yaml_the_test_references_is_not_hidden(self):
+        members = {1: {"singleton_factory.py"}, 2: {"config/x.yaml"}}      # A (py) and B (yaml): both reach c_test
+        sel, why, (who, note) = self.run_scenario(members)
+        self.assertEqual(why, "")
+        self.assertEqual((sel[1] & sel[2]), {"services/c_test.py"})
+        self.assertEqual(who, {})
+        self.assertIn("#1, #2", note)                                         # never "A only"
+
+    def test_a_tip_over_the_size_cap_is_unattributed(self):
+        sel, why, (who, note) = self.run_scenario({1: {"singleton_factory.py"}}, cap=1)
+        self.assertEqual((sel, who), ({}, {}))
+        self.assertIn("STACK_LAND_REACH_MAX_BYTES", note)
 
 
 if __name__ == "__main__":
