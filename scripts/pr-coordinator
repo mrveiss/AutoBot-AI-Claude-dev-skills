@@ -635,7 +635,9 @@ DRAFT_GATE_TEXT = "draft: mark ready for review"   # the #18106 draft gate's err
 
 
 def draft_gated(check_id):
-    """True when this failed check run's only story is the draft gate (it never ran the work)."""
+    """True when this failed check run's only story is the draft gate (it never ran the work). Called only for a check
+    whose latest conclusion is in RED (ci_state), so the run is complete and its annotations are final: a successful
+    empty read is a true False and is stored. A failed read stores nothing (gh_fact) (#314)."""
     if check_id not in _DRAFT_CACHE:
         cmd = ("gh", "api", f"repos/{REPO}/check-runs/{check_id}/annotations", "--jq", "[.[].message]|join(\"\\n\")")
         got = gh_fact(f"draft-gate:{check_id}", cmd, lambda out: DRAFT_GATE_TEXT in out, lambda v: isinstance(v, bool))
@@ -2456,7 +2458,10 @@ def _facts_file_lock():
 
 
 def _merge_disk_facts(d):
-    """Add the facts another process wrote since this one loaded the file (ours win; ones pruned here stay gone)."""
+    """Add the facts another process wrote since this one loaded the file (ours win; ones pruned here stay gone).
+    A key that ANOTHER tick pruned after we loaded is still in our copy, so this merge writes it back (#314). That is
+    accepted: every fact is immutable (keyed by sha / job id / parser tag), so a resurrected one is still true, and the
+    next prune drops it again once it is unused or its PR is closed. Only staleness is at stake, never correctness."""
     try:
         disk = json.loads((STATE / FACTS_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):

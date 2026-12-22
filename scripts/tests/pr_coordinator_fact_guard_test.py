@@ -85,6 +85,22 @@ class FactGuard(unittest.TestCase):
         self.assertEqual(PC._commit_row(SHA), (SHA, PARENT, "3", "subject"))
         self.assertEqual(list(self.facts()), [SHA])
 
+    def test_an_empty_annotations_body_of_a_completed_red_run_is_a_stored_false(self):
+        self.answer = (0, "")
+        self.assertFalse(PC.draft_gated(7))
+        self.assertEqual(self.facts(), {"draft-gate:7": False})          # final: the run is complete (#314)
+
+    def test_draft_gated_is_asked_only_for_red_checks(self):
+        ctx = [{"name": n, "conclusion": c, "status": "COMPLETED", "startedAt": "2026-12-08T01:00:00Z",
+                "databaseId": i} for i, (n, c) in enumerate([("ok", "SUCCESS"), ("bad", "FAILURE"),
+                                                               ("skip", "SKIPPED"), ("slow", "TIMED_OUT")], 1)]
+        ctx.append({"name": "running", "conclusion": None, "status": "IN_PROGRESS", "startedAt": "x", "databaseId": 9})
+        pr = {"number": 7, "headRefOid": SHA, "isDraft": False,
+              "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": ctx}}}}]}}
+        with mock.patch.object(PC, "draft_gated", return_value=True) as gated:   # True: all() asks every red
+            PC.ci_state(pr)
+        self.assertEqual(sorted(c.args[0] for c in gated.call_args_list), [2, 4])   # FAILURE and TIMED_OUT only
+
     def test_draft_gate_and_contains_fix_store_only_good_reads(self):
         self.answer = (1, ERR)
         self.assertFalse(PC.draft_gated(5))
