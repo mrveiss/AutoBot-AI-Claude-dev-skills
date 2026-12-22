@@ -24,7 +24,10 @@
                                                nobody, a guard timeout / missing dependency is INFRA (exit 4)
   stack-land --precheck-only REF [--paths T..] sidepiece: pre-check a branch/sha, no PR; with --paths run exactly the
                                                named test files (missing path / zero collected = exit 3) (#210)
-  stack-land --status ID                       stack run status + failing jobs (+ which PRs touch what, when red)
+  stack-land --status ID                       stack run status + failing jobs (+ which PRs touch what, when red).
+                                               Reading a completed run observes it (#300): --status may open or clear
+                                               a base-defect record, like every path that reads a run
+  stack-land --clear-base-defect ID --reason T HUMAN ONLY: delete a base-defect record, logged with who/when/why
   stack-land --split ID                        red stack: bisect by prefix sub-stacks (one CI run per probe, one step
                                                per call), land the green prefix, label the culprit `ci-red`, name
                                                the rest to re-stack; `--land` on a red stack does the same
@@ -4942,14 +4945,23 @@ def jobs_of_run(rid):
     return None if rc else [tuple((l.split("\t") + ["", ""])[:3]) for l in out.splitlines()]
 
 
+def prune_base_obs():
+    """Drop every `.base-obs-<id>` whose stack state `<id>.json` is gone: an observation lives and dies with its stack.
+    (stack-land itself never deletes a stack state, it only retires it; this follows whoever does.)"""
+    for p in STATE.glob(".base-obs-*"):
+        if not (STATE / f"{p.name.removeprefix('.base-obs-')}.json").exists() and not p.name.endswith(".tmp"):
+            p.unlink(missing_ok=True)
+
+
 def observed_rows(st):
     """The job rows of the stack's ci.yml run AND of the satellite runs at its tip (tip_satellites). None when the
-    ci.yml jobs or the satellite runs are unreadable (no observation: it is retried on the next read)."""
+    ci.yml jobs or the satellite runs are unreadable, or any satellite run is still incomplete (no observation: it is
+    retried on the next read, so a half-finished tip is never judged)."""
     rows, sats = run_jobs(st), tip_satellites(st)
-    if rows is None or sats is None:
+    if rows is None or sats is None or any(r["status"] != "completed" for r in sats.values()):
         return None
     for r in sats.values():
-        more = jobs_of_run(r["id"]) if r["status"] == "completed" else []
+        more = jobs_of_run(r["id"])
         if more is None:
             return None
         rows += more
@@ -4960,7 +4972,7 @@ def observe_run(st, concl, attempt="1"):
     """Write the observation of the completed stack run (once per stack) and act on it: clear the records its green
     jobs close, and, for a red run, open the records of its unattributed recurring failures."""
     if (rows := observed_rows(st)) is None:
-        print(f"base-defect observation of {st['id']} skipped: its job rows are unreadable; retried", file=sys.stderr)
+        print(f"base-defect observation of {st['id']} skipped: its job rows are unreadable or a satellite run is incomplete; retried", file=sys.stderr)
         return
     jobs = []
     if any(c in FAIL_CONCLUSIONS for _, _, c in rows):
@@ -4969,9 +4981,10 @@ def observe_run(st, concl, attempt="1"):
         jobs = attributed_jobs(rows, files, stack_graph(st), tip_files(st), tip_defines(st, files))
     obs = {"id": st["id"], "created": st["created"], "run_id": st.get("run_id"), "attempt": attempt, "green": green_jobs(rows),
            "sigs": failure_signatures(jobs) if concl == "failure" else []}
-    pc().write_atomic(STATE / BASE_OBS_FILE.format(st["id"]), json.dumps(obs))
     clear_green_base_defects(obs)
     note_recurrence(st, obs)
+    pc().write_atomic(STATE / BASE_OBS_FILE.format(st["id"]), json.dumps(obs))     # LAST: a crash above is retried
+    prune_base_obs()
 
 
 def observed_attempt(sid):
@@ -7637,7 +7650,8 @@ def build_parser():
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--plan", action="store_true")
     g.add_argument("--build", action="store_true")
-    g.add_argument("--status", metavar="ID")
+    g.add_argument("--status", metavar="ID", help="stack run status + failing jobs. NOTE: reading a completed run "
+                   "observes it, so --status may write or clear a base-defect record (#300), as every path does")
     g.add_argument("--land", metavar="ID")
     g.add_argument("--clear-base-defect", metavar="SIG_ID", help="delete base-defect record SIG_ID by hand; needs "
                    "--reason TEXT, logged with who cleared it (#300)")

@@ -145,12 +145,47 @@ class Recurrence(Base):
 
 class Observation(Base):
     def test_satellite_runs_are_read_for_signatures_and_clearing(self):
-        sat = {"w1": {"id": 55, "status": "completed"}, "w2": {"id": 56, "status": "in_progress"}}
+        sat = {"w1": {"id": 55, "status": "completed"}}
         with mock.patch.object(SL, "run_jobs", lambda st: [("1", "python-suite", "success")]), \
                 mock.patch.object(SL, "tip_satellites", lambda st: sat), \
                 mock.patch.object(SL, "jobs_of_run", lambda rid: [("9", "real-torch", "failure")]):
             rows = SL.observed_rows({"id": "s", "run_id": 1})
         self.assertEqual(rows, [("1", "python-suite", "success"), ("9", "real-torch", "failure")])
+
+    def test_an_incomplete_satellite_run_means_no_observation(self):
+        st = stack("s1", [1], 111, "1")
+        sat = {"w1": {"id": 55, "status": "completed"}, "w2": {"id": 56, "status": "in_progress"}}
+        with mock.patch.object(SL, "run_jobs", lambda s: [("1", "python-suite", "failure")]), \
+                mock.patch.object(SL, "tip_satellites", lambda s: sat), \
+                mock.patch.object(SL, "jobs_of_run", lambda rid: []), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            SL.observe_run(st, "failure")
+        self.assertIsNone(SL.read_obs("s1"))
+        self.assertIn("satellite run is incomplete", err.getvalue())
+
+    def test_the_observation_is_written_last_so_a_crash_leaves_nothing(self):
+        self.observe("s1", [1], 111, "1", [job()])
+        st = stack("s2", [2], 222, "2")
+        SL.save(st)
+        with mock.patch.object(SL, "observed_rows", lambda s: [(1, "python-suite", "failure")]), \
+                mock.patch.object(SL, "attributed_jobs", lambda *a, **k: [job()]), \
+                mock.patch.object(SL, "note_recurrence", side_effect=RuntimeError("crash")), \
+                self.assertRaises(RuntimeError):
+            SL.observe_run(st, "failure")
+        self.assertIsNone(SL.read_obs("s2"))
+
+    def test_an_observation_is_pruned_with_its_stack_state(self):
+        self.observe("s1", [1], 111, "1", [job()])
+        self.observe("s2", [2], 222, "2", [job()])
+        (self.d / "s1.json").unlink()
+        SL.prune_base_obs()
+        self.assertIsNone(SL.read_obs("s1"))
+        self.assertIsNotNone(SL.read_obs("s2"))
+
+    def test_status_documents_that_it_observes_and_may_clear(self):
+        helptext = SL.build_parser().format_help()
+        self.assertIn("--status may write or clear a base-defect record", " ".join(helptext.split()))
+        self.assertIn("may open or clear", SL.__doc__ if SL.__doc__ else Path(PATH).read_text(encoding="utf-8")[:6000])
 
     def test_a_recurring_satellite_failure_opens_a_record_and_its_green_clears_it(self):
         self.observe("s1", [1], 111, "1", [job(name="real-torch", case="tests/t.py::test_t")])
@@ -230,6 +265,16 @@ class FixStack(Base):
         self.refused([8], {"8": "Fixes-base-defect: 000000000000"}, {"8": "tests/test_x.py"})
         fenced = f"```\nFixes-base-defect: {sid}\n```\n"
         self.refused([8], {"8": fenced}, {"8": "tests/test_x.py"})
+
+    def test_every_refusal_names_the_manual_clear_as_the_way_out(self):
+        sid = self.two_stacks()
+        way = "stack-land --clear-base-defect <id> --reason TEXT"
+        self.assertIn(way, self.refused([8], {}, {}))
+        self.assertIn(way, self.refused([8], {"8": f"Fixes-base-defect: {sid}"}, {"8": "docs/readme.md"}))
+        out = io.StringIO()
+        with self.api({}, {}), contextlib.redirect_stdout(out):
+            SL.admit_fix_only([8], dry=True)
+        self.assertIn(way, out.getvalue())
 
     def test_no_record_leaves_the_candidates_alone(self):
         self.assertEqual(SL.admit_fix_only([7, 8]), [7, 8])
