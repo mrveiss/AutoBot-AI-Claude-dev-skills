@@ -19,7 +19,8 @@ What the loop decides comes from stack-land's EXIT CODE, never from refusal text
   a build (its pre-check runs ~15 min) runs in a background thread; while it runs the loop keeps ticking every
   LANDING_LOOP_SLEEP s, so a finished stack run is landed or partial-landed within one poll interval (#289)
   a stack whose run is in progress: each job that newly failed is reported once, as `EVENT job-failed`, per (run, job);
-  the seen set is <state>/.failed-seen-<run>.json (written atomically, #123)
+  the seen set is <state>/.failed-seen-<run>.json (written atomically, removed once the run completes or its stack is
+  done or retired, #123)
   any other non-zero is a verdict about the stack -> done marker; its PRs are rebuilt by the next fill
 Two refusals still read stack-land's own printed hint, because the hint IS the instruction: `--land ID --without N,M`
 (a green stack with a member gone ineligible) and `refused by gate main-moved` (retire the stack so it is rebuilt).
@@ -49,6 +50,8 @@ Environment (nothing about a host or an account lives in this repo; a systemd un
                               builds the PRs it lists first, in its order, then the rest by PR number (default:
                               ~/.claude/state/pr-coordinator/order.json, the file pr-coordinator reads, #123); a missing or
                               unreadable file falls back to PR-number order with one `order-file-unreadable` warning
+                              On the CI host the coordinator's file usually does not exist: without this variable pointing
+                              at a synced copy, the loop warns once per run and builds in PR-number order.
   LANDING_LOOP_SETUP_RETRY    seconds between probe builds while a host-setup verdict blocks builds (default 3600)
   LANDING_LOOP_KILL_GRACE     seconds to read a killed run's last output before its pipe is closed (default 10)
   LANDING_LOOP_LAND_TIMEOUT / LANDING_LOOP_GH_TIMEOUT   seconds a stack-land / a gh or retire call may run (default
@@ -383,15 +386,20 @@ class Loop:
     def step(self, f):
         st = json.loads(f.read_text(encoding="utf-8"))
         sid, run = st["id"], st.get("run_id")
-        if not run or self.done_marker(sid).exists():
+        if not run:
             return
-        if st.get("retired") is not None:
-            return self.mark_done(sid)
+        if self.done_marker(sid).exists() or st.get("retired") is not None:
+            self.prune_seen(run)
+            if not self.done_marker(sid).exists():
+                self.mark_done(sid)
+            return
         state = self.ops.run_state(run)
         if state is None or not state.startswith("completed"):
             self.inflight += 1
             self.report_new_failures(run)
-        elif state == "completed success":
+            return
+        self.prune_seen(run)
+        if state == "completed success":
             self.land_green(sid)
         else:
             self.land_red(sid, run)
@@ -408,6 +416,13 @@ class Loop:
             self.emit(f"EVENT job-failed run={run}: {job}")
         if new:
             write_atomic(seen_file, json.dumps(seen + new))
+
+    def prune_seen(self, run):
+        """Drop a finished run's seen set; an unlink that fails is named and the loop goes on."""
+        try:
+            (self.cfg.state / f".failed-seen-{run}.json").unlink(missing_ok=True)
+        except OSError as e:
+            self.emit(f"WARNING run={run}: failed-job seen set not removed ({e.__class__.__name__})")
 
     def ordered(self, cands):
         """cands in order.json order; an unreadable file warns once and leaves PR-number order."""

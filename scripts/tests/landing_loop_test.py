@@ -564,13 +564,50 @@ class FailedJobs(LoopBase):
         self.assertEqual(self.events, [])
         self.assertEqual(len(self.tick_with(["lint"])), 1)
 
-    def test_the_seen_set_is_written_atomically(self):
+    def test_a_crash_before_the_replace_leaves_the_previous_seen_set_intact(self):
+        final = self.state / ".failed-seen-11.json"
+        LOOP.write_atomic(final, '["lint"]')
+        with mock.patch.object(LOOP.os, "replace", side_effect=OSError("crash")):
+            with self.assertRaises(OSError):
+                LOOP.write_atomic(final, '["lint", "unit"]')
+        self.assertEqual(json.loads(final.read_text(encoding="utf-8")), ["lint"])
+
+    def seen(self, run=11):
+        return self.state / f".failed-seen-{run}.json"
+
+    def test_the_seen_set_goes_when_its_run_completes(self):
         self.stack("20261221-1000")
-        with mock.patch.object(LOOP.os, "replace", wraps=os.replace) as rep:
-            self.tick_with(["lint"])
-        self.assertEqual(rep.call_count, 1)
-        self.assertFalse(list(self.state.glob("*.tmp")))
-        self.assertEqual(json.loads((self.state / ".failed-seen-11.json").read_text(encoding="utf-8")), ["lint"])
+        self.tick_with(["lint"])
+        self.assertTrue(self.seen().exists())
+        self.ops.states[11] = "completed failure"
+        self.ops.partial_results["20261221-1000"] = (1, "refused")
+        self.loop.tick()
+        self.assertFalse(self.seen().exists())
+
+    def test_the_seen_set_goes_when_its_stack_is_done_or_retired(self):
+        self.stack("20261221-1000", run=11)
+        self.stack("20261221-1100", run=12, retired="main moved")
+        for run in (11, 12):
+            LOOP.write_atomic(self.seen(run), '["lint"]')
+        (self.state / ".done-20261221-1000").touch()
+        self.loop.tick()
+        self.assertFalse(self.seen(11).exists() or self.seen(12).exists())
+
+    def test_a_failed_unlink_is_named_and_the_other_stacks_go_on(self):
+        self.stack("20261221-1000", run=11, retired="x")
+        self.stack("20261221-1100", run=12, retired="x")
+        for run in (11, 12):
+            LOOP.write_atomic(self.seen(run), '["lint"]')
+        real = Path.unlink
+
+        def flaky(path, missing_ok=False):
+            if path.name == ".failed-seen-11.json":
+                raise PermissionError("denied")
+            return real(path, missing_ok=missing_ok)
+        with mock.patch.object(Path, "unlink", flaky):
+            self.loop.tick()
+        self.assertTrue(any("run=11" in e and "not removed" in e for e in self.events))
+        self.assertFalse(self.seen(12).exists())
 
 
 class OrderFile(LoopBase):
