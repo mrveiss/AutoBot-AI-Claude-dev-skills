@@ -933,9 +933,55 @@ def _stack_rec(r, sid):
     return rec if isinstance(rec, dict) and rec.get("id") == sid else None
 
 
-def live_stacks(r) -> list:
-    """The recorded live stacks (parsed `data`), by id; an id whose hash expired is not live."""
-    return [rec for sid in sorted(r.smembers(STACK_INDEX)) if (rec := _stack_rec(r, sid))]
+def live_stacks(r, reap=True) -> list:
+    """The recorded live stacks (parsed `data`), by id; an id whose hash expired is not live, and is reaped from the
+    index here (#333): a hash that is gone has nothing left to expire, so its id would stay in the set forever.
+    `reap=False` (a --dry-run) reads without writing."""
+    ids = sorted(r.smembers(STACK_INDEX))
+    if reap and (ghosts := [sid for sid in ids if not r.exists(STACK_KEY + sid)]):
+        r.srem(STACK_INDEX, *ghosts)
+    return [rec for sid in ids if (rec := _stack_rec(r, sid))]
+
+
+def refresh_stack(r, sid, ttl) -> bool:
+    """Push the TTL of stack `sid`'s unrun record (a reservation or claim) out to `ttl` from now (#333): a slow build
+    keeps its slot, a stuck one stops refreshing and expires. False when the record is gone or has a run (a run's
+    record has no TTL: its life is the run's)."""
+    rec = _stack_rec(r, sid)
+    if rec is None or rec.get("run_id"):
+        return False
+    with r.pipeline() as p:
+        p.expire(STACK_KEY + sid, ttl)
+        p.execute()
+    return True
+
+
+def set_refusal(old, rec) -> str:
+    """"" when `rec` may overwrite the existing record `old` (None = no record), else why not (#333): an id names
+    one build's members, so a write that changes them is another stack's record, not an update."""
+    if old is not None and set(old.get("prs") or {}) != set(rec.get("prs") or {}):
+        return f"stack {rec['id']} is already recorded with different members ({', '.join(sorted(old.get('prs') or {}))})"
+    return ""
+
+
+def set_stack(r, rec, ttl) -> str:
+    """Record `rec` (a new record, or an update of the same members) in one WATCH/MULTI transaction on its own hash
+    (#333): returns why when it would change an existing id's members, or when the record stayed busy."""
+    from redis.exceptions import WatchError
+    with r.pipeline() as p:
+        for _ in range(RESERVE_TRIES):
+            try:
+                p.watch(STACK_KEY + rec["id"])
+                if why := set_refusal(_stack_rec(p, rec["id"]), rec):
+                    p.unwatch()
+                    return why
+                p.multi()
+                _write_stack(p, rec, ttl)
+                p.execute()
+                return ""
+            except WatchError:
+                continue
+    return f"the live-stack record stayed busy through {RESERVE_TRIES} tries"
 
 
 def _write_stack(p, rec, ttl):
@@ -998,10 +1044,8 @@ def cmd_stack(r, a):
     if a.action == "reserve":
         if why := reserve_stack(r, rec, a.cap, a.ttl, a.replace or ""):
             sys.exit(f"ledger stack reserve: refused: {why}")
-    else:
-        with r.pipeline() as p:
-            _write_stack(p, rec, a.ttl)
-            p.execute()
+    elif why := set_stack(r, rec, a.ttl):
+        sys.exit(f"ledger stack set: refused: {why}")
     print(f"stack {a.id}: recorded ({len(rec['prs'])} PRs)")
     return 0
 

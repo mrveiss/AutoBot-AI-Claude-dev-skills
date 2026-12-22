@@ -67,6 +67,15 @@ class FakeLedger:
         self._up()
         return set(self.sets.get(k, set()))
 
+    def exists(self, k):
+        self._up()
+        return 1 if k in self.h else 0
+
+    def srem(self, k, *ids):
+        self._up()
+        for i in ids:
+            self.apply(("srem", k, i))
+
     def pipeline(self):
         self._up()
         return FakePipe(self)
@@ -87,9 +96,11 @@ class FakeLedger:
             self._bump(k)
         elif name == "hset":
             self.h.setdefault(k, {}).update(a[0])
+            self._bump(k)
         elif name == "hsetnx":
             self.h.setdefault(k, {}).setdefault(*a)
         elif name == "delete":
+            self._bump(k)
             self.h.pop(k, None)
             self.ttl.pop(k, None)
         elif name == "expire":
@@ -129,6 +140,9 @@ class FakePipe:
 
     def smembers(self, k):
         return self.l.smembers(k)
+
+    def exists(self, k):
+        return self.l.exists(k)
 
     def execute(self):
         self.l._up()
