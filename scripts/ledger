@@ -910,16 +910,22 @@ def cmd_holds(r, a):
 STACK_KEY = "lg:stack:"      # one hash per live stack: `data` = JSON {id, builder, prs, files, run_id, created},
 STACK_INDEX = "lg:stacks"    # `created`/`updated` = epoch seconds; the set of ids is what a reservation WATCHes
 RESERVE_TRIES = 20
+RED_PENDING = "red-pending"  # a record's `state` for a red stack awaiting its partial land (#330): no slot, still claims its PRs
 
 
-def reserve_refusal(rec, others, cap) -> str:
+def reserve_refusal(rec, others, cap, parked=()) -> str:
     """"" when `rec` may join the `others` (parsed live records) under `cap` slots, else why not (pure): every slot
-    taken, or one of its PRs already rides in another live stack."""
-    if len(others) >= cap:
-        return f"{len(others)} stack(s) already live ({', '.join(o['id'] for o in others)}); at most {cap} may run"
+    taken, or one of its PRs already rides in another live stack. A red-pending record (#330) holds no slot, so the
+    cap counts the others without it; the PR overlap counts every one. `parked` = ids the caller read as red though their
+    record still says `live` (its owner has not republished): they are treated as red-pending."""
+    red = lambda o: o.get("state") == RED_PENDING or o["id"] in parked
+    slots = [o for o in others if not red(o)]
+    if len(slots) >= cap:
+        return f"{len(slots)} stack(s) already live ({', '.join(o['id'] for o in slots)}); at most {cap} may run"
     for o in others:
         if hit := sorted(set(rec.get("prs") or {}) & set(o.get("prs") or {})):
-            return f"#{hit[0]} is a member of live stack {o['id']}"
+            kind = "red-pending" if red(o) else "live"
+            return f"#{hit[0]} is a member of {kind} stack {o['id']}"
     return ""
 
 
@@ -994,17 +1000,18 @@ def _write_stack(p, rec, ttl):
     p.expire(key, ttl) if ttl and not rec.get("run_id") else p.persist(key)
 
 
-def reserve_stack(r, rec, cap, ttl, replace="") -> str:
+def reserve_stack(r, rec, cap, ttl, replace="", parked=()) -> str:
     """Admit `rec` as a live stack ATOMICALLY: read every other live record, refuse (returns why) when the cap or a PR
     overlap forbids, else add it in the same WATCH/MULTI transaction (retried when another builder changed the set).
-    `replace` = the id of this builder's own earlier reservation, removed in the same transaction."""
+    `replace` = the id of this builder's own earlier reservation, removed in the same transaction; `parked` as in
+    reserve_refusal."""
     from redis.exceptions import WatchError  # the ledger client is redis-py (via ix)
     with r.pipeline() as p:
         for _ in range(RESERVE_TRIES):
             try:
                 p.watch(STACK_INDEX)
                 others = [x for x in live_stacks(p) if x["id"] not in (rec["id"], replace)]
-                if why := reserve_refusal(rec, others, cap):
+                if why := reserve_refusal(rec, others, cap, parked):
                     p.unwatch()
                     return why
                 p.multi()
@@ -1056,7 +1063,8 @@ def cmd_stacks(r, a):
         print(json.dumps(recs))
         return 0
     for s in recs:
-        print(f"{s['id']}  by {s.get('builder', '?')}  run {s.get('run_id') or '-'}  PRs {' '.join(sorted(s['prs']))}")
+        print(f"{s['id']}  by {s.get('builder', '?')}  run {s.get('run_id') or '-'}  {s.get('state') or 'live'}  "
+              f"PRs {' '.join(sorted(s['prs']))}")
     if not recs:
         print("no live stacks")
     return 0

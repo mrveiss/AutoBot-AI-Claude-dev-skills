@@ -1223,6 +1223,7 @@ def slot_refusal(inflight_ids, limit=None):
 CLAIM_TTL_S = env_int("STACK_LAND_CLAIM_TTL_S", 3600)
 CLAIM_REFRESH_S = env_int("STACK_LAND_CLAIM_REFRESH_S", CLAIM_TTL_S // 3)   # how often a long phase re-arms the TTL
 CLAIM_RETIRE_REASON = "live-stack claim refused, never dispatched"
+PARKED_RED = []     # ids of other builders' records read as red-pending this pass (#330): no slot in the atomic cap
 RESERVED = []       # [id] of this build's slot reservation, until its claim replaces it
 CLAIM_CLOCK = time.monotonic    # the reservation heartbeat's clock (a test swaps it)
 LAST_REFRESH = [0.0]
@@ -1282,51 +1283,82 @@ def remote_run(rec):
     return None if rc or len(got) < 2 else (got[0], got[1])
 
 
-def remote_live(rec):
-    """True while a recorded stack holds a slot: the same rules as stack_in_flight. A claim with no run id counts (its
-    TTL bounds it). An unconcluded run counts; a red one never does; a green one counts while a member is unmerged;
-    an unreadable run counts until INFLIGHT_MAX_AGE_HOURS after `created`, so a forgotten record cannot hold a slot
-    forever. A missing or unparseable `created` counts as live (never aged out by a bad stamp)."""
+def record_aged(rec):
+    """True once record `rec` is older than INFLIGHT_MAX_AGE_HOURS; a missing or unparseable `created` counts as aged
+    (a red stack is never pending forever)."""
+    return (age := created_age_hours(rec)) is None or age > INFLIGHT_MAX_AGE_HOURS
+
+
+def remote_verdict(rec):
+    """`live` (holds a slot), `red` (its run concluded red and it is within the age cap: no slot, but its members stay
+    claimed, #330) or `dead` (no longer counts: its owner or this verdict may remove it). `live` rules, the same as
+    stack_in_flight: a claim with no run id (its TTL bounds it); an unconcluded run; a green run while a member is
+    unmerged; an unreadable run until INFLIGHT_MAX_AGE_HOURS after `created`, so a forgotten record cannot hold a slot
+    forever. A missing or unparseable `created` counts as live there (never aged out by a bad stamp)."""
     if not rec.get("run_id"):
-        return True
+        return "live"
     got = remote_run(rec)
     if got is None:
         age = created_age_hours(rec)
-        return age is None or age < INFLIGHT_MAX_AGE_HOURS
+        return "live" if age is None or age < INFLIGHT_MAX_AGE_HOURS else "dead"
     if got[0] != "completed":
-        return True
-    return got[1] == "success" and not all(pr_merged(int(n)) for n in rec["prs"])
+        return "live"
+    if got[1] != "success":
+        return "dead" if record_aged(rec) else "red"
+    return "live" if not all(pr_merged(int(n)) for n in rec["prs"]) else "dead"
+
+
+def remote_live(rec):
+    """True while a recorded stack holds a slot (`remote_verdict` is `live`); a red run never does."""
+    return remote_verdict(rec) == "live"
 
 
 def split_records(recs, running_ids):
-    """(live records of other builders and unrun claims, ids of records to remove): a record with a run and a state
-    file here is judged by that state, so one whose stack is not in `running_ids` is stale; a record of another
-    builder that is no longer live (`remote_live`) is dead. Neither may hold a slot in the ledger's own count. A
-    claim without a run id is never judged by state: its TTL ends it."""
+    """(live records of other builders and unrun claims, ids of records to remove, other builders' records whose run
+    went red): a record with a run and a state file here is judged by that state, so one whose stack is not in
+    `running_ids` is stale; a record of another builder judged `dead` by `remote_verdict` is stale too. A record of
+    another builder whose run went red is never removed here (#330): it is parked, holding no slot but keeping its
+    members claimed until its owner or the age cap removes it. A claim without a run id is never judged by state: its
+    TTL ends it. A red-pending record holds no slot: `pending_records` judges it."""
+    recs = [x for x in recs if x.get("state") != ledger_module().RED_PENDING]
     mine = {f.stem for f in stack_state_files()}
     local = lambda x: x["id"] in mine and x.get("run_id")
-    verdict = {x["id"]: remote_live(x) for x in recs if not local(x)}
-    remote = [x for x in recs if verdict.get(x["id"])]
-    stale = [x["id"] for x in recs if (local(x) and x["id"] not in running_ids) or verdict.get(x["id"]) is False]
-    return remote, stale
+    verdict = {x["id"]: remote_verdict(x) for x in recs if not local(x)}
+    remote = [x for x in recs if verdict.get(x["id"]) == "live"]
+    parked = [x for x in recs if verdict.get(x["id"]) == "red"]
+    stale = [x["id"] for x in recs if (local(x) and x["id"] not in running_ids) or verdict.get(x["id"]) == "dead"]
+    return remote, stale, parked
+
+
+def pending_records(recs, pending_ids):
+    """(red-pending records of other builders, ids of red-pending records to remove) (#330). One of this builder's own
+    is stale once its stack is not in `pending_ids` (retired, landed, verdict recorded). One of another builder's
+    lasts until INFLIGHT_MAX_AGE_HOURS after `created`; the reservation TTL never expires it (it has a run id)."""
+    mine = {f.stem for f in stack_state_files()}
+    red = [x for x in recs if x.get("state") == ledger_module().RED_PENDING]
+    stale = [x["id"] for x in red if (x["id"] not in pending_ids if x["id"] in mine else record_aged(x))]
+    return [x for x in red if x["id"] not in mine and x["id"] not in stale], stale
 
 
 def slot_label(rec):
     return f"{rec['id']}@{rec.get('builder') or '?'}"
 
 
-def remote_members(remote, skip=""):
+def remote_members(remote, skip="", red=False):
     """inflight_members' shape for the other builders' records: [(label, {pr: files})]. Files a record lacks stay an
-    empty set: membership alone still defers the PR."""
-    return [(slot_label(x), {int(n): set((x.get("files") or {}).get(n) or []) for n in x["prs"]})
+    empty set: membership alone still defers the PR. `red`: the records are red-pending (#330), so the plan names the
+    partial land as the reason."""
+    kind = RedPending if red else dict
+    return [(slot_label(x), kind({int(n): set((x.get("files") or {}).get(n) or []) for n in x["prs"]}))
             for x in remote if x["id"] != skip]
 
 
-def live_record(st, members=None):
-    """The ledger record of stack `st`; `members` = its {pr: files} when already read."""
+def live_record(st, members=None, state="live"):
+    """The ledger record of stack `st`; `members` = its {pr: files} when already read; `state` = `live` (holds a slot)
+    or `red-pending` (#330: awaits its partial land, holds no slot)."""
     files = {str(n): sorted(f) for n, f in (members if members is not None else member_files(st)).items()}
     return {"id": st["id"], "builder": builder_id(), "prs": {str(x["pr"]): x["head"] for x in st["prs"]},
-            "files": files, "run_id": st.get("run_id"), "created": st.get("created")}
+            "files": files, "run_id": st.get("run_id"), "created": st.get("created"), "state": state}
 
 
 def write_live(rec, strict=True):
@@ -1350,9 +1382,9 @@ def write_live(rec, strict=True):
     return not why
 
 
-def publish_live(st, members=None):
+def publish_live(st, members=None, state="live"):
     """Record in-flight stack `st` (its run id makes the record permanent until the stack ends)."""
-    write_live(live_record(st, members))
+    write_live(live_record(st, members, state))
 
 
 def reserve_live(rec, replace=""):
@@ -1360,7 +1392,7 @@ def reserve_live(rec, replace=""):
     if dry().skip(f"reserve a slot for stack {rec['id']} in the shared live-stack record"):
         return
     why = ledger_call(f"stack {rec['id']} not admitted", lambda r: ledger_module().reserve_stack(
-        r, rec, MAX_CONCURRENT_STACKS, CLAIM_TTL_S, replace))
+        r, rec, MAX_CONCURRENT_STACKS, CLAIM_TTL_S, replace, PARKED_RED))
     if why:
         infra_die(f"build refused: {why} (shared live-stack record, STACK_LAND_MAX_CONCURRENT)")
 
@@ -1447,13 +1479,20 @@ def release_live_if_ended(st):
         unpublish_live(st["id"])
 
 
-def sync_live(running, members, stale):
-    """Record every in-flight stack of this machine (files from `members`) and drop its stale records."""
-    byid = dict(members)
+def sync_live(running, members, stale, pending=(), pmembers=()):
+    """Record every in-flight stack of this machine (files from `members`) and drop its stale records. A red stack
+    awaiting its partial land (`pending`, files from `pmembers`) is recorded as red-pending (#330) while a member is
+    left to land; one drained (every member merged) is dropped with the stale ones."""
+    byid, pbyid = dict(members), dict(pmembers)
+    held = [st for st in pending if left_to_land(st)]
     for st in running:
         publish_live(st, byid.get(st["id"]))
-    for sid in stale:
-        unpublish_live(sid)
+    for st in held:
+        publish_live(st, pbyid.get(st["id"]), ledger_module().RED_PENDING)
+    keep = {st["id"] for st in held}
+    for sid in dict.fromkeys(list(stale) + [st["id"] for st in pending if st["id"] not in keep]):
+        if sid not in keep:
+            unpublish_live(sid)
 
 
 LOCALE_RE = re.compile(r"(?:^|/)src/i18n/locales/[^/]+\.json$")   # hand-written locale JSON: shared by KEY SET (#220)
@@ -7580,8 +7619,10 @@ def inflight_clash(st, landable):
     """{pr: stack id} of the PRs about to merge that are members of ANOTHER in-flight stack (re-stacked since)."""
     mine = set(landable)
     running = inflight_stacks((st["id"],))
-    remote, _ = split_records(live_records(), {o["id"] for o in running} | {st["id"]})
-    others = running + [{"id": slot_label(x), "prs": [{"pr": int(n)} for n in x["prs"]]} for x in remote]
+    recs = live_records()
+    remote, _, red = split_records(recs, {o["id"] for o in running} | {st["id"]})
+    parked, _ = pending_records(recs, set())     # other builders' red stacks awaiting their partial land (#330)
+    others = running + [{"id": slot_label(x), "prs": [{"pr": int(n)} for n in x["prs"]]} for x in remote + red + parked]
     return {x["pr"]: o["id"] for o in others if o["id"] != st["id"] for x in o["prs"] if x["pr"] in mine}
 
 
@@ -8435,14 +8476,18 @@ def plan_build_pass(a):
     if a.rebuild_red and not a.build:
         print("WARNING: --rebuild-red only applies with --build; ignored", file=sys.stderr)
     running = inflight_stacks()
-    remote, stale = split_records(live_records(), {st["id"] for st in running})
+    recs = live_records()
+    remote, stale, red = split_records(recs, {st["id"] for st in running})
     if a.build and (why := slot_refusal([st["id"] for st in running] + [slot_label(x) for x in remote])):
         infra_die(why)       # every concurrent-stack slot is taken: a later tick retries, it is no verdict on the PRs
     pending = red_pending_stacks()           # concluded red, partial land not yet attempted: members stay deferred
-    members = inflight_members(running)
+    PARKED_RED[:] = [x["id"] for x in red]
+    members, pmembers = inflight_members(running), inflight_members(pending, red=True)
+    parked, pstale = pending_records(recs, {st["id"] for st in pending})
     if a.build:
-        sync_live(running, members, stale)
-    beside = [m for m in members if m[0] != a.on] + remote_members(remote, a.on) + inflight_members(pending, red=True)
+        sync_live(running, members, stale + pstale, pending, pmembers)
+    beside = [m for m in members if m[0] != a.on] + remote_members(remote, a.on) + pmembers \
+        + remote_members(parked + red, a.on, red=True)
     if a.plan:
         return cmd_plan(a.prs, a.max, beside)
     if a.build and not a.dry_run:
