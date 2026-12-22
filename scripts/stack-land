@@ -385,10 +385,10 @@ def regen_recipe_blob(recipe):
     return (r.stdout, "") if r.returncode == 0 else (b"", f"recipe {recipe} unreadable on origin/main")
 
 
-def regen_wait(proc):
-    """True when `proc` exited within REGEN_TIMEOUT. The leader is NOT reaped (WNOWAIT), so its pid, which is also the
+def regen_wait(proc, limit=None):
+    """True when `proc` exited within `limit` (default REGEN_TIMEOUT) seconds. The leader is NOT reaped (WNOWAIT), so its pid, which is also the
     process group id, cannot be reused before the caller kills the group."""
-    deadline = time.time() + REGEN_TIMEOUT
+    deadline = time.time() + (REGEN_TIMEOUT if limit is None else limit)
     while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
         if time.time() >= deadline:
             return False
@@ -396,13 +396,13 @@ def regen_wait(proc):
     return True
 
 
-def regen_exec(argv, work, env, tmp):
+def regen_exec(argv, work, env, tmp, limit=None):
     """Run argv in `work` in its own session, output to files (a grandchild holding a pipe cannot hang us). The whole
     process group is killed before the leader is reaped, on timeout and after a normal exit.
     (returncode or None on timeout, stderr tail)."""
     with open(Path(tmp) / "out", "wb") as out, open(Path(tmp) / "err", "wb") as err:
         proc = subprocess.Popen(argv, cwd=work, env=env, stdout=out, stderr=err, start_new_session=True)
-        done = regen_wait(proc)
+        done = regen_wait(proc, limit)
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
@@ -5102,6 +5102,184 @@ def observed_rows(st):
     return rows
 
 
+# --- attribution through the failing test's import closure (#279, owner decision) ---------------------------------
+# A test that no member changes can still be broken by a module a member changes. The selector of origin/main
+# (pipeline-scripts/targeted_tests.py `stack`, #23565) answers, per member, which test files its changes select; a
+# member whose selection holds the failing test is a candidate. Exactly one candidate attributes; none or several, a
+# `FULL` answer, any error or timeout, a repo_tests/ guard: unattributed (fail closed). PR code is only READ: the
+# selector and everything it imports come from origin/main's tree, EVERY regular file of the stack tip is its data
+# (path references and conftest select through non-.py files: a member changing only those must stay visible), and the
+# interpreter is isolated (-I, sys.path set by REACH_BOOT) so nothing of the tip is ever imported or run.
+REACH_TIMEOUT = env_float("STACK_LAND_REACH_TIMEOUT", 300)          # each export / git init / selector run
+REACH_PYTHON = os.environ.get("STACK_LAND_REACH_PYTHON", "").strip()   # default: python<X.Y of main's .python-version>
+REACH_SELECTOR = "pipeline-scripts/targeted_tests.py"
+REACH_MAIN_PATHS = ("autobot_shared", "tools", "pipeline-scripts", ".python-version")
+REACH_TIP_MAX_BYTES = env_int("STACK_LAND_REACH_MAX_BYTES", 512 * 1024 * 1024)   # tip data over this: unattributed
+REACH_GUARD_DIR = "repo_tests/"       # the selector never lists these (they run on every stack): nothing to match
+REACH_BOOT = ("import runpy, sys; root, script = sys.argv[1:3]; sys.path[:0] = [root + '/pipeline-scripts', root]; "
+              "sys.argv = [script] + sys.argv[3:]; runpy.run_path(script, run_name='__main__')")
+
+
+def reach_blobs(ref, prefixes=()):
+    """[(sha, path bytes)] of every regular file of `ref` (git ls-tree -r: every tracked blob, whatever .gitignore or
+    export-ignore say), under `prefixes` when given. Symlinks, submodules and unsafe paths are left out. OSError when the
+    tree cannot be listed or its blobs exceed REACH_TIP_MAX_BYTES (closure unreadable, never partial)."""
+    scrub_git_env()
+    r = subprocess.run(["git", "-C", str(SCRATCH), "ls-tree", "-r", "-l", "-z", ref], capture_output=True,
+                       timeout=REACH_TIMEOUT)
+    if r.returncode:
+        raise OSError(f"git ls-tree {ref[:12]} failed: {r.stderr.decode('utf-8', 'replace')[:160]}")
+    blobs, total = [], 0
+    for rec in (x for x in r.stdout.split(b"\0") if x):
+        meta, _, path = rec.partition(b"\t")
+        mode, kind, sha, size = meta.split()
+        parts = path.split(b"/")
+        if kind != b"blob" or mode not in (b"100644", b"100755") or b".." in parts or b".git" in parts:
+            continue
+        if prefixes and not any(path == q or path.startswith(q + b"/") for q in prefixes):
+            continue
+        blobs.append((sha, path))
+        total += int(size)
+    if total > REACH_TIP_MAX_BYTES:
+        raise OSError(f"the tree is {total} bytes, over STACK_LAND_REACH_MAX_BYTES={REACH_TIP_MAX_BYTES}")
+    return blobs
+
+
+def reach_export(ref, dest, prefixes=()):
+    """Write the regular files of `ref` (reach_blobs) into `dest` through `git cat-file --batch`: data only, nothing of
+    a PR tree is linked or executed. OSError on a git failure; subprocess.TimeoutExpired past REACH_TIMEOUT."""
+    blobs = reach_blobs(ref, tuple(os.fsencode(q) for q in prefixes))
+    with tempfile.TemporaryFile() as out:
+        r = subprocess.run(["git", "-C", str(SCRATCH), "cat-file", "--batch"], input=b"".join(s + b"\n" for s, _ in blobs),
+                           stdout=out, stderr=subprocess.PIPE, timeout=REACH_TIMEOUT)
+        if r.returncode:
+            raise OSError(f"git cat-file of {ref[:12]} failed: {r.stderr.decode('utf-8', 'replace')[:160]}")
+        out.seek(0)
+        for sha, path in blobs:
+            head = out.readline().split()
+            if len(head) != 3 or head[0] != sha or head[1] != b"blob":
+                raise OSError(f"git cat-file answered {head!r} for {sha.decode()}")
+            data = out.read(int(head[2]))
+            out.read(1)
+            target = Path(dest) / os.fsdecode(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+
+def reach_interpreter(main):
+    """The interpreter the selector runs under: STACK_LAND_REACH_PYTHON, else python<X.Y> of main's .python-version
+    found on PATH. No fallback (main's modules refuse an older one, and a guessed interpreter is no answer): OSError,
+    so every case stays unattributed, with one named warning per process."""
+    if REACH_PYTHON:
+        return REACH_PYTHON
+    try:
+        major, minor = (Path(main) / ".python-version").read_text(encoding="utf-8").strip().split(".")[:2]
+    except (OSError, ValueError) as e:
+        raise OSError(f"main's .python-version is unreadable ({type(e).__name__})") from e
+    found = shutil.which(f"python{major}.{minor}")
+    if not found:
+        why = f"no python{major}.{minor} on PATH and STACK_LAND_REACH_PYTHON unset: every case stays unattributed"
+        if why not in REACH_WARNED:
+            REACH_WARNED.add(why)
+            print(f"WARNING: import-closure attribution disabled: {why}", file=sys.stderr)
+        raise OSError(why)
+    return found
+
+
+REACH_WARNED = set()
+
+
+def reach_git_index(work):
+    """A throwaway repository over the exported tip, so the selector's `git ls-files` lists its files. `add -f`, with the
+    attribute files neutralised, lists every exported file even when the tip's .gitignore names it. Raises OSError."""
+    scrub_git_env()
+    attrs = Path(work) / ".git" / "info" / "attributes"
+    for argv in (["init", "-q"], ["add", "-f", "-A"]):
+        r = subprocess.run(["git", "-C", work, "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null",
+                            *argv], capture_output=True, timeout=REACH_TIMEOUT)
+        if r.returncode:
+            raise OSError(f"git {argv[0]} of the exported tip failed: {r.stderr.decode('utf-8', 'replace')[:160]}")
+        if argv[0] == "init":
+            attrs.parent.mkdir(parents=True, exist_ok=True)
+            attrs.write_bytes(b"")
+
+
+def reach_run(main, work, files, tmp):
+    """The test paths main's selector picks for `files` over the exported tip `work`; raises OSError when it did not
+    answer (non-zero exit, timeout, `FULL`)."""
+    listing = Path(tmp) / "changed"
+    listing.write_bytes(b"".join(os.fsencode(f) + b"\0" for f in sorted(files)))
+    argv = [reach_interpreter(main), "-I", "-c", REACH_BOOT, main, f"{main}/{REACH_SELECTOR}", "stack",
+            "--files-from", str(listing)]
+    env = {k: os.environ[k] for k in REGEN_ENV_KEEP if k in os.environ} | {"HOME": tmp}
+    code, err = regen_exec(argv, work, env, tmp, REACH_TIMEOUT)
+    if code is None or code:
+        raise OSError("selector " + ("timed out" if code is None else f"exited {code}: {err}"))
+    lines = (regen_read(tmp, "out") or b"").split(b"\n")
+    if b"FULL" in lines:
+        raise OSError("selector answered FULL (whole suite)")
+    return {os.fsdecode(l) for l in lines if l}
+
+
+def reach_selections(st, files_by_pr):
+    """({pr: {test files its changes select}}, "") or ({}, why) over the stack tip; the temp trees are removed."""
+    tip = st.get("tip")
+    if not tip:
+        return {}, "the stack has no tip"
+    try:
+        with tempfile.TemporaryDirectory(prefix="stack-reach-") as tmp:
+            main, work, run = (str(Path(tmp) / d) for d in ("main", "tip", "run"))
+            for d in (main, work, run):
+                Path(d).mkdir()
+            reach_export("origin/main", main, REACH_MAIN_PATHS)
+            reach_export(tip, work)
+            reach_git_index(work)
+            return {pr: reach_run(main, work, fs, run) for pr, fs in files_by_pr.items()}, ""
+    except (OSError, ValueError, subprocess.SubprocessError) as e:    # ValueError: an unencodable name
+        return {}, f"import closure unreadable: {type(e).__name__}: {str(e)[:160]}"
+
+
+def tip_reach(st, files_by_pr):
+    """reach(test_file) -> ({pr: member's changed files}, why): the members whose selection holds `test_file`; the
+    selections are computed once, on first use. Unattributed ({}, why) unless EXACTLY one member reaches the test."""
+    memo = []
+
+    def reach(test):
+        if not memo:
+            memo.append(reach_selections(st, files_by_pr))
+        sel, problem = memo[0]
+        if problem or test.startswith(REACH_GUARD_DIR):
+            return {}, problem or f"{test} is a repo_tests guard, never selected by import closure"
+        hit = sorted(pr for pr, tests in sel.items() if test in tests)
+        if len(hit) == 1:
+            return {hit[0]: sorted(files_by_pr[hit[0]])}, ""
+        return {}, (f"{test} is reached by no member" if not hit else
+                    f"{test} is reached by members {', '.join('#' + str(p) for p in hit)}: ambiguous")
+    return reach
+
+
+def case_test_files(r, repo_files):
+    """The repo test files a failure case names (exact tree paths, else the ONE tree file ending `/<name>`)."""
+    named = {f.split("::")[0].split(" ")[0] for f in r["fails"]} | set(PATH_RE.findall("\n".join(r["fails"] + r["fblk"])))
+    found = set()
+    for n in (n for n in named if n.endswith(".py")):
+        cands = [n] if n in repo_files else [f for f in repo_files if f.endswith("/" + n)]
+        found |= set(cands) if len(cands) == 1 else set()
+    return found
+
+
+def reach_case(r, repo_files, reach):
+    """({pr: files}, why) for a case no member's file names: every test file it names must be reached by exactly one
+    member (reach); the first test file that is not leaves the case unattributed with that reason."""
+    who = {}
+    for t in sorted(case_test_files(r, repo_files)) if repo_files else []:
+        got, why = reach(t)
+        if not got:
+            return {}, why
+        who |= got
+    return who, ""
+
+
 def observe_run(st, concl, attempt="1"):
     """Write the observation of the completed stack run (once per stack) and act on it: clear the records its green
     jobs close, and, for a red run, open the records of its unattributed recurring failures."""
@@ -5112,7 +5290,7 @@ def observe_run(st, concl, attempt="1"):
     if any(c in FAIL_CONCLUSIONS for _, _, c in rows):
         ensure_scratch()
         files = member_files(st)
-        jobs = attributed_jobs(rows, files, stack_graph(st), tip_files(st), tip_defines(st, files))
+        jobs = attributed_jobs(rows, files, stack_graph(st), tip_files(st), tip_defines(st, files), tip_reach(st, files))
     obs = {"id": st["id"], "created": st["created"], "run_id": st.get("run_id"), "attempt": attempt, "green": green_jobs(rows),
            "sigs": failure_signatures(jobs) if concl == "failure" else []}
     clear_green_base_defects(obs)
@@ -6752,8 +6930,9 @@ def case_refusal(jobs):
         if j.get("gap") or not j["who"]:
             return f"unattributed failure: {j['name']} [{j['conclusion']}] " + (
                 j.get("gap") or "names no file a member changes")
-        if bare := [c["name"] for c in j.get("cases", []) if not c["who"] and not c["slug"]]:
-            return f"unattributed failure case(s) in {j['name']}: {', '.join(bare)} name no file a member changes"
+        if bare := [c for c in j.get("cases", []) if not c["who"] and not c["slug"]]:
+            return (f"unattributed failure case(s) in {j['name']}: {', '.join(c['name'] for c in bare)} name no file a "
+                    f"member changes" + "".join(f" [{c['why']}]" for c in bare if c.get("why")))
     return ""
 
 
@@ -6838,7 +7017,7 @@ def fetch_job_log(jid):
     return gh_api(f"repos/{REPO}/actions/jobs/{jid}/logs", "--allow-escape-sequences")[:2]
 
 
-def attributed_jobs(rows, files_by_pr, graph, repo_files, defines=None):
+def attributed_jobs(rows, files_by_pr, graph, repo_files, defines=None, reach=None):
     """[{name, conclusion, who, gap}] per failing job in `rows` that is not downstream of another failure (see
     downstream_failures; a reusable-workflow gate whose only error is `upstream failed: X ended ...` is downstream
     too, while another job fails); a job whose log cannot be read is unattributed. `repo_files`: the stack tip's file
@@ -6853,10 +7032,10 @@ def attributed_jobs(rows, files_by_pr, graph, repo_files, defines=None):
         if not lrc and len(failing) > 1 and upstream_only(text):
             continue
         res = parse_job_log(text if not lrc else "")
-        cases = attribute_cases(res, files_by_pr, repo_files, defines) if not res["gap"] else []
+        cases = attribute_cases(res, files_by_pr, repo_files, defines, reach) if not res["gap"] else []
         jobs.append({"name": name, "conclusion": concl, "gap": res["gap"], "cases": cases,
                      "first_error": first_error_line(text) if not lrc else "",
-                     "who": attribute_log(res, files_by_pr, repo_files, defines) if cases else {}})
+                     "who": attribute_log(res, files_by_pr, repo_files, defines, reach) if cases else {}})
     return jobs
 
 
@@ -6958,13 +7137,14 @@ def pathless_test_file(header, fails, members, defines=None):
     return next(iter(paths)) if len(paths) == 1 else None
 
 
-def attribute_cases(res, files_by_pr, repo_files=None, defines=None):
+def attribute_cases(res, files_by_pr, repo_files=None, defines=None, reach=None):
     """[{name, who, slug}] one per failed case, each attributed ON ITS OWN evidence: `who` = members whose changed
     files the case names (attribute(), lint_who for a lint line); `slug` = members owning the guard the case names
     (slug_hits), looked up only when `who` is empty. A case with neither is a case nobody owns. `repo_files`: the
     paths lint lines resolve against (default the members' changed files only; production passes the tip's tree,
     an empty set resolves nothing). A block naming no file at all is resolved by pathless_test_file (`defines`: see
-    there) and attributed to the members changing that one file."""
+    there) and attributed to the members changing that one file. A case still unowned goes to `reach` (tip_reach, #279:
+    the member whose changed modules the failing test imports); `why` says why that left it unowned."""
     repo = set().union(*files_by_pr.values()) if repo_files is None else repo_files
     members = set().union(*files_by_pr.values()) if files_by_pr else set()
     out = []
@@ -6974,15 +7154,18 @@ def attribute_cases(res, files_by_pr, repo_files=None, defines=None):
         if not who and "lint" not in r and r["fblk"] and not r["fails"] and (
                 f := pathless_test_file(r["fblk"][0], res["fails"], members, defines)):
             who = {pr: [f] for pr, fs in files_by_pr.items() if f in fs}
+        why = ""
+        if not who and reach is not None and "lint" not in r:
+            who, why = reach_case(r, repo_files, reach)
         slug = {} if who else slug_hits({**r, "cases": [name]}, files_by_pr)
-        out.append({"name": name, "who": who, "slug": slug})
+        out.append({"name": name, "who": who, "slug": slug, "why": why})
     return out
 
 
-def attribute_log(res, files_by_pr, repo_files=None, defines=None):
+def attribute_log(res, files_by_pr, repo_files=None, defines=None, reach=None):
     """{pr: files} over every case of the log (exact and guard-id hits together)."""
     who = {}
-    for c in attribute_cases(res, files_by_pr, repo_files, defines):
+    for c in attribute_cases(res, files_by_pr, repo_files, defines, reach):
         for pr, fl in {**c["slug"], **c["who"]}.items():
             who[pr] = sorted(set(who.get(pr, [])) | set(fl))
     return who
@@ -7116,7 +7299,7 @@ def attribute_red_stack(st):
         print("partial land pending: the run's jobs could not be read (transient: no verdict recorded)")
         die("partial land refused: the run's jobs could not be read")
     graph = stack_graph(st)
-    jobs = attributed_jobs(rows, files, graph, tip_files(st), tip_defines(st, files))
+    jobs = attributed_jobs(rows, files, graph, tip_files(st), tip_defines(st, files), tip_reach(st, files))
     roots = failed_roots(rows, graph) if graph is not None else set()
     for j in jobs:
         j["failed_root"] = graph is not None and job_key(j["name"], graph) in roots
