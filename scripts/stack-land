@@ -4609,9 +4609,22 @@ def new_stack_state(steps, bases, on, flags):
             **({"targeted_skipped": TARGETED_SKIP[0]} if TARGETED_SKIP[0] else {})}
 
 
+# A lane-abort marker older than this no longer steers the lane: it is evidence about a build cycles ago (#294).
+LANE_ABORT_TTL_S = env_int("STACK_LAND_LANE_ABORT_TTL_S", 3600)
+
+
 def lane_abort_marker():
     """<state>/.lane-infra-abort: the lane ("ours" | "hosted") whose last build aborted for infrastructure (#294)."""
     return STATE / ".lane-infra-abort"
+
+
+def note_lane_abort(ours):
+    """Write the marker atomically (tmp + os.replace): a reader never sees a half-written lane."""
+    marker = lane_abort_marker()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    tmp = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
+    tmp.write_text("ours" if ours else "hosted", encoding="utf-8")
+    os.replace(tmp, marker)
 
 
 def take_aborted_lane(consume=True):
@@ -4620,28 +4633,30 @@ def take_aborted_lane(consume=True):
     the aborts go on (#294)."""
     marker = lane_abort_marker()
     try:
+        fresh = time.time() - marker.stat().st_mtime <= LANE_ABORT_TTL_S
         text = marker.read_text(encoding="utf-8").strip()
-        if consume:
-            marker.unlink()
+        if consume or not fresh:
+            marker.unlink()                       # a stale marker is dropped even by a peek: it steers nothing
     except FileNotFoundError:
         return None
-    return {"ours": True, "hosted": False}.get(text)
+    return {"ours": True, "hosted": False}.get(text) if fresh else None
 
 
-def plan_preferring_other_lane(nums, mx, refused, inflight, seen, preview=False):
+def plan_preferring_other_lane(nums, mx, refused, inflight, seen, preview=False, peek=False):
     """plan_prs, but after an infrastructure abort of lane L the other lane is tried first (#294): LANE is seeded
     with it, so its eligible candidates are planned and L's deferred. With none eligible there, the plan is redone
     with the oldest-candidate rule, so no lane is ever left empty on a free slot. `preview` (cmd_plan): the marker
-    is only read, the preference is named in one `lane:` line, and plan_prs reports as a plan does."""
+    is only read, the preference is named in one `lane:` line once it plans, and plan_prs reports as a plan does.
+    `peek` (a --dry-run build): the marker is only read, so a dry run never takes the real build's preference."""
     LANE.clear()
-    aborted = take_aborted_lane(consume=not preview)
+    aborted = take_aborted_lane(consume=not (preview or peek))
     if aborted is not None:
         LANE.append(not aborted)
-        if preview:
-            lanes = ("hosted", "ours") if aborted else ("ours", "hosted")
-            print(f"lane: {lanes[0]} ({lanes[1]} aborted on infra last cycle)")
         ok, stop = plan_prs(nums, mx, refused, inflight, seen, report=preview, lanes=True)
         if ok:
+            if preview:
+                lanes = ("hosted", "ours") if aborted else ("ours", "hosted")
+                print(f"lane: {lanes[0]} ({lanes[1]} aborted on infra last cycle)")
             return ok, stop
         LANE.clear()
         refused.clear()
@@ -4654,9 +4669,8 @@ def prechecks_noting_lane_abort(ok, dry, precheck, targeted):
     try:
         return prebuild_prechecks(ok, dry, precheck, targeted)
     except SystemExit as e:
-        if e.code == INFRA_RC and LANE:
-            lane_abort_marker().parent.mkdir(parents=True, exist_ok=True)
-            lane_abort_marker().write_text("ours" if LANE[0] else "hosted", encoding="utf-8")
+        if e.code == INFRA_RC and LANE and not dry:
+            note_lane_abort(LANE[0])              # a dry run's abort steers no real build
         raise
 
 
@@ -4664,7 +4678,7 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=(
     refused, seen = [], []
     nums = admit_fix_only(nums, dry)        # first: no pre-check time is spent on a build a base defect refuses
     OURS_MEMO.clear()
-    ok, stop = plan_preferring_other_lane(nums, mx, refused, inflight, seen)
+    ok, stop = plan_preferring_other_lane(nums, mx, refused, inflight, seen, peek=dry)
     if not ok:
         report_not_considered(nums, seen, mx)
         for n, why in refused:
