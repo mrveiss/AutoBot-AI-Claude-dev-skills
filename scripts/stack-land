@@ -1633,7 +1633,9 @@ def plan_prs(nums, mx, refused=None, inflight=(), seen=None, report=True, lanes=
         if seen is not None:
             seen.append(n)
         f = pr_facts(n)
-        if f.get("isCrossRepository"):   # #295: never sets the lane, never packed, never a push-then-fail at dispatch
+        if f.get("isCrossRepository") and not pc().fork_approved(n, f["headRefOid"]):
+            # #295: an unapproved fork (or one whose head moved off its approved sha) never sets the lane, is never
+            # packed, never a push-then-fail at dispatch. An approved one (#299) is a normal candidate: hosted lane.
             print(f"fork-head #{n} skipped: needs mirror procedure (#295)")
             continue
         why = check_pr(n, f)
@@ -2044,6 +2046,8 @@ def stack_ours_why(nums):
     owner: an open owner decision recorded in #150."""
     owner = REPO.split("/")[0].lower()
     for n in nums:
+        if pr_facts(n).get("isCrossRepository"):
+            return False, f"#{n} is an external (fork) PR: hosted lane only (L3.8)", False
         logins, why, transient = pr_logins_why(n, owner)
         if why:
             return False, why, transient
@@ -2846,6 +2850,7 @@ def end_stack(st):
         if evidence_pending(st):
             print(f"evidence kept: pre-check failed; removed by the age sweep after {EVIDENCE_TTL_DAYS} days")
         return []
+    mirror_cleanup_members(st)
     st["ended"] = True       # persisted by retire_evidence when something is pending: that is all a retry needs
     return retire_evidence(st)
 
@@ -4620,18 +4625,53 @@ def dispatch_metadata(prs, dry, done=None):
     bad = []
     for n, head in prs:
         f = pr_facts(n)
-        if f.get("isCrossRepository"):
-            bad.append(f"#{n} is a fork head: its metadata checks need the coordinator's mirror branch")
-        elif dry:
+        ref = metadata_ref(n, head, f, dry, bad)
+        if not ref:
+            continue
+        if dry:
             print(f"DRY-RUN: would ensure `{SLOT_LABEL}` on #{n} and dispatch {', '.join(METADATA_WORKFLOWS)} @ "
-                  f"{f['headRefName']} ({head[:9]})")
+                  f"{ref} ({head[:9]})")
         else:
-            bad += dispatch_member_metadata(n, head, f, done)
+            bad += dispatch_member_metadata(n, head, f, done, ref)
     return bad
 
 
-def dispatch_member_metadata(n, head, f, done=None):
-    """Ensure `land-next` on PR n, then dispatch both metadata workflows at its head branch. Returns problems."""
+def metadata_ref(n, head, f, dry, bad):
+    """The ref PR n's metadata workflows dispatch at: its head branch, or for an approved fork head pr-coordinator's
+    `ci/pr-<n>` mirror (#299; `mirror_fork_head` is reused, never copied; it mirrors the SAME sha so the check runs
+    attach to the PR's head). "" (a problem appended to `bad`) for a fork without an approval at this exact head."""
+    if not f.get("isCrossRepository"):
+        return f["headRefName"]
+    if not pc().fork_approved(n, head):
+        bad.append(f"#{n} is a fork head without a recorded approval at {head[:9]}: no mirror, no dispatch")
+        return ""
+    log, attention = [], []
+    if dry:
+        return f"{pc().MIRROR_PREFIX}{n}"
+    ref = pc().mirror_fork_head(n, dict(f, headRefOid=head), {}, log, attention)
+    print("\n".join(log))
+    if not ref:
+        bad.append(f"#{n} fork head mirror failed: {attention[0].get('kind', 'unknown') if attention else 'see log'}")
+    return ref
+
+
+def mirror_cleanup_members(st):
+    """A stack's end of life: delete the `ci/pr-<n>` mirrors of its fork members (#299, pr-coordinator's
+    mirror_cleanup restricted to them; a later build re-creates what a still-open PR needs). Never raises."""
+    try:
+        forks = {s["pr"] for s in st.get("prs", []) if pr_facts(s["pr"]).get("isCrossRepository")}
+        log = []
+        if forks:
+            pc().mirror_cleanup([], set(), log, only=forks)
+            print("\n".join(log))
+    except (Exception, SystemExit) as e:
+        print(f"WARNING: fork mirror cleanup skipped: {e}", file=sys.stderr)
+
+
+def dispatch_member_metadata(n, head, f, done=None, ref=None):
+    """Ensure `land-next` on PR n, then dispatch both metadata workflows at `ref` (default its head branch; an
+    approved fork's mirror ref, #299). Returns problems."""
+    ref = ref or f["headRefName"]
     if SLOT_LABEL not in [l["name"] for l in f.get("labels") or []]:
         rc, _, err = pc().sh_rc("gh", "pr", "edit", str(n), "--repo", REPO, "--add-label", SLOT_LABEL)
         if rc:
@@ -4644,9 +4684,9 @@ def dispatch_member_metadata(n, head, f, done=None):
     bad = []
     for wf in METADATA_WORKFLOWS:
         rc, _, err = gh_api(f"repos/{REPO}/actions/workflows/{wf}/dispatches", "-X", "POST",
-                            "-f", f"ref={f['headRefName']}", "-f", f"inputs[pr_number]={n}",
+                            "-f", f"ref={ref}", "-f", f"inputs[pr_number]={n}",
                             "-f", f"inputs[head_sha]={head}", "-f", f"inputs[base_sha]={base}")
-        print(f"#{n} dispatched {wf} @ {f['headRefName']} ({head[:9]})" if not rc
+        print(f"#{n} dispatched {wf} @ {ref} ({head[:9]})" if not rc
               else f"#{n} dispatch {wf} FAILED: {err[:120]}")
         bad += [f"#{n} {wf} dispatch failed"] if rc else []
         if done is not None and not rc:

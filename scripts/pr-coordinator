@@ -1633,13 +1633,16 @@ def mirror_keep_heads(prs, slots):
     return {(REPO, f"{MIRROR_PREFIX}{p['number']}") for p in prs if p["number"] in slots and p.get("isCrossRepository")}
 
 
-def mirror_cleanup(prs, slots, log, seen=None):
-    """Delete ci/pr-<n> mirrors whose PR is gone, holds no slot, or whose head moved (they are refs we created)."""
+def mirror_cleanup(prs, slots, log, seen=None, only=None):
+    """Delete ci/pr-<n> mirrors whose PR is gone, holds no slot, or whose head moved (they are refs we created).
+    `only` (a set of PR numbers): touch just those PRs' mirrors (stack-land ends a stack without touching the rest)."""
     want = {f"{MIRROR_PREFIX}{p['number']}": p["headRefOid"] for p in prs if p["number"] in slots and p.get("isCrossRepository")}
     out = sh("gh", "api", f"repos/{REPO}/git/matching-refs/heads/{MIRROR_PREFIX}", "--jq", '.[]|"\\(.ref) \\(.object.sha)"')
     for line in out.splitlines():
         ref, _, sha = line.partition(" ")
         short = ref.removeprefix("refs/heads/")
+        if only is not None and short.removeprefix(MIRROR_PREFIX) not in {str(x) for x in only}:
+            continue
         if short.startswith(MIRROR_PREFIX) and want.get(short) != sha:
             log.append(f"delete mirror {short}")
             if not DRY:

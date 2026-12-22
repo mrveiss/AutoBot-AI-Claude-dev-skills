@@ -149,9 +149,35 @@ class BuildMetadata(unittest.TestCase):
         SL.dispatch_metadata([(7, "h" * 40)], True)
         self.assertEqual(self.calls, [])
 
+    def test_approved_fork_dispatches_at_the_mirror_ref_via_pr_coordinators_mirror(self):
+        """#299: the approved fork head is mirrored by pr-coordinator's own mirror_fork_head (not a copy)."""
+        mirrored = []
+        def mirror(s, n, p, seen, log, att):
+            mirrored.append((n, p["headRefOid"]))
+            return f"ci/pr-{n}"
+        SL._PC[:] = [type("PC", (), {"sh_rc": lambda s, *a, **kw: (0, "", ""), "MIRROR_PREFIX": "ci/pr-",
+                                     "fork_approved": lambda s, n, h: h == "h" * 40, "mirror_fork_head": mirror})()]
+        self.facts = dict(FACTS, isCrossRepository=True, labels=[])
+        self.assertEqual(SL.dispatch_metadata([(7, "h" * 40)], False), [])
+        self.assertEqual(mirrored, [(7, "h" * 40)])
+        flat = [" ".join(c) for c in self.calls]
+        for wf in SL.METADATA_WORKFLOWS:
+            self.assertIn("ref=ci/pr-7", next(c for c in flat if f"{wf}/dispatches" in c))
+        self.assertTrue(SL.dispatch_metadata([(7, "m" * 40)], False))          # head moved: approval void, no mirror
+        self.assertEqual(mirrored, [(7, "h" * 40)])
+
+    def test_end_of_stack_cleans_only_its_fork_members_mirrors(self):
+        got = []
+        SL._PC[:] = [type("PC", (), {"mirror_cleanup": lambda s, prs, slots, log, seen=None, only=None: got.append(only)})()]
+        self.facts = dict(FACTS, isCrossRepository=True)
+        SL.mirror_cleanup_members({"prs": [{"pr": 7}]})
+        self.assertEqual(got, [{7}])
+
     def test_fork_head_and_failed_dispatch_are_reported(self):
         self.facts = dict(FACTS, isCrossRepository=True)
+        SL._PC[:] = [type("PC", (), {"sh_rc": lambda s, *a, **kw: (0, "", ""), "fork_approved": lambda s, n, h: False})()]
         self.assertIn("fork head", SL.dispatch_metadata([(7, "h" * 40)], False)[0])
+        self.assertFalse(any("dispatches" in " ".join(c) for c in self.calls))
         self.facts = dict(FACTS)
         SL.gh_api = lambda path, *x: (1, "", "boom")
         self.assertTrue(SL.dispatch_metadata([(7, "h" * 40)], False))
