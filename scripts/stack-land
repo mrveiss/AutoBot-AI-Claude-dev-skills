@@ -4467,6 +4467,17 @@ def streak_markers(n):
     return [legacy] + sorted(STATE.glob(f".inconclusive-{n}-*"))
 
 
+def clear_markers(n, keep=None):
+    """Unlink every streak marker of PR n but `keep`. One that fails is named on stderr and the rest still clear."""
+    for old in streak_markers(n):
+        if old == keep:
+            continue
+        try:
+            old.unlink(missing_ok=True)
+        except OSError as e:
+            print(f"WARNING #{n}: streak marker {old.name} not removed ({e.__class__.__name__})", file=sys.stderr)
+
+
 def inconclusive_streak(n, v, head=""):
     """Consecutive inconclusive pre-checks of PR n AT ONE HEAD, counted in <state>/.inconclusive-<n>-<head> (#291, #293):
     a new head starts from zero (the old head's marker and the legacy per-PR one are dropped), reset by a pass or a
@@ -4475,9 +4486,7 @@ def inconclusive_streak(n, v, head=""):
     try:
         if v.startswith("inconclusive"):
             STATE.mkdir(parents=True, exist_ok=True)
-            for old in streak_markers(n):
-                if old != marker:
-                    old.unlink(missing_ok=True)
+            clear_markers(n, keep=marker)
             try:
                 c = int(marker.read_text(encoding="utf-8")) + 1
             except (OSError, ValueError):
@@ -4487,8 +4496,7 @@ def inconclusive_streak(n, v, head=""):
                 print(f"ESCALATE #{n}: its targeted pre-check timed out {c} builds in a row ({v}); a human looks")
             return c
         if v == "pass" or v.startswith("fail"):
-            for old in streak_markers(n):
-                old.unlink(missing_ok=True)
+            clear_markers(n)
     except OSError as e:     # only the escalation is lost: the verdict itself stands
         print(f"WARNING #{n}: the inconclusive counter was not kept ({e.__class__.__name__})", file=sys.stderr)
     return 0
