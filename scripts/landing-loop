@@ -16,6 +16,8 @@ What the loop decides comes from stack-land's EXIT CODE, never from refusal text
   a build whose text says "PRECHECK FAILED (sidepiece setup): <reason>" with a host-configuration reason (a host-only
   name: no-container-runtime, flock-missing, python3-missing): ONE `escalate` event per reason, then one probe
   build every LANDING_LOOP_SETUP_RETRY s (default 3600); a successful build clears the block (#281)
+  a build (its pre-check runs ~15 min) runs in a background thread; while it runs the loop keeps ticking every
+  LANDING_LOOP_SLEEP s, so a finished stack run is landed or partial-landed within one poll interval (#289)
   any other non-zero is a verdict about the stack -> done marker; its PRs are rebuilt by the next fill
 Two refusals still read stack-land's own printed hint, because the hint IS the instruction: `--land ID --without N,M`
 (a green stack with a member gone ineligible) and `refused by gate main-moved` (retire the stack so it is rebuilt).
@@ -46,7 +48,7 @@ Environment (nothing about a host or an account lives in this repo; a systemd un
   LANDING_LOOP_LAND_TIMEOUT / LANDING_LOOP_GH_TIMEOUT   seconds a stack-land / a gh or retire call may run (default
                               10800 / 120); a timeout is rc 76 (retried), never a verdict
 """
-import json, os, re, signal, subprocess, sys, time, traceback
+import json, os, re, signal, subprocess, sys, threading, time, traceback
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -394,8 +396,29 @@ class Loop:
         if not cands:
             return self.emit("EVENT idle: no candidates")
         name = f"build-auto-{time.strftime('%H%M%S')}.log"
-        rc, out = self.ops.build(["--precheck-targeted", *map(str, cands)], name)
+        rc, out = self.run_build(["--precheck-targeted", *map(str, cands)], name)
         self.report_build("built", "build-failed", rc, out, f" log={self.ops.build_log(name)}")
+
+    def run_build(self, args, name):
+        """ops.build in a background thread; the tick keeps polling every LANDING_LOOP_SLEEP s until it returns, so a
+        long pre-check never delays landing a finished stack (#289). A build crash is re-raised here."""
+        box = {}
+
+        def work():
+            try:
+                box["result"] = self.ops.build(args, name)
+            except BaseException as e:
+                box["error"] = e
+        worker = threading.Thread(target=work, name="landing-loop-build", daemon=True)
+        worker.start()
+        worker.join(self.cfg.sleep)
+        while worker.is_alive():
+            if not self.quota_held():
+                self.tick()
+            worker.join(self.cfg.sleep)
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
 
     def note_setup(self, out, tail):
         """True when the build was refused for a host-configuration reason: escalate each new reason once."""
@@ -445,7 +468,7 @@ class Loop:
                 continue
             if self.dep_in_flight(int(pr)):
                 return
-            rc, out = self.ops.build([pr], f"build-dep-{pr}.log")
+            rc, out = self.run_build([pr], f"build-dep-{pr}.log")
             return self.report_build("dep-built", "dep-build-refused", rc, out, f" #{pr}")
 
     def once(self):
