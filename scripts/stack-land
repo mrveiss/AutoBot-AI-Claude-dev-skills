@@ -54,7 +54,7 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 (STATE/_scratch/repo, objects copied from the main checkout at clone time, #193); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
-import argparse, concurrent.futures, datetime, fcntl, hashlib, importlib.machinery, importlib.util, json, os, re, shlex
+import argparse, concurrent.futures, datetime, fcntl, getpass, hashlib, importlib.machinery, importlib.util, json, os, re, shlex
 import shutil, signal, stat, subprocess, sys, tempfile, threading, time, uuid
 import traceback, urllib.parse
 from pathlib import Path
@@ -4601,7 +4601,7 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=(
     ensure_scratch()
     base = git("rev-parse", "origin/main")[1]
     base_tree = git("rev-parse", "origin/main^{tree}")[1]
-    refuse_base_defect(base, dry)
+    refuse_base_defect([n for n, _ in ok], dry)
     diff_base = base   # ci.yml requires base_sha on main: a chained run diffs the parent's changes AND its own
     if on:
         base, base_tree = chained_base(on)
@@ -4898,29 +4898,77 @@ def base_defect_records():
     return out
 
 
-def open_base_defects(base):
-    """The records still open at the base tip `base`. All clear (are deleted) once main's CI at `base` is proven green
-    (main_ci_why: the existing base CI lookup), which means the job is green there."""
+FIX_LINE_RE = re.compile(r"^Fixes-base-defect:\s*([0-9a-f]{12})\s*$", re.M)
+
+
+def sig_id(sig):
+    """The id of a signature, as it names its record file and the `Fixes-base-defect:` line."""
+    return base_defect_path(sig).name.removeprefix(".base-defect-")
+
+
+def declared_fixes(prs):
+    """{pr: {sig id}} of the `Fixes-base-defect: <sig-id>` lines in the bodies of PRs `prs`."""
+    out = {}
+    for n in prs:
+        rc, body, _ = gh_api(f"repos/{REPO}/pulls/{n}", "--jq", ".body // empty")
+        out[n] = set(FIX_LINE_RE.findall(body if not rc else ""))
+    return out
+
+
+def base_defect_refusal(recs, prs):
+    """"" when `prs` is a fix stack: it holds a PR declaring an open record's id and NOTHING else. Else why not: no
+    declared fix, or the members it rejected (a fix stack admits only the declared fix PRs)."""
+    ids = {p.name.removeprefix(".base-defect-") for p, _ in recs}
+    decl = declared_fixes(prs)
+    fixes = [n for n in prs if decl[n] & ids]
+    if fixes and len(fixes) == len(prs):
+        return ""
+    head = "; ".join(f"`{r['signature']}` id {p.name.removeprefix('.base-defect-')} "
+                     f"(runs {', '.join(str(x['run_id']) for x in r['runs'])})" for p, r in recs)
+    how = ("Build a fix stack: member PR(s) whose body has the line `Fixes-base-defect: <id>`, and no other member. "
+           "It clears when a stack run shows that job green, or by hand (human only): "
+           "stack-land --clear-base-defect <id> --reason TEXT")
+    if fixes:
+        return (f"base defect open: {head}. A fix stack admits only the declared fix PR(s) "
+                f"{['#%d' % n for n in fixes]}; rejected members: {['#%d' % n for n in prs if n not in fixes]}")
+    return f"base defect open: {head}. {how}"
+
+
+def refuse_base_defect(prs, dry=False):
+    """While a base-defect record is open --build admits only a FIX stack (base_defect_refusal). --dry-run only
+    reports the refusal."""
     recs = base_defect_records()
-    if not recs or main_ci_why(base):
-        return recs
-    for p, rec in recs:
-        p.unlink(missing_ok=True)
-        print(f"base defect cleared (green on base {base[:9]}): {rec.get('signature')}")
-    return []
-
-
-def refuse_base_defect(base, dry=False):
-    """--build refuses a new stack while a base-defect record is open: the failure is on main, so a stack only repeats
-    it. The message names each signature and the run ids that saw it. --dry-run only reports it."""
-    open_ = open_base_defects(base)
-    if not open_:
+    if not recs or not (msg := base_defect_refusal(recs, list(prs))):
         return
-    body = "; ".join(f"`{r['signature']}` (runs {', '.join(str(x['run_id']) for x in r['runs'])})" for _, r in open_)
-    msg = f"base defect open, fix it on main first (green on main's tip clears it): {body}"
     if not dry:
         die(f"build refused: {msg}")
     print(f"DRY-RUN: would be refused: {msg}")
+
+
+def clear_green_base_defects(rows):
+    """Clear every open record whose job is green in a completed stack run: `rows` are run_jobs rows, and the job
+    must have a row with its OWN conclusion `success` and no failing row of that name."""
+    for p, rec in base_defect_records():
+        job = rec["signature"].split(" :: ", 1)[0]
+        concl = [c for _, n, c in rows if n == job]
+        if concl and all(c == "success" for c in concl):
+            p.unlink(missing_ok=True)
+            print(f"base defect cleared (job `{job}` green in a stack run): {rec['signature']}")
+
+
+def cmd_clear_base_defect(sid, reason):
+    """`--clear-base-defect ID --reason TEXT`, HUMAN ONLY (no script or function calls it: pinned by a test): delete
+    record ID by hand and log who ($USER), when (UTC) and why."""
+    if not (reason or "").strip():
+        die("--clear-base-defect needs --reason TEXT: the clear is logged with who, when and why")
+    for p, rec in base_defect_records():
+        if p.name == BASE_DEFECT_FILE.format(sid):
+            p.unlink(missing_ok=True)
+            when = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            print(f"base defect {sid} cleared by {getpass.getuser()} at {when}: {reason.strip()} "
+                  f"(signature {rec['signature']})")
+            return 0
+    die(f"no open base defect with id {sid}")
 
 
 def vet_new_stack(st, dry):
@@ -5139,6 +5187,8 @@ def cmd_status(sid):
         print(untested_line(untested_since()))
     if concl == "success":
         clear_untested(st)
+    if status == "completed" and base_defect_records():
+        clear_green_base_defects(run_jobs(st) or [])
     retire_on_status(sid, status, concl)
     if concl and concl != "success":
         print("RED: the tool only reports; the coordinator decides whom to drop. PR footprints:")
@@ -5151,23 +5201,11 @@ def live_main():
     return gh_api(f"repos/{REPO}/git/ref/heads/main", "--jq", ".object.sha")[1]
 
 
-def required_only_verdict(st, concl):
-    """The verdict of a finished stack run that is not green (#300): only the base's required checks decide. Dies when
-    one is not green at the tip; else reports the red non-required jobs, which block no member."""
-    if bad := context_problems(st["tip"]):
-        die(f"refused by gate stack-run: run is completed/{concl}; required checks not green at tip "
-            f"{st['tip'][:9]}: {', '.join(bad)}")
-    for j in failing_jobs(st["run_id"]):
-        print(f"notice: non-required job red, blocks no member: {j}", file=sys.stderr)
-
-
 def land_preconditions(st):
     status, concl, sha, _ = run_info(st)
-    if (status, sha) != ("completed", st["tip"]):
+    if (status, concl, sha) != ("completed", "success", st["tip"]):
         die(f"refused by gate stack-run: run is {status}/{concl} at {sha[:9]}, "
             f"need completed/success at tip {st['tip'][:9]}")
-    if concl != "success":
-        required_only_verdict(st, concl)
     return member_gates(st, green=True)
 
 
@@ -6830,6 +6868,7 @@ def attribute_red_stack(st):
     roots = failed_roots(rows, graph) if graph is not None else set()
     for j in jobs:
         j["failed_root"] = graph is not None and job_key(j["name"], graph) in roots
+    clear_green_base_defects(rows)
     if jobs and all(j["conclusion"] in CULPRIT_CONCLUSIONS for j in jobs):
         note_base_defects(st, jobs)
     why, culprits, landable = partial_plan([s["pr"] for s in st["prs"]], files, jobs, st.get("landed", []),
@@ -7498,6 +7537,9 @@ def build_parser():
     g.add_argument("--build", action="store_true")
     g.add_argument("--status", metavar="ID")
     g.add_argument("--land", metavar="ID")
+    g.add_argument("--clear-base-defect", metavar="SIG_ID", help="delete base-defect record SIG_ID by hand; needs "
+                   "--reason TEXT, logged with who cleared it (#300)")
+    ap.add_argument("--reason", metavar="TEXT", help="with --clear-base-defect: why the record is cleared")
     ap.add_argument("--partial", action="store_true", help=PARTIAL_HELP)
     ap.add_argument("--without", metavar="N[,M]", help="with --land ID on a GREEN stack: land every other member, "
                     "ejecting the named ones. Each must fail a per-member land gate (head-moved, pr-checks, "
@@ -7616,6 +7658,8 @@ def take_lock(a):
 
 
 def dispatch(ap, a):
+    if a.clear_base_defect:
+        return cmd_clear_base_defect(a.clear_base_defect, a.reason)
     if not (a.plan or a.build or a.status or a.land or a.split or a.precheck_only or a.precheck_targeted):
         ap.error("one of --plan --build --status --land --split --precheck-only --precheck-targeted is required")
     check_land_flags(a)
