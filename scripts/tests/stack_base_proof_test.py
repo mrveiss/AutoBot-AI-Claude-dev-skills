@@ -93,7 +93,7 @@ class BaseProof(unittest.TestCase):
         self.put(red)
         plan = ("every member is a culprit", [7], [], {}, [])
         with mock.patch.object(SL, "untested_since", return_value=""), mock.patch.object(SL, "save"), \
-                mock.patch.object(SL, "refuse_partial_landed"), \
+                mock.patch.object(SL, "refuse_partial_landed"), mock.patch.object(SL, "refuse_unattributed_signal"), \
                 mock.patch.object(SL, "run_info", side_effect=lambda s: GREEN if s["id"] == "v1" else RED), \
                 mock.patch.object(SL, "attribute_red_stack", return_value=plan) as attribute:
             with self.assertRaises(SystemExit):
