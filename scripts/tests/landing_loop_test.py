@@ -26,6 +26,10 @@ class FakeOps:
         self.land_results, self.partial_results, self.states, self.build_results = {}, {}, {}, []
         self.calls, self.prs, self.pr_states, self.retired = [], [], {}, []
         self.retire_ok = True
+        self.failed = {}
+
+    def failed_jobs(self, run):
+        return self.failed.get(run, [])
 
     def run_state(self, run):
         return self.states.get(run, "in_progress null")
@@ -62,7 +66,9 @@ class LoopBase(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name)
         self.cfg = LOOP.Config({"STACK_LAND_STATE": str(self.state), "LANDING_LOOP_CHECKOUT": self.tmp.name,
-                                "LANDING_LOOP_REPO": "o/r"})
+                                "LANDING_LOOP_REPO": "o/r",
+                                "LANDING_LOOP_ORDER_FILE": str(self.state / "order.json")})
+        (self.state / "order.json").write_text("[]", encoding="utf-8")
         self.ops, self.events = FakeOps(), []
         self.loop = LOOP.Loop(self.cfg, self.ops, self.events.append)
 
@@ -522,6 +528,87 @@ class Dependabot(LoopBase):
         self.ops.pr_state = lambda n: None
         self.loop.dep_fill()
         self.assertEqual(self.ops.calls, [])
+
+
+class FailedJobs(LoopBase):
+    def tick_with(self, jobs, run=11):
+        self.ops.failed[run] = jobs
+        self.loop.tick()
+        return [e for e in self.events if "job-failed" in e]
+
+    def test_a_newly_failed_job_is_reported_once_across_ticks(self):
+        self.stack("20261221-1000")
+        self.assertEqual(len(self.tick_with(["lint"])), 1)
+        self.assertEqual(len(self.tick_with(["lint"])), 1)
+        self.assertEqual(len(self.tick_with(["lint", "unit"])), 2)
+        self.assertIn("run=11: unit", self.events[-1])
+
+    def test_a_new_loop_reads_the_seen_set_from_the_state_dir(self):
+        self.stack("20261221-1000")
+        self.tick_with(["lint"])
+        again = LOOP.Loop(self.cfg, self.ops, self.events.append)
+        again.tick()
+        self.assertEqual(len([e for e in self.events if "job-failed" in e]), 1)
+
+    def test_the_same_job_in_another_run_is_reported_again(self):
+        self.stack("20261221-1000", run=11)
+        self.stack("20261221-1100", run=12)
+        self.ops.failed = {11: ["lint"], 12: ["lint"]}
+        self.loop.tick()
+        self.assertEqual(len([e for e in self.events if "job-failed" in e]), 2)
+
+    def test_an_unreadable_run_reports_nothing_and_is_asked_again(self):
+        self.stack("20261221-1000")
+        self.ops.failed[11] = None
+        self.loop.tick()
+        self.assertEqual(self.events, [])
+        self.assertEqual(len(self.tick_with(["lint"])), 1)
+
+    def test_the_seen_set_is_written_atomically(self):
+        self.stack("20261221-1000")
+        with mock.patch.object(LOOP.os, "replace", wraps=os.replace) as rep:
+            self.tick_with(["lint"])
+        self.assertEqual(rep.call_count, 1)
+        self.assertFalse(list(self.state.glob("*.tmp")))
+        self.assertEqual(json.loads((self.state / ".failed-seen-11.json").read_text(encoding="utf-8")), ["lint"])
+
+
+class OrderFile(LoopBase):
+    def prs(self, *nums):
+        self.ops.prs = [{"number": n, "isDraft": False, "author": {"login": "a"}, "mergeable": "MERGEABLE"}
+                        for n in nums]
+        self.ops.build_results = [(0, "dispatched")]
+
+    def built(self):
+        return [int(a) for a in self.ops.calls[0][2:]]
+
+    def test_listed_prs_come_first_in_file_order_then_the_rest_by_number(self):
+        self.prs(2, 3, 5, 7, 9)
+        (self.state / "order.json").write_text("[9, 5, 99, 3]", encoding="utf-8")
+        self.loop.fill()
+        self.assertEqual(self.built(), [9, 5, 3, 2, 7])
+
+    def test_a_missing_file_warns_once_and_builds_by_number(self):
+        self.prs(5, 3)
+        (self.state / "order.json").unlink()
+        self.loop.fill()
+        self.assertEqual(self.built(), [3, 5])
+        self.assertEqual(len([e for e in self.events if "order-file-unreadable" in e]), 1)
+        self.ops.calls.clear()
+        self.ops.build_results = [(0, "dispatched")]
+        self.loop.fill()
+        self.assertEqual(len([e for e in self.events if "order-file-unreadable" in e]), 1)
+
+    def test_an_invalid_file_warns_by_name_and_builds_by_number(self):
+        self.prs(5, 3)
+        (self.state / "order.json").write_text('{"a": 1}', encoding="utf-8")
+        self.loop.fill()
+        self.assertEqual(self.built(), [3, 5])
+        self.assertTrue(any("order-file-unreadable order.json" in e for e in self.events))
+
+    def test_the_default_file_is_the_one_pr_coordinator_reads(self):
+        cfg = LOOP.Config({"STACK_LAND_STATE": "/s", "LANDING_LOOP_REPO": "o/r"})
+        self.assertEqual(cfg.order_file, Path.home() / ".claude/state/pr-coordinator/order.json")
 
 
 class Contract(unittest.TestCase):
