@@ -3,7 +3,7 @@
 one record serves a signature; a green job in a newer completed stack run (ci.yml or satellite), or a reasoned human
 clear, closes it. A red job of any kind refuses the land (red CI never merges)."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
-import contextlib, importlib.machinery, importlib.util, io, tempfile, unittest
+import contextlib, importlib.machinery, importlib.util, io, json, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -44,7 +44,7 @@ class Base(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def observe(self, sid, prs, run_id, created, jobs=(), concl="failure", green=()):
+    def observe(self, sid, prs, run_id, created, jobs=(), concl="failure", green=(), attempt="1"):
         """Save stack `sid` and observe its completed run: `jobs` fail, jobs named in `green` succeed."""
         st = stack(sid, prs, run_id, created)
         SL.save(st)
@@ -53,7 +53,7 @@ class Base(unittest.TestCase):
         with mock.patch.object(SL, "observed_rows", lambda s: rows), \
                 mock.patch.object(SL, "attributed_jobs", lambda *a, **k: list(jobs)), \
                 contextlib.redirect_stdout(io.StringIO()):
-            SL.observe_run(st, concl)
+            SL.observe_run(st, concl, attempt)
 
     def records(self):
         return SL.base_defect_records()
@@ -96,6 +96,35 @@ class Recurrence(Base):
         self.observe("s1", [1], 111, "1", [job()])
         SL.save(stack("s2", [2], 222, "2"))
         self.observe("s3", [3], 333, "3", [job()])
+        self.assertEqual(self.records(), [])
+
+    def test_a_flaky_red_that_a_rerun_turned_green_is_no_recurrence(self):
+        self.observe("s1", [1], 111, "1", [job()], attempt="1")
+        self.observe("s1", [1], 111, "1", [], concl="success", green=["python-suite"], attempt="2")
+        self.assertEqual(SL.read_obs("s1")["attempt"], "2")
+        self.observe("s2", [2], 222, "2", [job()])
+        self.assertEqual(self.records(), [])
+
+    def test_a_rerun_that_stays_red_keeps_the_observation_without_double_counting(self):
+        self.observe("s1", [1], 111, "1", [job()], attempt="1")
+        self.observe("s1", [1], 111, "1", [job()], attempt="2")
+        self.assertEqual(SL.read_obs("s1")["sigs"], [SIG])
+        self.observe("s2", [2], 222, "2", [job()])
+        recs = self.records()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual([r["run_id"] for r in recs[0][1]["runs"]], [111, 222])
+
+    def test_a_green_rerun_of_the_stack_that_opened_the_record_clears_it(self):
+        self.two_stacks()
+        self.observe("s2", [2, 3], 222, "2", [], concl="success", green=["python-suite"], attempt="2")
+        self.assertEqual(self.records(), [])
+
+    def test_a_path_less_signature_opens_and_a_later_green_run_clears_it(self):
+        err = job(name="imports", case="importerror: cannot import name 'cfg'")
+        self.observe("s1", [1], 111, "1", [err])
+        self.observe("s2", [2], 222, "2", [err])
+        self.assertEqual(len(self.records()), 1)
+        self.observe("s3", [3], 333, "3", [], concl="success", green=["imports"])
         self.assertEqual(self.records(), [])
 
     def test_a_different_failure_is_no_recurrence(self):
@@ -143,12 +172,18 @@ class Observation(Base):
     def test_run_info_observes_a_completed_run_once_whatever_path_reads_it(self):
         st = stack("s1", [1], 111, "1")
         seen = []
-        with mock.patch.object(SL, "gh_api", lambda *a, **k: (0, "completed\tfailure\ttipS1\turl", "")), \
-                mock.patch.object(SL, "observe_run", lambda s, c: (seen.append(c),
-                                                                    (self.d / ".base-obs-s1").write_text("{}"))):
+
+        def fake(s, c, attempt):
+            seen.append((c, attempt))
+            (self.d / ".base-obs-s1").write_text(json.dumps({"run_id": 111, "attempt": attempt}))
+        out = {"v": "completed\tfailure\ttipS1\turl\t1"}
+        with mock.patch.object(SL, "gh_api", lambda *a, **k: (0, out["v"], "")), \
+                mock.patch.object(SL, "observe_run", fake):
+            self.assertEqual(len(SL.run_info(st)), 4)
             SL.run_info(st)
+            out["v"] = "completed\tsuccess\ttipS1\turl\t2"       # a rerun: a new attempt is observed again
             SL.run_info(st)
-        self.assertEqual(seen, ["failure"])
+        self.assertEqual(seen, [("failure", "1"), ("success", "2")])
 
     def test_run_info_ignores_an_unfinished_or_infra_run(self):
         st = stack("s1", [1], 111, "1")

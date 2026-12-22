@@ -4925,11 +4925,12 @@ def base_defect_records():
 
 def clear_green_base_defects(obs):
     """Clear every record whose job is green (own conclusion `success`, never skipped) in the completed stack run
-    `obs`, when that run is NEWER than the record's last red stack. CI never runs on main, so a stack run built on
-    the moved base is the only data of the base tip: it clears, whether or not the stack declared the fix."""
+    `obs`, when that run is NOT OLDER than the record's last red stack (a green rerun of it clears too). CI never
+    runs on main, so a stack run built on the moved base is the only data of the base tip: it clears, whether or not
+    the stack declared the fix."""
     for p, rec in base_defect_records():
         job = rec["signature"].split(" :: ", 1)[0]
-        if job in obs["green"] and str(obs["created"]) > str(rec.get("since", "")):
+        if job in obs["green"] and str(obs["created"]) >= str(rec.get("since", "")):
             p.unlink(missing_ok=True)
             print(f"base defect cleared (job `{job}` green in stack {obs['id']}): {rec['signature']}")
 
@@ -4955,7 +4956,7 @@ def observed_rows(st):
     return rows
 
 
-def observe_run(st, concl):
+def observe_run(st, concl, attempt="1"):
     """Write the observation of the completed stack run (once per stack) and act on it: clear the records its green
     jobs close, and, for a red run, open the records of its unattributed recurring failures."""
     if (rows := observed_rows(st)) is None:
@@ -4966,24 +4967,31 @@ def observe_run(st, concl):
         ensure_scratch()
         files = member_files(st)
         jobs = attributed_jobs(rows, files, stack_graph(st), tip_files(st), tip_defines(st, files))
-    obs = {"id": st["id"], "created": st["created"], "run_id": st.get("run_id"), "green": green_jobs(rows),
+    obs = {"id": st["id"], "created": st["created"], "run_id": st.get("run_id"), "attempt": attempt, "green": green_jobs(rows),
            "sigs": failure_signatures(jobs) if concl == "failure" else []}
     pc().write_atomic(STATE / BASE_OBS_FILE.format(st["id"]), json.dumps(obs))
     clear_green_base_defects(obs)
     note_recurrence(st, obs)
 
 
-def observe_completed(st, status, concl):
-    """Called from run_info, the one reader of a stack run's conclusion: observe a completed success/failure run once.
-    A re-entrant call (the observation reads runs itself) and a state with no run/tip/created are skipped."""
+def observed_attempt(sid):
+    """The (run id, run attempt) the stored observation of stack `sid` was made from, None when there is none."""
+    got = read_obs(sid)
+    return (got.get("run_id"), got.get("attempt")) if got else None
+
+
+def observe_completed(st, status, concl, attempt="1"):
+    """Called from run_info, the one reader of a stack run's conclusion: observe a completed success/failure run once
+    per (run id, run attempt): a rerun that turned red to green REPLACES the stack's observation, so a flaky red never
+    counts toward a recurrence. A re-entrant call and a state with no run/tip/created are skipped."""
     key = st.get("id") if isinstance(st, dict) else None
     need = ("run_id", "prs", "tip", "created")
     if not key or key in _OBSERVING or status != "completed" or concl not in ("success", "failure") \
-            or not all(st.get(k) for k in need) or (STATE / BASE_OBS_FILE.format(key)).exists():
+            or not all(st.get(k) for k in need) or observed_attempt(key) == (st["run_id"], attempt):
         return
     _OBSERVING.add(key)
     try:
-        observe_run(st, concl)
+        observe_run(st, concl, attempt)
     except SystemExit:
         print(f"base-defect observation of {key} failed (see above); retried on the next read", file=sys.stderr)
     finally:
@@ -5130,12 +5138,12 @@ def load(sid):
 # ---------------------------------------------------------------- --status
 def run_info(st):
     rc, out, err = gh_api(f"repos/{REPO}/actions/runs/{st['run_id']}", "--jq",
-                          '[.status,(.conclusion//""),.head_sha,.html_url]|@tsv')
+                          '[.status,(.conclusion//""),.head_sha,.html_url,.run_attempt]|@tsv')
     if rc or not out:
         die(f"run {st['run_id']} unreadable: {err[:200]}")
     got = out.split("\t")
-    observe_completed(st, got[0], got[1])
-    return got
+    observe_completed(st, got[0], got[1], got[4] if len(got) > 4 else "1")
+    return got[:4]
 
 
 def failing_jobs(rid):
