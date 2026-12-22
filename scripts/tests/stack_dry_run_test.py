@@ -99,6 +99,8 @@ class Harness(unittest.TestCase):
 class DryRunLand(Harness):
     def test_a_partial_land_of_a_red_stack_not_yet_rerun_reruns_nothing_and_saves_nothing(self):
         self.stack()
+        (self.state / SL.BASE_OBS_FILE.format("s1")).write_text(json.dumps(    # the observation a real read made
+            {"id": "s1", "run_id": 5, "attempt": "1", "green": [], "sigs": [], "unattributed": []}), encoding="utf-8")
         rc, out = self.drive("--land", "s1", "--partial", "--dry-run")
         self.assertEqual(self.writes(), [])
         self.assertIn("DRY-RUN: would gh run rerun 5 --failed", out)
@@ -106,6 +108,14 @@ class DryRunLand(Harness):
         self.assertEqual(rc, 2)
         self.assertTrue(any(a[:3] == ["gh", "api", "repos/mrveiss/AutoBot-AI/actions/runs/5"] or "actions/runs/5" in " ".join(a)
                             for a in self.argv), "the run was still READ under --dry-run")
+
+    def test_a_red_stack_with_no_observation_would_be_refused_under_dry_run_and_writes_nothing(self):
+        self.stack()
+        rc, out = self.drive("--land", "s1", "--partial", "--dry-run")
+        self.assertEqual(self.writes(), [])
+        self.assertIn("DRY-RUN: would refuse: no observation of run 5: its job rows are unreadable, so unattributed "
+                      "signals cannot be ruled out", out)
+        self.assertEqual(rc, 0)
 
     def test_a_run_read_makes_no_base_defect_observation_under_dry_run(self):
         self.stack(tip="t" * 40, prs=[{"pr": 7, "head": "h7"}])

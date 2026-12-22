@@ -7660,7 +7660,7 @@ def refuse_unattributed_signal(st):
     rerun's attempt REPLACING the observation), so a stack nobody has read yet is gated on first sight. A run that is
     not completed is unread and never refuses. Any completed attempt that is not green (a timed_out or startup_failure
     one too) keeps the last red attempt's signal; a completed red run with no observation of THIS run (unreadable job
-    rows, #335) refuses fail closed, except under --dry-run, which never observes."""
+    rows, #335) refuses fail closed (under --dry-run it prints the would-be refusal and stops, writing nothing)."""
     if not st.get("run_id"):
         return
     status, concl, _, _ = run_info(st)
@@ -7668,9 +7668,12 @@ def refuse_unattributed_signal(st):
     if status != "completed" or concl == "success":
         return
     if obs.get("run_id") != st["run_id"]:
-        if concl == "failure" and not dry().DRY[0]:
-            refuse_partial(st, f"no observation of run {st['run_id']}: its job rows are unreadable, so unattributed "
-                               "signals cannot be ruled out")
+        if concl in RED_CONCLUSIONS:
+            why = f"no observation of run {st['run_id']}: its job rows are unreadable, so unattributed signals cannot be ruled out"
+            if dry().DRY[0]:                       # dry-run never observes: say so, write nothing, stop as a would-be refusal
+                print(f"DRY-RUN: would refuse: {why}")
+                raise SystemExit(0)
+            refuse_partial(st, why)
         return
     if got := obs.get("unattributed", []):
         refuse_partial(st, "; ".join(f"{u['why']}: {u['job']} (run {u['run_id']})" for u in got))

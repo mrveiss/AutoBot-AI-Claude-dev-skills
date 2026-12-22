@@ -68,9 +68,8 @@ class Gate(unittest.TestCase):
 
     def test_an_observation_from_another_run_id_never_refuses(self):
         self.write_obs(4, [{"job": "x-gate", "run_id": 4, "why": "unattributed failure: its signature names no file"}])
-        for run in (("timed_out", "2"), ("startup_failure", "2")):
-            self.run = ("completed", *run)
-            self.assertIsNone(self.refusal(), run)
+        self.run = ("completed", "cancelled", "2")      # not red: split_gate stops on it; a red one with no observation refuses
+        self.assertIsNone(self.refusal())
         self.run = ("in_progress", "", "1")
         self.assertIsNone(self.refusal())
 
@@ -97,10 +96,26 @@ class Gate(unittest.TestCase):
         self.rows = None
         self.assertIn("run 5", self.refusal() or "")
 
-    def test_dry_run_neither_refuses_for_the_unmade_observation_nor_writes_one(self):
+    def test_a_completed_timed_out_or_startup_failure_run_with_no_observation_refuses(self):
+        self.rows = None
+        for concl in ("timed_out", "startup_failure"):
+            with self.subTest(concl):
+                self.run = ("completed", concl, "1")
+                self.assertIn("job rows are unreadable", self.refusal() or "")
+
+    def test_a_cancelled_run_with_no_observation_returns_for_split_gate_to_stop_on(self):
+        self.rows, self.run = None, ("completed", "cancelled", "1")
+        self.assertIsNone(self.refusal())
+
+    def test_dry_run_prints_the_would_refuse_line_stops_like_a_would_be_merge_and_writes_nothing(self):
         before = sorted(p.name for p in self.d.iterdir())
         SL.dry().DRY[0] = True
-        self.assertIsNone(self.refusal())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+            SL.refuse_unattributed_signal(self.st)
+        self.assertEqual(stop.exception.code, 0)
+        self.assertIn("DRY-RUN: would refuse: no observation of run 5: its job rows are unreadable, so unattributed "
+                      "signals cannot be ruled out", out.getvalue())
         self.assertIsNone(SL.read_obs("s1"))
         self.assertEqual(sorted(p.name for p in self.d.iterdir()), before)
 
