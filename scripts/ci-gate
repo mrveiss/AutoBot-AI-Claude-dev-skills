@@ -69,7 +69,7 @@ for p in "$@"; do
     echo "#$p ${sha:0:9} $v"; continue
   fi
   runs=$(gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" -q '.check_runs[]|"\(.id)\t\(.name)\t\(.status)\t\(.conclusion)"' 2>/dev/null | sort -t$'\t' -k1,1nr)
-  sts=$(gh api --paginate "repos/$REPO/commits/$sha/status?per_page=100" -q '.statuses[]|"999999999999\t\(.context)\t\(if .state=="pending" then "queued" else "completed" end)\t\(.state)"' 2>/dev/null)
+  sts=$(gh api --paginate "repos/$REPO/commits/$sha/status?per_page=100" -q '.statuses[]|select(.context!="stack-ci")|"999999999999\t\(.context)\t\(if .state=="pending" then "queued" else "completed" end)\t\(.state)"' 2>/dev/null)
   all=$(printf '%s\n%s\n' "$sts" "$runs"); red=""; wait=""; rerun=""; skipped=""; unset pend
   while IFS= read -r ctx; do
     [ -z "$ctx" ] && continue

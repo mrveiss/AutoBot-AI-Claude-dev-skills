@@ -454,7 +454,7 @@ class Split(unittest.TestCase):
             return (0, f"{SL.stack_tips(self.states.get('s', self.st)).get(br, '')}\t{a[-1]}", "")
         return (0, "", "")
 
-    def dispatch(self, sid, tip, base, branch=None, ours=False):
+    def dispatch(self, sid, tip, base, branch=None, ours=False, prs=()):
         self.calls.append(("dispatch", branch))
         return 200 + len(self.calls)
 

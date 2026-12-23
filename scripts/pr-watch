@@ -27,7 +27,7 @@ REPO="${PR_WATCH_REPO:-mrveiss/AutoBot-AI}"
 #
 # Rank explicitly instead: a live attempt (no conclusion) always outranks a finished
 # one, and only among equals does startedAt decide. 1 = live, 0 = finished.
-LATEST='[.statusCheckRollup[]] | group_by(.name // .context)
+LATEST='[.statusCheckRollup[] | select(.context != "stack-ci")] | group_by(.name // .context)
         | map(sort_by([ (if (.conclusion // "") == "" then 1 else 0 end), (.startedAt // "") ]) | last)'
 prev=""
 for _ in $(seq 1 "$ITERS"); do

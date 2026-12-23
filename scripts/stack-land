@@ -35,6 +35,9 @@
                                                no culprit and touch no failing file at their own heads; culprits
                                                `ci-red`.
                                                RISK: the merged tree is not the tested tree (see --help)
+                                               A satellite red only on the culprits' failures does not block
+                                               it (#347); members carry a `stack-ci` status: pending, success /
+                                               failure (--status), retired, or why they were deferred (#348)
   stack-land --land ID --without N[,M]         GREEN stack, member(s) ineligible since the build (head-moved,
                                                pr-checks, findings-gate): land the others at their own heads,
                                                mark main untested; refused for a member that passes every gate
@@ -2010,6 +2013,8 @@ def plan_prs(nums, mx, refused=None, inflight=(), seen=None, report=True, lanes=
                 refused.append((n, "; ".join(why)))
         elif late := defer_reason(n, f, inflight, lanes):
             print(f"DEFERRED #{n}: {late}")
+            if m := OVERLAP_DEFER_RE.match(late):
+                DEFERRALS[n] = (f["headRefOid"], m[1], int(m[2]), m[3])
         else:
             behind = behind_by(f["headRefOid"])
             sync = f" (behind main {behind}: synced at build)" if behind else ""
@@ -2050,6 +2055,7 @@ def plan_chain(base, ok):
         if not share:
             return ok[:len(steps)], conflict
         print(defer_line(conflict[0], *share))
+        DEFERRALS[conflict[0]] = (dict(ok)[conflict[0]], share[1], share[0], None)
         ok = [(m, h) for m, h in ok if m != conflict[0]]
 
 
@@ -2438,24 +2444,45 @@ def stack_ours(nums):
     return ours
 
 
-def post_dispatch(ref, tip, base, ours):
-    """POST the ci.yml dispatch. ci.yml without the `ours` input answers 422: retry once without it (notice logged)."""
+def declares_input(rev, name):
+    """True when ci.yml at `rev` (scratch clone) declares the workflow_dispatch input `name`. Unreadable = False:
+    an undeclared input makes GitHub refuse the whole dispatch."""
+    rc, text, _ = git("show", f"{rev}:.github/workflows/ci.yml")
+    if rc:
+        return False
+    try:
+        import yaml
+        doc = yaml.safe_load(text)
+        on = doc.get("on", doc.get(True))      # YAML 1.1 reads a bare `on:` key as True
+        return name in on["workflow_dispatch"]["inputs"]
+    except Exception:
+        return False
+
+
+def post_dispatch(ref, tip, base, ours, stack_prs=""):
+    """POST the ci.yml dispatch. ci.yml without an optional input (`ours`, `stack_prs`) answers 422 naming it: retry
+    without that one (notice logged)."""
     args = ["-X", "POST", "-f", f"ref={ref}", "-f", "inputs[pr_number]=", "-f", f"inputs[head_sha]={tip}",
             "-f", f"inputs[base_sha]={base}"]
     path = f"repos/{REPO}/actions/workflows/ci.yml/dispatches"
-    rc, out, err = gh_api(path, *args, "-f", f"inputs[ours]={'true' if ours else 'false'}")
-    if rc and "422" in err and "ours" in err:
-        print("notice: ci.yml has no `ours` input yet (422); dispatching without it", file=sys.stderr)
-        rc, out, err = gh_api(path, *args)
-    return rc, out, err
+    optional = {"ours": "true" if ours else "false"} | ({"stack_prs": stack_prs} if stack_prs else {})
+    while True:
+        rc, out, err = gh_api(path, *args, *(x for k, v in optional.items() for x in ("-f", f"inputs[{k}]={v}")))
+        unknown = [k for k in optional if re.search(rf"\b{k}\b", err)] if rc and "422" in err else []
+        if not unknown:
+            return rc, out, err
+        for k in unknown:
+            print(f"notice: ci.yml has no `{k}` input yet (422); dispatching without it", file=sys.stderr)
+            del optional[k]
 
 
-def dispatch_stack(sid, tip, base, branch=None, ours=False):
+def dispatch_stack(sid, tip, base, branch=None, ours=False, prs=()):
     """ci.yml on the stack branch: pr_number EMPTY (pr-context then reports is-pr=false and the run is judged like a
     merge-group/push run); base_sha = recorded main tip so change detection diffs the UNION of the PRs (ci.yml dorny
     steps); ours routes the jobs to self-hosted runners (see stack_ours)."""
     ref = branch or f"stack/{sid}"
-    rc, out, err = post_dispatch(ref, tip, base, ours)
+    listed = " ".join(str(n) for n in prs) if prs and declares_input(base, "stack_prs") else ""
+    rc, out, err = post_dispatch(ref, tip, base, ours, listed)
     if dry().DRY[0]:
         print(f"DRY-RUN: would dispatch ci.yml on {ref} at {tip[:9]} (no run to poll)")
         return None
@@ -3219,7 +3246,10 @@ def retire_stack(st, tips, reason, recheck=False):
     pre-check."""
     warn = retire_branches(st, tips, reason, **({"recheck": True} if recheck else {}))
     release_live_if_ended(st)
-    return warn + (end_stack(st) if (st.get("retired") or {}).get("done") else [])
+    if not (st.get("retired") or {}).get("done"):
+        return warn
+    mark_retired(st)
+    return warn + end_stack(st)
 
 
 def end_stack(st):
@@ -5054,6 +5084,17 @@ def prechecks_noting_lane_abort(ok, dry, precheck, targeted):
 
 
 def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=()):
+    """run_build, then the status of every PR it deferred by overlap, also when the build refused (#348)."""
+    DEFERRALS.clear()
+    built = {}
+    try:
+        return run_build(nums, mx, dry, precheck, targeted, on, inflight, built)
+    finally:
+        if not dry:
+            mark_deferred(built.get("id"))
+
+
+def run_build(nums, mx, dry, precheck, targeted, on, inflight, built):
     refused, seen = [], []
     nums = admit_fix_only(nums, dry)        # first: no pre-check time is spent on a build a base defect refuses
     OURS_MEMO.clear()
@@ -5078,7 +5119,9 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=(
     if not steps:
         die("build refused: nothing merged")
     state = new_stack_state(steps, (base, base_tree, diff_base), on, (precheck, targeted))
-    return finish_build(state, dry)
+    rc = finish_build(state, dry)
+    built["id"] = state["id"]
+    return rc
 
 
 def dispatch_metadata(prs, dry, done=None):
@@ -5835,10 +5878,12 @@ def finish_build(st, dry):
         retire_failed_precheck(st, METADATA_RETIRE_REASON)
         die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (metadata dispatch failed): "
             + "; ".join(bad) + ". Already done (labels stay, workflows ran): " + ("; ".join(done) or "nothing"), 3)
-    st["run_id"] = dispatch_stack(st["id"], st["tip"], st.get("diff_base") or st["base"], ours=st["ours"])
+    st["run_id"] = dispatch_stack(st["id"], st["tip"], st.get("diff_base") or st["base"], ours=st["ours"],
+                                  prs=[s["pr"] for s in st["prs"]])
     save(st)
     write_live({**claim, "run_id": st["run_id"]}, strict=False)   # the run is live: a failure keeps the claim (#333)
     warn_out(supersede_older(st))
+    mark_dispatched(st, st["prs"], st["run_id"])      # after supersede: the older stack's "retired" must not win
     print(f"stack {st['id']} pushed and dispatched; run {st['run_id']}. Next: stack-land --status {st['id']}")
     return 0
 
@@ -5852,6 +5897,85 @@ def load(sid):
     if not p.exists():
         die(f"no such stack: {sid}")
     return json.loads(p.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------- per-PR `stack-ci` status (#348)
+STATUS_DESC_MAX = 140           # GitHub's limit on a commit status description
+OVERLAP_DEFER_RE = re.compile(r"^shares (.+?) with #(\d+) of (?:in-flight|red) stack ([^\s:;]+)")
+DEFERRALS = {}                  # pr -> (head, shared file, member, stack id or None = the stack being built)
+
+
+def run_url(rid):
+    return f"https://github.com/{REPO}/actions/runs/{rid}" if rid else ""
+
+
+def post_stack_status(n, head, state, description, url=""):
+    """Informational only: a status that cannot be posted is a warning, never an abort."""
+    if not SHA_RE.fullmatch(head or ""):
+        return
+    try:
+        args = ["-X", "POST", "-f", f"state={state}", "-f", f"context={pc().PS.STACK_CONTEXT}",
+                "-f", f"description={description[:STATUS_DESC_MAX]}"] + (["-f", f"target_url={url}"] if url else [])
+        rc, _, err = gh_api(f"repos/{REPO}/statuses/{head}", *args)
+    except Exception as e:      # whatever fails here must not abort a build or a land
+        rc, err = 1, str(e)
+    if rc:
+        print(f"warning: stack-ci status on #{n} not posted: {err[:200]}", file=sys.stderr)
+
+
+def stack_status_now(head):
+    """(state, description) of the head's `stack-ci` status, ("", "") when it has none, None when unreadable."""
+    if not SHA_RE.fullmatch(head or ""):
+        return None
+    try:
+        rc, out, _ = gh_api(f"repos/{REPO}/commits/{head}/status?per_page=100", "--jq",
+                            f'.statuses[]|select(.context=="{pc().PS.STACK_CONTEXT}")|[.state,(.description//"")]|@tsv')
+    except Exception:           # as above: informational
+        rc, out = 1, ""
+    if rc:
+        print(f"warning: statuses of {head[:9]} unreadable; stack-ci left as it is", file=sys.stderr)
+        return None
+    state, _, description = out.partition("\t")
+    return state, description
+
+
+def mark_dispatched(st, members, rid, what="CI running"):
+    for s in members:
+        post_stack_status(s["pr"], s.get("head"), "pending", f"in stack {st['id']}: {what}", run_url(rid))
+
+
+def mark_concluded(st, conclusion):
+    """success / failure on every unlanded member whose status is still this stack's (never a newer stack's)."""
+    state = "success" if conclusion == "success" else "failure"
+    for s in st["prs"]:
+        if s["pr"] in st.get("landed", []) or (now := stack_status_now(s.get("head"))) is None:
+            continue
+        if now[0] and (now[0] == state or not now[1].startswith(f"in stack {st['id']}:")):
+            continue
+        post_stack_status(s["pr"], s["head"], state, f"in stack {st['id']}: CI {'passed' if state == 'success' else 'failed'}",
+                          run_url(st.get("run_id")))
+
+
+def mark_retired(st):
+    """"stack <id> retired" on every member still showing this stack; a known verdict is kept."""
+    for s in st.get("prs", []):
+        now = stack_status_now(s.get("head"))
+        if not now or not now[1].startswith(f"in stack {st['id']}:"):
+            continue
+        state = "success" if s["pr"] in st.get("landed", []) else \
+            now[0] if now[0] in ("success", "failure") else "error"
+        post_stack_status(s["pr"], s["head"], state, f"stack {st['id']} retired", run_url(st.get("run_id")))
+
+
+def mark_deferred(built=None):
+    """One status per PR this build deferred by file overlap; `built` = the id of the stack this build dispatched."""
+    for n, (head, shared, member, sid) in DEFERRALS.items():
+        if not (sid := sid or built):
+            continue
+        tail = f" with #{member} in stack {sid}"
+        room = STATUS_DESC_MAX - len("deferred: shares ") - len(tail)
+        shared = shared if len(shared) <= room else "..." + shared[3 - room:]
+        post_stack_status(n, head, "pending", f"deferred: shares {shared}{tail}")
 
 
 # ---------------------------------------------------------------- --status
@@ -6015,6 +6139,8 @@ def cmd_status(sid):
         print(untested_line(untested_since()))
     if concl == "success":
         clear_untested(st)
+    if status == "completed":
+        mark_concluded(st, concl)      # before the retire, which keeps this verdict
     retire_on_status(sid, status, concl)
     if concl and concl != "success":
         print("RED: the tool only reports; the coordinator decides whom to drop. PR footprints:")
@@ -6048,11 +6174,12 @@ def require_main_at_base(st, live, resumed):
         st["chain_start"], st["behind_landed"], st["untested_landing"] = live, True, True
 
 
-def member_gates(st, only=None, reconcile=True, green=False):
+def member_gates(st, only=None, reconcile=True, green=False, excuse=None):
     """The live gates every landing shares: main where the stack expects it, and per member (`only` limits them to those
     PRs) the head unmoved, check_pr(metadata) clean and the findings gate. Returns the PRs that hold `land-next`.
     `reconcile=False` for a partial land, whose merged trees differ from the recorded step trees by design. `green`: the
-    stack's run is green at its tip (#259), so a `ci-red` label on a member is stale and no refusal."""
+    stack's run is green at its tip (#259), so a `ci-red` label on a member is stale and no refusal.
+    `excuse` (a partial land, #347): see satellite_problem."""
     if reconcile:
         reconcile_merged(st)
     live = live_main()
@@ -6073,7 +6200,7 @@ def member_gates(st, only=None, reconcile=True, green=False):
                 e.refused = s["pr"] if only is None else None      # refusal_hint reads it (a plain --land only)
                 raise
         had[s["pr"]] = SLOT_LABEL in [l["name"] for l in f.get("labels") or []]
-    if (sat := satellite_problem(st))[0]:
+    if (sat := satellite_problem(st, excuse))[0]:
         die(f"{'pending' if sat[2] else 'refused'} by gate {sat[0]}: {sat[1]}", SATELLITE_PENDING_RC if sat[2] else 1)
     return [n for n, has in had.items() if has]
 
@@ -6101,7 +6228,7 @@ def tip_satellites(st):
         rid, wf, name, path, status, concl, url, created = (line.split("\t") + [""] * 8)[:8]
         if path.split("@")[0].endswith("/ci.yml") or rid == str(st.get("run_id")):
             continue
-        row = {"id": int(rid) if rid.isdigit() else 0, "wf": wf, "name": name, "status": status,
+        row = {"id": int(rid) if rid.isdigit() else 0, "wf": wf, "name": name, "path": path, "status": status,
                "conclusion": concl, "url": url, "created": created}
         if wf not in latest or row["id"] > latest[wf]["id"]:
             latest[wf] = row
@@ -6199,18 +6326,32 @@ def satellite_verdict(row, ref):
     return red_verdict(row, ref) if row["conclusion"] in SATELLITE_RED else ("", "")
 
 
-def satellite_problem(st):
-    """(gate, why, transient) of the satellite gate (#253), gate None when it passes. A regression blocks (verdict); an
+def excused_verdict(row, verdict, excuse):
+    """`verdict` (kind, text) of satellite `row`, after a partial land's `excuse` when it blocks."""
+    kind, text = verdict
+    if kind != "block" or not excuse:
+        return verdict
+    owners, signature = excuse(row)
+    if not owners:
+        return kind, f"{text}; unattributed: {signature}"
+    who = ", ".join(f"#{n}" for n in owners)
+    return "notice", f"{text}; attributed to culprit(s) {who}, not blocking this partial land"
+
+
+def satellite_problem(st, excuse=None):
+    """`excuse(row) -> (culprits, signature)` (partial land only, #347) turns a blocking satellite whose failures all
+    belong to culprits into a notice, and prints the signature of one it cannot excuse.
+    (gate, why, transient) of the satellite gate (#253), gate None when it passes. A regression blocks (verdict); an
     unfinished satellite or a lookup error is transient (re-run), never a pass. Notices print once per land attempt."""
     ref = reference_stack(st)
     if ref[0] is None:
         return "satellites", "reference stack ancestry unreadable; re-run", True
-    if (key := (st.get("tip"), ref)) in _SATELLITE_MEMO:
+    if (key := (st.get("tip"), ref)) in _SATELLITE_MEMO and not excuse:
         return _SATELLITE_MEMO[key]
     rows = tip_satellites(st)
     if rows is None:
         return "satellites", "satellite runs at the stack tip unreadable; re-run", True
-    verdicts = [satellite_verdict(r, ref) for r in rows.values()]
+    verdicts = [excused_verdict(r, satellite_verdict(r, ref), excuse) for r in rows.values()]
     for kind, text in verdicts:
         if kind == "notice":
             print(f"notice: {text}", file=sys.stderr)
@@ -6219,7 +6360,7 @@ def satellite_problem(st):
         if why := "; ".join(t for k, t in verdicts if k == kind):
             res = ("satellites", why + ("; re-run" if transient else ""), transient)
             break
-    if not res[2]:
+    if not res[2] and not excuse:
         _SATELLITE_MEMO[key] = res      # a pending or unreadable result is never memoised: the next call re-reads
     return res
 
@@ -7437,9 +7578,62 @@ def attributed_jobs(rows, files_by_pr, graph, repo_files, defines=None, reach=No
         res = parse_job_log(text if not lrc else "")
         cases = attribute_cases(res, files_by_pr, repo_files, defines, reach) if not res["gap"] else []
         jobs.append({"name": name, "conclusion": concl, "gap": res["gap"], "cases": cases,
+                     "ids": failed_ids(res["fails"]), "reported": res.get("reported", 0),
                      "first_error": first_error_line(text) if not lrc else "",
                      "who": attribute_log(res, files_by_pr, repo_files, defines, reach) if cases else {}})
     return jobs
+
+
+def failed_ids(fails):
+    """The test ids (`path::test[param]`) of pytest FAILED / ERROR lines, their ` - message` dropped."""
+    return sorted({f.split(" - ", 1)[0].strip().removeprefix("./") for f in fails if "::" in f})
+
+
+def satellite_job_owners(job, culprits, known_ids):
+    """The culprits one failing satellite job belongs to (#347), None when it is not all theirs: every case names only
+    culprits' files, or every counted failure is a test id the main run already attributed (and no case names a
+    non-culprit). Infra, a log gap or no parsed case is never attributed."""
+    cases = job.get("cases", [])
+    if job["conclusion"] != "failure" or job.get("gap") or not cases:
+        return None
+    named = {n for c in cases for n in c["who"]}
+    if named - set(culprits):
+        return None
+    if all(c["who"] for c in cases):
+        return named
+    ids = job.get("ids", [])
+    if ids and len(ids) >= job.get("reported", 0) and set(ids) <= known_ids:
+        return named or set(culprits)
+    return None
+
+
+def job_signature(job):
+    what = job.get("gap") or ", ".join(job.get("ids") or [c["name"] for c in job.get("cases", [])]) or \
+        job.get("first_error") or "no failing case parsed"
+    return f"{job['name']} [{job['conclusion']}]: {what[:300]}"
+
+
+def satellite_excuse(st, culprits, jobs):
+    """The `excuse` of satellite_problem for a partial land of `culprits`, whose main-run failing `jobs` are all
+    attributed: a satellite run's failures go through the same attribution (attributed_jobs)."""
+    known = {i for j in jobs for i in j.get("ids", [])}
+
+    def excuse(row):
+        rows = jobs_of_run(row["id"])
+        if rows is None:
+            return [], "its jobs could not be read"
+        files = member_files(st)
+        rc, text, _ = git("show", f"{st['tip']}:{row['path'].split('@')[0]}")
+        red = attributed_jobs(rows, files, None if rc else needs_graph(text), tip_files(st), tip_defines(st, files),
+                              tip_reach(st, files))
+        owners = set()
+        for job in red:
+            got = satellite_job_owners(job, culprits, known)
+            if got is None:
+                return [], job_signature(job)
+            owners |= got
+        return sorted(owners), "" if owners else "no failing job could be read"
+    return excuse
 
 
 def log_cases(res):
@@ -7633,7 +7827,7 @@ def land_partial(st, culprits, landable, jobs):
     if clash := inflight_clash(st, landable):
         refuse_partial(st, "nothing merged: " + ", ".join(f"#{n} is a member of in-flight stack {sid}"
                                                           for n, sid in sorted(clash.items())))
-    had = member_gates(st, set(landable), reconcile=False)
+    had = member_gates(st, set(landable), reconcile=False, excuse=satellite_excuse(st, culprits, jobs))
     freeze_heads(st, had)
     st["untested_landing"] = True
     if not st.get("landed"):
@@ -7938,9 +8132,11 @@ def probe_start(st, m):
     tip = st["prs"][m - 1]["merge_sha"]
     branch = probe_branch(st, m)
     git("push", "-f", "origin", f"{tip}:refs/heads/{branch}", check=True)
-    rid = dispatch_stack(st["id"], tip, st.get("diff_base") or st["base"], branch, ours=st.get("ours", False))
+    rid = dispatch_stack(st["id"], tip, st.get("diff_base") or st["base"], branch, ours=st.get("ours", False),
+                         prs=[s["pr"] for s in st["prs"][:m]])
     st["bisect"]["probes"][str(m)] = {"run_id": rid, "tip": tip, "branch": branch}
     save(st)
+    mark_dispatched(st, st["prs"][:m], rid, "bisect probe running")
     print(f"probe prefix {m} (PRs {[s['pr'] for s in st['prs'][:m]]}) dispatched on {branch}, run {rid}")
 
 

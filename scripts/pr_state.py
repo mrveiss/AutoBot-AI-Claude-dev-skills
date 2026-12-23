@@ -28,7 +28,9 @@ SHA = re.compile(r"^[0-9a-f]{7,40}$")
 # Contexts that go red BECAUSE a PR is parked (ci-dispatch-watchdog fails any head with no executed CI, and after
 # AutoBot-AI #23032 posts success): a parking artifact, never a CI verdict. The ONE declaration; pr-coordinator and
 # ledger both read it from here.
-PARKING_ARTIFACTS = {"ci-dispatch-watchdog"}
+# STACK_CONTEXT is stack-land's per-PR "which stack is processing me" status (#348): informational, same rule.
+STACK_CONTEXT = "stack-ci"
+PARKING_ARTIFACTS = {"ci-dispatch-watchdog", STACK_CONTEXT}
 
 # ---- THE schema: closed sets for every status column --------------------------------------------
 CI_STATES = ("none", "running", "green", "red", "stale", "cancelled")

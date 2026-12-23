@@ -39,6 +39,15 @@ class ParkingArtifact(Base):
         LG._rollup = lambda n, head=None: rows(ci_dispatch_watchdog="FAILURE")
         self.assertEqual(LG.failing("7"), "")
 
+    def test_a_stack_ci_status_is_never_a_verdict(self):
+        """#348: stack-land's per-PR status is informational, whatever state the rollup takes from it."""
+        for state, value, want in (("FAILURE", rows(stack_ci="FAILURE", smoke_test="SUCCESS"), "incomplete"),
+                                   ("PENDING", rows(stack_ci="PENDING", ci_dispatch_watchdog="SUCCESS"), "none"),
+                                   ("FAILURE", rows(stack_ci="FAILURE"), "none"),
+                                   ("FAILURE", rows(stack_ci="FAILURE", smoke_test="FAILURE"), "red"),
+                                   ("PENDING", rows(stack_ci="SUCCESS", smoke_test="PENDING"), "running")):
+            self.assertEqual(self.run_update(state, value)["ci"], want, value)
+
     def test_one_declaration_shared_with_pr_coordinator(self):
         loader = importlib.machinery.SourceFileLoader("pc_parking", PC_PATH)
         pc = importlib.util.module_from_spec(importlib.util.spec_from_loader("pc_parking", loader))

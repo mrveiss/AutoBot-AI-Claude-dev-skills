@@ -46,7 +46,7 @@ class Behind(unittest.TestCase):
         SL.load, SL.ensure_scratch, SL.live_main = lambda sid: self.st, lambda: None, lambda: "a2"
         SL.run_info = lambda st: ("completed", "success", "tip", "")
         SL.pr_facts = lambda n: {"headRefOid": f"h{n}", "labels": [], "mergeable": "MERGEABLE"}
-        SL.satellite_problem = lambda st: (None, "", False)      # the satellite gate (#253) has its own test file
+        SL.satellite_problem = lambda st, excuse=None: (None, "", False)      # the satellite gate (#253) has its own test file
         SL.check_pr = lambda n, f=None, metadata=False: []
         SL.save, SL.mark_untested, SL.git = lambda st: None, self.marked.append, self.git
         SL.untested_since, SL.clear_untested = lambda: self.mark, lambda st: None
