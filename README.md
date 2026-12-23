@@ -207,7 +207,9 @@ comes from the environment, usually a systemd `EnvironmentFile`.
   `LANDING_LOOP_SLEEP`, `LANDING_LOOP_RETIRE_TRIES`, `LANDING_LOOP_RETIRE_WAIT`, `LANDING_LOOP_INFRA_CAP`,
   `LANDING_LOOP_LAND_TIMEOUT`, `LANDING_LOOP_GH_TIMEOUT` (defaults in the script header). `STACK_LAND_STATE` and
   `LANDING_LOOP_REPO` are required: no state path or repository is built in. After `LANDING_LOOP_INFRA_CAP` consecutive
-  76s a stack emits an `escalate` event and stops holding a fill slot. A build's pre-check runs in a background
+  76s or 77s a stack emits an `escalate` event and stops holding a fill slot. That frees only the loop's fill count: a
+  green held stack still takes one of stack-land's `STACK_LAND_MAX_CONCURRENT` slots, so builds are refused at that cap
+  until you re-run or retire it (#357). A build's pre-check runs in a background
   thread while the loop keeps ticking every `LANDING_LOOP_SLEEP` s, so a finished run lands within one poll (#289). `scripts/systemd/landing-loop.service` runs
   it: a config error exits 2 and is not restarted, and
   `TimeoutStopSec=900` lets an in-flight land finish on a stop (raise it with the land timeout).

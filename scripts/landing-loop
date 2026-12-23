@@ -10,7 +10,9 @@ What the loop decides comes from stack-land's EXIT CODE, never from refusal text
   75  satellite workflows pending (retry)     -> no marker
   77  a satellite gave no verdict             -> no marker; concluded without one (#352) or still unfinished past
                                                  stack-land's age bound (#353: cancel and re-run it). It is counted
-                                                 like rc 76: `escalate`, then no fill slot held (LANDING_LOOP_INFRA_CAP)
+                                                 like rc 76: `escalate`, then no fill slot held (LANDING_LOOP_INFRA_CAP).
+                                                 A green held stack still takes a STACK_LAND_MAX_CONCURRENT slot, so
+                                                 --build stays refused at that cap: re-run or retire it (#357)
   76  refused for an infrastructure reason    -> no marker (ledger, GitHub or the stack lock was unavailable: nothing
                                                  was decided about the stack, so it is retried next tick, #275)
   2   (--partial) failed jobs re-run once     -> no marker, re-checked later
@@ -400,7 +402,9 @@ class Loop:
 
     def retry(self, sid, rc, out, what):
         """A retried result: holds a fill slot until its consecutive rc 76 / 77 count reaches the cap, then it escalates
-        and stops blocking the fill (neither an unknown refusal nor a cancelled satellite may hold the queue forever)."""
+        and stops counting toward the loop's fill cap. Only that count is freed: a green held stack still takes one of
+        stack-land's STACK_LAND_MAX_CONCURRENT slots, so --build is refused at that cap until the stack is re-run or
+        retired (#357)."""
         self.note_quota(sid, rc, out)
         n = self.infra_streak(sid, rc)
         cap = self.cfg.infra_cap
