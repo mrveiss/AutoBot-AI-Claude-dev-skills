@@ -7,6 +7,8 @@ import contextlib, importlib.machinery, importlib.util, io, json, unittest
 from pathlib import Path
 from unittest import mock
 
+from _sandbox import fake_ledger
+
 PATH = str(Path(__file__).resolve().parents[1] / "stack-land")
 loader = importlib.machinery.SourceFileLoader("stack_land_sat", PATH)
 SL = importlib.util.module_from_spec(importlib.util.spec_from_loader("stack_land_sat", loader))
@@ -243,6 +245,76 @@ class Sat(unittest.TestCase):
         with mock.patch.object(SL, "reconcile_merged"), mock.patch.object(SL, "live_main", return_value="basesha"), \
              contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(SL.member_gates(self.st), [])
+
+
+class NoVerdict(unittest.TestCase):
+    """#352: a satellite that concluded without a pass or a failure holds --land, it never lands as green."""
+    stack, fake, gate, through_member_gates = Sat.stack, Sat.fake, Sat.gate, Sat.through_member_gates
+
+    def setUp(self):
+        Sat.setUp(self)
+        fake_ledger(self, SL)
+        self.stack("r1", "reftip", "BT", "2026-12-19T10:00:00")
+
+    def concluded(self, *runs):
+        """gate() over one workflow's runs at the tip, `runs` = (run id, status, conclusion)."""
+        SL._SATELLITE_MEMO.clear()
+        self.fake([row(rid, "11", "sweep", status=status, concl=concl) for rid, status, concl in runs],
+                  {("11", "reftip"): ["success"]})
+        return self.gate()
+
+    def test_a_cancelled_run_with_no_newer_run_holds_the_land_with_a_named_reason(self):
+        self.concluded((9, "completed", "cancelled"))
+        rc, err = self.through_member_gates()
+        self.assertEqual(rc, SL.SATELLITE_PENDING_RC)
+        self.assertIn("pending by gate satellites: satellite sweep concluded cancelled with no newer run at the tip: "
+                      "no verdict, re-run it: https://x/runs/9", err)
+
+    def test_a_superseded_run_is_read_through_to_the_newer_run(self):
+        old = (9, "completed", "cancelled")
+        for newer, want in (((10, "completed", "success"), (None, False)), ((10, "in_progress", ""), ("satellites", True)),
+                            ((10, "completed", "failure"), ("satellites", False))):
+            for runs in ((old, newer), (newer, old)):      # the API's order does not matter
+                (gate, why, transient), _ = self.concluded(*runs)
+                self.assertEqual((gate, transient), want, runs)
+                self.assertNotIn("cancelled", why)
+        (gate, why, _), _ = self.concluded((9, "completed", "success"), (10, "completed", "cancelled"))
+        self.assertIn("runs/10", why)
+
+    def test_failure_and_timed_out_still_refuse_as_a_regression(self):
+        for concl in ("failure", "timed_out"):
+            (gate, why, transient), _ = self.concluded((9, "completed", concl))
+            self.assertEqual((gate, transient), ("satellites", False), concl)
+            self.assertIn("red on tip, green on base", why)
+
+    def test_only_an_explicit_passing_conclusion_passes(self):
+        for concl in ("success", "neutral", "skipped"):
+            self.assertEqual(self.concluded((9, "completed", concl))[0], (None, "", False), concl)
+
+    def test_every_other_conclusion_is_no_verdict(self):
+        for concl, word in (("action_required", "action_required"), ("stale", "stale"),
+                            ("startup_failure", "startup_failure"), ("", "without a conclusion"),
+                            ("something_new", "something_new")):
+            (gate, why, transient), _ = self.concluded((9, "completed", concl))
+            self.assertEqual((gate, transient), ("satellites", True), concl)
+            self.assertIn(f"concluded {word}", why)
+
+    def test_a_no_verdict_hold_is_re_read_so_a_re_run_releases_it(self):
+        self.concluded((9, "completed", "cancelled"))
+        self.fake([row(9, "11", "sweep", concl="success")])
+        self.assertIsNone(self.gate()[0][0])
+
+    def test_a_held_land_says_so_on_the_members_it_would_have_merged(self):
+        self.st["prs"] = [{"pr": 1, "head": "1" * 40}, {"pr": 2, "head": "2" * 40}]
+        self.concluded((9, "completed", "cancelled"))
+        with mock.patch.object(SL, "stack_status_now", return_value=("success", "in stack cur: CI passed")), \
+                mock.patch.object(SL, "post_stack_status") as post, mock.patch.object(SL, "earlier_refusal",
+                return_value=(None, "", {}, False)), mock.patch.object(SL, "findings_gates", return_value={}), \
+                mock.patch.object(SL, "member_refusal", return_value=(None, "", {}, False)):
+            self.through_member_gates()
+        self.assertEqual([c.args[:4] for c in post.call_args_list],
+                         [(n, str(n) * 40, "pending", "in stack cur: held, no satellite verdict: sweep cancelled")
+                          for n in (1, 2)])
 
 
 def job_log(test_id, location, detail=""):
