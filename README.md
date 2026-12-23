@@ -199,7 +199,7 @@ comes from the environment, usually a systemd `EnvironmentFile`.
 
 - `scripts/landing-loop` drives `stack-land` on the CI host: each tick lands every green stack, partial-lands every red
   one, then fills free slots and builds the ordered Dependabot PRs. `landing-loop --once` runs one pass. It decides from
-  stack-land's **exit code**, never from refusal text: `0` landed, `75` satellite pending or without a verdict (cancelled and the like: re-run that workflow) and `76` infrastructure
+  stack-land's **exit code**, never from refusal text: `0` landed, `75` satellite pending, `77` satellite without a verdict (cancelled and the like: re-run that workflow) and `76` infrastructure
   unavailable (ledger, GitHub, the stack lock or every concurrency slot) are retried and never write the stack's done
   marker, any other non-zero is a verdict and does. Variables: `STACK_LAND_STATE`, `LANDING_LOOP_CHECKOUT`,
   `LANDING_LOOP_REPO`, `LANDING_LOOP_STACK_LAND`, `LANDING_LOOP_RETIRE`, `LANDING_LOOP_LOG`, `LANDING_LOOP_BUILD_LOGS`,

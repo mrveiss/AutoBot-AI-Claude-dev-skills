@@ -145,6 +145,22 @@ class GreenStack(LoopBase):
         self.assertTrue(any("EVENT escalate" in e and "3 consecutive" in e for e in self.events))
         self.assertFalse(self.done(sid))
 
+    def test_a_satellite_without_a_verdict_escalates_at_the_cap_and_frees_the_fill(self):
+        self.cfg.infra_cap = 3
+        sid = "20261221-1000"
+        for _ in range(2):
+            self.land(LOOP.RC_SATELLITE_HELD, "pending by gate satellites: no verdict", sid)
+            self.assertEqual(self.loop.inflight, 1)
+        self.land(LOOP.RC_SATELLITE_HELD, "pending by gate satellites: no verdict", sid)
+        self.assertEqual(self.loop.inflight, 0)
+        self.assertTrue(any("EVENT escalate" in e and "3 consecutive holds without a satellite verdict" in e
+                            for e in self.events))
+        self.assertFalse(self.done(sid))
+        self.assertEqual(SL.SATELLITE_HELD_RC, LOOP.RC_SATELLITE_HELD)
+
+    def test_a_partial_land_held_without_a_verdict_is_retried_not_red(self):
+        self.assertEqual(LOOP.partial_decision(LOOP.RC_SATELLITE_HELD), "retry")
+
     def test_a_non_infra_result_resets_the_streak(self):
         self.cfg.infra_cap = 3
         sid = "20261221-1000"

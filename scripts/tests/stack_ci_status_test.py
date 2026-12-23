@@ -20,10 +20,11 @@ class GH:
     def __init__(self):
         self.posts, self.now, self.dispatches, self.fail_posts, self.reject = [], {}, [], False, ""
         self.satellite, self.satellite_rc = "success", 0      # the one satellite run at the tip, and its read
+        self.status = "completed"
 
     def __call__(self, path, *extra):
         if "/actions/runs?" in path:
-            return self.satellite_rc, f"7\t11\tsweep\tsweep.yml\tcompleted\t{self.satellite}\tu\t", ""
+            return self.satellite_rc, f"7\t11\tsweep\tsweep.yml\t{self.status}\t{self.satellite}\tu\t", ""
         fields = dict(x.split("=", 1) for x in extra if "=" in x and not x.startswith("."))
         if "/statuses/" in path:
             if self.fail_posts:
@@ -47,6 +48,8 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.gh, self.workflow, self.err = GH(), DECLARED, io.StringIO()
         self.patch("gh_api", self.gh)
+        SL._SATELLITE_MEMO.clear()
+        self.addCleanup(SL._SATELLITE_MEMO.clear)
         self.patch("git", lambda *a, **k: (0, self.workflow, ""))
         for ctx in (contextlib.redirect_stderr(self.err), contextlib.redirect_stdout(io.StringIO())):
             ctx.__enter__()
@@ -146,6 +149,21 @@ class Transitions(Base):
         SL.mark_concluded(st, "success")
         self.assertEqual(self.states(), [])
         self.assertIn("unreadable", self.err.getvalue())
+
+    def test_an_unfinished_or_red_re_run_never_reads_passed(self):
+        st = self.dispatched()
+        self.patch("reference_stack", mock.Mock(return_value=("r" * 40, False)))
+        self.patch("base_conclusion", mock.Mock(return_value="success"))
+        self.gh.satellite, self.gh.status = "", "in_progress"
+        SL.mark_concluded(st, "success")
+        held = "in stack s1: held, satellite pending: sweep in_progress"
+        self.assertEqual(self.states(), [(H1, "pending", held), (H2, "pending", held)])
+        self.gh.posts.clear()
+        SL._SATELLITE_MEMO.clear()
+        self.gh.satellite, self.gh.status = "failure", "completed"
+        SL.mark_concluded(st, "success")
+        self.assertEqual([(h, state) for h, state, _ in self.states()], [(H1, "failure"), (H2, "failure")])
+        self.assertIn("satellite gate refused: satellite sweep red on tip", self.states()[0][2])
 
     def test_status_names_a_satellite_without_a_verdict(self):
         st = self.dispatched()

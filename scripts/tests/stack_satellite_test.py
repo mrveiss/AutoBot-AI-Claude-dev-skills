@@ -266,7 +266,7 @@ class NoVerdict(unittest.TestCase):
     def test_a_cancelled_run_with_no_newer_run_holds_the_land_with_a_named_reason(self):
         self.concluded((9, "completed", "cancelled"))
         rc, err = self.through_member_gates()
-        self.assertEqual(rc, SL.SATELLITE_PENDING_RC)
+        self.assertEqual(rc, SL.SATELLITE_HELD_RC)
         self.assertIn("pending by gate satellites: satellite sweep concluded cancelled with no newer run at the tip: "
                       "no verdict, re-run it: https://x/runs/9", err)
 
