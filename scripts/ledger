@@ -1273,12 +1273,31 @@ def _unparked(ci, n, head) -> tuple:
     return ("none" if parked else ci), parked
 
 
+def _without_stack_status(state, ci, n, head) -> str:
+    """The rollup `state` counts stack-land's `stack-ci` status (#348): a red or running one that carries it is re-read
+    from the other rows, green only when every one of them passed. An EXPECTED context has no row, so it keeps `ci`,
+    as does a running rollup that no row explains, and gh failing to answer."""
+    rows = _rollup(n, head) if ci in ("red", "running") and state != "EXPECTED" else None
+    context = _load_pr_state().STACK_CONTEXT if rows else ""
+    if not rows or all(x["name"] != context for x in rows):
+        return ci
+    states = [x["state"] for x in rows if x["name"] != context]
+    if any(s in FAIL_STATES for s in states):
+        return "red"
+    if any(s in ("PENDING", "EXPECTED") for s in states):
+        return "running"
+    if ci == "running" and all(x["state"] != "PENDING" for x in rows if x["name"] == context):
+        return ci
+    passed = states and all(s in ("SUCCESS", "SKIPPED", "NEUTRAL") for s in states)
+    return "green" if passed else "none"
+
+
 def update_pr(r, p) -> None:
     n, key = str(p["number"]), f"lg:pr:{p['number']}"
     old = r.hgetall(key)
     state = (p["commits"]["nodes"][0]["commit"].get("statusCheckRollup") or {}).get("state") if p["commits"]["nodes"] else None
     ci, head = CI.get(state or "", "none"), p["headRefOid"]
-    ci, parked = _unparked(ci, n, head)
+    ci, parked = _unparked(_without_stack_status(state, ci, n, head), n, head)
     new = {"title": p["title"][:120], "head": head, "state": "OPEN", "ci": ci, "updated": now(),
            "ci_sha": head, "ci_ts": now(), "mergeable": p.get("mergeable") or "UNKNOWN"}
     new["threads"], new["threads_coderabbit"] = thread_counts(p)

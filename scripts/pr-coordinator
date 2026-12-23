@@ -608,8 +608,8 @@ def ci_state(pr, allow=None):
     ctx = (nodes[0]["commit"]["statusCheckRollup"] or {}).get("contexts", {}).get("nodes", []) if nodes else []
     latest, ids = {}, {}
     for c in ctx:
-        if _advisory_run(c):
-            continue                              # the preboard lane etc. is advisory: never red, active or counted (#55)
+        if _advisory_run(c) or c.get("context") == PS.STACK_CONTEXT:
+            continue        # advisory (the preboard lane etc., #55) or informational (#348): never red, active or counted
         name = c.get("name") or c.get("context")
         stamp = c.get("startedAt") or c.get("createdAt") or ""
         if name and (name not in latest or stamp >= latest[name][0]):
@@ -3966,7 +3966,8 @@ def _prefetch_pr(p, rv, gate, seen):
 
 def _has_checks(p):
     nodes = p["commits"]["nodes"]
-    return bool(nodes and (nodes[0]["commit"]["statusCheckRollup"] or {}).get("contexts", {}).get("nodes"))
+    ctx = ((nodes[0]["commit"]["statusCheckRollup"] or {}).get("contexts", {}).get("nodes", [])) if nodes else []
+    return any(c.get("context") != PS.STACK_CONTEXT for c in ctx)
 
 
 def share_required_contexts():

@@ -3,7 +3,7 @@ attributed to the ONE member whose changed modules main's selector says reach it
 repo_tests guard, FULL, any selector error or timeout leave it unattributed. The selector and its modules come from
 origin/main's tree, the tip's files are data: nothing of the tip is ever executed (marker test)."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
-import importlib.machinery, importlib.util, io, os, subprocess, sys, tempfile, unittest
+import ast, importlib.machinery, importlib.util, io, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -161,9 +161,13 @@ class Wiring(unittest.TestCase):
             job = SL.attributed_jobs([(5, "python-suite", "failure")], FILES, None, TREE, None, reach)[0]
         self.assertEqual(sorted(job["who"]), [23528])
 
-    def test_both_production_call_sites_pass_tip_reach(self):
-        src = (SCRIPTS / "stack-land").read_text(encoding="utf-8")
-        self.assertEqual(src.count("tip_defines(st, files), tip_reach(st, files))"), 2)
+    def test_every_production_call_site_passes_tip_reach(self):
+        tree = ast.parse((SCRIPTS / "stack-land").read_text(encoding="utf-8"))
+        sites = [(f.name, [ast.unparse(a) for a in c.args][-1])
+                 for f in tree.body if isinstance(f, ast.FunctionDef)
+                 for c in ast.walk(f) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "attributed_jobs"]
+        self.assertEqual(sorted(sites), [(name, "tip_reach(st, files)") for name in
+                                         ("attribute_red_stack", "observe_run", "satellite_excuse")])
 
 
 class Isolation(unittest.TestCase):
