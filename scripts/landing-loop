@@ -26,6 +26,7 @@ What the loop decides comes from stack-land's EXIT CODE, never from refusal text
   any other non-zero is a verdict about the stack -> done marker; its PRs are rebuilt by the next fill
 Two refusals still read stack-land's own printed hint, because the hint IS the instruction: `--land ID --without N,M`
 (a green stack with a member gone ineligible) and `refused by gate main-moved` (retire the stack so it is rebuilt).
+The `--without` land's exit code is read by the same table: 75 / 76 / 77 write no marker; any other result is done.
 
 Usage: landing-loop [--once]       --once = one tick + fill + dependabot fill, then exit (the default loops)
 
@@ -504,27 +505,33 @@ class Loop:
         decision = land_decision(rc)
         if decision == "retry":
             return self.retry(sid, rc, out, "")
-        self.infra_streak(sid, rc)
         if decision == "landed":
+            self.infra_streak(sid, rc)
             self.emit(f"EVENT landed {sid}: {last_line(out, 'LANDED')}")
         elif not self.refused(sid, rc, out):
-            return          # the stack could not be retired: no done marker, the next tick retries it
+            return          # retire failed or `--without` must be retried: no done marker, the next tick asks again
         self.mark_done(sid)
 
     def refused(self, sid, rc, out):
-        """Report a refusal about the stack. False when the stack must NOT be marked done (main moved and the retire
-        failed: it stays visible so the next tick retires it and its branches do not linger)."""
+        """Report a refusal about the stack. False when the stack must NOT be marked done: main moved and the retire
+        failed (it stays visible so the next tick retires it and its branches do not linger), or the `--without` land
+        returned a retried result (RETRY_RCS), which is counted and capped like a plain `--land`'s."""
         self.emit(f"EVENT land-refused {sid} rc={rc}: {last_line(out, 'refused|REFUSED')}")
         if "refused by gate main-moved" in out:      # main moved under a green stack: it can never land as built
             if self.ops.retire(sid, "main moved under the green stack: rebuild"):
                 self.emit(f"EVENT retired {sid} (main moved): members rebuilt next fill")
             else:
                 self.emit(f"EVENT retire-failed {sid}: the stack lock stayed held; retried next tick")
+                self.infra_streak(sid, rc)
                 self.inflight += 1
                 return False
         if members := without_hint(sid, out):
             rc2, out2 = self.ops.stack_land(["--land", sid, "--without", members])
             self.emit(f"EVENT without {sid} -{members} rc={rc2}: {last_line(out2, 'LANDED|refused|EJECTED')}")
+            if land_decision(rc2) == "retry":
+                self.retry(sid, rc2, out2, " (without)")     # owns the streak: no reset by this tick's rc=1
+                return False
+        self.infra_streak(sid, rc)
         return True
 
     def land_red(self, sid, run):

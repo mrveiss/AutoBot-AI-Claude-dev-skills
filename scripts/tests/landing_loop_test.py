@@ -27,6 +27,7 @@ class FakeOps:
         self.calls, self.prs, self.pr_states, self.retired = [], [], {}, []
         self.retire_ok = True
         self.failed = {}
+        self.without_result = (0, "LANDED: [1]")
 
     def failed_jobs(self, run):
         jobs = self.failed.get(run, [])
@@ -40,7 +41,7 @@ class FakeOps:
         key = args[1]
         table = self.partial_results if "--partial" in args else self.land_results
         if "--without" in args:
-            return (0, "LANDED: [1]")
+            return self.without_result
         return table[key]
 
     def build_log(self, name):
@@ -167,6 +168,26 @@ class GreenStack(LoopBase):
         self.land(LOOP.RC_INFRA, "x", sid)
         self.land(LOOP.RC_SATELLITE_PENDING, "x", sid)
         self.assertFalse((self.state / f".infra-{sid}").exists())
+
+    def test_a_retried_without_result_is_never_done_and_counted_ones_escalate_at_the_cap(self):
+        self.cfg.infra_cap = 3
+        cases = ((LOOP.RC_SATELLITE_HELD, "20261221-1000"), (LOOP.RC_INFRA, "20261221-1001"),
+                 (LOOP.RC_SATELLITE_PENDING, "20261221-1002"))
+        for rc, sid in cases:
+            with self.subTest(rc=rc):
+                self.events.clear()
+                self.ops.without_result = (rc, "pending by gate satellites: no verdict")
+                for _ in range(3):
+                    self.land(1, HINT.format(sid=sid), sid)
+                    self.assertFalse(self.done(sid))
+                escalated = [e for e in self.events if e.startswith(f"EVENT escalate {sid}: 3 consecutive")]
+                self.assertEqual(len(escalated), 0 if rc == LOOP.RC_SATELLITE_PENDING else 1)
+                self.assertEqual(self.loop.inflight, 1 if rc == LOOP.RC_SATELLITE_PENDING else 0)
+                self.stack(sid, retired="test")     # out of the way of the next case
+        self.ops.without_result = (0, "LANDED: [1]")
+        sid = "20261221-1003"
+        self.land(1, HINT.format(sid=sid), sid)
+        self.assertTrue(self.done(sid))
 
     def test_the_without_hint_lands_the_rest(self):
         sid = "20261221-1100"
