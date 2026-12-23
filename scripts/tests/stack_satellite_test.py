@@ -300,7 +300,8 @@ class NoVerdict(unittest.TestCase):
             self.assertIn(f"concluded {word}", why)
 
     def test_a_no_verdict_hold_is_re_read_so_a_re_run_releases_it(self):
-        self.concluded((9, "completed", "cancelled"))
+        (gate, _, transient), _ = self.concluded((9, "completed", "cancelled"))
+        self.assertEqual((gate, transient), ("satellites", True))
         self.fake([row(9, "11", "sweep", concl="success")])
         self.assertIsNone(self.gate()[0][0])
 
