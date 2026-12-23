@@ -20,11 +20,11 @@ class GH:
     def __init__(self):
         self.posts, self.now, self.dispatches, self.fail_posts, self.reject = [], {}, [], False, ""
         self.satellite, self.satellite_rc = "success", 0      # the one satellite run at the tip, and its read
-        self.status = "completed"
+        self.status, self.started = "completed", ""
 
     def __call__(self, path, *extra):
         if "/actions/runs?" in path:
-            return self.satellite_rc, f"7\t11\tsweep\tsweep.yml\t{self.status}\t{self.satellite}\tu\t", ""
+            return self.satellite_rc, f"7\t11\tsweep\tsweep.yml\t{self.status}\t{self.satellite}\tu\t{self.started}", ""
         fields = dict(x.split("=", 1) for x in extra if "=" in x and not x.startswith("."))
         if "/statuses/" in path:
             if self.fail_posts:
@@ -164,6 +164,15 @@ class Transitions(Base):
         SL.mark_concluded(st, "success")
         self.assertEqual([(h, state) for h, state, _ in self.states()], [(H1, "failure"), (H2, "failure")])
         self.assertIn("satellite gate refused: satellite sweep red on tip", self.states()[0][2])
+
+    def test_an_unfinished_run_past_the_age_never_posts_passed(self):
+        st = self.dispatched()
+        self.patch("reference_stack", mock.Mock(return_value=("r" * 40, False)))
+        self.gh.satellite, self.gh.status, self.gh.started = "", "in_progress", "2000-01-01T00:00:00Z"
+        why = SL.mark_concluded(st, "success")
+        held = "in stack s1: held, no satellite verdict: sweep still in_progress"
+        self.assertEqual(self.states(), [(H1, "pending", held), (H2, "pending", held)])
+        self.assertIn("NO VERDICT: satellite sweep is still in_progress after", why[0])
 
     def test_status_names_a_satellite_without_a_verdict(self):
         st = self.dispatched()

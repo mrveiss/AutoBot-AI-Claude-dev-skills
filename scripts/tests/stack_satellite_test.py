@@ -186,14 +186,6 @@ class Sat(unittest.TestCase):
         self.assertEqual((gate, transient), ("satellites", True))
         self.assertIn("is in_progress", why)
 
-    def test_the_wait_is_bounded_and_measured_from_run_started_at(self):
-        self.fake([row(9, "11", "import-hermeticity-sweep", status="queued", concl="",
-                       started=ts(SL.SATELLITE_MAX_AGE_S + 60))])
-        (gate, _, _), err = self.gate()
-        self.assertIsNone(gate)
-        self.assertIn("not waited on", err)
-        self.assertIn("run_started_at", SL.SATELLITE_RUN_JQ)
-
     def test_lookup_errors_never_pass(self):
         self.fake([], tip_rc=1)
         (gate, _, transient), _ = self.gate()
@@ -304,6 +296,31 @@ class NoVerdict(unittest.TestCase):
         self.assertEqual((gate, transient), ("satellites", True))
         self.fake([row(9, "11", "sweep", concl="success")])
         self.assertIsNone(self.gate()[0][0])
+
+    def unfinished(self, status, age_s):
+        SL._SATELLITE_MEMO.clear()
+        self.fake([row(9, "11", "sweep", status=status, concl="", started=ts(age_s))])
+
+    def test_an_unfinished_run_past_the_age_holds_the_land_with_a_named_reason(self):
+        for status in ("queued", "in_progress"):
+            self.unfinished(status, SL.SATELLITE_MAX_AGE_S + 60)     # age is measured from run_started_at
+            rc, err = self.through_member_gates()
+            self.assertEqual(rc, SL.SATELLITE_HELD_RC, status)
+            self.assertIn(f"pending by gate satellites: satellite sweep is still {status} after "
+                          f"{SL.SATELLITE_MAX_AGE_S:g}s: no verdict, cancel and re-run it: https://x/runs/9", err)
+        self.assertIn("run_started_at", SL.SATELLITE_RUN_JQ)
+
+    def test_a_passing_re_run_releases_a_run_held_past_the_age(self):
+        self.unfinished("in_progress", SL.SATELLITE_MAX_AGE_S + 60)
+        self.assertEqual(self.through_member_gates()[0], SL.SATELLITE_HELD_RC)
+        self.fake([row(9, "11", "sweep", concl="success")])
+        self.assertEqual(self.gate()[0], (None, "", False))
+
+    def test_an_unfinished_run_under_the_age_is_still_pending(self):
+        self.unfinished("in_progress", SL.SATELLITE_MAX_AGE_S - 600)
+        rc, err = self.through_member_gates()
+        self.assertEqual(rc, SL.SATELLITE_PENDING_RC)
+        self.assertIn("satellite sweep is in_progress", err)
 
     def test_a_held_land_says_so_on_the_members_it_would_have_merged(self):
         self.st["prs"] = [{"pr": 1, "head": "1" * 40}, {"pr": 2, "head": "2" * 40}]

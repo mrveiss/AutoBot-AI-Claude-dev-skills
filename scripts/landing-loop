@@ -8,7 +8,8 @@ defers in-flight overlaps itself) and the ordered Dependabot builds.
 What the loop decides comes from stack-land's EXIT CODE, never from refusal text:
   0   landed                                  -> done marker written
   75  satellite workflows pending (retry)     -> no marker
-  77  a satellite gave no verdict (#352)      -> no marker; only a re-run of that workflow clears it, so it is counted
+  77  a satellite gave no verdict             -> no marker; concluded without one (#352) or still unfinished past
+                                                 stack-land's age bound (#353: cancel and re-run it). It is counted
                                                  like rc 76: `escalate`, then no fill slot held (LANDING_LOOP_INFRA_CAP)
   76  refused for an infrastructure reason    -> no marker (ledger, GitHub or the stack lock was unavailable: nothing
                                                  was decided about the stack, so it is retried next tick, #275)
