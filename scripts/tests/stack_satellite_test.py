@@ -33,8 +33,8 @@ class Sat(unittest.TestCase):
         self.addCleanup(lambda: [f.unlink() for f in self.written])
         self.ancestors = set()
         self.git_rc = None
-        p = mock.patch.object(SL, "git", lambda *a, **k: (self.git_rc if self.git_rc is not None
-                                                          else 0 if a[-2] in self.ancestors else 1, "", ""))
+        p = mock.patch.object(SL, "git", mock.Mock(side_effect=lambda *a, **k: (
+            self.git_rc if self.git_rc is not None else 0 if a[-2] in self.ancestors else 1, "", "")))
         p.start()
         self.addCleanup(p.stop)
 
@@ -322,6 +322,32 @@ class PartialSatellite(unittest.TestCase):
         self.sat(job_log(PIP, "repo_tests/pip_ignore_scope_test.py", "E a.py"))
         merged, _, code = self.partial()
         self.assertEqual((merged, code), ([], 1))
+
+    def test_a_guard_id_owner_that_is_no_culprit_refuses_even_on_a_known_test_id(self):
+        case = {"name": "test_x", "who": {}, "slug": {2: ["x_guard.py"]}}
+        job = {"conclusion": "failure", "gap": "", "cases": [case], "ids": [PIP], "reported": 1}
+        self.assertIsNone(SL.satellite_job_owners(job, [1], {PIP}))
+        self.assertEqual(SL.satellite_job_owners(job, [1, 2], {PIP}), {1, 2})
+
+    def two_jobs(self, report_log):
+        """A satellite whose `report` job needs the failed `coverage` job, per the workflow at the tip."""
+        self.sat("")
+        logs = {"7": job_log(PIP, "repo_tests/pip_ignore_scope_test.py"), "8": report_log}
+        SL.jobs_of_run.return_value = [("7", "coverage", "failure"), ("8", "report", "failure")]
+        SL.fetch_job_log.side_effect = lambda jid: (0, logs[jid])
+        graph = "jobs:\n  coverage: {}\n  report: {needs: coverage, if: always()}\n"
+        SL.git.side_effect = lambda *a, **k: (0, graph, "") if a[0] == "show" else (1, "", "")
+
+    def test_a_job_whose_need_failed_is_still_read(self):
+        self.two_jobs(job_log("repo_tests/new_test.py::test_new", "repo_tests/new_test.py"))
+        merged, err, code = self.partial()
+        self.assertEqual((merged, code), ([], 1))
+        self.assertIn("unattributed: report [failure]", err)
+
+    def test_an_upstream_only_gate_job_is_skipped(self):
+        self.two_jobs("##[error]upstream failed: coverage ended 'failure'\nPost job cleanup.")
+        merged, err, code = self.partial()
+        self.assertEqual((merged, code), ([2, 3], 0), err)
 
     def test_an_excused_verdict_is_not_memoised_for_a_plain_land(self):
         self.sat(job_log(PIP, "repo_tests/pip_ignore_scope_test.py"))

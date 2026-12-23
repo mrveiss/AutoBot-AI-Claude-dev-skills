@@ -48,6 +48,29 @@ class ParkingArtifact(Base):
                                    ("PENDING", rows(stack_ci="SUCCESS", smoke_test="PENDING"), "running")):
             self.assertEqual(self.run_update(state, value)["ci"], want, value)
 
+    def test_a_cancelled_or_stale_check_beside_stack_ci_is_not_green(self):
+        for other in ("CANCELLED", "STALE"):
+            value = rows(stack_ci="FAILURE", smoke_test=other, lint="SUCCESS")
+            self.assertEqual(self.run_update("FAILURE", value)["ci"], "none", other)
+
+    def test_an_expected_context_without_a_row_stays_running(self):
+        for stack in ("SUCCESS", "PENDING"):
+            value = rows(stack_ci=stack, smoke_test="SUCCESS")
+            self.assertEqual(self.run_update("EXPECTED", value)["ci"], "running", stack)
+        value = rows(stack_ci="SUCCESS", smoke_test="SUCCESS")       # running, and no row says why
+        self.assertEqual(self.run_update("PENDING", value)["ci"], "running")
+
+    def test_stack_ci_alone_is_no_context_at_all_to_pr_coordinator(self):
+        loader = importlib.machinery.SourceFileLoader("pc_stack_ci", PC_PATH)
+        pc = importlib.util.module_from_spec(importlib.util.spec_from_loader("pc_stack_ci", loader))
+        loader.exec_module(pc)
+        contexts = {"nodes": [{"context": "stack-ci", "state": "FAILURE", "createdAt": "2026-12-23T00:00:00Z"}]}
+        record = pr_record("FAILURE")
+        record["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"] = contexts
+        self.assertEqual(pc.ci_state(record), ([], 0, 0))
+        self.assertFalse(pc._has_checks(record))
+        self.assertFalse(pc._has_red(record))
+
     def test_one_declaration_shared_with_pr_coordinator(self):
         loader = importlib.machinery.SourceFileLoader("pc_parking", PC_PATH)
         pc = importlib.util.module_from_spec(importlib.util.spec_from_loader("pc_parking", loader))

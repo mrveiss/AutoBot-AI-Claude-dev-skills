@@ -6228,7 +6228,7 @@ def tip_satellites(st):
         rid, wf, name, path, status, concl, url, created = (line.split("\t") + [""] * 8)[:8]
         if path.split("@")[0].endswith("/ci.yml") or rid == str(st.get("run_id")):
             continue
-        row = {"id": int(rid) if rid.isdigit() else 0, "wf": wf, "name": name, "path": path, "status": status,
+        row = {"id": int(rid) if rid.isdigit() else 0, "wf": wf, "name": name, "status": status,
                "conclusion": concl, "url": url, "created": created}
         if wf not in latest or row["id"] > latest[wf]["id"]:
             latest[wf] = row
@@ -7597,7 +7597,8 @@ def satellite_job_owners(job, culprits, known_ids):
     if job["conclusion"] != "failure" or job.get("gap") or not cases:
         return None
     named = {n for c in cases for n in c["who"]}
-    if named - set(culprits):
+    guard_owners = {n for c in cases if not c["who"] for n in c.get("slug", {})}
+    if (named | guard_owners) - set(culprits):
         return None
     if all(c["who"] for c in cases):
         return named
@@ -7623,9 +7624,8 @@ def satellite_excuse(st, culprits, jobs):
         if rows is None:
             return [], "its jobs could not be read"
         files = member_files(st)
-        rc, text, _ = git("show", f"{st['tip']}:{row['path'].split('@')[0]}")
-        red = attributed_jobs(rows, files, None if rc else needs_graph(text), tip_files(st), tip_defines(st, files),
-                              tip_reach(st, files))
+        # no needs graph: an `if: always()` job fails on its own beside a failed need; only upstream_only logs skip
+        red = attributed_jobs(rows, files, None, tip_files(st), tip_defines(st, files), tip_reach(st, files))
         owners = set()
         for job in red:
             got = satellite_job_owners(job, culprits, known)
