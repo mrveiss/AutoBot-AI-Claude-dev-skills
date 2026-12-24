@@ -351,7 +351,7 @@ class InProcess(unittest.TestCase):
         stack.enter_context(mock.patch.multiple(
             SL, live_redis=lambda: self.ledger, RESERVED=[], member_files=mock.Mock(return_value={1: set()}),
             inflight_stacks=mock.Mock(return_value=[]), red_pending_stacks=mock.Mock(return_value=[])))
-        stack.enter_context(mock.patch.object(SL, "DISPATCHED", {}))     # this build's own dispatch record
+        stack.enter_context(mock.patch.object(SL, "DISPATCHED", {}, create=True))   # this build's record
         self.retire = stack.enter_context(mock.patch.object(SL, "retire_branches", return_value=[]))
         stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
         self.st = json.loads(json.dumps(ST))
