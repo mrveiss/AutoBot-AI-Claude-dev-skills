@@ -2046,7 +2046,9 @@ def retire_drained(exclude=()):
 
 
 def pr_files(n):
-    """PR n's changed files, or None when unreadable (the caller defers: fail closed)."""
+    """PR n's changed files as GitHub names them, or None when unreadable (the caller defers: fail closed). The
+    in-flight overlap check compares them exactly with the members' `git diff` names: paths are case-sensitive, so
+    `Foo.vue` and `foo.vue` are different files (#363). The base-defect matcher has its own reader, pr_files_lower."""
     rc, out, err = gh_api(f"repos/{REPO}/pulls/{n}/files?per_page=100", "--paginate", "--jq", ".[].filename")
     if rc:
         print(f"WARNING: #{n}: changed files unreadable ({err[:80]})", file=sys.stderr)
@@ -5923,8 +5925,11 @@ def sig_files(sig):
     return {t.lower() for t in SIG_PATH_RE.findall(sig.split(" :: ", 1)[-1])}
 
 
-def pr_files(n):
-    """Lower-cased changed files of PR n; None when unreadable."""
+def pr_files_lower(n):
+    """Lower-cased changed files of PR n, for touches_signature: a recorded signature is lower-cased
+    (normalise_signature), so a PR's files are compared lower-cased too; None when unreadable. Named apart from
+    pr_files, which keeps GitHub's case for the overlap check: as a second `def pr_files` it replaced that reader for
+    every caller (#363)."""
     rc, out, _ = gh_api(f"repos/{REPO}/pulls/{n}/files?per_page=100", "--paginate", "--jq", ".[].filename")
     return None if rc else {f.lower() for f in out.splitlines()}
 
@@ -5949,7 +5954,7 @@ def fix_pr_problem(n, ids, recs):
     mine = [(p, r) for p, r in recs if p.name.removeprefix(".base-defect-") in ids]
     if not mine:
         return "declares no open base defect"
-    files = pr_files(n)
+    files = pr_files_lower(n)
     if any(touches_signature(files, r["signature"]) for _, r in mine):
         return ""
     return "declares a base defect but changes no file its failure names (" + \
