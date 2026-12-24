@@ -42,6 +42,7 @@ class Harness(unittest.TestCase):
         pc = SL.pc()
         patches = [mock.patch.object(SL, "STATE", self.state), mock.patch.object(SL, "ledger_probe"),
                    mock.patch.object(pc, "run_bounded", side_effect=self.run_bounded),
+                   mock.patch.object(pc, "run_unbounded", side_effect=self.answer),     # a call with no deadline
                    mock.patch.object(pc.subprocess, "run", side_effect=self.sub_run),
                    mock.patch.object(SL, "observed_rows", return_value=[])]
         for p in patches:
@@ -244,8 +245,8 @@ class WriteGuard(unittest.TestCase):
         pc, D = SL.pc(), SL.dry()
         self.addCleanup(D.DRY.__setitem__, 0, False)
         D.DRY[0] = True
-        done = subprocess.CompletedProcess([], 0, '{"data": {"viewer": {"login": "x"}}}', "")
-        with mock.patch.object(pc.subprocess, "run", return_value=done) as run, mock.patch.object(pc.time, "sleep"):
+        done = (0, '{"data": {"viewer": {"login": "x"}}}', "")
+        with mock.patch.object(pc, "run_unbounded", return_value=done) as run, mock.patch.object(pc.time, "sleep"):
             try:
                 got = pc.gql(self.Q_READ)
             except ValueError as e:
@@ -256,7 +257,7 @@ class WriteGuard(unittest.TestCase):
         pc, D = SL.pc(), SL.dry()
         self.addCleanup(D.DRY.__setitem__, 0, False)
         D.DRY[0] = True
-        with mock.patch.object(pc.subprocess, "run") as real, mock.patch.object(pc.time, "sleep"), \
+        with mock.patch.object(pc, "run_unbounded") as real, mock.patch.object(pc.time, "sleep"), \
                 contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(ValueError):
             pc.gql("mutation { addStar(input:{}) { clientMutationId } }")
         real.assert_not_called()

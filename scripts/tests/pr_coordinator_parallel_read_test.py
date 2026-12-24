@@ -187,12 +187,13 @@ class SlotRehearsal(unittest.TestCase):
     def slot_pass(self, n, p, ahead, unpark_failed, r, seen, log, attention):
         self.outputs.append([PC.sh(*self.READ_A), PC.sh(*self.WRITE), PC.sh(*self.READ_B), PC.sh(*self.READ_A)])
 
-    def run_cmd(self, cmd, **kw):
+    def run_unbounded(self, cmd):       # sh's runner for a call with no deadline (#359)
         self.ran.append(tuple(cmd))
-        return Proc(cmd)
+        p = Proc(cmd)
+        return p.returncode, p.stdout, p.stderr
 
     def rehearse(self):
-        with mock.patch.object(PC.subprocess, "run", self.run_cmd):
+        with mock.patch.object(PC, "run_unbounded", self.run_unbounded):
             PC.rehearse_slots([(5, [])], {5: {"number": 5}}, set(), None, {})
 
     def test_rehearsal_reads_until_the_first_write_and_never_runs_it(self):
@@ -203,20 +204,20 @@ class SlotRehearsal(unittest.TestCase):
     def test_serial_pass_hits_the_cache_before_its_first_write_and_is_live_after_it(self):
         self.rehearse()
         self.ran.clear()
-        with mock.patch.object(PC.subprocess, "run", self.run_cmd):
+        with mock.patch.object(PC, "run_unbounded", self.run_unbounded):
             PC._land_guarded(5, {"number": 5}, [], set(), None, {}, [], [])
         self.assertEqual(self.ran, [self.WRITE, self.READ_B, self.READ_A])   # READ_A once from cache, once live
 
     def test_pool_and_serial_make_the_same_calls_in_total(self):
         PC.READ_WORKERS = 1
-        with mock.patch.object(PC.subprocess, "run", self.run_cmd):
+        with mock.patch.object(PC, "run_unbounded", self.run_unbounded):
             PC._land_guarded(5, {"number": 5}, [], set(), None, {}, [], [])
         serial = sorted(self.ran)
         self.ran.clear()
         PC.TICK.clear()
         PC.READ_WORKERS = 8
         self.rehearse()
-        with mock.patch.object(PC.subprocess, "run", self.run_cmd):
+        with mock.patch.object(PC, "run_unbounded", self.run_unbounded):
             PC._land_guarded(5, {"number": 5}, [], set(), None, {}, [], [])
         self.assertEqual(len(self.ran), len(serial))        # the read ahead replaces the live read, never adds one
 

@@ -55,10 +55,11 @@ class ReadBudgetTest(unittest.TestCase):
 
     def test_spent_budget_stops_gh_calls_with_BaseException(self):
         PC.READ_DEADLINE[0] = time.monotonic() - 1
-        with mock.patch.object(PC.subprocess, "run") as run:
+        with mock.patch.object(PC, "run_unbounded") as run, mock.patch.object(PC, "run_bounded") as bounded:
             with self.assertRaises(PC.ReadBudgetSpent):
                 PC.sh("gh", "api", "x")
         run.assert_not_called()
+        bounded.assert_not_called()
 
     def test_prefetch_phase_is_bounded_and_prints_progress(self):
         prs = [{"number": n, "headRefOid": sha(n)} for n in range(1, 7)]

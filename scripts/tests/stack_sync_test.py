@@ -263,8 +263,9 @@ class BotSyncOurs(unittest.TestCase):
                 raise OSError("fetch of origin/main failed")
             main.update(fetched)
         with mock.patch.object(SL, "gh_api", gh_api), mock.patch.object(SL, "git", git), \
+                mock.patch.object(SL, "pr_facts", return_value={"isCrossRepository": False}), \
                 mock.patch.object(SL, "reset_scratch"), \
-                mock.patch.object(SL, "fetch_main_once", fetch_main_once):  # no repo to reset or fetch (#359)
+                mock.patch.object(SL, "fetch_main_once", fetch_main_once):  # no GitHub read, no repo to reset or fetch
             return SL.stack_ours_why([7])
 
     def ours(self, *a, **k):
