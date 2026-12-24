@@ -2637,12 +2637,28 @@ def post_dispatch(ref, tip, base, ours, stack_prs=""):
             del optional[k]
 
 
+REFUSED_RE = re.compile(r"\bHTTP 4\d\d\b")    # GitHub answered and said no: the only proof that no run was created
+
+
+def dispatch_failed(sid, ref, rc, err, sent):
+    """Exit for a dispatch POST that gh reports failed. Refused: `sent` is emptied of `id`, so the caller releases the
+    claim. Anything else (a 5xx, a lost answer, a killed gh) may follow a POST GitHub acted on: `id` stays (#359)."""
+    if REFUSED_RE.search(err):
+        sent.pop("id")
+        die(f"dispatch refused: {err[:300]}\n(if this says a required input is not provided, ci.yml needs "
+            "`pr_number` optional: see --help notes)")
+    infra_die(f"stack-land: the ci.yml dispatch of stack {sid} on {ref} failed without a refusal from GitHub (gh exit "
+              f"{rc}: {err.strip()[:300]}). Its run may be live, so its claim and branch stay until the claim lapses "
+              "(STACK_LAND_CLAIM_TTL_S)")
+
+
 def dispatch_stack(sid, tip, base, branch=None, ours=False, prs=(), sent=None):
     """ci.yml on the stack branch: pr_number EMPTY (pr-context then reports is-pr=false and the run is judged like a
     merge-group/push run); base_sha = recorded main tip so change detection diffs the UNION of the PRs (ci.yml dorny
     steps); ours routes the jobs to self-hosted runners (see stack_ours). `sent` (a dict) holds `id` from the POST
-    on, unless GitHub refuses it: GitHub can create the run before its answer is read, so a build that ends from then
-    on (killed, a read that timed out) must take the run as live (#359)."""
+    on, unless GitHub refuses it (an HTTP 4xx answer): GitHub can create the run before its answer is read, so a
+    build that ends from then on (killed, a read that timed out) must take the run as live, and any other failed
+    POST (a 5xx, a lost answer, a killed gh) exits INFRA_RC (#359)."""
     ref = branch or f"stack/{sid}"
     listed = " ".join(str(n) for n in prs) if prs and declares_input(base, "stack_prs") else ""
     sent = {} if sent is None else sent
@@ -2652,9 +2668,7 @@ def dispatch_stack(sid, tip, base, branch=None, ours=False, prs=(), sent=None):
         print(f"DRY-RUN: would dispatch ci.yml on {ref} at {tip[:9]} (no run to poll)")
         return None
     if rc:
-        sent.pop("id")                  # refused: GitHub created no run
-        die(f"dispatch refused: {err[:300]}\n(if this says a required input is not provided, ci.yml needs "
-            "`pr_number` optional: see --help notes)")
+        dispatch_failed(sid, ref, rc, err, sent)
     try:
         rid = json.loads(out).get("workflow_run_id") if out else None
     except ValueError:
@@ -6062,10 +6076,10 @@ def finish_build(st, dry):
 
 def dispatch_claimed(st):
     """The claimed stack's member metadata workflows, then its ci.yml run: the run id. A build that ends before its
-    ci.yml dispatch is sent (killed, an error), or whose dispatch is refused, releases its claim and retires the
+    ci.yml dispatch is sent (killed, an error), or whose dispatch GitHub refuses, releases its claim and retires the
     pushed branch, as a failed metadata dispatch does: a claim with no run holds a slot until its TTL for a stack
-    nothing lands. From the POST on the run may be live (dispatch_stack's `sent`), so a build that ends then, in the
-    run-id poll too, keeps both: retired, its members would be built again beside that run. The claim lasts until
+    nothing lands. From the POST on the run may be live (dispatch_stack's `sent`), so a build that ends then (a POST
+    that failed with no refusal, the run-id poll too) keeps both: retired, its members would be built again beside that run. The claim lasts until
     its TTL, as the claim of a run whose id could not be read does (#333, #359)."""
     done = []
     try:

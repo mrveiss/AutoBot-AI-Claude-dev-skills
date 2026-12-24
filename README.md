@@ -164,8 +164,9 @@ land's merge half-way.
 A `--build` ended by SIGTERM or SIGHUP (`timeout`, a stopped background task, a closed session) exits 76 once its
 cleanup has run: nothing was decided about the stack, so it is retried (#359). The cleanup gives the concurrency slot
 back first. A stack already claimed whose ci.yml dispatch was not sent yet, or was refused, releases its claim and
-retires its pushed branch. From the dispatch POST on, GitHub may have created the run before its answer is read, so
-a build that ends then, in the run-id poll too, keeps the claim and the branch; the 76 names that stack, and its claim
+retires its pushed branch. Only an HTTP 4xx answer is a refusal. From the dispatch POST on, GitHub may have created
+the run before its answer is read, so a build that ends then, in the run-id poll too, keeps the claim and the branch,
+and a POST that fails any other way (a 5xx, a lost answer, a killed `gh`) exits 76 the same way; the 76 names that stack, and its claim
 holds the slot until it lapses (`STACK_LAND_CLAIM_TTL_S`), as the claim of a run whose id could not be read does. A
 build whose run id is already in its state file exits 0 with its `pushed and dispatched; run N` line: only
 superseding older stacks and the `stack-ci` statuses may not have run.

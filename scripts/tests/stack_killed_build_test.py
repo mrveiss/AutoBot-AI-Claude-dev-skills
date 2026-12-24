@@ -370,13 +370,20 @@ class InProcess(unittest.TestCase):
         timed_out = subprocess.TimeoutExpired(["gh", "api", "runs"], SL.GH_STEP_TIMEOUT)
         cases = (("killed in the run-id poll", dict(gh=gh_answers((0, "", "")), sleep=kill()), SL.BuildKilled),
                  ("the poll's read timed out", dict(gh=gh_answers((0, "", ""), timed_out)), subprocess.TimeoutExpired),
-                 ("killed during the POST", dict(gh=gh_answers(kill())), SL.BuildKilled))
+                 ("killed during the POST", dict(gh=gh_answers(kill())), SL.BuildKilled),
+                 ("the POST answered 502", dict(gh=gh_answers((1, "", "gh: Bad Gateway (HTTP 502)"))), SystemExit),
+                 ("the answer lost", dict(gh=gh_answers((1, "", "Post: read: connection reset by peer"))), SystemExit),
+                 ("the gh child killed", dict(gh=gh_answers((-9, "", ""))), SystemExit))
         for name, how, raised in cases:
             with self.subTest(name):
                 self.ledger, SL.DISPATCHED = _sandbox.FakeLedger(), {}
                 self.retire.reset_mock()
-                with self.assertRaises(raised):
+                with self.assertRaises(raised) as got:
                     self.dispatch(**how)
+                if raised is SystemExit:
+                    self.assertEqual(got.exception.code, INFRA_RC, "no verdict about the stack")
+                    self.assertIn("stack s1", got.exception.msg)
+                    self.assertIn("claim and branch stay", got.exception.msg)
                 self.assertEqual(self.records(), ["s1"], "the claim of a run that may be live was released")
                 self.retire.assert_not_called()
                 self.assertEqual(SL.DISPATCHED, {"id": "s1"})
