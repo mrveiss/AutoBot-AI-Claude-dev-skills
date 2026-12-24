@@ -99,6 +99,21 @@ class PlanSkips(unittest.TestCase):
         self.assertEqual((ok, stop, refused), ([1, 3], None, []))
         self.assertIn("DEFERRED #2: shares c.py with #9 of in-flight stack s1; next stack after it concludes", out)
 
+    def test_a_shared_file_whose_path_has_a_capital_letter_is_deferred(self):
+        """The real reader, not a patched pr_files: a second, lower-casing `def pr_files` once replaced it, so the
+        candidate's `src/foo.vue` never met the member's `src/Foo.vue` and #2 joined the new stack (#363)."""
+        api = mock.Mock(return_value=(0, "src/Foo.vue\n", ""))
+        with mock.patch.object(SL, "pr_facts", side_effect=lambda n: {"headRefOid": f"{n:040d}"}), \
+                mock.patch.object(SL, "check_pr", return_value=[]), \
+                mock.patch.object(SL, "behind_by", return_value=0), \
+                mock.patch.object(SL, "gh_api", api), mock.patch("builtins.print") as pr:
+            ok, _ = SL.plan_prs([2], 8, [], [("s1", {1: {"src/Foo.vue"}})])
+        self.assertEqual(ok, [])
+        self.assertIn("DEFERRED #2: shares src/Foo.vue with #1 of in-flight stack s1; next stack after it concludes",
+                      [str(c.args[0]) for c in pr.call_args_list])
+        api.assert_called_once_with(f"repos/{SL.REPO}/pulls/2/files?per_page=100", "--paginate", "--jq",
+                                    ".[].filename")
+
 
 class PartialSelection(unittest.TestCase):
     FILES = {1: {"a.py"}, 2: {"b.py", "t_b.py"}, 3: {"c.py"}, 4: {"b.py"}}

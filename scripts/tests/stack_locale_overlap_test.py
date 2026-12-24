@@ -49,7 +49,7 @@ class Locale(unittest.TestCase):
             return 0, (a[-1] + "\n" if a[-3] in self.blobs else ""), ""
         if a[0] == "show":
             ref = a[1].split(":")[0]
-            return (0, self.blobs[ref], "") if ref in self.blobs else (1, "", "missing")
+            return (0, self.blobs[ref].encode("utf-8"), "") if ref in self.blobs else (1, "", "missing")
         return 0, "", ""
 
     def clash(self, ours, theirs, files=(F,)):
@@ -160,7 +160,7 @@ class Locale(unittest.TestCase):
         with mock.patch.object(SL, "locale_textual_merge", side_effect=lambda f, t: seen.append(t) or real(f, t)):
             SL._LOCALE_CLASH.clear()
             SL.inflight_overlap(5, [F], [("s1", {7: {F}})], "hn")
-        self.assertEqual(seen[0][0], doc(c="0"))                    # the merge input is the ancestor, not main
+        self.assertEqual(seen[0][0], doc(c="0").strip())            # the merge input is the ancestor, not main
 
     def test_edits_in_different_regions_merge_cleanly(self):
         far = {k: str(i) for i, k in enumerate("abcdefghijklmnopqrstuvwxyz")}

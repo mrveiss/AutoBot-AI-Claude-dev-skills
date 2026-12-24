@@ -385,38 +385,77 @@ def drain_after_kill(p):
         return _text(e.output), _text(e.stderr)
 
 
-def run_bounded(cmd, timeout):
+def stop_child(p, send):
+    """Stop the child of an interrupted call (a KeyboardInterrupt; a signal's exception, stack-land's BuildKilled):
+    `send` SIGTERM first, which lets git remove its lock files (SIGKILL leaves index.lock behind), then SIGKILL after
+    KILL_DRAIN seconds. Its output is drained meanwhile, so Popen's exit then reaps it at once (#359). The caller
+    re-raises the interruption whatever this raises: a failed stop must never replace the kill it cleans up after."""
+    if p.poll() is not None:            # already ended and reaped: its group id may name another group by now
+        return
+    with contextlib.suppress(ProcessLookupError):
+        send(signal.SIGTERM)
+    try:
+        p.communicate(timeout=KILL_DRAIN)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            send(signal.SIGKILL)
+        drain_after_kill(p)
+
+
+# A child killed mid-write (a timeout, a stopped call) can end its output inside a multi-byte character: decoded
+# strictly, the drain raised UnicodeDecodeError in place of the TimeoutExpired or the kill, and an `except ValueError`
+# that retries (gql) then swallowed the kill (#359). Partial output is decoded as _text does.
+CHILD_TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
+
+
+def run_bounded(cmd, timeout, decode=CHILD_TEXT):
     """(returncode, stdout, stderr) of `cmd` run in its own process group; on expiry the group is killed and
-    subprocess.TimeoutExpired raised, carrying whatever output the child had produced."""
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                          env=_child_env(cmd), start_new_session=True) as p:
+    subprocess.TimeoutExpired raised, carrying whatever output the child had produced. Interrupted, the group gets
+    no signal of its own (another session): stop_child ends it, or Popen's exit would wait for it unbounded."""
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **decode, env=_child_env(cmd),
+                          start_new_session=True) as p:
         try:
             out, err = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             kill_group(p)
             out, err = drain_after_kill(p)
             raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err) from None
+        except BaseException:
+            with contextlib.suppress(Exception):        # the interruption is re-raised, never what stopping raised
+                stop_child(p, lambda sig: os.killpg(p.pid, sig))
+            raise
     return p.returncode, out, err
 
 
-def sh_rc(*cmd, timeout=None):
+def run_unbounded(cmd, decode=CHILD_TEXT):
+    """(returncode, stdout, stderr) of `cmd` with no time bound, in this process group (a terminal's or `timeout`'s
+    signal reaches it too). Interrupted, stop_child ends it, never subprocess.run's outright SIGKILL (#359)."""
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **decode,
+                          env=_child_env(cmd)) as p:
+        try:
+            out, err = p.communicate()
+        except BaseException:
+            with contextlib.suppress(Exception):        # as in run_bounded
+                stop_child(p, p.send_signal)
+            raise
+    return p.returncode, out, err
+
+
+def sh_rc(*cmd, timeout=None, raw=False):
     """(returncode, stdout, stderr): for the calls whose failure must be read, not swallowed. `timeout` (seconds)
     bounds the call: its process group is killed and subprocess.TimeoutExpired raised (a timed-out call is never
-    cached)."""
-    hit = read_cache_get("rc", cmd)
+    cached). `raw`: stdout is the child's bytes, neither decoded nor stripped, for a caller that compares content."""
+    kind, how = ("raw", {"decode": {}}) if raw else ("rc", {})
+    hit = read_cache_get(kind, cmd)
     if hit is not None:
         return hit
     check_read_budget()
     count_call(cmd)
     timeout = STEP_TIMEOUT[0] if timeout is None else timeout
-    if timeout is None:
-        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=_child_env(cmd))
-        rc, so, se = p.returncode, p.stdout, p.stderr
-    else:
-        rc, so, se = run_bounded(cmd, timeout)
-    out = (rc, so.strip(), se.strip())
+    rc, so, se = run_unbounded(cmd, **how) if timeout is None else run_bounded(cmd, timeout, **how)
+    out = (rc, so if raw else so.strip(), _text(se).strip())
     if rc == 0:
-        read_cache_put("rc", cmd, out)
+        read_cache_put(kind, cmd, out)
     return out
 
 
@@ -427,11 +466,7 @@ def sh(*cmd, check=False, timeout=None):
     check_read_budget()
     count_call(cmd)
     timeout = STEP_TIMEOUT[0] if timeout is None else timeout
-    if timeout is None:
-        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=_child_env(cmd))
-        rc, so, se = p.returncode, p.stdout, p.stderr
-    else:
-        rc, so, se = run_bounded(cmd, timeout)
+    rc, so, se = run_unbounded(cmd) if timeout is None else run_bounded(cmd, timeout)
     if check and rc:
         raise SystemExit(f"{cmd[0]} failed: {se.strip()[:300]}")
     if rc == 0:

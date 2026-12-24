@@ -65,9 +65,10 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 (STATE/_scratch/repo, objects copied from the main checkout at clone time, #193); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
-import argparse, concurrent.futures, datetime, fcntl, getpass, hashlib, importlib.machinery, importlib.util, json, os, re, shlex
-import shutil, signal, stat, subprocess, sys, tempfile, threading, time, uuid
-import traceback, urllib.parse
+import argparse, concurrent.futures, datetime, fcntl, getpass, hashlib, importlib.machinery, importlib.util, io, json
+import os, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, threading, time, uuid
+import contextlib, traceback, urllib.parse
+import _thread, functools
 from pathlib import Path
 
 def die(msg, rc=1):
@@ -80,7 +81,9 @@ def die(msg, rc=1):
 # Exit codes a caller (the landing loop) may act on without reading text: 4 = SETUP INFRA (pre-check host, scratch
 # repo), 75 = satellite workflows pending (EX_TEMPFAIL), 77 = a satellite gave no verdict,
 # 76 = a land/build refused for an INFRASTRUCTURE reason: the ledger, GitHub or the stack lock was unavailable, so nothing was decided about the stack and it must be retried,
-# never marked done (#275). Every other non-zero code is a verdict or a refusal about the stack itself.
+# never marked done (#275); a --build ended by SIGTERM or SIGHUP exits 76 too, after its cleanup, unless its stack's
+# run id was already saved: then 0, as dispatched (killed_build_rc, #359).
+# Every other non-zero code is a verdict or a refusal about the stack itself.
 INFRA_RC = 76
 
 
@@ -277,14 +280,16 @@ def scrub_git_env():
         os.environ.pop(v, None)
 
 
-def git(*a, check=False, timeout=None):
+def git(*a, check=False, timeout=None, raw=False):
+    """(rc, stdout, stderr) of git in the scratch repo; `raw` as in sh_rc (stdout is bytes)."""
     scrub_git_env()
     ident = ["-c", "user.name=mrveiss", "-c", "user.email=mrveiss@users.noreply.github.com",
              "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
     cmd, limit = ["git", "-C", str(SCRATCH), *ident, *a], git_timeout(timeout)
     if limit is not None and limit <= 0:
         raise subprocess.TimeoutExpired(cmd, 0)
-    rc, out, err = pc().sh_rc(*cmd, **({} if limit is None else {"timeout": limit}))
+    kw = ({} if limit is None else {"timeout": limit}) | ({"raw": True} if raw else {})
+    rc, out, err = pc().sh_rc(*cmd, **kw)
     if check and rc:
         die(f"git {' '.join(a[:3])} failed: {err[:300]}")
     return rc, out, err
@@ -307,6 +312,31 @@ def scratch_lock():
     lk = open(SCRATCH.parent / "scratch.lock", "a", encoding="utf-8")
     fcntl.flock(lk, fcntl.LOCK_EX)
     return lk
+
+
+_WORK = threading.local()       # .depth: scratch_work held by this thread (re-entrant)
+
+
+@contextlib.contextmanager
+def scratch_work():
+    """Held across every sequence that leaves state in the scratch repo's HEAD, index or work tree (merge_chain, the
+    pure-sync recompute, a regen sync up to the commit it pushes), so a --plan, which takes no stack lock, never
+    resets a build's or a land's merge half-way (#359). Blocks between processes and threads; beside scratch_lock."""
+    if getattr(_WORK, "depth", 0):
+        _WORK.depth += 1
+        try:
+            yield
+        finally:
+            _WORK.depth -= 1
+        return
+    SCRATCH.parent.mkdir(parents=True, exist_ok=True)
+    with open(SCRATCH.parent / "scratch-work.lock", "a", encoding="utf-8") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        _WORK.depth = 1
+        try:
+            yield
+        finally:
+            _WORK.depth = 0
 
 
 def dissociate_locked():
@@ -450,16 +480,17 @@ def regen_wait(proc, limit=None):
 
 def regen_exec(argv, work, env, tmp, limit=None):
     """Run argv in `work` in its own session, output to files (a grandchild holding a pipe cannot hang us). The whole
-    process group is killed before the leader is reaped, on timeout and after a normal exit.
-    (returncode or None on timeout, stderr tail)."""
+    process group is killed before the leader is reaped: on timeout, after a normal exit, and when the wait is
+    interrupted (a killed build, #359): in its own session the recipe gets none of the build's signals, nothing bounds
+    it once the build is gone, and its export is removed under it. (returncode or None on timeout, stderr tail)."""
     with open(Path(tmp) / "out", "wb") as out, open(Path(tmp) / "err", "wb") as err:
         proc = subprocess.Popen(argv, cwd=work, env=env, stdout=out, stderr=err, start_new_session=True)
-        done = regen_wait(proc, limit)
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        code = proc.wait()
+            done = regen_wait(proc, limit)
+        finally:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            code = proc.wait()
     return (code if done else None), regen_err_tail(tmp)
 
 
@@ -629,22 +660,23 @@ def merge_chain(base, prs, conflict_files=None):
     # The scratch repo is stack-land's own: an interrupted build (killed mid merge/checkout) leaves it dirty and
     # every later build refuses on checkout. Its content is always rebuildable from fetched refs, so start clean.
     ensure_scratch(fetch=False)
-    reset_scratch()
-    # -f: untracked leftovers of a half-done checkout (files the target tree itself carries) block a plain one.
-    git("checkout", "-q", "-f", "--detach", base, check=True)
-    steps = []
-    for n, head in prs:
-        f = pr_facts(n)
-        msg = f"Merge pull request #{n} from {f['headRepositoryOwner']['login']}/{f['headRefName']}\n\n{f['title']}"
-        before = git("rev-parse", "HEAD")[1]
-        regen, stop = merge_member(n, head, msg, bool(steps), conflict_files)
-        if regen is None:
-            return steps, (n, stop)
-        if git("rev-parse", "HEAD")[1] == before:
-            return steps, (n, "head is already contained in the running tip (nothing to merge)")
-        steps.append({"pr": n, "head": head, "merge_sha": git("rev-parse", "HEAD")[1],
-                      "tree": git("rev-parse", "HEAD^{tree}")[1], **({"regen": regen} if regen else {})})
-    return steps, None
+    with scratch_work():       # a --plan's reset never lands inside this chain (#359)
+        reset_scratch()
+        # -f: untracked leftovers of a half-done checkout (files the target tree itself carries) block a plain one.
+        git("checkout", "-q", "-f", "--detach", base, check=True)
+        steps = []
+        for n, head in prs:
+            f = pr_facts(n)
+            msg = f"Merge pull request #{n} from {f['headRepositoryOwner']['login']}/{f['headRefName']}\n\n{f['title']}"
+            before = git("rev-parse", "HEAD")[1]
+            regen, stop = merge_member(n, head, msg, bool(steps), conflict_files)
+            if regen is None:
+                return steps, (n, stop)
+            if git("rev-parse", "HEAD")[1] == before:
+                return steps, (n, "head is already contained in the running tip (nothing to merge)")
+            steps.append({"pr": n, "head": head, "merge_sha": git("rev-parse", "HEAD")[1],
+                          "tree": git("rev-parse", "HEAD^{tree}")[1], **({"regen": regen} if regen else {})})
+        return steps, None
 
 
 # ---------------------------------------------------------------- per-PR checks
@@ -1014,25 +1046,25 @@ def merge_files_clean(merge, mine, mains):
 
 
 def patch_id(patch):
-    """`git patch-id --stable` of one commit's patch text (bounded by GIT_STEP_TIMEOUT: a TimeoutExpired is a
+    """`git patch-id --stable` of one commit's patch bytes (bounded by GIT_STEP_TIMEOUT: a TimeoutExpired is a
     SubprocessError the caller reads as an unreadable history); OSError when it cannot be computed."""
     scrub_git_env()
     p = subprocess.run(["git", "-C", str(SCRATCH), "patch-id", "--stable"], input=patch, capture_output=True,
-                       text=True, encoding="utf-8", check=False, timeout=GIT_STEP_TIMEOUT)
+                       check=False, timeout=GIT_STEP_TIMEOUT)
     if p.returncode or not p.stdout.split():
-        raise OSError(f"git patch-id failed ({p.stderr.strip()[:80]})")
-    return p.stdout.split()[0]
+        raise OSError(f"git patch-id failed ({p.stderr.decode('utf-8', 'replace').strip()[:80]})")
+    return p.stdout.split()[0].decode("ascii")
 
 
 def own_patch_ids(ref):
     """Sorted patch ids of `ref`'s non-merge commits that origin/main does not hold; OSError when git cannot list or
-    show them."""
+    show them. Patches are read and compared as bytes: decoded, two invalid sequences both read as U+FFFD (#359)."""
     rc, out, err = git("rev-list", "--no-merges", ref, "--not", "origin/main")
     if rc:
         raise OSError(err.strip()[:120])
     ids = []
     for sha in out.split():
-        rc, patch, err = git("show", "--format=", "--patch", "--no-color", sha)
+        rc, patch, err = git("show", "--format=", "--patch", "--no-color", sha, raw=True)
         if rc:
             raise OSError(err.strip()[:120])
         if patch.strip():                # an --allow-empty commit has no patch to fingerprint
@@ -1406,11 +1438,13 @@ def reserve_live(rec, replace=""):
 
 
 def reserve_slot():
-    """Take one slot before the build starts, so two builders cannot both see the last one free. Not for --dry-run."""
+    """Take one slot before the build starts, so two builders cannot both see the last one free. Not for --dry-run.
+    RESERVED names it before the ledger write: a build killed while the ledger applies it still gives it back
+    (drop_reservation is idempotent, #359)."""
     rid = "reserve-" + uuid.uuid4().hex[:8]
+    RESERVED[:] = [rid]
     reserve_live({"id": rid, "builder": builder_id(), "prs": {}, "files": {}, "run_id": None,
                   "created": datetime.datetime.now().isoformat()})
-    RESERVED[:] = [rid]
     LAST_REFRESH[0] = CLAIM_CLOCK()
 
 
@@ -1431,21 +1465,111 @@ def refresh_reservation(ttl=None):
     ledger_write(op, "slot reservation not refreshed")
 
 
-def drop_reservation():
-    """A build that ended without claiming its stack gives its slot back (idempotent: a claim already replaced it)."""
-    for rid in RESERVED:
-        unpublish_live(rid)
-    RESERVED.clear()
+EXIT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)     # timeout, a stopped background task, a closed session (#359)
+KILLED = []         # [signum] once a signal ended this build: its cleanup then runs to its end
+_DROPPING = []      # non-empty while drop_reservation runs
+
+
+class BuildKilled(BaseException):
+    """A SIGTERM or SIGHUP ended the build (exit_on_signal). A BaseException, never a SystemExit: no `except
+    SystemExit` or `except Exception` that reads a failed step and goes on (gql's retry, a culprit record kept, a
+    WARNING) can swallow it, so the build unwinds through its `finally` blocks; main() exits with killed_build_rc
+    (#359). Raised inside a finalizer, where CPython discards it, it is sent again (unraisable_hook)."""
+    def __init__(self, signum):
+        super().__init__(signal.Signals(signum).name)
+        self.signum = signum
+
+
+def exit_on_signal(signum, frame):
+    """EXIT_SIGNALS' handler: BuildKilled, once, so a killed build gives its slot back; the default action ends the
+    process without its `finally` blocks (#359). Once the build unwinds, and while drop_reservation runs, a signal is
+    ignored: neither can be cut short. Landing inside sys.unraisablehook, where CPython discards what is raised, it is
+    sent again instead of raised."""
+    if not (KILLED or _DROPPING):
+        KILLED.append(signum)
+        if in_unraisable_hook(frame):
+            return send_again(signum)
+        raise BuildKilled(signum)
+
+
+# Seconds before a kill that could not be raised is sent again, and between looks at whether it can be; 0 is valid.
+REDELIVER_AFTER_S = max(0.0, env_float("STACK_LAND_REDELIVER_AFTER_S", 0.05))
+
+
+def unraisable_hook(hook, u):
+    """sys.unraisablehook while a build traps EXIT_SIGNALS. CPython discards an exception raised inside a finalizer
+    (a `__del__`, a weakref callback), so a signal whose handler ran there left the build running with every later
+    signal ignored: such a BuildKilled is sent again (one landing in another finalizer comes back here), #359. Any
+    other unraisable exception goes to `hook`."""
+    if not isinstance(u.exc_value, BuildKilled):
+        return hook(u)
+    send_again(u.exc_value.signum)
+
+
+def in_unraisable_hook(frame):
+    """True when `frame` or a caller of it is unraisable_hook."""
+    while frame and frame.f_code is not unraisable_hook.__code__:
+        frame = frame.f_back
+    return frame is not None
+
+
+def send_again(signum):
+    """resend_kill on its own thread. `_thread`, not `threading`: a signal handler calls this, and `threading` takes a
+    lock the interrupted code may hold."""
+    _thread.start_new_thread(resend_kill, (signum,))
+
+
+def resend_kill(signum):
+    """The signal again, to the main thread (a blocking call there returns at once), once that thread is out of
+    unraisable_hook, however long the hook takes: sent inside it, BuildKilled would be discarded for good. Only while
+    the build still traps it: once drop_reservation has put the handlers back the build is ending anyway, and the
+    default action would end it before its exit code. Until then KILLED stays set, so every signal is ignored."""
+    time.sleep(REDELIVER_AFTER_S)
+    while in_unraisable_hook(sys._current_frames().get(threading.main_thread().ident)):
+        time.sleep(REDELIVER_AFTER_S)
+    if signal.getsignal(signum) is exit_on_signal:
+        KILLED.clear()                  # the build never unwound: this delivery must raise
+        signal.pthread_kill(threading.main_thread().ident, signum)
+
+
+def trap_exit_signals():
+    """Route EXIT_SIGNALS to exit_on_signal (main thread only: Python's rule) and sys.unraisablehook through
+    unraisable_hook before a build reserves its slot; returns the function that puts back what it replaced, for
+    drop_reservation. A signal inherited as ignored stays ignored: `nohup` ignores SIGHUP so that closing the
+    terminal does not end the build."""
+    handlers = {s: signal.signal(s, exit_on_signal) for s in EXIT_SIGNALS if signal.getsignal(s) != signal.SIG_IGN}
+    hook, sys.unraisablehook = sys.unraisablehook, functools.partial(unraisable_hook, sys.unraisablehook)
+
+    def untrap():
+        sys.unraisablehook = hook
+        for s, h in handlers.items():
+            signal.signal(s, signal.SIG_DFL if h is None else h)
+    return untrap
+
+
+def drop_reservation(untrap=None):
+    """A build that ended without claiming its stack gives its slot back (idempotent: a claim already replaced it),
+    then `untrap` (trap_exit_signals' answer) puts the handlers back. A SIGTERM or SIGHUP meanwhile is ignored
+    (exit_on_signal): the slot is never left taken until its TTL (#359)."""
+    _DROPPING.append(1)
+    try:
+        for rid in RESERVED:
+            unpublish_live(rid)
+        RESERVED.clear()
+    finally:
+        if untrap:
+            untrap()
+        _DROPPING.pop()
 
 
 def claim_stack(st):
     """BEFORE anything is dispatched: replace this build's reservation with the real members (cap and PR overlap
-    checked again, atomically); returns the claimed record. A refusal or an unreachable ledger retires the pushed
-    branch and exits INFRA_RC, so a run is never dispatched without a record."""
+    checked again, atomically); returns the claimed record. A refusal, an unreachable ledger or a build killed meanwhile
+    retires the pushed branch (and exits INFRA_RC), so a run is never dispatched without a record."""
     try:
         rec = live_record(st)
         reserve_live(rec, replace=(RESERVED or [""])[0])
-    except SystemExit:
+    except BaseException:       # a kill (#359) too: the ledger may have applied the claim before it landed
         retire_failed_precheck(st, CLAIM_RETIRE_REASON)
         raise
     RESERVED.clear()
@@ -1586,16 +1710,20 @@ def locale_key_clash(mine, theirs):
 
 
 def locale_blob(ref, f):
-    """The text of `f` at `ref`; None when the file is absent there; OSError when git cannot say."""
+    """The text of `f` at `ref`; None when the file is absent there; OSError when git cannot say or the file is not
+    valid UTF-8: decoded with replacements, two different files would read as one (#359)."""
     rc, out, _ = git("ls-tree", "--name-only", ref, "--", f)
     if rc:
         raise OSError(f"git ls-tree {ref} failed")
     if not out.strip():
         return None
-    rc, text, _ = git("show", f"{ref}:{f}")
+    rc, data, _ = git("show", f"{ref}:{f}", raw=True)
     if rc:
         raise OSError(f"git show {ref}:{f} failed")
-    return text
+    try:                                 # newlines and outer whitespace as a text child's output is read
+        return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read().strip()
+    except UnicodeDecodeError as e:
+        raise OSError(f"{ref}:{f} is not valid UTF-8: it cannot be compared") from e
 
 
 def merge_base_sha(a, b):
@@ -1941,7 +2069,9 @@ def retire_drained(exclude=()):
 
 
 def pr_files(n):
-    """PR n's changed files, or None when unreadable (the caller defers: fail closed)."""
+    """PR n's changed files as GitHub names them, or None when unreadable (the caller defers: fail closed). The
+    in-flight overlap check compares them exactly with the members' `git diff` names: paths are case-sensitive, so
+    `Foo.vue` and `foo.vue` are different files (#363). The base-defect matcher has its own reader, pr_files_lower."""
     rc, out, err = gh_api(f"repos/{REPO}/pulls/{n}/files?per_page=100", "--paginate", "--jq", ".[].filename")
     if rc:
         print(f"WARNING: #{n}: changed files unreadable ({err[:80]})", file=sys.stderr)
@@ -1965,7 +2095,8 @@ OURS_MEMO = {}   # (pr, head sha) -> (ours, why, transient): stack_ours_why verd
 def lane_clash(n, head):
     """"" when PR n fits the lane of the stack being planned, else the DEFERRED reason. The first eligible candidate
     sets the lane (so the oldest is never starved); a not-ours PR rides an ours-free (hosted) stack, ours stacks stay
-    self-hosted. A lookup error never sets the lane (nor is memoised): that PR waits for the next build."""
+    self-hosted. A lookup error, or the scratch repo failing the pure-sync recompute (#359), never sets the lane (nor
+    is memoised): that PR waits for the next build."""
     if (n, head) not in OURS_MEMO:
         OURS_MEMO[n, head] = stack_ours_why([n])
     ours, why, transient = OURS_MEMO[n, head]
@@ -2273,19 +2404,22 @@ def note(msg):
 
 
 def _merge_tree(other, main_p):
-    """(tree, "") of the clean merge of `other` and `main_p` in the scratch repo, else ("", precise cause): an
-    unreadable parent, a real conflict (with its paths), or the git failure text (#280)."""
+    """(tree, "", False) of the clean merge of `other` and `main_p` in the scratch repo, reset first as merge_chain
+    does (a killed build's half-done checkout or merge never fails it, #359), else ("", precise cause, transient): a
+    real conflict (with its paths) is a verdict on the commit; the scratch repo's own failure (checkout, a merge with
+    no conflict paths, write-tree) is transient: no fact about the commit (#280, #359)."""
+    reset_scratch()
     rc, _, err = git("checkout", "-q", "--detach", other)
     if rc:
-        return "", f"cannot check out parent {other[:9]}: {err[:200] or 'unreadable object'}"
+        return "", f"cannot check out parent {other[:9]}: {err[:200] or 'unreadable object'}", True
     rc, _, err = git("merge", "--no-ff", "--no-commit", main_p)
     if rc:
         paths = git("diff", "--name-only", "--diff-filter=U")[1].split()
         if paths:
-            return "", "the clean merge of its parents has a real conflict in " + ", ".join(paths[:5])
-        return "", f"the merge of its parents cannot be computed: {err[:200] or 'git merge failed'}"
+            return "", "the clean merge of its parents has a real conflict in " + ", ".join(paths[:5]), False
+        return "", f"the merge of its parents cannot be computed: {err[:200] or 'git merge failed'}", True
     rc, tree, err = git("write-tree")
-    return (tree, "") if not rc and tree else ("", f"write-tree failed: {err[:200]}")
+    return (tree, "", False) if not rc and tree else ("", f"write-tree failed: {err[:200]}", True)
 
 
 def _restore_scratch(head):
@@ -2313,24 +2447,51 @@ def _fetch_parents(shas):
         git("fetch", "-q", "--unshallow", "origin", timeout=step)
 
 
-def sync_merge_why(sha, parents):
-    """"" when `sha` is a pure main sync, else the reason it is not (fail closed on any git failure)."""
+def _main_parent(parents, fetch_main=False):
+    """(the parent on origin/main or "", whether an ancestry check failed): `merge-base --is-ancestor` exits 1 for
+    "not an ancestor" and another non-zero code for its own failure (a missing object, no repository), #359. With
+    `fetch_main` (stack-land's own lane check) "none" is read again once origin/main is fetched (fetch_main_once):
+    the scratch repo's copy can predate the bot's sync, so only the current main makes "none" a verdict, and a fetch
+    that fails is a failed check."""
+    failed = False
+    for p in reversed(parents):
+        rc = git("merge-base", "--is-ancestor", p, "origin/main")[0]
+        if rc == 0:
+            return p, False
+        failed = failed or rc != 1
+    if failed or not fetch_main:
+        return "", failed
+    try:
+        fetch_main_once()
+    except OSError:
+        return "", True
+    return _main_parent(parents)
+
+
+def sync_merge_why(sha, parents, fetch_main=False):
+    """("", False) when `sha` is a pure main sync, else (the reason it is not, transient); fail closed on any git
+    failure. A non-2-parent merge, no parent on origin/main, a real conflict and a tree that differs are verdicts on
+    the commit. A failure of the scratch repo's own git operations is transient (#359): no fact about the commit, so
+    the caller retries it later, and it is never pure. `fetch_main`: see _main_parent."""
     if len(parents) != 2:
-        return f"{sha[:9]} is not a 2-parent merge"
+        return f"{sha[:9]} is not a 2-parent merge", False
     _fetch_parents([sha, *parents])
-    main_p = next((p for p in reversed(parents) if git("merge-base", "--is-ancestor", p, "origin/main")[0] == 0), None)
+    main_p, failed = _main_parent(parents, fetch_main)
     if not main_p:
-        return f"{sha[:9]}: no parent is on origin/main (or a parent object is missing)"
+        return ((f"{sha[:9]}: a parent's ancestry cannot be read (a missing object, or origin/main not fetched)", True)
+                if failed else (f"{sha[:9]}: no parent is on origin/main", False))
     other = parents[0] if main_p == parents[1] else parents[1]
-    rc, head, _ = git("rev-parse", "HEAD")
-    merged, cause = _merge_tree(other, main_p)
-    _restore_scratch(head if not rc else "")
+    with scratch_work():
+        rc, head, _ = git("rev-parse", "HEAD")
+        merged, cause, transient = _merge_tree(other, main_p)
+        _restore_scratch(head if not rc else "")
     if cause:
-        return f"{sha[:9]}: {cause}"
+        return f"{sha[:9]}: {cause}", transient
     rc, theirs, _ = git("rev-parse", f"{sha}^{{tree}}")
     if rc or not theirs:
-        return f"{sha[:9]}: its tree is unreadable"
-    return "" if merged == theirs else f"{sha[:9]}: tree differs from the clean merge of its parents (adds changes)"
+        return f"{sha[:9]}: its tree is unreadable", True
+    return ("", False) if merged == theirs else \
+        (f"{sha[:9]}: tree differs from the clean merge of its parents (adds changes)", False)
 
 
 def pure_sync_merge(sha, parents):
@@ -2339,7 +2500,7 @@ def pure_sync_merge(sha, parents):
     scratch repo (git 2.34 has no merge-tree --write-tree). THIS CHECK, not a signature, is the control: bot main-sync
     merges on the product repo are unsigned (github-actions[bot], verified=false), and a spoofed bot author still has
     to pass this check, so it cannot add code. Any git failure is False (fail closed), with the reason printed."""
-    why = sync_merge_why(sha, parents)
+    why, _ = sync_merge_why(sha, parents)
     if why:
         note(why)
     return not why
@@ -2369,9 +2530,11 @@ def commits_complete(n, listed):
 
 def bot_commits_why(n):
     """("", False) when every non-owner commit of PR n is a github-actions[bot] main-sync merge verified by
-    pure_sync_merge, else (reason, transient): transient only when a gh call failed. The bot author is NOT
-    signature-checked (its merges are unsigned); the pure-merge check is the control. The owner path of stack_ours trusts login attribution and only for PRs opened by the owner: an open owner
-    decision (#150)."""
+    sync_merge_why, else (reason, transient): transient only when a gh call or the scratch repo's own git operation
+    failed (#359). Every commit's author is read before any merge is recomputed: another author is a verdict that
+    needs no scratch repo. The bot author is NOT signature-checked (its merges are unsigned); the pure-merge check is
+    the control. The owner path of stack_ours trusts login attribution and only for PRs opened by the owner: an open
+    owner decision (#150)."""
     owner = REPO.split("/")[0].lower()
     rc, out, _ = gh_api(f"repos/{REPO}/pulls/{n}/commits", "--paginate", "--jq",
                         '.[]|[.sha,.author.login,.committer.login,(.parents|map(.sha)|join(","))]|@tsv')
@@ -2380,15 +2543,30 @@ def bot_commits_why(n):
     rows = out.splitlines()
     if (gap := commits_gap(n, len(rows)))[0]:
         return gap
+    bots = []
     for line in rows:
         sha, a, c, ps = (line.split("\t") + ["", "", "", ""])[:4]
         if a.lower() == owner:
             continue
         if not (a == BOT and c == BOT):
             return f"#{n}: commit {sha[:9]} is by {a or 'an unknown author'}, not the owner or {BOT}", False
-        if not pure_sync_merge(sha, ps.split(",")):      # prints the precise reason
+        bots.append((sha, ps.split(",")))
+    return bot_merges_why(n, bots)
+
+
+def bot_merges_why(n, bots):
+    """bot_commits_why's answer for PR n's bot merges [(sha, parents)]: a merge that is not a pure main sync is a
+    verdict, also after an earlier one could not be checked; only when none is, a scratch repo failure makes the
+    answer transient (never ours, retried next build, #359)."""
+    retry = ""
+    for sha, parents in bots:
+        why, transient = sync_merge_why(sha, parents, fetch_main=True)
+        if why and not transient:
+            note(why)                     # the precise reason, as pure_sync_merge prints it
             return f"#{n}: commit {sha[:9]} is not a pure main-sync merge", False
-    return "", False
+        if why and not retry:
+            retry = f"#{n}: commit {sha[:9]} could not be checked in the scratch repo: {why}"
+    return retry, bool(retry)
 
 
 def bot_commits_pure(n):
@@ -2425,10 +2603,11 @@ def stack_ours_why(nums):
     """(ours, why, transient): ours is True only when EVERY PR and EVERY commit in it is the repo owner's
     (update-branch merges record the owner as author) or a verified bot main-sync merge (pure_sync_merge). Any other
     author, a null login (unknown), an empty answer or a lookup error is False: self-hosted runners must never run
-    code we did not write (fail closed); `why` is the reason, `transient` is True only when a gh call failed (retry
-    later; every other False is permanent). No signature is required on the bot path (bot merges are unsigned; the
-    pure-merge check is the control). The owner path trusts login attribution and is limited to PRs opened by the
-    owner: an open owner decision recorded in #150."""
+    code we did not write (fail closed); `why` is the reason, `transient` is True only when a gh call or the scratch
+    repo's own git operation in the pure-sync recompute failed (retry later, #359; every other False is permanent).
+    No signature is required on the bot path (bot merges are unsigned; the pure-merge check is the control). The
+    owner path trusts login attribution and is limited to PRs opened by the owner: an open owner decision recorded
+    in #150."""
     owner = REPO.split("/")[0].lower()
     for n in nums:
         if pr_facts(n).get("isCrossRepository"):
@@ -2481,19 +2660,42 @@ def post_dispatch(ref, tip, base, ours, stack_prs=""):
             del optional[k]
 
 
-def dispatch_stack(sid, tip, base, branch=None, ours=False, prs=()):
+REFUSED_RE = re.compile(r"\bHTTP 4\d\d\b")    # GitHub answered and said no: the only proof that no run was created
+
+
+def dispatch_failed(sid, ref, rc, err, sent, probe=False):
+    """Exit for a dispatch POST that gh reports failed. Refused: `sent` is emptied of `id`, so the caller releases the
+    claim. Anything else (a 5xx, a lost answer, a killed gh) may follow a POST GitHub acted on: `id` stays (#359).
+    `probe`: a --split probe on `ref`, which makes no claim of its own."""
+    if REFUSED_RE.search(err):
+        sent.pop("id")
+        die(f"dispatch refused: {err[:300]}\n(if this says a required input is not provided, ci.yml needs "
+            "`pr_number` optional: see --help notes)")
+    after = ("Its run may be live, so its claim and branch stay until the claim lapses (STACK_LAND_CLAIM_TTL_S)"
+             if not probe else
+             f"Its run may be live on the probe branch {ref}: check that branch for a run before running --split {sid} "
+             f"again. The branch stays until the split cleanup (stack-land --split {sid} --cleanup)")
+    infra_die(f"stack-land: the ci.yml dispatch of stack {sid} on {ref} failed without a refusal from GitHub (gh exit "
+              f"{rc}: {err.strip()[:300]}). {after}")
+
+
+def dispatch_stack(sid, tip, base, branch=None, ours=False, prs=(), sent=None):
     """ci.yml on the stack branch: pr_number EMPTY (pr-context then reports is-pr=false and the run is judged like a
     merge-group/push run); base_sha = recorded main tip so change detection diffs the UNION of the PRs (ci.yml dorny
-    steps); ours routes the jobs to self-hosted runners (see stack_ours)."""
+    steps); ours routes the jobs to self-hosted runners (see stack_ours). `sent` (a dict) holds `id` from the POST
+    on, unless GitHub refuses it (an HTTP 4xx answer): GitHub can create the run before its answer is read, so a
+    build that ends from then on (killed, a read that timed out) must take the run as live, and any other failed
+    POST (a 5xx, a lost answer, a killed gh) exits INFRA_RC (#359)."""
     ref = branch or f"stack/{sid}"
     listed = " ".join(str(n) for n in prs) if prs and declares_input(base, "stack_prs") else ""
+    sent = {} if sent is None else sent
+    sent["id"] = sid
     rc, out, err = post_dispatch(ref, tip, base, ours, listed)
     if dry().DRY[0]:
         print(f"DRY-RUN: would dispatch ci.yml on {ref} at {tip[:9]} (no run to poll)")
         return None
     if rc:
-        die(f"dispatch refused: {err[:300]}\n(if this says a required input is not provided, ci.yml needs "
-            "`pr_number` optional: see --help notes)")
+        dispatch_failed(sid, ref, rc, err, sent, probe=bool(branch))
     try:
         rid = json.loads(out).get("workflow_run_id") if out else None
     except ValueError:
@@ -4820,7 +5022,8 @@ def raise_aborted(aborts, unfinished):
 
 def run_on_hosts(hosts, nums, skip_known_red=False):
     """{pr: verdict}: the members dealt round-robin over `hosts` (least loaded first), one worker thread per host, each
-    host working its members one at a time. A verdict line names the host's ordinal when there are several."""
+    host working its members one at a time; a verdict line names the host's ordinal when there are several. Workers
+    are daemons (joined here): a build killed meanwhile exits after its cleanup, not after the hosts' members (#359)."""
     res, aborts, lock = {}, [], threading.Lock()
 
     def one(k, n):
@@ -4839,7 +5042,7 @@ def run_on_hosts(hosts, nums, skip_known_red=False):
             except BaseException as e:      # a SystemExit (die) in a worker thread would be lost: carry it out
                 aborts.append((n, *abort_of(e)))      # list.append is atomic
                 return
-    threads = [threading.Thread(target=work, args=(k, nums[k::len(hosts)])) for k in range(len(hosts))]
+    threads = [threading.Thread(target=work, args=(k, nums[k::len(hosts)]), daemon=True) for k in range(len(hosts))]
     for t in threads:
         t.start()
     for t in threads:
@@ -5089,11 +5292,17 @@ def prechecks_noting_lane_abort(ok, dry, precheck, targeted):
 
 
 def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=()):
-    """run_build, then the status of every PR it deferred by overlap, also when the build refused (#348)."""
+    """run_build, then the status of every PR it deferred by overlap, also when the build refused (#348). A killed
+    build gives its slot back before those status posts: a SIGKILL that follows the signal (`timeout -k`, a stop that
+    escalates) then finds the slot already free (#359)."""
     DEFERRALS.clear()
+    DISPATCHED.clear()
     built = {}
     try:
         return run_build(nums, mx, dry, precheck, targeted, on, inflight, built)
+    except BuildKilled:
+        drop_reservation()
+        raise
     finally:
         if not dry:
             mark_deferred(built.get("id"))
@@ -5230,6 +5439,8 @@ PRECHECK_RETIRE_REASON = "pre-check failed, never dispatched"   # its evidence i
 
 
 METADATA_RETIRE_REASON = "metadata dispatch failed, never dispatched"
+UNDISPATCHED_RETIRE_REASON = "build ended before its ci.yml run was dispatched"   # killed or refused after the claim
+DISPATCHED = {}     # this --build's stack from its ci.yml POST on: {"id"}, then "run_id" once the state file holds it
 
 
 def retire_failed_precheck(st, reason=PRECHECK_RETIRE_REASON):
@@ -5755,8 +5966,11 @@ def sig_files(sig):
     return {t.lower() for t in SIG_PATH_RE.findall(sig.split(" :: ", 1)[-1])}
 
 
-def pr_files(n):
-    """Lower-cased changed files of PR n; None when unreadable."""
+def pr_files_lower(n):
+    """Lower-cased changed files of PR n, for touches_signature: a recorded signature is lower-cased
+    (normalise_signature), so a PR's files are compared lower-cased too; None when unreadable. Named apart from
+    pr_files, which keeps GitHub's case for the overlap check: as a second `def pr_files` it replaced that reader for
+    every caller (#363)."""
     rc, out, _ = gh_api(f"repos/{REPO}/pulls/{n}/files?per_page=100", "--paginate", "--jq", ".[].filename")
     return None if rc else {f.lower() for f in out.splitlines()}
 
@@ -5781,7 +5995,7 @@ def fix_pr_problem(n, ids, recs):
     mine = [(p, r) for p, r in recs if p.name.removeprefix(".base-defect-") in ids]
     if not mine:
         return "declares no open base defect"
-    files = pr_files(n)
+    files = pr_files_lower(n)
     if any(touches_signature(files, r["signature"]) for _, r in mine):
         return ""
     return "declares a base defect but changes no file its failure names (" + \
@@ -5877,20 +6091,36 @@ def finish_build(st, dry):
     # busy guard counted a Runner.Worker (now opt-in, #257), so dispatching them first made the build refuse on its
     # own jobs.
     claim = claim_stack(st)
-    done = []
-    bad = dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], False, done)
-    if bad:
-        retire_failed_precheck(st, METADATA_RETIRE_REASON)
-        die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (metadata dispatch failed): "
-            + "; ".join(bad) + ". Already done (labels stay, workflows ran): " + ("; ".join(done) or "nothing"), 3)
-    st["run_id"] = dispatch_stack(st["id"], st["tip"], st.get("diff_base") or st["base"], ours=st["ours"],
-                                  prs=[s["pr"] for s in st["prs"]])
+    st["run_id"] = dispatch_claimed(st)
     save(st)
+    DISPATCHED["run_id"] = st["run_id"]     # the state file has it: a build killed from here on is dispatched (#359)
     write_live({**claim, "run_id": st["run_id"]}, strict=False)   # the run is live: a failure keeps the claim (#333)
     warn_out(supersede_older(st))
     mark_dispatched(st, st["prs"], st["run_id"])      # after supersede: the older stack's "retired" must not win
     print(f"stack {st['id']} pushed and dispatched; run {st['run_id']}. Next: stack-land --status {st['id']}")
     return 0
+
+
+def dispatch_claimed(st):
+    """The claimed stack's member metadata workflows, then its ci.yml run: the run id. A build that ends before its
+    ci.yml dispatch is sent (killed, an error), or whose dispatch GitHub refuses, releases its claim and retires the
+    pushed branch, as a failed metadata dispatch does: a claim with no run holds a slot until its TTL for a stack
+    nothing lands. From the POST on the run may be live (dispatch_stack's `sent`), so a build that ends then (a POST
+    that failed with no refusal, the run-id poll too) keeps both: retired, its members would be built again beside
+    that run. The claim lasts until its TTL, as the claim of a run whose id could not be read does (#333, #359)."""
+    done = []
+    try:
+        bad = dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], False, done)
+        if not bad:
+            return dispatch_stack(st["id"], st["tip"], st.get("diff_base") or st["base"], ours=st["ours"],
+                                  prs=[s["pr"] for s in st["prs"]], sent=DISPATCHED)
+    except BaseException:
+        if "id" not in DISPATCHED:
+            retire_failed_precheck(st, UNDISPATCHED_RETIRE_REASON)
+        raise
+    retire_failed_precheck(st, METADATA_RETIRE_REASON)
+    die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (metadata dispatch failed): "
+        + "; ".join(bad) + ". Already done (labels stay, workflows ran): " + ("; ".join(done) or "nothing"), 3)
 
 
 def save(st):
@@ -6749,10 +6979,18 @@ def regen_sync_head(s, expected):
         return "", "fork head has no push access for the regen sync"
     ensure_scratch()
     fetch_heads([(n, head)])
+    with scratch_work():        # from the reset to the commit pushed: a --plan's reset cannot land between (#359)
+        sha, why = regen_sync_commit(s, expected, f["headRefName"])
+    return regen_push(n, head, f["headRefName"], sha) if sha else ("", why)
+
+
+def regen_sync_commit(s, expected, ref):
+    """(sha, "") of the sync commit built in scratch (main merged into the member head, plus the target's regen) when
+    its tree EQUALS the tree this stack tested at the position, else ("", why)."""
     reset_scratch()
-    if git("checkout", "-q", "-f", "--detach", head)[0]:
+    if git("checkout", "-q", "-f", "--detach", s["head"])[0]:
         return "", "could not check out the member head in scratch"
-    rc, _, _ = git("merge", "--no-ff", "-m", f"Merge branch 'main' into {f['headRefName']}", expected)
+    rc, _, _ = git("merge", "--no-ff", "-m", f"Merge branch 'main' into {ref}", expected)
     if rc:
         files = git("diff", "--name-only", "--diff-filter=U")[1].split()
         if not regen_ok(files):
@@ -6761,14 +6999,14 @@ def regen_sync_head(s, expected):
     tree = git("rev-parse", "HEAD^{tree}")[1]
     if tree != s["tree"]:
         return "", f"regenerated tree {tree[:9]} != tested tree {s['tree'][:9]} at this position"
-    return regen_push(n, head, f["headRefName"])
-
-
-def regen_push(n, head, ref):
-    """Push scratch HEAD (the verified sync commit) to the member branch, wait for GitHub to report it, carry the
-    approve. ("new head", "") or ("", why)."""
     sha = git("rev-parse", "HEAD")[1]
-    if git("push", "origin", f"HEAD:refs/heads/{ref}", timeout=PUSH_STEP_TIMEOUT)[0]:
+    return (sha, "") if sha else ("", "the sync commit cannot be read in scratch")
+
+
+def regen_push(n, head, ref, sha):
+    """Push the verified sync commit `sha` to the member branch (by sha, not HEAD: the scratch repo is shared once
+    scratch_work is released), wait for GitHub to report it, carry the approve. ("new head", "") or ("", why)."""
+    if git("push", "origin", f"{sha}:refs/heads/{ref}", timeout=PUSH_STEP_TIMEOUT)[0]:
         return "", "push of the regen sync commit failed"
     new = wait_for_synced_head(n, head)
     if new != sha:
@@ -8230,6 +8468,8 @@ def probe_start(st, m):
     it as stack/<id>-p<m> and dispatch the full suite once on it. One probe = one CI run."""
     tip = st["prs"][m - 1]["merge_sha"]
     branch = probe_branch(st, m)
+    st["bisect"].setdefault("pushed", {})[branch] = tip     # before the push: a failed dispatch records no probe
+    save(st)
     git("push", "-f", "origin", f"{tip}:refs/heads/{branch}", check=True)
     rid = dispatch_stack(st["id"], tip, st.get("diff_base") or st["base"], branch, ours=st.get("ours", False),
                          prs=[s["pr"] for s in st["prs"][:m]])
@@ -8324,7 +8564,7 @@ def remote_tip(branch, warn):
 
 def stack_tips(st):
     """Every branch stack-land pushed for this stack (the stack branch and its probes), mapped to the tip it pushed."""
-    tips = {st["branch"]: st["tip"]}
+    tips = {st["branch"]: st["tip"]} | st.get("bisect", {}).get("pushed", {})
     tips.update({p["branch"]: p["tip"] for p in st.get("bisect", {}).get("probes", {}).values()})
     return tips
 
@@ -8477,7 +8717,7 @@ def delete_branches(names, tips=None):
 
 
 def scratch_branches(st):
-    return [st["branch"]] + [pr["branch"] for pr in st.get("bisect", {}).get("probes", {}).values()]
+    return list(stack_tips(st))
 
 
 def land_prefix(st, k):
@@ -8732,11 +8972,30 @@ def build_parser():
     return ap
 
 
+def killed_build_rc(e):
+    """main()'s exit for a --build that the signal `e` ended, after its cleanup, by how far its dispatch got (#359).
+    Not sent: INFRA_RC, nothing was decided, so it is retried. Its run id in the state file: 0 and the line a finished
+    build prints, since the stack is in flight; only steps whose failure is a WARNING (superseding older stacks, the
+    stack-ci statuses) may not have run. Sent with no run id saved: INFRA_RC naming the stack, whose claim stays."""
+    sid, rid = DISPATCHED.get("id"), DISPATCHED.get("run_id")
+    if rid:
+        print(f"stack {sid} pushed and dispatched; run {rid}. --build was then ended by {e}: superseding older stacks "
+              f"and the stack-ci statuses may not have run. Next: stack-land --status {sid}")
+        return 0
+    if sid:
+        infra_die(f"stack-land: --build ended by {e} after its cleanup. Stack {sid}'s ci.yml dispatch was sent, so "
+                  "its run may be live with no run id recorded: its claim and branch stay, and the claim holds its "
+                  "slot until it lapses (STACK_LAND_CLAIM_TTL_S)")
+    infra_die(f"stack-land: --build ended by {e} after its cleanup; nothing was decided about the stack")
+
+
 def main():
     sys.stdout.reconfigure(line_buffering=True)   # progress lines reach a pipe or log as they happen (#186)
     ap = build_parser()
     try:
         return dispatch(ap, ap.parse_args())
+    except BuildKilled as e:                  # a signal ended the build, after its cleanup (#359)
+        return killed_build_rc(e)
     except subprocess.TimeoutExpired as e:    # a bounded step outside --land's own handling: named, not a traceback
         infra_die(f"stack-land: step timed out: {step_timeout_msg(e)}")
     except ledger_errors() as e:              # the ledger dropped mid-run: retry, never a verdict (#275)
@@ -8785,12 +9044,14 @@ def plan_build_pass(a):
         + remote_members(parked + red, a.on, red=True)
     if a.plan:
         return cmd_plan(a.prs, a.max, beside)
-    if a.build and not a.dry_run:
-        reserve_slot()          # atomic with the cap and the other builders' PRs: the last free slot has one taker
+    untrap = None
     try:
+        if a.build and not a.dry_run:
+            untrap = trap_exit_signals()    # SIGTERM/SIGHUP unwind through the finally: the slot goes back (#359)
+            reserve_slot()          # atomic with the cap and the other builders' PRs: the last free slot has one taker
         return cmd_build(a.prs, a.max, a.dry_run, a.precheck and not a.no_precheck, targeted_wanted(a), a.on, beside)
     finally:
-        drop_reservation()
+        drop_reservation(untrap)    # the handlers too: an in-process caller (a test runner) gets its own back
 
 
 TARGETED_SKIP = [""]      # the reason --no-precheck-targeted was given, recorded in the stack state (#264)

@@ -61,7 +61,8 @@ Environment (nothing about a host or an account lives in this repo; a systemd un
   LANDING_LOOP_ORDER_MAX_AGE_S  seconds after which the order file counts as stale: PR-number order and one warning
                               (default 86400)
   LANDING_LOOP_SETUP_RETRY    seconds between probe builds while a host-setup verdict blocks builds (default 3600)
-  LANDING_LOOP_KILL_GRACE     seconds to read a killed run's last output before its pipe is closed (default 10)
+  LANDING_LOOP_KILL_GRACE     seconds a timed-out run gets after SIGTERM before SIGKILL (stack-land's cleanup gives its
+                              slot back, #359), and to read its last output before its pipe is closed (default 10)
   LANDING_LOOP_LAND_TIMEOUT / LANDING_LOOP_GH_TIMEOUT   seconds a stack-land / a gh or retire call may run (default
                               10800 / 120); a timeout is rc 76 (retried), never a verdict
 """
@@ -250,7 +251,7 @@ class Ops:
         return rc, text
 
     def run_group(self, cmd):
-        """(rc, text) of cmd in its own process group: on timeout the whole group is killed, so a grandchild holding
+        """(rc, text) of cmd in its own process group: on timeout the whole group is stopped, so a grandchild holding
         the pipes cannot hang the read. A timeout is RC_INFRA (nothing was decided about the stack: retried)."""
         p = subprocess.Popen(cmd, cwd=self.cfg.checkout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              encoding="utf-8", start_new_session=True)
@@ -261,28 +262,37 @@ class Ops:
             return RC_INFRA, self.reap_group(p, cmd)
         finally:
             if p.poll() is None:        # any other exception (KeyboardInterrupt ...) must not leave the child running
-                self.kill_group(p)
-                p.wait()
+                self.signal_group(p, signal.SIGTERM)
+                try:
+                    p.wait(timeout=self.cfg.kill_grace)
+                except subprocess.TimeoutExpired:
+                    self.signal_group(p, signal.SIGKILL)
+                    p.wait()
             if p.stdout and not p.stdout.closed:
                 p.stdout.close()
 
     @staticmethod
-    def kill_group(p):
+    def signal_group(p, sig):
         try:
-            os.killpg(p.pid, signal.SIGKILL)
+            os.killpg(p.pid, sig)
         except ProcessLookupError:
             pass
 
     def reap_group(self, p, cmd):
-        """Kill the group after a timeout and collect what it printed. A descendant that left the group (setsid) can
-        still hold the pipe: the second read is bounded by LANDING_LOOP_KILL_GRACE, then the pipe is closed and the
-        partial output kept."""
-        self.kill_group(p)
-        try:
-            out, _ = p.communicate(timeout=self.cfg.kill_grace)
-        except subprocess.TimeoutExpired as e:
-            out = e.output if isinstance(e.output, str) else (e.output or b"").decode("utf-8", "replace")
+        """Stop the group after a timeout and collect what it printed: SIGTERM first, so stack-land's cleanup gives its
+        slot reservation back (a SIGKILL skips it, #359), then SIGKILL what is left after LANDING_LOOP_KILL_GRACE. A
+        descendant that left the group (setsid) can still hold the pipe: each read is bounded by the grace, then the
+        pipe is closed and the partial output kept."""
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            self.signal_group(p, sig)
+            try:
+                out, _ = p.communicate(timeout=self.cfg.kill_grace)
+                break
+            except subprocess.TimeoutExpired as e:
+                out = e.output if isinstance(e.output, str) else (e.output or b"").decode("utf-8", "replace")
+        else:
             p.stdout.close()
+        self.signal_group(p, signal.SIGKILL)        # what of the group outlived a leader that ended on SIGTERM
         return f"{out}landing-loop: {Path(cmd[0]).name} timed out after {self.cfg.land_timeout:g}s\n"
 
     def stack_land(self, args):

@@ -1,5 +1,6 @@
 """stack-land lanes: a stack is built from ours PRs only or not-ours PRs only, so an ours stack always routes to
-self-hosted runners. The first eligible candidate sets the lane; the other lane is DEFERRED, never dropped."""
+self-hosted runners. The first eligible candidate sets the lane; the other lane is DEFERRED, never dropped. A PR
+whose pure-sync recompute fails on the scratch repo itself sets no lane and waits for the next build (#359)."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import contextlib, importlib.machinery, importlib.util, io, unittest
 from pathlib import Path
@@ -116,6 +117,56 @@ class Lanes(unittest.TestCase):
                                  check_pr=mock.Mock(return_value=[]), behind_by=mock.Mock(return_value=0),
                                  stack_ours=mock.Mock(side_effect=AssertionError)), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(len(SL.plan_prs([1, 2], 8)[0]), 2)
+
+
+OWNER = SL.REPO.split("/")[0]
+SYNC, OTHER, MAIN_P = "5" * 40, "6" * 40, "7" * 40     # PR 5's bot sync merge and its two parents
+COMMITS = {5: [("a" * 40, OWNER, "0" * 40), (SYNC, SL.BOT, f"{OTHER},{MAIN_P}")], 6: [("b" * 40, OWNER, "1" * 40)]}
+
+
+def gh_api(path, *extra):
+    """PRs 5 and 6, opened by the owner: 5 carries a github-actions[bot] main-sync merge, 6 only owner commits."""
+    rows = COMMITS[int(path.split("/pulls/")[1].split("/")[0])]
+    answers = {".user.login": OWNER, ".commits": str(len(rows)), ".[].author.login": "\n".join(r[1] for r in rows)}
+    return 0, answers.get(extra[-1], "\n".join(f"{sha}\t{who}\t{who}\t{ps}" for sha, who, ps in rows)), ""
+
+
+def scratch_git(*a, **kw):
+    """The scratch repo: MAIN_P is on origin/main; checking out OTHER fails (an object a reset cannot bring back)."""
+    if a[:2] == ("merge-base", "--is-ancestor"):
+        return (0 if a[2] == MAIN_P else 1), "", ""
+    if a[0] == "checkout" and OTHER in a:
+        return 1, "", f"fatal: reference is not a tree: {OTHER}"
+    return 0, "", ""
+
+
+class ScratchFailure(unittest.TestCase):
+    """#359: the pure-sync recompute failing on the scratch repo's own git operation is no verdict on the PR. It
+    waits for the next build: it never sets the lane, is never memoised and never counts as ours."""
+    def setUp(self):
+        SL.LANE.clear()
+        SL.OURS_MEMO.clear()
+        facts = lambda n: {"headRefOid": f"{n:040d}", "isCrossRepository": False}
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.multiple(
+            SL, pr_facts=mock.Mock(side_effect=facts), check_pr=mock.Mock(return_value=[]),
+            behind_by=mock.Mock(return_value=0), gh_api=gh_api, git=scratch_git, reset_scratch=mock.Mock()))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+
+    def test_a_checkout_failure_defers_the_pr_and_the_next_owner_pr_sets_a_self_hosted_lane(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ok, _ = SL.plan_prs([5, 6], 8, lanes=True)
+        self.assertEqual([n for n, _ in ok], [6])
+        self.assertEqual(SL.LANE, [True], "the owner PR set the lane: an ours stack routes self-hosted")
+        self.assertIn("DEFERRED #5: ours lookup failed (#5: commit 555555555", out.getvalue())
+        self.assertIn("cannot check out parent 666666666", out.getvalue())
+        self.assertNotIn((5, f"{5:040d}"), SL.OURS_MEMO)
+
+    def test_a_scratch_failure_never_counts_as_ours(self):
+        ours, why, transient = SL.stack_ours_why([5])
+        self.assertEqual((ours, transient), (False, True))
+        self.assertIn("cannot check out parent", why)
 
 
 if __name__ == "__main__":

@@ -973,6 +973,31 @@ class LoopMain(LoopBase):
         self.assertIn("partial", text)
         self.assertIn("timed out", text)
 
+    def test_a_timed_out_run_gets_sigterm_first_so_its_cleanup_runs(self):
+        """#359: stack-land gives its slot back on SIGTERM; a SIGKILL alone would leave it held until its TTL."""
+        fake = Path(self.tmp.name) / "fake-land4"
+        fake.write_text("#!/bin/sh\ntrap 'echo cleaned up; exit 76' TERM\necho started\nsleep 30 &\nwait $!\n",
+                        encoding="utf-8")
+        fake.chmod(0o755)
+        self.cfg.land_timeout, self.cfg.kill_grace = 1, 5
+        t0 = time.time()
+        rc, text = LOOP.Ops(self.cfg).run([str(fake)], Path(self.tmp.name) / "o.log")
+        self.assertLess(time.time() - t0, 15)
+        self.assertEqual(rc, LOOP.RC_INFRA)
+        self.assertIn("cleaned up", text)
+        self.assertIn("timed out", text)
+
+    def test_a_run_that_ignores_sigterm_is_killed_after_the_grace(self):
+        fake = Path(self.tmp.name) / "fake-land5"
+        fake.write_text("#!/bin/sh\ntrap '' TERM\necho started\nsleep 30\n", encoding="utf-8")
+        fake.chmod(0o755)
+        self.cfg.land_timeout, self.cfg.kill_grace = 1, 1
+        t0 = time.time()
+        rc, text = LOOP.Ops(self.cfg).run([str(fake)], Path(self.tmp.name) / "o.log")
+        self.assertLess(time.time() - t0, 15)
+        self.assertEqual(rc, LOOP.RC_INFRA)
+        self.assertIn("started", text)
+
     def test_an_exception_during_the_read_kills_the_child(self):
         fake = Path(self.tmp.name) / "fake-land3"
         fake.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")

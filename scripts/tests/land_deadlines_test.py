@@ -360,6 +360,7 @@ class GateBounds(LandBase):
                            "headRefOid": f"h{n}", "labels": []}
         patches = (mock.patch.object(PC, "run_bounded", run_bounded), mock.patch.object(PC, "_redis", lambda: redis),
                    mock.patch.object(PC.subprocess, "run", side_effect=AssertionError("unbounded subprocess")),
+                   mock.patch.object(PC, "run_unbounded", side_effect=AssertionError("unbounded call")),
                    mock.patch.object(PC, "PER_PR_CI", False), mock.patch.object(SL, "_PC", [PC]),
                    mock.patch.object(SL, "SCRATCH", self.root / "scratch"), mock.patch.object(SL, "pr_facts", facts),
                    mock.patch.object(SL, "metadata_problems", lambda head: []),

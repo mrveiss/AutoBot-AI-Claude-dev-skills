@@ -239,8 +239,11 @@ class BotSyncOurs(unittest.TestCase):
     BOT = "github-actions[bot]"
     P0, P1 = "1" * 40, "2" * 40
 
-    def ours(self, author, committer, parents, main_parents=(), tree_same=True):
+    def ours_why(self, author, committer, parents, main_parents=(), tree_same=True, fetched=(), fetch_fails=False):
+        """stack_ours_why([7]) for one commit. origin/main holds `main_parents`, and `fetched` too once fetched: the
+        scratch repo's copy can predate the bot's sync (#359)."""
         row = "\t".join(["s" * 40, author, committer, ",".join(parents)])
+        main, self.fetches = set(main_parents), 0
         def gh_api(path, *extra):
             if ".commits" in extra:
                 return 0, "1", ""
@@ -250,21 +253,46 @@ class BotSyncOurs(unittest.TestCase):
                 return 0, row, ""
             return 0, "mrveiss", ""
         def git(*a, **k):
-            if a[0] == "merge-base": return (0 if a[2] in main_parents else 1), "", ""
+            if a[0] == "merge-base": return (0 if a[2] in main else 1), "", ""
             if a[0] == "write-tree": return 0, "T1", ""
             if a[0] == "rev-parse": return 0, "T1" if tree_same else "T2", ""
             return 0, "", ""
-        with mock.patch.object(SL, "gh_api", gh_api), mock.patch.object(SL, "git", git):
-            return SL.stack_ours([7])
+        def fetch_main_once():
+            self.fetches += 1
+            if fetch_fails:
+                raise OSError("fetch of origin/main failed")
+            main.update(fetched)
+        with mock.patch.object(SL, "gh_api", gh_api), mock.patch.object(SL, "git", git), \
+                mock.patch.object(SL, "pr_facts", return_value={"isCrossRepository": False}), \
+                mock.patch.object(SL, "reset_scratch"), \
+                mock.patch.object(SL, "fetch_main_once", fetch_main_once):  # no GitHub read, no repo to reset or fetch
+            return SL.stack_ours_why([7])
+
+    def ours(self, *a, **k):
+        return self.ours_why(*a, **k)[0]
 
     def test_pure_sync_bot_merge_is_ours(self):
         self.assertTrue(self.ours(self.BOT, self.BOT, [self.P0, self.P1], [self.P1]))
+        self.assertEqual(self.fetches, 0, "a parent already on origin/main needs no fetch")
 
     def test_bot_commit_that_is_not_a_merge_is_not_ours(self):
         self.assertFalse(self.ours(self.BOT, self.BOT, [self.P0], [self.P0]))
 
     def test_bot_merge_with_no_parent_on_main_is_not_ours(self):
-        self.assertFalse(self.ours(self.BOT, self.BOT, [self.P0, self.P1], []))
+        """"No parent on origin/main" is a verdict only on the main just fetched (#359)."""
+        ours, why, transient = self.ours_why(self.BOT, self.BOT, [self.P0, self.P1], [])
+        self.assertEqual((ours, transient, self.fetches), (False, False, 1))
+        self.assertIn("is not a pure main-sync merge", why)
+
+    def test_a_scratch_main_older_than_the_sync_is_fetched_before_any_verdict(self):
+        """The parent reached main after the scratch repo last fetched it: the merge is still a pure sync (#359)."""
+        self.assertTrue(self.ours(self.BOT, self.BOT, [self.P0, self.P1], [], fetched=[self.P1]))
+        self.assertEqual(self.fetches, 1)
+
+    def test_a_failed_fetch_of_main_is_no_verdict(self):
+        ours, why, transient = self.ours_why(self.BOT, self.BOT, [self.P0, self.P1], [], fetch_fails=True)
+        self.assertEqual((ours, transient), (False, True), "never ours, and retried at the next build")
+        self.assertIn("origin/main not fetched", why)
 
     def test_bot_merge_adding_changes_beyond_main_is_not_ours(self):
         self.assertFalse(self.ours(self.BOT, self.BOT, [self.P0, self.P1], [self.P1], tree_same=False))

@@ -225,7 +225,7 @@ class AggregateJobs(AggBase):
         path = self.write_record("imports :: importerror: cannot import name 'cfg'")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), mock.patch.object(SL, "declared_fixes", lambda prs: {n: set() for n in prs}), \
-                mock.patch.object(SL, "pr_files", lambda n: set()):
+                mock.patch.object(SL, "pr_files_lower", lambda n: set()):
             try:
                 got = SL.admit_fix_only([5])
             except SystemExit:
@@ -239,7 +239,7 @@ class AggregateJobs(AggBase):
         self.write_record(SIG)
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit), \
                 mock.patch.object(SL, "declared_fixes", lambda prs: {n: set() for n in prs}), \
-                mock.patch.object(SL, "pr_files", lambda n: set()):
+                mock.patch.object(SL, "pr_files_lower", lambda n: set()):
             SL.admit_fix_only([5])
 
 
@@ -477,6 +477,14 @@ class FixStack(Base):
                 contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(SL.admit_fix_only([7, 8, 9]), [8])
         self.assertIn("not building ['#7', '#9']", out.getvalue())
+
+    def test_a_fix_pr_whose_changed_path_has_capitals_still_matches_the_lower_cased_failure(self):
+        """A recorded signature is lower-cased (normalise_signature), so the matcher reads the PR's files through
+        pr_files_lower; the overlap check's pr_files keeps GitHub's case (#363)."""
+        sid = self.two_stacks()
+        with self.api({"8": f"Fixes-base-defect: {sid}\n"}, {"8": "Tests/Test_X.py"}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(SL.admit_fix_only([8]), [8])
 
     def test_a_declaration_that_touches_no_file_the_failure_names_is_refused(self):
         sid = self.two_stacks()
