@@ -8,6 +8,11 @@ defers in-flight overlaps itself) and the ordered Dependabot builds.
 What the loop decides comes from stack-land's EXIT CODE, never from refusal text:
   0   landed                                  -> done marker written
   75  satellite workflows pending (retry)     -> no marker
+  77  a satellite gave no verdict             -> no marker; concluded without one (#352) or still unfinished past
+                                                 stack-land's age bound (#353: cancel and re-run it). It is counted
+                                                 like rc 76: `escalate`, then no fill slot held (LANDING_LOOP_INFRA_CAP).
+                                                 A green held stack still takes a STACK_LAND_MAX_CONCURRENT slot, so
+                                                 --build stays refused at that cap: re-run or retire it (#357)
   76  refused for an infrastructure reason    -> no marker (ledger, GitHub or the stack lock was unavailable: nothing
                                                  was decided about the stack, so it is retried next tick, #275)
   2   (--partial) failed jobs re-run once     -> no marker, re-checked later
@@ -24,6 +29,7 @@ What the loop decides comes from stack-land's EXIT CODE, never from refusal text
   any other non-zero is a verdict about the stack -> done marker; its PRs are rebuilt by the next fill
 Two refusals still read stack-land's own printed hint, because the hint IS the instruction: `--land ID --without N,M`
 (a green stack with a member gone ineligible) and `refused by gate main-moved` (retire the stack so it is rebuilt).
+The `--without` land's exit code is read by the same table: 75 / 76 / 77 write no marker; any other result is done.
 
 Usage: landing-loop [--once]       --once = one tick + fill + dependabot fill, then exit (the default loops)
 
@@ -41,8 +47,8 @@ Environment (nothing about a host or an account lives in this repo; a systemd un
   LANDING_LOOP_INFLIGHT_MAX   stacks in flight at which the fill stops (default 2)
   LANDING_LOOP_SLEEP          seconds between ticks (default 90)
   LANDING_LOOP_RETIRE_TRIES / LANDING_LOOP_RETIRE_WAIT   retire attempts (default 6) and seconds between (default 30)
-  LANDING_LOOP_INFRA_CAP      consecutive rc 76 results of one stack after which an `escalate` event is emitted and the
-                              stack stops holding a fill slot (default 20); the counter is <state>/.infra-<id>
+  LANDING_LOOP_INFRA_CAP      consecutive rc 76 or 77 results of one stack after which an `escalate` event is emitted and
+                              the stack stops holding a fill slot (default 20); the counter is <state>/.infra-<id>
                               (a deferred `--build` counts under <state>/.infra-build the same way, #291)
   LANDING_LOOP_QUOTA_BACKOFF  seconds every phase (tick, fill, dependabot fill) pauses after a run was refused for
                               GitHub quota, since each retry spends the same quota (default 900 = 15 min, #123)
@@ -65,6 +71,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 RC_SATELLITE_PENDING = 75    # stack-land SATELLITE_PENDING_RC
 RC_INFRA = 76                # stack-land INFRA_RC
+RC_SATELLITE_HELD = 77       # stack-land SATELLITE_HELD_RC
 RC_PARTIAL_RERUN = 2         # `--land --partial`: failed jobs re-run once, re-check later
 QUOTA_BACKOFF_ENV = "LANDING_LOOP_QUOTA_BACKOFF"
 QUOTA_BACKOFF_DEFAULT = 900  # seconds (15 min, #123)
@@ -85,7 +92,8 @@ SETUP_RE = re.compile(r"PRECHECK FAILED \(sidepiece setup\): (.+)")
 HOST_SETUP_REASONS = ("no-container-runtime", "flock-missing", "python3-missing")
 SETUP_RETRY_ENV, SETUP_RETRY_DEFAULT = "LANDING_LOOP_SETUP_RETRY", 3600   # seconds between probe builds
 RESET_RE = re.compile(r"resets .*?\(in (\d+)s\)")
-RETRY_RCS = (RC_SATELLITE_PENDING, RC_INFRA)
+RETRY_RCS = (RC_SATELLITE_PENDING, RC_INFRA, RC_SATELLITE_HELD)
+COUNTED_RCS = (RC_INFRA, RC_SATELLITE_HELD)     # retried results that never clear by waiting alone: capped
 LAND_TIMEOUT_DEFAULTS = {"STACK_LAND_GIT_TIMEOUT": "300", "STACK_LAND_PUSH_TIMEOUT": "300",
                          "STACK_LAND_UNHOLD_TIMEOUT": "120", "STACK_LAND_GH_TIMEOUT": "600"}
 
@@ -379,10 +387,10 @@ class Loop:
                 self.emit(f"EVENT step-error {f.stem}: {type(e).__name__}: {e}")
 
     def infra_streak(self, sid, rc):
-        """Consecutive rc 76 results of a stack: counted in <state>/.infra-<id>, reset by any other result. Returns the
+        """Consecutive rc 76 / 77 results of a stack: counted in <state>/.infra-<id>, reset by any other result. Returns the
         count; at the cap (and every cap after) an `escalate` event names the stack for a human."""
         marker = self.cfg.state / f".infra-{sid}"
-        if rc != RC_INFRA:
+        if rc not in COUNTED_RCS:
             marker.unlink(missing_ok=True)
             return 0
         try:
@@ -393,13 +401,16 @@ class Loop:
         return n
 
     def retry(self, sid, rc, out, what):
-        """A retried result: holds a fill slot until its consecutive rc 76 count reaches the cap, then it escalates and
-        stops blocking the fill (an unknown refusal text must not hold the queue forever)."""
+        """A retried result: holds a fill slot until its consecutive rc 76 / 77 count reaches the cap, then it escalates
+        and stops counting toward the loop's fill cap. Only that count is freed: a green held stack still takes one of
+        stack-land's STACK_LAND_MAX_CONCURRENT slots, so --build is refused at that cap until the stack is re-run or
+        retired (#357)."""
         self.note_quota(sid, rc, out)
         n = self.infra_streak(sid, rc)
         cap = self.cfg.infra_cap
         if n and n % cap == 0:
-            self.emit(f"EVENT escalate {sid}: {n} consecutive infra refusals (rc={rc}){what}: {last_line(out, '.')}")
+            kind = "holds without a satellite verdict" if rc == RC_SATELLITE_HELD else "infra refusals"
+            self.emit(f"EVENT escalate {sid}: {n} consecutive {kind} (rc={rc}){what}: {last_line(out, '.')}")
         elif not n or n < cap:
             self.inflight += 1
         self.emit(f"EVENT pending {sid} rc={rc}{what}: {last_line(out, '.')}")
@@ -499,27 +510,33 @@ class Loop:
         decision = land_decision(rc)
         if decision == "retry":
             return self.retry(sid, rc, out, "")
-        self.infra_streak(sid, rc)
         if decision == "landed":
+            self.infra_streak(sid, rc)
             self.emit(f"EVENT landed {sid}: {last_line(out, 'LANDED')}")
         elif not self.refused(sid, rc, out):
-            return          # the stack could not be retired: no done marker, the next tick retries it
+            return          # retire failed or `--without` must be retried: no done marker, the next tick asks again
         self.mark_done(sid)
 
     def refused(self, sid, rc, out):
-        """Report a refusal about the stack. False when the stack must NOT be marked done (main moved and the retire
-        failed: it stays visible so the next tick retires it and its branches do not linger)."""
+        """Report a refusal about the stack. False when the stack must NOT be marked done: main moved and the retire
+        failed (it stays visible so the next tick retires it and its branches do not linger), or the `--without` land
+        returned a retried result (RETRY_RCS), which is counted and capped like a plain `--land`'s."""
         self.emit(f"EVENT land-refused {sid} rc={rc}: {last_line(out, 'refused|REFUSED')}")
         if "refused by gate main-moved" in out:      # main moved under a green stack: it can never land as built
             if self.ops.retire(sid, "main moved under the green stack: rebuild"):
                 self.emit(f"EVENT retired {sid} (main moved): members rebuilt next fill")
             else:
                 self.emit(f"EVENT retire-failed {sid}: the stack lock stayed held; retried next tick")
+                self.infra_streak(sid, rc)
                 self.inflight += 1
                 return False
         if members := without_hint(sid, out):
             rc2, out2 = self.ops.stack_land(["--land", sid, "--without", members])
             self.emit(f"EVENT without {sid} -{members} rc={rc2}: {last_line(out2, 'LANDED|refused|EJECTED')}")
+            if land_decision(rc2) == "retry":
+                self.retry(sid, rc2, out2, " (without)")     # owns the streak: no reset by this tick's rc=1
+                return False
+        self.infra_streak(sid, rc)
         return True
 
     def land_red(self, sid, run):

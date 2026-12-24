@@ -42,7 +42,12 @@
                                                pr-checks, findings-gate): land the others at their own heads,
                                                mark main untested; refused for a member that passes every gate
   --preflight                                  legacy per-PR gate (only meaningful with PR_COORDINATOR_PER_PR_CI=1)
-  stack-land --land ID                         (exit 75 = satellite workflows pending or unreadable: retry;
+  stack-land --land ID                         (exit 75 = satellite workflows pending or unreadable: retry; a
+                                               satellite run that concluded cancelled, stale, action_required,
+                                               startup_failure or with nothing, and has no newer run at the tip, gave
+                                               NO VERDICT: exit 77, re-run that workflow, then retry (#352); so did
+                                               one still unfinished after STACK_LAND_SATELLITE_MAX_AGE_S (default
+                                               3600): cancel and re-run it (#353);
                                                exit 76 = refused for an INFRASTRUCTURE reason, the ledger, GitHub or
                                                the stack lock was unavailable: retry, never mark the stack done)
   stack-land --land ID                         re-verify everything live, then merge the PRs in order (--admin, see
@@ -73,8 +78,8 @@ def die(msg, rc=1):
 
 
 # Exit codes a caller (the landing loop) may act on without reading text: 4 = SETUP INFRA (pre-check host, scratch
-# repo), 75 = satellite workflows pending (EX_TEMPFAIL), 76 = a land/build refused for an INFRASTRUCTURE reason: the
-# ledger, GitHub or the stack lock was unavailable, so nothing was decided about the stack and it must be retried,
+# repo), 75 = satellite workflows pending (EX_TEMPFAIL), 77 = a satellite gave no verdict,
+# 76 = a land/build refused for an INFRASTRUCTURE reason: the ledger, GitHub or the stack lock was unavailable, so nothing was decided about the stack and it must be retried,
 # never marked done (#275). Every other non-zero code is a verdict or a refusal about the stack itself.
 INFRA_RC = 76
 
@@ -5944,16 +5949,73 @@ def mark_dispatched(st, members, rid, what="CI running"):
         post_stack_status(s["pr"], s.get("head"), "pending", f"in stack {st['id']}: {what}", run_url(rid))
 
 
-def mark_concluded(st, conclusion):
-    """success / failure on every unlanded member whose status is still this stack's (never a newer stack's)."""
-    state = "success" if conclusion == "success" else "failure"
+def post_on_own_members(st, state, what, only=None):
+    """Post on every unlanded member (`only` limits them) whose status is still this stack's (never a newer stack's) and
+    does not already say this."""
+    description = f"in stack {st['id']}: {what}"
     for s in st["prs"]:
-        if s["pr"] in st.get("landed", []) or (now := stack_status_now(s.get("head"))) is None:
+        if s["pr"] in st.get("landed", []) or (only is not None and s["pr"] not in only):
             continue
-        if now[0] and (now[0] == state or not now[1].startswith(f"in stack {st['id']}:")):
+        if (now := stack_status_now(s.get("head"))) is None:
             continue
-        post_stack_status(s["pr"], s["head"], state, f"in stack {st['id']}: CI {'passed' if state == 'success' else 'failed'}",
-                          run_url(st.get("run_id")))
+        if now[0] and (now == (state, description[:STATUS_DESC_MAX]) or not now[1].startswith(f"in stack {st['id']}:")):
+            continue
+        post_stack_status(s["pr"], s["head"], state, description, run_url(st.get("run_id")))
+
+
+def satellites_without_verdict(st):
+    """The satellite rows at the stack tip with no verdict (no_verdict: #352, #353); None when unreadable."""
+    try:
+        rows = tip_satellites(st)
+    except Exception:           # as above: informational, the land gate reads for itself
+        rows = None
+    return None if rows is None else [r for r in rows.values() if no_verdict(r)]
+
+
+def held_names(rows):
+    """"<name> <conclusion>" of each row without a verdict, "<name> still <status>" for an unfinished one."""
+    return ", ".join(f"{r['name']} " + (r["conclusion"] or "without a conclusion" if r["status"] == "completed"
+                                        else f"still {r['status']}") for r in rows)
+
+
+def mark_held(st, rows, only=None):
+    """`pending` naming the satellites that hold the land, so a green stack CI never reads as landable (#352)."""
+    post_on_own_members(st, "pending", f"held, no satellite verdict: {held_names(rows)}", only)
+
+
+def satellite_hold(st):
+    """What keeps a green stack from reading as passed: (state, description, lines for --status), None when the gate
+    passes. It asks the gate --land asks, so --status never posts `success` over a land that would be refused (#352):
+    a re-run still queued or running is `pending` (`no satellite verdict` past SATELLITE_MAX_AGE_S, #353), one that
+    ended red is `failure`. Raises when unreadable."""
+    gate, why, transient = satellite_problem(st)
+    if not gate:
+        return None
+    if (rows := tip_satellites(st)) is None:
+        raise OSError(why)
+    if not transient:
+        return "failure", f"satellite gate refused: {why}", [f"SATELLITES: {why}"]
+    if held := [r for r in rows.values() if no_verdict(r)]:
+        what = f"held, no satellite verdict: {held_names(held)}"
+        return "pending", what, [f"NO VERDICT: {no_verdict(r)}" for r in held]
+    waiting = ", ".join(f"{r['name']} {r['status']}" for r in rows.values() if r["status"] != "completed")
+    return "pending", f"held, satellite pending: {waiting or why}", [f"SATELLITES: {why}"]
+
+
+def mark_concluded(st, conclusion):
+    """success / failure on this stack's members. A green run is passed only when the satellite gate passes too
+    (satellite_hold, #352). Returns the lines that say why it did not."""
+    if conclusion != "success":
+        post_on_own_members(st, "failure", "CI failed")
+        return []
+    try:
+        hold = satellite_hold(st)
+    except Exception:           # informational: the land gate reads for itself
+        print(f"warning: satellite runs of stack {st['id']} unreadable; stack-ci left as it is", file=sys.stderr)
+        return []
+    state, what, lines = hold or ("success", "CI passed", [])
+    post_on_own_members(st, state, what)
+    return lines
 
 
 def mark_retired(st):
@@ -6140,7 +6202,8 @@ def cmd_status(sid):
     if concl == "success":
         clear_untested(st)
     if status == "completed":
-        mark_concluded(st, concl)      # before the retire, which keeps this verdict
+        for line in mark_concluded(st, concl) or []:     # before the retire, which keeps this verdict
+            print(" ", line)
     retire_on_status(sid, status, concl)
     if concl and concl != "success":
         print("RED: the tool only reports; the coordinator decides whom to drop. PR footprints:")
@@ -6201,13 +6264,34 @@ def member_gates(st, only=None, reconcile=True, green=False, excuse=None):
                 raise
         had[s["pr"]] = SLOT_LABEL in [l["name"] for l in f.get("labels") or []]
     if (sat := satellite_problem(st, excuse))[0]:
-        die(f"{'pending' if sat[2] else 'refused'} by gate {sat[0]}: {sat[1]}", SATELLITE_PENDING_RC if sat[2] else 1)
+        rc = 1
+        if sat[2]:
+            rc = SATELLITE_PENDING_RC
+            if held := satellites_without_verdict(st):
+                mark_held(st, held, only)
+                rc = SATELLITE_HELD_RC
+        die(f"{'pending' if sat[2] else 'refused'} by gate {sat[0]}: {sat[1]}", rc)
     return [n for n, has in had.items() if has]
 
 
-# an unfinished satellite older than this (from run_started_at) stops blocking (notice); the observed maximum is 46 min
+# an unfinished satellite older than this (from run_started_at) has NO VERDICT and holds the land (#353, never a pass);
+# the observed maximum is 46 min
 SATELLITE_MAX_AGE_S = env_float("STACK_LAND_SATELLITE_MAX_AGE_S", 3600)
 SATELLITE_PENDING_RC = 75       # exit code of "satellite pending, retry" (unfinished / unreadable; EX_TEMPFAIL), not a refusal (1)
+SATELLITE_HELD_RC = 77          # a satellite gave no verdict: retried too, but the loop counts it and escalates
+# A completed satellite run passes only on a SATELLITE_PASS conclusion; SATELLITE_RED is judged against the reference;
+# every other answer is NO VERDICT and holds the land (#352):
+#   success              pass
+#   neutral, skipped     pass: the workflow itself decided it had nothing to fail (GitHub's required-check rule)
+#   failure, timed_out   red (red_verdict)
+#   cancelled            none: job time limit or manual cancel (a newer run of the workflow at the tip is read instead,
+#                        tip_satellites)
+#   action_required      none: the run waits for a human and has not run its checks
+#   stale                none: GitHub gave up on a run that never finished
+#   startup_failure      none: no job ever started
+#   null or unknown      none: nothing was reported
+# An unfinished run is pending up to SATELLITE_MAX_AGE_S, then NO VERDICT too (#353).
+SATELLITE_PASS = ("success", "neutral", "skipped")
 SATELLITE_RED = ("failure", "timed_out")
 SATELLITE_RUN_JQ = (".workflow_runs[]|[.id,.workflow_id,.name,.path,.status,(.conclusion//\"\"),.html_url,"
                     "(.run_started_at//.created_at)]|@tsv")
@@ -6317,11 +6401,25 @@ def red_verdict(row, ref):
     return "notice", f"satellite {name} red on tip, {why} at the reference, not compared: {row['url']}{how}"
 
 
-def satellite_verdict(row, ref):
-    """(kind, text): "block", "notice", "pending" (unfinished or a lookup error) or "" (nothing to say)."""
+def no_verdict(row):
+    """Why a satellite run counts as a missing verdict (see SATELLITE_PASS), "" when it is a pass, a red or an
+    unfinished run no older than SATELLITE_MAX_AGE_S."""
     if row["status"] != "completed":
-        if satellite_age_s(row) > SATELLITE_MAX_AGE_S:
-            return "notice", f"satellite {row['name']} still {row['status']} after {SATELLITE_MAX_AGE_S:g}s, not waited on: {row['url']}"
+        if satellite_age_s(row) <= SATELLITE_MAX_AGE_S:
+            return ""
+        return (f"satellite {row['name']} is still {row['status']} after {SATELLITE_MAX_AGE_S:g}s: no verdict, "
+                f"cancel and re-run it: {row['url']}")
+    if row["conclusion"] in SATELLITE_PASS + SATELLITE_RED:
+        return ""
+    return (f"satellite {row['name']} concluded {row['conclusion'] or 'without a conclusion'} with no newer run at the "
+            f"tip: no verdict, re-run it: {row['url']}")
+
+
+def satellite_verdict(row, ref):
+    """(kind, text): "block", "notice", "pending" (unfinished, no verdict or a lookup error) or "" (a pass)."""
+    if why := no_verdict(row):
+        return "pending", why
+    if row["status"] != "completed":
         return "pending", f"satellite {row['name']} is {row['status']}"
     return red_verdict(row, ref) if row["conclusion"] in SATELLITE_RED else ("", "")
 
@@ -6342,7 +6440,8 @@ def satellite_problem(st, excuse=None):
     """`excuse(row) -> (culprits, signature)` (partial land only, #347) turns a blocking satellite whose failures all
     belong to culprits into a notice, and prints the signature of one it cannot excuse.
     (gate, why, transient) of the satellite gate (#253), gate None when it passes. A regression blocks (verdict); an
-    unfinished satellite or a lookup error is transient (re-run), never a pass. Notices print once per land attempt."""
+    unfinished satellite, one with no verdict (#352) or a lookup error is transient (re-run), never a pass. Notices
+    print once per land attempt."""
     ref = reference_stack(st)
     if ref[0] is None:
         return "satellites", "reference stack ancestry unreadable; re-run", True

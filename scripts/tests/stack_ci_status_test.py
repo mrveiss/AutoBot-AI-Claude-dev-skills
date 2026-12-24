@@ -19,8 +19,12 @@ class GH:
     """gh_api: records dispatch and status posts, serves each head's latest stack-ci status."""
     def __init__(self):
         self.posts, self.now, self.dispatches, self.fail_posts, self.reject = [], {}, [], False, ""
+        self.satellite, self.satellite_rc = "success", 0      # the one satellite run at the tip, and its read
+        self.status, self.started = "completed", ""
 
     def __call__(self, path, *extra):
+        if "/actions/runs?" in path:
+            return self.satellite_rc, f"7\t11\tsweep\tsweep.yml\t{self.status}\t{self.satellite}\tu\t{self.started}", ""
         fields = dict(x.split("=", 1) for x in extra if "=" in x and not x.startswith("."))
         if "/statuses/" in path:
             if self.fail_posts:
@@ -44,6 +48,8 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.gh, self.workflow, self.err = GH(), DECLARED, io.StringIO()
         self.patch("gh_api", self.gh)
+        SL._SATELLITE_MEMO.clear()
+        self.addCleanup(SL._SATELLITE_MEMO.clear)
         self.patch("git", lambda *a, **k: (0, self.workflow, ""))
         for ctx in (contextlib.redirect_stderr(self.err), contextlib.redirect_stdout(io.StringIO())):
             ctx.__enter__()
@@ -123,6 +129,62 @@ class Transitions(Base):
             SL.mark_concluded(st, concl)
             SL.mark_concluded(st, concl)
             self.assertEqual(self.states(), [(h, state, f"in stack s1: CI {word}") for h in (H1, H2)])
+
+    def test_a_green_run_with_a_satellite_without_a_verdict_is_held_not_passed(self):
+        st = self.dispatched()
+        self.gh.satellite = "cancelled"
+        why = SL.mark_concluded(st, "success")
+        SL.mark_concluded(st, "success")
+        held = "in stack s1: held, no satellite verdict: sweep cancelled"
+        self.assertEqual(self.states(), [(H1, "pending", held), (H2, "pending", held)])
+        self.assertIn("concluded cancelled", why[0])
+        self.gh.posts.clear()
+        self.gh.satellite = "success"
+        SL.mark_concluded(st, "success")
+        self.assertEqual(self.states(), [(h, "success", "in stack s1: CI passed") for h in (H1, H2)])
+
+    def test_unreadable_satellites_never_post_passed(self):
+        st = self.dispatched()
+        self.gh.satellite_rc = 1
+        SL.mark_concluded(st, "success")
+        self.assertEqual(self.states(), [])
+        self.assertIn("unreadable", self.err.getvalue())
+
+    def test_an_unfinished_or_red_re_run_never_reads_passed(self):
+        st = self.dispatched()
+        self.patch("reference_stack", mock.Mock(return_value=("r" * 40, False)))
+        self.patch("base_conclusion", mock.Mock(return_value="success"))
+        self.gh.satellite, self.gh.status = "", "in_progress"
+        SL.mark_concluded(st, "success")
+        held = "in stack s1: held, satellite pending: sweep in_progress"
+        self.assertEqual(self.states(), [(H1, "pending", held), (H2, "pending", held)])
+        self.gh.posts.clear()
+        SL._SATELLITE_MEMO.clear()
+        self.gh.satellite, self.gh.status = "failure", "completed"
+        SL.mark_concluded(st, "success")
+        self.assertEqual([(h, state) for h, state, _ in self.states()], [(H1, "failure"), (H2, "failure")])
+        self.assertIn("satellite gate refused: satellite sweep red on tip", self.states()[0][2])
+
+    def test_an_unfinished_run_past_the_age_never_posts_passed(self):
+        st = self.dispatched()
+        self.patch("reference_stack", mock.Mock(return_value=("r" * 40, False)))
+        self.gh.satellite, self.gh.status, self.gh.started = "", "in_progress", "2000-01-01T00:00:00Z"
+        why = SL.mark_concluded(st, "success")
+        held = "in stack s1: held, no satellite verdict: sweep still in_progress"
+        self.assertEqual(self.states(), [(H1, "pending", held), (H2, "pending", held)])
+        self.assertIn("NO VERDICT: satellite sweep is still in_progress after", why[0])
+
+    def test_status_names_a_satellite_without_a_verdict(self):
+        st = self.dispatched()
+        self.gh.satellite = "cancelled"
+        for name, value in (("load", st), ("run_info", ("completed", "success", "t", "u")), ("run_is_ghost", False),
+                            ("failing_jobs", []), ("untested_since", None), ("clear_untested", None),
+                            ("retire_on_status", None)):
+            self.patch(name, mock.Mock(return_value=value))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            SL.cmd_status("s1")
+        self.assertIn("NO VERDICT: satellite sweep concluded cancelled", out.getvalue())
 
     def test_completion_never_overwrites_a_newer_stacks_status(self):
         st = self.dispatched()
