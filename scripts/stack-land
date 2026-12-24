@@ -65,8 +65,8 @@ git 2.34 here has no `merge-tree --write-tree`, so merges are computed in a priv
 (STATE/_scratch/repo, objects copied from the main checkout at clone time, #193); the main checkout is never touched.
 State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 """
-import argparse, concurrent.futures, datetime, fcntl, getpass, hashlib, importlib.machinery, importlib.util, json, os, re, shlex
-import shutil, signal, stat, subprocess, sys, tempfile, threading, time, uuid
+import argparse, concurrent.futures, datetime, fcntl, getpass, hashlib, importlib.machinery, importlib.util, io, json
+import os, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, threading, time, uuid
 import contextlib, traceback, urllib.parse
 import _thread, functools
 from pathlib import Path
@@ -280,14 +280,16 @@ def scrub_git_env():
         os.environ.pop(v, None)
 
 
-def git(*a, check=False, timeout=None):
+def git(*a, check=False, timeout=None, raw=False):
+    """(rc, stdout, stderr) of git in the scratch repo; `raw` as in sh_rc (stdout is bytes)."""
     scrub_git_env()
     ident = ["-c", "user.name=mrveiss", "-c", "user.email=mrveiss@users.noreply.github.com",
              "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
     cmd, limit = ["git", "-C", str(SCRATCH), *ident, *a], git_timeout(timeout)
     if limit is not None and limit <= 0:
         raise subprocess.TimeoutExpired(cmd, 0)
-    rc, out, err = pc().sh_rc(*cmd, **({} if limit is None else {"timeout": limit}))
+    kw = ({} if limit is None else {"timeout": limit}) | ({"raw": True} if raw else {})
+    rc, out, err = pc().sh_rc(*cmd, **kw)
     if check and rc:
         die(f"git {' '.join(a[:3])} failed: {err[:300]}")
     return rc, out, err
@@ -1044,37 +1046,29 @@ def merge_files_clean(merge, mine, mains):
 
 
 def patch_id(patch):
-    """`git patch-id --stable` of one commit's patch text (bounded by GIT_STEP_TIMEOUT: a TimeoutExpired is a
+    """`git patch-id --stable` of one commit's patch bytes (bounded by GIT_STEP_TIMEOUT: a TimeoutExpired is a
     SubprocessError the caller reads as an unreadable history); OSError when it cannot be computed."""
     scrub_git_env()
     p = subprocess.run(["git", "-C", str(SCRATCH), "patch-id", "--stable"], input=patch, capture_output=True,
-                       text=True, encoding="utf-8", check=False, timeout=GIT_STEP_TIMEOUT)
+                       check=False, timeout=GIT_STEP_TIMEOUT)
     if p.returncode or not p.stdout.split():
-        raise OSError(f"git patch-id failed ({p.stderr.strip()[:80]})")
-    return p.stdout.split()[0]
-
-
-def exact_text(text, what):
-    """`text`, a child's decoded output, when it can be compared byte for byte; OSError when it holds U+FFFD. Invalid
-    UTF-8 decodes to it (pr-coordinator's CHILD_TEXT), so two different files would read as one (#359)."""
-    if "\ufffd" in text:
-        raise OSError(f"{what} is not valid UTF-8: it cannot be compared")
-    return text
+        raise OSError(f"git patch-id failed ({p.stderr.decode('utf-8', 'replace').strip()[:80]})")
+    return p.stdout.split()[0].decode("ascii")
 
 
 def own_patch_ids(ref):
     """Sorted patch ids of `ref`'s non-merge commits that origin/main does not hold; OSError when git cannot list or
-    show them, or a patch is not valid UTF-8 (exact_text)."""
+    show them. Patches are read and compared as bytes: decoded, two invalid sequences both read as U+FFFD (#359)."""
     rc, out, err = git("rev-list", "--no-merges", ref, "--not", "origin/main")
     if rc:
         raise OSError(err.strip()[:120])
     ids = []
     for sha in out.split():
-        rc, patch, err = git("show", "--format=", "--patch", "--no-color", sha)
+        rc, patch, err = git("show", "--format=", "--patch", "--no-color", sha, raw=True)
         if rc:
             raise OSError(err.strip()[:120])
         if patch.strip():                # an --allow-empty commit has no patch to fingerprint
-            ids.append(patch_id(exact_text(patch, f"the patch of {sha[:9]}")))
+            ids.append(patch_id(patch))
     return sorted(ids)
 
 
@@ -1717,16 +1711,19 @@ def locale_key_clash(mine, theirs):
 
 def locale_blob(ref, f):
     """The text of `f` at `ref`; None when the file is absent there; OSError when git cannot say or the file is not
-    valid UTF-8 (exact_text)."""
+    valid UTF-8: decoded with replacements, two different files would read as one (#359)."""
     rc, out, _ = git("ls-tree", "--name-only", ref, "--", f)
     if rc:
         raise OSError(f"git ls-tree {ref} failed")
     if not out.strip():
         return None
-    rc, text, _ = git("show", f"{ref}:{f}")
+    rc, data, _ = git("show", f"{ref}:{f}", raw=True)
     if rc:
         raise OSError(f"git show {ref}:{f} failed")
-    return exact_text(text, f"{ref}:{f}")
+    try:                                 # newlines and outer whitespace as a text child's output is read
+        return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read().strip()
+    except UnicodeDecodeError as e:
+        raise OSError(f"{ref}:{f} is not valid UTF-8: it cannot be compared") from e
 
 
 def merge_base_sha(a, b):

@@ -421,18 +421,28 @@ class RealRepo(Base):
             git_in(self.o, "commit", "-q", "-m", branch)
             heads.append(f"origin/{branch}")
         git_in(self.sc, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
-        with self.assertRaisesRegex(OSError, "not valid UTF-8"):
-            SL.same_patches(*heads)
+        self.assertFalse(SL.same_patches(*heads))                     # compared as bytes, never refused
+        self.assertTrue(SL.same_patches(heads[0], heads[0]))
         with self.assertRaisesRegex(OSError, "not valid UTF-8"):
             SL.locale_blob(heads[0], "latin.txt")
+
+    def test_a_literal_replacement_character_is_valid_utf8_and_read_normally(self):
+        """U+FFFD that the file really holds is not a decoding failure: its patch (context lines too) and its locale
+        blob are read, so a fixed culprit is not kept until its record expires (#359)."""
+        text = '{\n "a": "\ufffd"\n}'
+        self.commit("en.json", text + "\n")
+        git_in(self.sc, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        self.assertEqual(len(SL.own_patch_ids("origin/pr")), 2)
+        self.assertTrue(SL.same_patches("origin/pr", "origin/pr"))
+        self.assertEqual(SL.locale_blob("origin/pr", "en.json"), text)
 
     def test_an_empty_commit_has_no_patch_id_and_patch_id_is_bounded(self):
         git_in(self.o, "commit", "-q", "--allow-empty", "-m", "empty")
         git_in(self.sc, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
         self.assertEqual(len(SL.own_patch_ids("origin/pr")), 1)       # only p.txt's patch, not the empty commit
         with mock.patch.object(SL.subprocess, "run") as run:
-            run.return_value = mock.Mock(returncode=0, stdout="abc def\n", stderr="")
-            self.assertEqual(SL.patch_id("diff"), "abc")
+            run.return_value = mock.Mock(returncode=0, stdout=b"abc def\n", stderr=b"")
+            self.assertEqual(SL.patch_id(b"diff"), "abc")
         self.assertEqual(run.call_args.kwargs["timeout"], SL.GIT_STEP_TIMEOUT)
 
     def test_a_real_merge_that_resolved_a_conflict_is_the_prs_own(self):

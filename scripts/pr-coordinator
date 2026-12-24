@@ -408,11 +408,11 @@ def stop_child(p, send):
 CHILD_TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
 
 
-def run_bounded(cmd, timeout):
+def run_bounded(cmd, timeout, decode=CHILD_TEXT):
     """(returncode, stdout, stderr) of `cmd` run in its own process group; on expiry the group is killed and
     subprocess.TimeoutExpired raised, carrying whatever output the child had produced. Interrupted, the group gets
     no signal of its own (another session): stop_child ends it, or Popen's exit would wait for it unbounded."""
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **CHILD_TEXT, env=_child_env(cmd),
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **decode, env=_child_env(cmd),
                           start_new_session=True) as p:
         try:
             out, err = p.communicate(timeout=timeout)
@@ -427,10 +427,10 @@ def run_bounded(cmd, timeout):
     return p.returncode, out, err
 
 
-def run_unbounded(cmd):
+def run_unbounded(cmd, decode=CHILD_TEXT):
     """(returncode, stdout, stderr) of `cmd` with no time bound, in this process group (a terminal's or `timeout`'s
     signal reaches it too). Interrupted, stop_child ends it, never subprocess.run's outright SIGKILL (#359)."""
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **CHILD_TEXT,
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **decode,
                           env=_child_env(cmd)) as p:
         try:
             out, err = p.communicate()
@@ -441,20 +441,21 @@ def run_unbounded(cmd):
     return p.returncode, out, err
 
 
-def sh_rc(*cmd, timeout=None):
+def sh_rc(*cmd, timeout=None, raw=False):
     """(returncode, stdout, stderr): for the calls whose failure must be read, not swallowed. `timeout` (seconds)
     bounds the call: its process group is killed and subprocess.TimeoutExpired raised (a timed-out call is never
-    cached)."""
-    hit = read_cache_get("rc", cmd)
+    cached). `raw`: stdout is the child's bytes, neither decoded nor stripped, for a caller that compares content."""
+    kind, how = ("raw", {"decode": {}}) if raw else ("rc", {})
+    hit = read_cache_get(kind, cmd)
     if hit is not None:
         return hit
     check_read_budget()
     count_call(cmd)
     timeout = STEP_TIMEOUT[0] if timeout is None else timeout
-    rc, so, se = run_unbounded(cmd) if timeout is None else run_bounded(cmd, timeout)
-    out = (rc, so.strip(), se.strip())
+    rc, so, se = run_unbounded(cmd, **how) if timeout is None else run_bounded(cmd, timeout, **how)
+    out = (rc, so if raw else so.strip(), _text(se).strip())
     if rc == 0:
-        read_cache_put("rc", cmd, out)
+        read_cache_put(kind, cmd, out)
     return out
 
 
