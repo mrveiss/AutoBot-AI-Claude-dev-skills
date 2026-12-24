@@ -420,6 +420,24 @@ class InProcess(unittest.TestCase):
                 self.retire.assert_not_called()
                 self.assertEqual(SL.DISPATCHED, {"id": "s1"})
 
+    def test_a_probe_whose_post_fails_names_its_branch_and_leaves_it_to_the_split_cleanup(self):
+        """A probe makes no claim and its -p<m> branch never lapses; the message said both would (#359)."""
+        self.st["bisect"] = {"green": 0, "red": 1, "probes": {}, "failing": {}}
+        self.st["prs"][0]["merge_sha"] = "e" * 40
+        probe = f"{self.st['branch']}-p1"
+        with mock.patch.object(SL, "git", return_value=(0, "", "")), mock.patch.object(SL, "save"), \
+                mock.patch.object(SL, "declares_input", return_value=False), \
+                mock.patch.object(SL, "gh_api", side_effect=gh_answers((1, "", "gh: Bad Gateway (HTTP 502)"))), \
+                self.assertRaises(SystemExit) as got:
+            SL.probe_start(self.st, 1)
+        self.assertEqual(got.exception.code, INFRA_RC)
+        self.assertIn(f"may be live on the probe branch {probe}", got.exception.msg)
+        self.assertIn("before running --split s1 again", got.exception.msg)
+        self.assertIn("stays until the split cleanup", got.exception.msg)
+        self.assertNotIn("claim", got.exception.msg)
+        self.assertEqual(SL.stack_tips(self.st)[probe], "e" * 40, "--split --cleanup would not delete the branch")
+        self.assertIn(probe, SL.scratch_branches(self.st))
+
     def main_rc(self, step):
         """(exit code, stdout, stderr) of main() for a --build whose dispatch step is `step`."""
         out, err = io.TextIOWrapper(io.BytesIO(), encoding="utf-8"), io.StringIO()

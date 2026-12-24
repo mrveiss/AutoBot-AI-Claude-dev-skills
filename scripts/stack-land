@@ -2663,16 +2663,20 @@ def post_dispatch(ref, tip, base, ours, stack_prs=""):
 REFUSED_RE = re.compile(r"\bHTTP 4\d\d\b")    # GitHub answered and said no: the only proof that no run was created
 
 
-def dispatch_failed(sid, ref, rc, err, sent):
+def dispatch_failed(sid, ref, rc, err, sent, probe=False):
     """Exit for a dispatch POST that gh reports failed. Refused: `sent` is emptied of `id`, so the caller releases the
-    claim. Anything else (a 5xx, a lost answer, a killed gh) may follow a POST GitHub acted on: `id` stays (#359)."""
+    claim. Anything else (a 5xx, a lost answer, a killed gh) may follow a POST GitHub acted on: `id` stays (#359).
+    `probe`: a --split probe on `ref`, which makes no claim of its own."""
     if REFUSED_RE.search(err):
         sent.pop("id")
         die(f"dispatch refused: {err[:300]}\n(if this says a required input is not provided, ci.yml needs "
             "`pr_number` optional: see --help notes)")
+    after = ("Its run may be live, so its claim and branch stay until the claim lapses (STACK_LAND_CLAIM_TTL_S)"
+             if not probe else
+             f"Its run may be live on the probe branch {ref}: check that branch for a run before running --split {sid} "
+             f"again. The branch stays until the split cleanup (stack-land --split {sid} --cleanup)")
     infra_die(f"stack-land: the ci.yml dispatch of stack {sid} on {ref} failed without a refusal from GitHub (gh exit "
-              f"{rc}: {err.strip()[:300]}). Its run may be live, so its claim and branch stay until the claim lapses "
-              "(STACK_LAND_CLAIM_TTL_S)")
+              f"{rc}: {err.strip()[:300]}). {after}")
 
 
 def dispatch_stack(sid, tip, base, branch=None, ours=False, prs=(), sent=None):
@@ -2691,7 +2695,7 @@ def dispatch_stack(sid, tip, base, branch=None, ours=False, prs=(), sent=None):
         print(f"DRY-RUN: would dispatch ci.yml on {ref} at {tip[:9]} (no run to poll)")
         return None
     if rc:
-        dispatch_failed(sid, ref, rc, err, sent)
+        dispatch_failed(sid, ref, rc, err, sent, probe=bool(branch))
     try:
         rid = json.loads(out).get("workflow_run_id") if out else None
     except ValueError:
@@ -8464,6 +8468,8 @@ def probe_start(st, m):
     it as stack/<id>-p<m> and dispatch the full suite once on it. One probe = one CI run."""
     tip = st["prs"][m - 1]["merge_sha"]
     branch = probe_branch(st, m)
+    st["bisect"].setdefault("pushed", {})[branch] = tip     # before the push: a failed dispatch records no probe
+    save(st)
     git("push", "-f", "origin", f"{tip}:refs/heads/{branch}", check=True)
     rid = dispatch_stack(st["id"], tip, st.get("diff_base") or st["base"], branch, ours=st.get("ours", False),
                          prs=[s["pr"] for s in st["prs"][:m]])
@@ -8558,7 +8564,7 @@ def remote_tip(branch, warn):
 
 def stack_tips(st):
     """Every branch stack-land pushed for this stack (the stack branch and its probes), mapped to the tip it pushed."""
-    tips = {st["branch"]: st["tip"]}
+    tips = {st["branch"]: st["tip"]} | st.get("bisect", {}).get("pushed", {})
     tips.update({p["branch"]: p["tip"] for p in st.get("bisect", {}).get("probes", {}).values()})
     return tips
 
@@ -8711,7 +8717,7 @@ def delete_branches(names, tips=None):
 
 
 def scratch_branches(st):
-    return [st["branch"]] + [pr["branch"] for pr in st.get("bisect", {}).get("probes", {}).values()]
+    return list(stack_tips(st))
 
 
 def land_prefix(st, k):
