@@ -483,10 +483,22 @@ class InProcess(unittest.TestCase):
 
     def test_a_timed_out_child_whose_output_ends_mid_character_still_times_out(self):
         """The same strict decode after a timeout's group kill raised UnicodeDecodeError in place of the
-        TimeoutExpired that names the step."""
+        TimeoutExpired that names the step. The timeout starts once the child has written, however long it took to
+        start."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ready = Path(tmp.name) / "ready"
         child = [sys.executable, "-c", "import sys, time\nsys.stdout.buffer.write('\\u0101'.encode()[:1])\n"
-                 "sys.stdout.flush()\ntime.sleep(30)"]
-        with self.assertRaises(subprocess.TimeoutExpired) as got:
+                 "sys.stdout.flush()\nopen(sys.argv[1], 'w').close()\ntime.sleep(30)", str(ready)]
+        communicate = subprocess.Popen.communicate
+
+        def once_written(proc, *a, **k):
+            deadline = time.monotonic() + 60
+            while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            return communicate(proc, *a, **k)
+        with mock.patch.object(subprocess.Popen, "communicate", once_written), \
+                self.assertRaises(subprocess.TimeoutExpired) as got:
             SL.pc().run_bounded(child, 1)
         self.assertEqual(got.exception.output, "\ufffd", "the cut character is replaced, as _text does")
 
