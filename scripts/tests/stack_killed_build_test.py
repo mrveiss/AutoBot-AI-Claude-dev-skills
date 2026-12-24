@@ -3,8 +3,9 @@
 fake ledger, saved to a file after every write; the test signals it once its slot is reserved, inside the step a
 scenario picks, and reads what it left. Fake `gh` and `git` executables first on its PATH are that step's child.
 Hermetic: the child imports _sandbox first (stack state in a temp dir, here under this test's own temp dir through
-TMPDIR) and reaches no real ledger, GitHub or git. In-process tests cover the claim window, the reservation write and
-the signal handlers a build puts back."""
+TMPDIR) and reaches no real ledger, GitHub or git. In-process tests cover the claim and dispatch windows, main()'s
+exit by how far the dispatch got, the reservation write, a regen recipe's group and the signal handlers a build puts
+back; their gh and git calls are faked."""
 import _sandbox  # noqa: F401  (state dir -> temp, before stack-land loads)
 import argparse, contextlib, importlib.machinery, importlib.util, io, json, os, signal, subprocess, sys, tempfile, time
 import unittest
@@ -18,7 +19,7 @@ ld.exec_module(SL)
 INFRA_RC = SL.INFRA_RC
 
 DRIVER = r"""
-import importlib.machinery, importlib.util, json, os, sys, time
+import importlib.machinery, importlib.util, json, os, signal, sys, time
 from pathlib import Path
 tests, out = Path(sys.argv[1]), Path(sys.argv[2])
 sys.path.insert(0, str(tests))
@@ -54,12 +55,25 @@ def member(n):                          # a member's targeted pre-check, still r
     return "PASS"
 
 
+class Finalized:
+    def __del__(self):                  # the signal's handler runs in this finalizer: Python discards what it raises
+        signal.raise_signal(signal.SIGTERM)
+        for _ in range(1000):
+            pass
+
+
+def finalizer():
+    wait_for("go")
+    Finalized()                         # dropped at once: its __del__ runs here
+
+
 STEPS = {                               # the step the signal lands in; the fake gh / git first on PATH is its child
     "precheck": lambda: SL.run_on_hosts(["host-a", "host-b"], [1, 2]),
     "gql": lambda: SL.thread_problems(7),                                 # gql retries a failed gh (a SystemExit)
     "history": lambda: SL.own_commits_since(7, "a" * 40, "b" * 40),     # a failed read there kept a culprit record
     "git": lambda: SL.git("checkout", "-q", "--detach", "c" * 40),      # an unbounded scratch git call
     "bounded": lambda: SL.gh_api(f"repos/{SL.REPO}/pulls/7"),           # a bounded call: its child has its own session
+    "finalizer": finalizer,
 }
 
 
@@ -101,6 +115,9 @@ if name == "git":
         lock.unlink()
         os._exit(128 + signal.SIGTERM)
     signal.signal(signal.SIGTERM, term)
+if os.environ.get("CUT_OUTPUT"):        # what it printed before the kill ends inside a two-byte character
+    sys.stdout.buffer.write('{"data": "Labdien, \u0101'.encode()[:-1])
+    sys.stdout.flush()
 (out / f"{name}-started").touch()
 time.sleep(30)
 """
@@ -234,14 +251,67 @@ class KilledBuild(unittest.TestCase):
         self.assertEqual(self.ended(), INFRA_RC)
         self.assertEqual(self.reservations(), [])
 
+    def test_a_kill_that_cuts_a_childs_output_mid_character_still_ends_the_build(self):
+        """The output drained after the child is stopped ends inside a multi-byte character. Decoded strictly, it
+        raised UnicodeDecodeError in place of the kill: gql retried that as a bad answer (and later signals were
+        ignored), and a bounded call ended the build as an uncaught error."""
+        for step in ("gql", "bounded"):
+            with self.subTest(step=step):
+                self.start(STEP=step, CUT_OUTPUT="1")
+                self.wait_for("gh-started")
+                self.proc.send_signal(signal.SIGTERM)
+                self.assertEqual(self.ended(20), INFRA_RC)
+                self.assertEqual(len(self.calls("gh")), 1, "the cut answer was retried")
+                self.assertIn("--build ended by SIGTERM after its cleanup", self.log())
+                self.assertEqual(self.reservations(), [])
 
-ST = {"id": "s1", "prs": [{"pr": 1, "head": "h1"}], "tip": "t", "base": "b", "ours": False, "branch": "stack/s1",
-      "created": "now", "run_id": None}
+    def test_a_kill_whose_handler_ran_in_a_finalizer_still_ends_the_build(self):
+        """Python discards an exception raised in a finalizer (a __del__): the kill was lost there, the build went on
+        and every later signal was ignored."""
+        self.start(STEP="finalizer")
+        (self.out / "go").touch()
+        self.assertEqual(self.ended(20), INFRA_RC)
+        self.assertIn("--build ended by SIGTERM after its cleanup", self.log())
+        self.assertEqual(self.reservations(), [])
+
+
+ST = {"id": "s1", "prs": [{"pr": 1, "head": "h1", "merge_sha": "m" * 40, "tree": "e" * 40}], "tip": "t" * 40,
+      "base": "b" * 40, "ours": False, "branch": "stack/s1", "created": "now", "run_id": None}
+
+
+def kill():
+    """The exception the signal's handler raises where the signal lands."""
+    return SL.BuildKilled(signal.SIGTERM)
+
+
+def gh_answers(post, poll=(0, "", "")):
+    """gh_api for dispatch_stack: the dispatch POST's answer, then the run-id poll's; an exception is raised."""
+    def gh(path, *extra):
+        got = post if path.endswith("/dispatches") else poll
+        if isinstance(got, BaseException):
+            raise got
+        return got
+    return gh
+
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def stop(pid):
+    with contextlib.suppress(OSError):
+        os.killpg(pid, signal.SIGKILL)
+    with contextlib.suppress(ChildProcessError):
+        os.waitpid(pid, 0)
 
 
 class InProcess(unittest.TestCase):
-    """The claim window, the reservation write and the handlers, against the fake ledger; the signal's exception is
-    raised where the signal would land."""
+    """The claim and dispatch windows, the reservation write and the handlers, against the fake ledger; the signal's
+    exception is raised where the signal would land."""
     def setUp(self):
         self.ledger = _sandbox.FakeLedger()
         stack = contextlib.ExitStack()
@@ -249,6 +319,7 @@ class InProcess(unittest.TestCase):
         stack.enter_context(mock.patch.multiple(
             SL, live_redis=lambda: self.ledger, RESERVED=[], member_files=mock.Mock(return_value={1: set()}),
             inflight_stacks=mock.Mock(return_value=[]), red_pending_stacks=mock.Mock(return_value=[])))
+        stack.enter_context(mock.patch.object(SL, "DISPATCHED", {}))     # this build's own dispatch record
         self.retire = stack.enter_context(mock.patch.object(SL, "retire_branches", return_value=[]))
         stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
         self.st = json.loads(json.dumps(ST))
@@ -260,7 +331,7 @@ class InProcess(unittest.TestCase):
         """fn, then the signal's exception: the ledger applied the write, its reply was never read."""
         def go(*a, **k):
             fn(*a, **k)
-            raise SL.BuildKilled(signal.SIGTERM)
+            raise kill()
         return go
 
     def plan_build(self, cmd_build):
@@ -269,16 +340,134 @@ class InProcess(unittest.TestCase):
         with mock.patch.object(SL, "cmd_build", cmd_build):
             return SL.plan_build_pass(a)
 
-    def test_a_build_killed_before_its_run_id_is_recorded_frees_its_claim_and_retires_the_branch(self):
+    def dispatch(self, gh, sleep=None, metadata=None):
+        """dispatch_claimed of the claimed stack, with the real dispatch_stack: `gh` answers its gh calls, `sleep`
+        (an exception) lands in the run-id poll's wait, `metadata` in the member metadata dispatch."""
         SL.reserve_slot()
         SL.claim_stack(self.st)
         self.assertEqual(self.records(), ["s1"], "the claim replaced the reservation")
-        with mock.patch.object(SL, "dispatch_metadata", return_value=[]), \
-                mock.patch.object(SL, "dispatch_stack", side_effect=SL.BuildKilled(signal.SIGTERM)), \
-                self.assertRaises(SL.BuildKilled):
-            SL.dispatch_claimed(self.st)
-        self.assertEqual(self.records(), [], "a claim with no run id held a slot until its TTL")
-        self.assertEqual(self.retire.call_args.args[2], SL.UNRECORDED_RETIRE_REASON)
+        with mock.patch.object(SL, "dispatch_metadata", side_effect=metadata, return_value=[]), \
+                mock.patch.object(SL, "declares_input", return_value=False), \
+                mock.patch.object(SL, "gh_api", side_effect=gh), mock.patch.object(SL.time, "sleep", side_effect=sleep):
+            return SL.dispatch_claimed(self.st)
+
+    def test_a_build_whose_dispatch_is_not_sent_or_is_refused_frees_its_claim_and_retires_the_branch(self):
+        """No run exists: a claim with no run holds a slot until its TTL for a stack nothing lands."""
+        cases = (("killed before the POST", dict(gh=gh_answers((0, "", "")), metadata=kill()), SL.BuildKilled),
+                 ("the POST refused", dict(gh=gh_answers((1, "", "HTTP 403: Resource not accessible"))), SystemExit))
+        for name, how, raised in cases:
+            with self.subTest(name):
+                self.ledger, SL.DISPATCHED = _sandbox.FakeLedger(), {}
+                with self.assertRaises(raised):
+                    self.dispatch(**how)
+                self.assertEqual(self.records(), [])
+                self.assertEqual(self.retire.call_args.args[2], SL.UNDISPATCHED_RETIRE_REASON)
+                self.assertEqual(SL.DISPATCHED, {})
+
+    def test_a_build_that_ends_once_its_dispatch_post_is_out_keeps_its_claim_and_branch(self):
+        """GitHub can create the run before its answer is read. Retired, the claim freed the members for a second run
+        beside that one, which nothing recorded: the claim stays until its TTL, as on release (#333)."""
+        timed_out = subprocess.TimeoutExpired(["gh", "api", "runs"], SL.GH_STEP_TIMEOUT)
+        cases = (("killed in the run-id poll", dict(gh=gh_answers((0, "", "")), sleep=kill()), SL.BuildKilled),
+                 ("the poll's read timed out", dict(gh=gh_answers((0, "", ""), timed_out)), subprocess.TimeoutExpired),
+                 ("killed during the POST", dict(gh=gh_answers(kill())), SL.BuildKilled))
+        for name, how, raised in cases:
+            with self.subTest(name):
+                self.ledger, SL.DISPATCHED = _sandbox.FakeLedger(), {}
+                self.retire.reset_mock()
+                with self.assertRaises(raised):
+                    self.dispatch(**how)
+                self.assertEqual(self.records(), ["s1"], "the claim of a run that may be live was released")
+                self.retire.assert_not_called()
+                self.assertEqual(SL.DISPATCHED, {"id": "s1"})
+
+    def main_rc(self, step):
+        """(exit code, stdout, stderr) of main() for a --build whose dispatch step is `step`."""
+        out, err = io.TextIOWrapper(io.BytesIO(), encoding="utf-8"), io.StringIO()
+        with mock.patch.object(SL, "dispatch", side_effect=step), mock.patch.object(SL, "build_parser"), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = SL.main()
+            except SystemExit as e:
+                rc = e.code
+        out.flush()
+        return rc, out.buffer.getvalue().decode("utf-8"), err.getvalue()
+
+    def finish(self, gh, **kill_in):
+        """main() of a --build that reserved its slot and runs finish_build (the real claim and dispatch, its other
+        steps faked): `gh` answers dispatch_stack; `kill_in` {step: exception} raises it where the signal lands."""
+        def build(*a):
+            SL.reserve_slot()
+            return SL.finish_build(self.st, False)
+        fakes = {"vet_new_stack": None, "git": (0, "", ""), "save": None, "gate_precheck": True,
+                 "dispatch_metadata": [], "declares_input": False, "supersede_older": [], "mark_dispatched": None}
+        with contextlib.ExitStack() as stack:
+            for name, value in fakes.items():
+                stack.enter_context(mock.patch.object(SL, name, side_effect=kill_in.get(name), return_value=value))
+            stack.enter_context(mock.patch.object(SL, "gh_api", side_effect=gh))
+            stack.enter_context(mock.patch.object(SL.time, "sleep", side_effect=kill_in.get("sleep")))
+            return self.main_rc(build)
+
+    def test_a_build_killed_after_its_run_id_is_saved_exits_0_with_its_dispatched_line(self):
+        """The stack is in flight and its state file tracks it: 76 said nothing was decided, and landing-loop counted
+        a deferred build."""
+        rc, out, _ = self.finish(gh_answers((0, '{"workflow_run_id": 77}', "")), mark_dispatched=kill())
+        self.assertEqual(rc, 0)
+        self.assertIn("stack s1 pushed and dispatched; run 77. --build was then ended by SIGTERM", out)
+        self.assertEqual(json.loads(self.ledger.h["lg:stack:s1"]["data"])["run_id"], 77)
+        self.retire.assert_not_called()
+
+    def test_a_build_killed_before_its_run_id_is_saved_exits_76_naming_the_stack_whose_claim_stays(self):
+        rc, out, err = self.finish(gh_answers((0, "", "")), sleep=kill())
+        self.assertEqual(rc, INFRA_RC)
+        self.assertNotIn("dispatched; run", out)
+        self.assertIn("Stack s1's ci.yml dispatch was sent", err)
+        self.assertNotIn("nothing was decided", err)
+        self.assertEqual(self.records(), ["s1"])
+
+    def test_a_build_killed_before_its_dispatch_is_sent_exits_76_with_nothing_decided(self):
+        rc, _, err = self.finish(gh_answers((0, "", "")), dispatch_metadata=kill())
+        self.assertEqual(rc, INFRA_RC)
+        self.assertIn("--build ended by SIGTERM after its cleanup; nothing was decided about the stack", err)
+        self.assertEqual(self.records(), [])
+
+    def test_a_failed_stop_of_the_interrupted_child_never_replaces_the_kill(self):
+        """Stopping the child raised UnicodeDecodeError (its output cut mid-character): an `except ValueError` that
+        retries took that for a bad answer, and the kill was gone."""
+        coordinator = SL.pc()
+        cut = UnicodeDecodeError("utf-8", b"\xc4", 0, 1, "unexpected end of data")
+        runs = (("unbounded", coordinator.run_unbounded), ("bounded", lambda cmd: coordinator.run_bounded(cmd, 60)))
+        for name, run in runs:
+            with self.subTest(name), mock.patch.object(subprocess.Popen, "communicate", side_effect=kill()), \
+                    mock.patch.object(coordinator, "stop_child", side_effect=cut), self.assertRaises(SL.BuildKilled):
+                run([sys.executable, "-c", "pass"])
+
+    def test_a_timed_out_child_whose_output_ends_mid_character_still_times_out(self):
+        """The same strict decode after a timeout's group kill raised UnicodeDecodeError in place of the
+        TimeoutExpired that names the step."""
+        child = [sys.executable, "-c", "import sys, time\nsys.stdout.buffer.write('\\u0101'.encode()[:1])\n"
+                 "sys.stdout.flush()\ntime.sleep(30)"]
+        with self.assertRaises(subprocess.TimeoutExpired) as got:
+            SL.pc().run_bounded(child, 1)
+        self.assertEqual(got.exception.output, "\ufffd", "the cut character is replaced, as _text does")
+
+    def test_a_kill_while_a_regen_recipe_runs_stops_its_process_group(self):
+        """The recipe runs in its own session, so the build's signals never reach it: unstopped, it ran with no bound
+        after the build was gone, in an export the build's cleanup removed."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        pid_file = Path(tmp.name) / "pid"
+        recipe = [sys.executable, "-c", "import os, sys, time\nopen(sys.argv[1], 'w').write(str(os.getpid()))\n"
+                  "time.sleep(60)", str(pid_file)]
+
+        def wait_point():               # regen_wait's poll: the signal lands once the recipe runs
+            if pid_file.exists() and pid_file.read_text(encoding="utf-8"):
+                raise kill()
+        with mock.patch.object(SL, "refresh_reservation", side_effect=wait_point), self.assertRaises(SL.BuildKilled):
+            SL.regen_exec(recipe, tmp.name, {"PATH": os.environ.get("PATH", "")}, tmp.name, limit=30)
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        self.addCleanup(stop, pid)
+        self.assertFalse(running(pid), "the recipe outlived the killed build")
 
     def test_a_build_killed_while_the_ledger_applies_its_claim_frees_it(self):
         SL.reserve_slot()
@@ -298,13 +487,20 @@ class InProcess(unittest.TestCase):
         self.assertEqual(self.records(), [])
 
     def test_a_build_puts_back_the_signal_handlers_it_replaced(self):
-        """A test runner (or any in-process caller) gets its own SIGTERM/SIGHUP handling back after the build."""
-        before = {s: signal.getsignal(s) for s in SL.EXIT_SIGNALS}
+        """A test runner (or any in-process caller) gets its own SIGTERM/SIGHUP handling and unraisable hook back."""
+        before, hook = {s: signal.getsignal(s) for s in SL.EXIT_SIGNALS}, sys.unraisablehook
         during = []
-        self.assertEqual(self.plan_build(lambda *a: during.append(signal.getsignal(signal.SIGTERM)) or 0), 0)
-        self.assertEqual(during, [SL.exit_on_signal])
+        step = lambda *a: during.append((signal.getsignal(signal.SIGTERM), sys.unraisablehook is hook)) or 0
+        self.assertEqual(self.plan_build(step), 0)
+        self.assertEqual(during, [(SL.exit_on_signal, False)])
         self.assertEqual({s: signal.getsignal(s) for s in SL.EXIT_SIGNALS}, before)
+        self.assertIs(sys.unraisablehook, hook)
         self.assertEqual(self.records(), [])
+
+    def test_any_other_unraisable_exception_goes_to_the_hook_it_replaced(self):
+        seen, unraisable = [], mock.Mock(exc_value=ValueError("a finalizer failed"))
+        SL.redeliver_swallowed(seen.append)(unraisable)
+        self.assertEqual(seen, [unraisable])
 
     def test_the_signal_is_neither_a_system_exit_nor_an_exception(self):
         """Every `except SystemExit` / `except Exception` that reads a failed step and goes on lets it through."""

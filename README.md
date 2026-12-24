@@ -163,10 +163,17 @@ land's merge half-way.
 
 A `--build` ended by SIGTERM or SIGHUP (`timeout`, a stopped background task, a closed session) exits 76 once its
 cleanup has run: nothing was decided about the stack, so it is retried (#359). The cleanup gives the concurrency slot
-back first. A stack already claimed whose run id is not recorded yet releases its claim and retires its pushed branch.
+back first. A stack already claimed whose ci.yml dispatch was not sent yet, or was refused, releases its claim and
+retires its pushed branch. From the dispatch POST on, GitHub may have created the run before its answer is read, so
+a build that ends then, in the run-id poll too, keeps the claim and the branch; the 76 names that stack, and its claim
+holds the slot until it lapses (`STACK_LAND_CLAIM_TTL_S`), as the claim of a run whose id could not be read does. A
+build whose run id is already in its state file exits 0 with its `pushed and dispatched; run N` line: only
+superseding older stacks and the `stack-ci` statuses may not have run.
 The child process of the step it was in (git, gh) gets SIGTERM, then SIGKILL after `PR_COORDINATOR_KILL_DRAIN`
-seconds (default 5), so git removes its lock files. Every later signal is ignored until the cleanup ends, and a SIGHUP
-already ignored when the build starts (`nohup`) stays ignored. SIGKILL cannot be handled: the slot reservation stays
+seconds (default 5), so git removes its lock files. A regen recipe it waits on is killed with its process group.
+Every later signal is ignored until the cleanup ends, and a SIGHUP already ignored when the build starts (`nohup`)
+stays ignored. A signal whose handler ran inside a finalizer, where Python discards the exception it raises, is sent
+again. SIGKILL cannot be handled: the slot reservation stays
 until its TTL lapses, `STACK_LAND_CLAIM_TTL_S` (default 3600 s), or during a pre-check step that TTL plus the step's
 budget (twice `STACK_LAND_PRECHECK_TIMEOUT` plus the SSH slack: 9180 s by default). `landing-loop` therefore ends a
 timed-out run with SIGTERM and sends SIGKILL only after `LANDING_LOOP_KILL_GRACE` seconds (default 10).

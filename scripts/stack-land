@@ -80,7 +80,8 @@ def die(msg, rc=1):
 # Exit codes a caller (the landing loop) may act on without reading text: 4 = SETUP INFRA (pre-check host, scratch
 # repo), 75 = satellite workflows pending (EX_TEMPFAIL), 77 = a satellite gave no verdict,
 # 76 = a land/build refused for an INFRASTRUCTURE reason: the ledger, GitHub or the stack lock was unavailable, so nothing was decided about the stack and it must be retried,
-# never marked done (#275); a --build ended by SIGTERM or SIGHUP exits 76 too, after its cleanup (#359).
+# never marked done (#275); a --build ended by SIGTERM or SIGHUP exits 76 too, after its cleanup, unless its stack's
+# run id was already saved: then 0, as dispatched (killed_build_rc, #359).
 # Every other non-zero code is a verdict or a refusal about the stack itself.
 INFRA_RC = 76
 
@@ -476,16 +477,17 @@ def regen_wait(proc, limit=None):
 
 def regen_exec(argv, work, env, tmp, limit=None):
     """Run argv in `work` in its own session, output to files (a grandchild holding a pipe cannot hang us). The whole
-    process group is killed before the leader is reaped, on timeout and after a normal exit.
-    (returncode or None on timeout, stderr tail)."""
+    process group is killed before the leader is reaped: on timeout, after a normal exit, and when the wait is
+    interrupted (a killed build, #359): in its own session the recipe gets none of the build's signals, nothing bounds
+    it once the build is gone, and its export is removed under it. (returncode or None on timeout, stderr tail)."""
     with open(Path(tmp) / "out", "wb") as out, open(Path(tmp) / "err", "wb") as err:
         proc = subprocess.Popen(argv, cwd=work, env=env, stdout=out, stderr=err, start_new_session=True)
-        done = regen_wait(proc, limit)
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        code = proc.wait()
+            done = regen_wait(proc, limit)
+        finally:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            code = proc.wait()
     return (code if done else None), regen_err_tail(tmp)
 
 
@@ -1468,7 +1470,8 @@ _DROPPING = []      # non-empty while drop_reservation runs
 class BuildKilled(BaseException):
     """A SIGTERM or SIGHUP ended the build (exit_on_signal). A BaseException, never a SystemExit: no `except
     SystemExit` or `except Exception` that reads a failed step and goes on (gql's retry, a culprit record kept, a
-    WARNING) can swallow it, so the build unwinds through its `finally` blocks; main() exits INFRA_RC (#359)."""
+    WARNING) can swallow it, so the build unwinds through its `finally` blocks; main() exits with killed_build_rc
+    (#359). Raised inside a finalizer, where CPython discards it, it is sent again (redeliver_swallowed)."""
     def __init__(self, signum):
         super().__init__(signal.Signals(signum).name)
         self.signum = signum
@@ -1483,25 +1486,60 @@ def exit_on_signal(signum, _frame):
         raise BuildKilled(signum)
 
 
+REDELIVER_AFTER_S = env_float("STACK_LAND_REDELIVER_AFTER_S", 0.05)    # for the main thread to leave a finalizer
+
+
+def redeliver_swallowed(hook):
+    """sys.unraisablehook while a build traps EXIT_SIGNALS. CPython discards an exception raised inside a finalizer
+    (a `__del__`, a weakref callback), so a signal whose handler ran there left the build running with every later
+    signal ignored. Such a BuildKilled is sent again by a timer thread, REDELIVER_AFTER_S later, when the main thread
+    is out of the finalizer and of this hook (one landing in another finalizer is sent again the same way), #359. Any
+    other unraisable exception goes to `hook`."""
+    def unraisable(u):
+        if not isinstance(u.exc_value, BuildKilled):
+            return hook(u)
+        timer = threading.Timer(REDELIVER_AFTER_S, resend_kill, (u.exc_value.signum,))
+        timer.daemon = True
+        timer.start()
+    return unraisable
+
+
+def resend_kill(signum):
+    """The swallowed signal again, to the main thread (a blocking call there returns at once), while the build still
+    traps it: once drop_reservation has put the handlers back the build is ending anyway, and the default action
+    would end it before its exit code. Until then KILLED stays set, so a signal inside the hook is ignored."""
+    if signal.getsignal(signum) is exit_on_signal:
+        KILLED.clear()                  # the build never unwound: this delivery must raise
+        signal.pthread_kill(threading.main_thread().ident, signum)
+
+
 def trap_exit_signals():
-    """Route EXIT_SIGNALS to exit_on_signal (main thread only: Python's rule) before a build reserves its slot;
-    returns the handlers it replaced, for drop_reservation to put back. A signal inherited as ignored stays ignored:
-    `nohup` ignores SIGHUP so that closing the terminal does not end the build."""
-    return {s: signal.signal(s, exit_on_signal) for s in EXIT_SIGNALS if signal.getsignal(s) != signal.SIG_IGN}
+    """Route EXIT_SIGNALS to exit_on_signal (main thread only: Python's rule) and sys.unraisablehook through
+    redeliver_swallowed before a build reserves its slot; returns the function that puts back what it replaced, for
+    drop_reservation. A signal inherited as ignored stays ignored: `nohup` ignores SIGHUP so that closing the
+    terminal does not end the build."""
+    handlers = {s: signal.signal(s, exit_on_signal) for s in EXIT_SIGNALS if signal.getsignal(s) != signal.SIG_IGN}
+    hook, sys.unraisablehook = sys.unraisablehook, redeliver_swallowed(sys.unraisablehook)
+
+    def untrap():
+        sys.unraisablehook = hook
+        for s, h in handlers.items():
+            signal.signal(s, signal.SIG_DFL if h is None else h)
+    return untrap
 
 
-def drop_reservation(restore=None):
+def drop_reservation(untrap=None):
     """A build that ended without claiming its stack gives its slot back (idempotent: a claim already replaced it),
-    then the signal handlers in `restore` (trap_exit_signals' answer) are put back. A SIGTERM or SIGHUP meanwhile is
-    ignored (exit_on_signal): the slot is never left taken until its TTL (#359)."""
+    then `untrap` (trap_exit_signals' answer) puts the handlers back. A SIGTERM or SIGHUP meanwhile is ignored
+    (exit_on_signal): the slot is never left taken until its TTL (#359)."""
     _DROPPING.append(1)
     try:
         for rid in RESERVED:
             unpublish_live(rid)
         RESERVED.clear()
     finally:
-        for s, h in (restore or {}).items():
-            signal.signal(s, signal.SIG_DFL if h is None else h)
+        if untrap:
+            untrap()
         _DROPPING.pop()
 
 
@@ -2597,17 +2635,22 @@ def post_dispatch(ref, tip, base, ours, stack_prs=""):
             del optional[k]
 
 
-def dispatch_stack(sid, tip, base, branch=None, ours=False, prs=()):
+def dispatch_stack(sid, tip, base, branch=None, ours=False, prs=(), sent=None):
     """ci.yml on the stack branch: pr_number EMPTY (pr-context then reports is-pr=false and the run is judged like a
     merge-group/push run); base_sha = recorded main tip so change detection diffs the UNION of the PRs (ci.yml dorny
-    steps); ours routes the jobs to self-hosted runners (see stack_ours)."""
+    steps); ours routes the jobs to self-hosted runners (see stack_ours). `sent` (a dict) holds `id` from the POST
+    on, unless GitHub refuses it: GitHub can create the run before its answer is read, so a build that ends from then
+    on (killed, a read that timed out) must take the run as live (#359)."""
     ref = branch or f"stack/{sid}"
     listed = " ".join(str(n) for n in prs) if prs and declares_input(base, "stack_prs") else ""
+    sent = {} if sent is None else sent
+    sent["id"] = sid
     rc, out, err = post_dispatch(ref, tip, base, ours, listed)
     if dry().DRY[0]:
         print(f"DRY-RUN: would dispatch ci.yml on {ref} at {tip[:9]} (no run to poll)")
         return None
     if rc:
+        sent.pop("id")                  # refused: GitHub created no run
         die(f"dispatch refused: {err[:300]}\n(if this says a required input is not provided, ci.yml needs "
             "`pr_number` optional: see --help notes)")
     try:
@@ -5210,6 +5253,7 @@ def cmd_build(nums, mx, dry, precheck=False, targeted=False, on=None, inflight=(
     build gives its slot back before those status posts: a SIGKILL that follows the signal (`timeout -k`, a stop that
     escalates) then finds the slot already free (#359)."""
     DEFERRALS.clear()
+    DISPATCHED.clear()
     built = {}
     try:
         return run_build(nums, mx, dry, precheck, targeted, on, inflight, built)
@@ -5352,7 +5396,8 @@ PRECHECK_RETIRE_REASON = "pre-check failed, never dispatched"   # its evidence i
 
 
 METADATA_RETIRE_REASON = "metadata dispatch failed, never dispatched"
-UNRECORDED_RETIRE_REASON = "build ended before its run id was recorded"     # killed or refused after its claim (#359)
+UNDISPATCHED_RETIRE_REASON = "build ended before its ci.yml run was dispatched"   # killed or refused after the claim
+DISPATCHED = {}     # this --build's stack from its ci.yml POST on: {"id"}, then "run_id" once the state file holds it
 
 
 def retire_failed_precheck(st, reason=PRECHECK_RETIRE_REASON):
@@ -6002,6 +6047,7 @@ def finish_build(st, dry):
     claim = claim_stack(st)
     st["run_id"] = dispatch_claimed(st)
     save(st)
+    DISPATCHED["run_id"] = st["run_id"]     # the state file has it: a build killed from here on is dispatched (#359)
     write_live({**claim, "run_id": st["run_id"]}, strict=False)   # the run is live: a failure keeps the claim (#333)
     warn_out(supersede_older(st))
     mark_dispatched(st, st["prs"], st["run_id"])      # after supersede: the older stack's "retired" must not win
@@ -6010,17 +6056,21 @@ def finish_build(st, dry):
 
 
 def dispatch_claimed(st):
-    """The claimed stack's member metadata workflows, then its ci.yml run: the run id. A build that ends before it
-    has one (killed, the dispatch refused, an error) releases its claim and retires the pushed branch, as a failed
-    metadata dispatch does: a claim with no run id holds a slot until its TTL for a stack nothing lands (#359)."""
+    """The claimed stack's member metadata workflows, then its ci.yml run: the run id. A build that ends before its
+    ci.yml dispatch is sent (killed, an error), or whose dispatch is refused, releases its claim and retires the
+    pushed branch, as a failed metadata dispatch does: a claim with no run holds a slot until its TTL for a stack
+    nothing lands. From the POST on the run may be live (dispatch_stack's `sent`), so a build that ends then, in the
+    run-id poll too, keeps both: retired, its members would be built again beside that run. The claim lasts until
+    its TTL, as the claim of a run whose id could not be read does (#333, #359)."""
     done = []
     try:
         bad = dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], False, done)
         if not bad:
             return dispatch_stack(st["id"], st["tip"], st.get("diff_base") or st["base"], ours=st["ours"],
-                                  prs=[s["pr"] for s in st["prs"]])
+                                  prs=[s["pr"] for s in st["prs"]], sent=DISPATCHED)
     except BaseException:
-        retire_failed_precheck(st, UNRECORDED_RETIRE_REASON)
+        if "id" not in DISPATCHED:
+            retire_failed_precheck(st, UNDISPATCHED_RETIRE_REASON)
         raise
     retire_failed_precheck(st, METADATA_RETIRE_REASON)
     die(f"stack {st['id']} pushed as {st['branch']} but NOT dispatched (metadata dispatch failed): "
@@ -8874,13 +8924,30 @@ def build_parser():
     return ap
 
 
+def killed_build_rc(e):
+    """main()'s exit for a --build that the signal `e` ended, after its cleanup, by how far its dispatch got (#359).
+    Not sent: INFRA_RC, nothing was decided, so it is retried. Its run id in the state file: 0 and the line a finished
+    build prints, since the stack is in flight; only steps whose failure is a WARNING (superseding older stacks, the
+    stack-ci statuses) may not have run. Sent with no run id saved: INFRA_RC naming the stack, whose claim stays."""
+    sid, rid = DISPATCHED.get("id"), DISPATCHED.get("run_id")
+    if rid:
+        print(f"stack {sid} pushed and dispatched; run {rid}. --build was then ended by {e}: superseding older stacks "
+              f"and the stack-ci statuses may not have run. Next: stack-land --status {sid}")
+        return 0
+    if sid:
+        infra_die(f"stack-land: --build ended by {e} after its cleanup. Stack {sid}'s ci.yml dispatch was sent, so "
+                  "its run may be live with no run id recorded: its claim and branch stay, and the claim holds its "
+                  "slot until it lapses (STACK_LAND_CLAIM_TTL_S)")
+    infra_die(f"stack-land: --build ended by {e} after its cleanup; nothing was decided about the stack")
+
+
 def main():
     sys.stdout.reconfigure(line_buffering=True)   # progress lines reach a pipe or log as they happen (#186)
     ap = build_parser()
     try:
         return dispatch(ap, ap.parse_args())
-    except BuildKilled as e:                  # a signal ended the build, after its cleanup: no verdict (#359)
-        infra_die(f"stack-land: --build ended by {e} after its cleanup; nothing was decided about the stack")
+    except BuildKilled as e:                  # a signal ended the build, after its cleanup (#359)
+        return killed_build_rc(e)
     except subprocess.TimeoutExpired as e:    # a bounded step outside --land's own handling: named, not a traceback
         infra_die(f"stack-land: step timed out: {step_timeout_msg(e)}")
     except ledger_errors() as e:              # the ledger dropped mid-run: retry, never a verdict (#275)
@@ -8929,14 +8996,14 @@ def plan_build_pass(a):
         + remote_members(parked + red, a.on, red=True)
     if a.plan:
         return cmd_plan(a.prs, a.max, beside)
-    saved = {}
+    untrap = None
     try:
         if a.build and not a.dry_run:
-            saved = trap_exit_signals()     # SIGTERM/SIGHUP unwind through the finally: the slot goes back (#359)
+            untrap = trap_exit_signals()    # SIGTERM/SIGHUP unwind through the finally: the slot goes back (#359)
             reserve_slot()          # atomic with the cap and the other builders' PRs: the last free slot has one taker
         return cmd_build(a.prs, a.max, a.dry_run, a.precheck and not a.no_precheck, targeted_wanted(a), a.on, beside)
     finally:
-        drop_reservation(saved)     # the handlers too: an in-process caller (a test runner) gets its own back
+        drop_reservation(untrap)    # the handlers too: an in-process caller (a test runner) gets its own back
 
 
 TARGETED_SKIP = [""]      # the reason --no-precheck-targeted was given, recorded in the stack state (#264)
