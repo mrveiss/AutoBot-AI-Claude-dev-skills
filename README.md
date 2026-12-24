@@ -151,14 +151,25 @@ A bot (`github-actions[bot]`) main-sync merge is accepted as ours only when its 
 parents. The scratch repo first fetches any parent it lacks (and unshallows itself), so a missing object is never
 read as a conflict. It is then reset, as for a build's merges, so a killed build's half-done checkout or merge cannot
 fail the check (#359). A refusal names its cause. A non-2-parent merge, no parent on origin/main, a real conflict
-(with its paths) or a tree that differs is a verdict: the PR is not ours. A failure of the scratch repo's own git
-operations (a parent it cannot read, the checkout, a merge with no conflict paths, write-tree) is no verdict. The PR
-then never counts as ours, never sets the stack's lane and waits for the next build:
-`DEFERRED #N: ours lookup failed (...); retried next build`.
+(with its paths) or a tree that differs is a verdict: the PR is not ours. "No parent on origin/main" counts only
+against origin/main as fetched in this planning pass: the scratch repo's own copy can predate the sync. A failure of
+the scratch repo's own git operations (a parent it cannot read, the checkout, a merge with no conflict paths,
+write-tree, that fetch) is no verdict. The PR then never counts as ours, never sets the stack's lane and waits for the
+next build: `DEFERRED #N: ours lookup failed (...); retried next build`. Every commit's author is read first, and a
+verdict on any of the PR's commits wins over a failure on another one, so a PR that is not ours rides a hosted stack
+now instead of waiting. These recomputes, a build's merges and a land's regen sync hold the scratch repo's work lock
+(`scratch-work.lock` beside it), so a `--plan`, which takes no stack lock, waits instead of resetting a build's or a
+land's merge half-way.
 
-A `--build` ended by SIGTERM or SIGHUP (`timeout`, a stopped background task, a closed session) exits 128 + the signal
-number (143, 129) after its cleanup has given its concurrency slot back; a second signal during that cleanup is
-ignored (#359). SIGKILL cannot be handled: its slot reservation stays until `STACK_LAND_CLAIM_TTL_S` (default 3600 s).
+A `--build` ended by SIGTERM or SIGHUP (`timeout`, a stopped background task, a closed session) exits 76 once its
+cleanup has run: nothing was decided about the stack, so it is retried (#359). The cleanup gives the concurrency slot
+back first. A stack already claimed whose run id is not recorded yet releases its claim and retires its pushed branch.
+The child process of the step it was in (git, gh) gets SIGTERM, then SIGKILL after `PR_COORDINATOR_KILL_DRAIN`
+seconds (default 5), so git removes its lock files. Every later signal is ignored until the cleanup ends, and a SIGHUP
+already ignored when the build starts (`nohup`) stays ignored. SIGKILL cannot be handled: the slot reservation stays
+until its TTL lapses, `STACK_LAND_CLAIM_TTL_S` (default 3600 s), or during a pre-check step that TTL plus the step's
+budget (twice `STACK_LAND_PRECHECK_TIMEOUT` plus the SSH slack: 9180 s by default). `landing-loop` therefore ends a
+timed-out run with SIGTERM and sends SIGKILL only after `LANDING_LOOP_KILL_GRACE` seconds (default 10).
 
 **Pre-check account install step (#281).** The pre-check starts the `services:` containers of the checkout's `ci.yml`,
 so the account that runs `stack-land` on the pre-check host must pass `docker info`. Add it to the container runtime's

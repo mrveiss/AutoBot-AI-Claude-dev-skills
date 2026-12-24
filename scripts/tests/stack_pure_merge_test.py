@@ -280,6 +280,24 @@ class FailClosed(unittest.TestCase):
         self.assertEqual((transient, pure), (True, False))
         self.assertIn("cannot check out parent", why)
 
+    def test_another_author_is_a_verdict_before_any_merge_is_recomputed(self):
+        """#359: a later commit by someone else is permanent, even after a bot merge the scratch repo cannot check."""
+        with self.scripted([self.row(), self.row(a="someone", c="someone")], count="2", verdict=None), \
+                mock.patch.object(SL, "sync_merge_why") as merge:
+            why, transient = SL.bot_commits_why(7)
+        self.assertEqual((transient, merge.call_count), (False, 0))
+        self.assertIn("is by someone", why)
+
+    def test_a_merge_that_adds_changes_is_a_verdict_after_one_that_cannot_be_checked(self):
+        """#359: the first bot merge's scratch failure does not hide the next one's verdict."""
+        verdicts = [("s: cannot check out parent 111111111: unreadable object", True),
+                    ("s: tree differs from the clean merge of its parents (adds changes)", False)]
+        with self.scripted([self.row(), self.row()], count="2", verdict=None), \
+                mock.patch.object(SL, "sync_merge_why", side_effect=verdicts):
+            why, transient = SL.bot_commits_why(7)
+        self.assertFalse(transient)
+        self.assertIn("is not a pure main-sync merge", why)
+
     def test_listing_shorter_than_pr_commit_count_fails_closed(self):
         self.assertFalse(self.run_bpure([self.row()], count="300"))
         self.assertFalse(self.run_bpure([self.row()], count=""))
