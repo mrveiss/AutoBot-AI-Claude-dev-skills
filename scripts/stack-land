@@ -6105,8 +6105,8 @@ def dispatch_claimed(st):
     ci.yml dispatch is sent (killed, an error), or whose dispatch GitHub refuses, releases its claim and retires the
     pushed branch, as a failed metadata dispatch does: a claim with no run holds a slot until its TTL for a stack
     nothing lands. From the POST on the run may be live (dispatch_stack's `sent`), so a build that ends then (a POST
-    that failed with no refusal, the run-id poll too) keeps both: retired, its members would be built again beside that run. The claim lasts until
-    its TTL, as the claim of a run whose id could not be read does (#333, #359)."""
+    that failed with no refusal, the run-id poll too) keeps both: retired, its members would be built again beside
+    that run. The claim lasts until its TTL, as the claim of a run whose id could not be read does (#333, #359)."""
     done = []
     try:
         bad = dispatch_metadata([(s["pr"], s["head"]) for s in st["prs"]], False, done)
