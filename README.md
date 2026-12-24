@@ -173,8 +173,9 @@ superseding older stacks and the `stack-ci` statuses may not have run.
 The child process of the step it was in (git, gh) gets SIGTERM, then SIGKILL after `PR_COORDINATOR_KILL_DRAIN`
 seconds (default 5), so git removes its lock files. A regen recipe it waits on is killed with its process group.
 Every later signal is ignored until the cleanup ends, and a SIGHUP already ignored when the build starts (`nohup`)
-stays ignored. A signal whose handler ran inside a finalizer, where Python discards the exception it raises, is sent
-again. SIGKILL cannot be handled: the slot reservation stays
+stays ignored. A signal whose handler ran inside a finalizer or `sys.unraisablehook`, where Python discards the
+exception it raises, is sent again once the build is out of that hook (`STACK_LAND_REDELIVER_AFTER_S`, default 0.05 s).
+SIGKILL cannot be handled: the slot reservation stays
 until its TTL lapses, `STACK_LAND_CLAIM_TTL_S` (default 3600 s), or during a pre-check step that TTL plus the step's
 budget (twice `STACK_LAND_PRECHECK_TIMEOUT` plus the SSH slack: 9180 s by default). `landing-loop` therefore ends a
 timed-out run with SIGTERM and sends SIGKILL only after `LANDING_LOOP_KILL_GRACE` seconds (default 10).

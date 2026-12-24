@@ -68,6 +68,7 @@ State: ~/.claude/state/autobot-ai-d0/stacks/<id>.json.
 import argparse, concurrent.futures, datetime, fcntl, getpass, hashlib, importlib.machinery, importlib.util, json, os, re, shlex
 import shutil, signal, stat, subprocess, sys, tempfile, threading, time, uuid
 import contextlib, traceback, urllib.parse
+import _thread, functools
 from pathlib import Path
 
 def die(msg, rc=1):
@@ -1479,43 +1480,59 @@ class BuildKilled(BaseException):
     """A SIGTERM or SIGHUP ended the build (exit_on_signal). A BaseException, never a SystemExit: no `except
     SystemExit` or `except Exception` that reads a failed step and goes on (gql's retry, a culprit record kept, a
     WARNING) can swallow it, so the build unwinds through its `finally` blocks; main() exits with killed_build_rc
-    (#359). Raised inside a finalizer, where CPython discards it, it is sent again (redeliver_swallowed)."""
+    (#359). Raised inside a finalizer, where CPython discards it, it is sent again (unraisable_hook)."""
     def __init__(self, signum):
         super().__init__(signal.Signals(signum).name)
         self.signum = signum
 
 
-def exit_on_signal(signum, _frame):
+def exit_on_signal(signum, frame):
     """EXIT_SIGNALS' handler: BuildKilled, once, so a killed build gives its slot back; the default action ends the
     process without its `finally` blocks (#359). Once the build unwinds, and while drop_reservation runs, a signal is
-    ignored: neither can be cut short."""
+    ignored: neither can be cut short. Landing inside sys.unraisablehook, where CPython discards what is raised, it is
+    sent again instead of raised."""
     if not (KILLED or _DROPPING):
         KILLED.append(signum)
+        if in_unraisable_hook(frame):
+            return send_again(signum)
         raise BuildKilled(signum)
 
 
-REDELIVER_AFTER_S = env_float("STACK_LAND_REDELIVER_AFTER_S", 0.05)    # for the main thread to leave a finalizer
+# Seconds before a kill that could not be raised is sent again, and between looks at whether it can be; 0 is valid.
+REDELIVER_AFTER_S = max(0.0, env_float("STACK_LAND_REDELIVER_AFTER_S", 0.05))
 
 
-def redeliver_swallowed(hook):
+def unraisable_hook(hook, u):
     """sys.unraisablehook while a build traps EXIT_SIGNALS. CPython discards an exception raised inside a finalizer
     (a `__del__`, a weakref callback), so a signal whose handler ran there left the build running with every later
-    signal ignored. Such a BuildKilled is sent again by a timer thread, REDELIVER_AFTER_S later, when the main thread
-    is out of the finalizer and of this hook (one landing in another finalizer is sent again the same way), #359. Any
+    signal ignored: such a BuildKilled is sent again (one landing in another finalizer comes back here), #359. Any
     other unraisable exception goes to `hook`."""
-    def unraisable(u):
-        if not isinstance(u.exc_value, BuildKilled):
-            return hook(u)
-        timer = threading.Timer(REDELIVER_AFTER_S, resend_kill, (u.exc_value.signum,))
-        timer.daemon = True
-        timer.start()
-    return unraisable
+    if not isinstance(u.exc_value, BuildKilled):
+        return hook(u)
+    send_again(u.exc_value.signum)
+
+
+def in_unraisable_hook(frame):
+    """True when `frame` or a caller of it is unraisable_hook."""
+    while frame and frame.f_code is not unraisable_hook.__code__:
+        frame = frame.f_back
+    return frame is not None
+
+
+def send_again(signum):
+    """resend_kill on its own thread. `_thread`, not `threading`: a signal handler calls this, and `threading` takes a
+    lock the interrupted code may hold."""
+    _thread.start_new_thread(resend_kill, (signum,))
 
 
 def resend_kill(signum):
-    """The swallowed signal again, to the main thread (a blocking call there returns at once), while the build still
-    traps it: once drop_reservation has put the handlers back the build is ending anyway, and the default action
-    would end it before its exit code. Until then KILLED stays set, so a signal inside the hook is ignored."""
+    """The signal again, to the main thread (a blocking call there returns at once), once that thread is out of
+    unraisable_hook, however long the hook takes: sent inside it, BuildKilled would be discarded for good. Only while
+    the build still traps it: once drop_reservation has put the handlers back the build is ending anyway, and the
+    default action would end it before its exit code. Until then KILLED stays set, so every signal is ignored."""
+    time.sleep(REDELIVER_AFTER_S)
+    while in_unraisable_hook(sys._current_frames().get(threading.main_thread().ident)):
+        time.sleep(REDELIVER_AFTER_S)
     if signal.getsignal(signum) is exit_on_signal:
         KILLED.clear()                  # the build never unwound: this delivery must raise
         signal.pthread_kill(threading.main_thread().ident, signum)
@@ -1523,11 +1540,11 @@ def resend_kill(signum):
 
 def trap_exit_signals():
     """Route EXIT_SIGNALS to exit_on_signal (main thread only: Python's rule) and sys.unraisablehook through
-    redeliver_swallowed before a build reserves its slot; returns the function that puts back what it replaced, for
+    unraisable_hook before a build reserves its slot; returns the function that puts back what it replaced, for
     drop_reservation. A signal inherited as ignored stays ignored: `nohup` ignores SIGHUP so that closing the
     terminal does not end the build."""
     handlers = {s: signal.signal(s, exit_on_signal) for s in EXIT_SIGNALS if signal.getsignal(s) != signal.SIG_IGN}
-    hook, sys.unraisablehook = sys.unraisablehook, redeliver_swallowed(sys.unraisablehook)
+    hook, sys.unraisablehook = sys.unraisablehook, functools.partial(unraisable_hook, sys.unraisablehook)
 
     def untrap():
         sys.unraisablehook = hook

@@ -67,6 +67,26 @@ def finalizer():
     Finalized()                         # dropped at once: its __del__ runs here
 
 
+def failing_hook(u):                    # the hook the build replaces, still running when the signal lands
+    signal.raise_signal(signal.SIGTERM)
+    for _ in range(1000):
+        pass
+
+
+class Broken:
+    def __del__(self):
+        raise ValueError("a finalizer failed")
+
+
+def hook():
+    wait_for("go")
+    Broken()                            # its error goes to failing_hook, inside the build's own hook
+
+
+if os.environ.get("STEP") == "hook":
+    sys.unraisablehook = failing_hook
+
+
 STEPS = {                               # the step the signal lands in; the fake gh / git first on PATH is its child
     "precheck": lambda: SL.run_on_hosts(["host-a", "host-b"], [1, 2]),
     "gql": lambda: SL.thread_problems(7),                                 # gql retries a failed gh (a SystemExit)
@@ -74,6 +94,7 @@ STEPS = {                               # the step the signal lands in; the fake
     "git": lambda: SL.git("checkout", "-q", "--detach", "c" * 40),      # an unbounded scratch git call
     "bounded": lambda: SL.gh_api(f"repos/{SL.REPO}/pulls/7"),           # a bounded call: its child has its own session
     "finalizer": finalizer,
+    "hook": hook,
 }
 
 
@@ -267,8 +288,19 @@ class KilledBuild(unittest.TestCase):
 
     def test_a_kill_whose_handler_ran_in_a_finalizer_still_ends_the_build(self):
         """Python discards an exception raised in a finalizer (a __del__): the kill was lost there, the build went on
-        and every later signal was ignored."""
-        self.start(STEP="finalizer")
+        and every later signal was ignored. With no delay the kill is sent again while the main thread is still in the
+        hook that caught it: it was raised there, and discarded for good."""
+        for delay in ("0.05", "0"):
+            with self.subTest(delay=delay):
+                self.start(STEP="finalizer", STACK_LAND_REDELIVER_AFTER_S=delay)
+                (self.out / "go").touch()
+                self.assertEqual(self.ended(20), INFRA_RC)
+                self.assertIn("--build ended by SIGTERM after its cleanup", self.log())
+                self.assertEqual(self.reservations(), [])
+
+    def test_a_kill_that_lands_inside_the_unraisable_hook_still_ends_the_build(self):
+        """What is raised in sys.unraisablehook is discarded too, whatever the hook was called for."""
+        self.start(STEP="hook")
         (self.out / "go").touch()
         self.assertEqual(self.ended(20), INFRA_RC)
         self.assertIn("--build ended by SIGTERM after its cleanup", self.log())
@@ -506,7 +538,7 @@ class InProcess(unittest.TestCase):
 
     def test_any_other_unraisable_exception_goes_to_the_hook_it_replaced(self):
         seen, unraisable = [], mock.Mock(exc_value=ValueError("a finalizer failed"))
-        SL.redeliver_swallowed(seen.append)(unraisable)
+        SL.unraisable_hook(seen.append, unraisable)
         self.assertEqual(seen, [unraisable])
 
     def test_the_signal_is_neither_a_system_exit_nor_an_exception(self):
