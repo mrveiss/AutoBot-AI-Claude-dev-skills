@@ -149,7 +149,16 @@ Without `--paths` the pre-check is unchanged (repo_tests plus the api-wiring aud
 
 A bot (`github-actions[bot]`) main-sync merge is accepted as ours only when its tree equals the clean merge of its two
 parents. The scratch repo first fetches any parent it lacks (and unshallows itself), so a missing object is never
-read as a conflict; a refusal names its cause: an unreadable parent, a real conflict with its paths, or the git error.
+read as a conflict. It is then reset, as for a build's merges, so a killed build's half-done checkout or merge cannot
+fail the check (#359). A refusal names its cause. A non-2-parent merge, no parent on origin/main, a real conflict
+(with its paths) or a tree that differs is a verdict: the PR is not ours. A failure of the scratch repo's own git
+operations (a parent it cannot read, the checkout, a merge with no conflict paths, write-tree) is no verdict. The PR
+then never counts as ours, never sets the stack's lane and waits for the next build:
+`DEFERRED #N: ours lookup failed (...); retried next build`.
+
+A `--build` ended by SIGTERM or SIGHUP (`timeout`, a stopped background task, a closed session) exits 128 + the signal
+number (143, 129) after its cleanup has given its concurrency slot back; a second signal during that cleanup is
+ignored (#359). SIGKILL cannot be handled: its slot reservation stays until `STACK_LAND_CLAIM_TTL_S` (default 3600 s).
 
 **Pre-check account install step (#281).** The pre-check starts the `services:` containers of the checkout's `ci.yml`,
 so the account that runs `stack-land` on the pre-check host must pass `docker info`. Add it to the container runtime's

@@ -1431,11 +1431,34 @@ def refresh_reservation(ttl=None):
     ledger_write(op, "slot reservation not refreshed")
 
 
+EXIT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)     # timeout, a stopped background task, a closed session (#359)
+_DROPPING = []      # non-empty while drop_reservation runs
+
+
+def exit_on_signal(signum, _frame):
+    """EXIT_SIGNALS' handler: SystemExit(128 + signum), so a killed build runs its `finally` blocks and gives its slot
+    back; the default action ends the process without them (#359). A signal while drop_reservation runs is ignored,
+    so it cannot cut that short; outside it every signal exits."""
+    if not _DROPPING:
+        raise SystemExit(128 + signum)
+
+
+def trap_exit_signals():
+    """Route EXIT_SIGNALS to exit_on_signal (main thread only: Python's rule), before a build reserves its slot."""
+    for s in EXIT_SIGNALS:
+        signal.signal(s, exit_on_signal)
+
+
 def drop_reservation():
-    """A build that ended without claiming its stack gives its slot back (idempotent: a claim already replaced it)."""
-    for rid in RESERVED:
-        unpublish_live(rid)
-    RESERVED.clear()
+    """A build that ended without claiming its stack gives its slot back (idempotent: a claim already replaced it).
+    A SIGTERM or SIGHUP meanwhile is ignored (exit_on_signal): the slot is never left taken until its TTL (#359)."""
+    _DROPPING.append(1)
+    try:
+        for rid in RESERVED:
+            unpublish_live(rid)
+        RESERVED.clear()
+    finally:
+        _DROPPING.clear()
 
 
 def claim_stack(st):
@@ -1965,7 +1988,8 @@ OURS_MEMO = {}   # (pr, head sha) -> (ours, why, transient): stack_ours_why verd
 def lane_clash(n, head):
     """"" when PR n fits the lane of the stack being planned, else the DEFERRED reason. The first eligible candidate
     sets the lane (so the oldest is never starved); a not-ours PR rides an ours-free (hosted) stack, ours stacks stay
-    self-hosted. A lookup error never sets the lane (nor is memoised): that PR waits for the next build."""
+    self-hosted. A lookup error, or the scratch repo failing the pure-sync recompute (#359), never sets the lane (nor
+    is memoised): that PR waits for the next build."""
     if (n, head) not in OURS_MEMO:
         OURS_MEMO[n, head] = stack_ours_why([n])
     ours, why, transient = OURS_MEMO[n, head]
@@ -2273,19 +2297,22 @@ def note(msg):
 
 
 def _merge_tree(other, main_p):
-    """(tree, "") of the clean merge of `other` and `main_p` in the scratch repo, else ("", precise cause): an
-    unreadable parent, a real conflict (with its paths), or the git failure text (#280)."""
+    """(tree, "", False) of the clean merge of `other` and `main_p` in the scratch repo, reset first as merge_chain
+    does (a killed build's half-done checkout or merge never fails it, #359), else ("", precise cause, transient): a
+    real conflict (with its paths) is a verdict on the commit; the scratch repo's own failure (checkout, a merge with
+    no conflict paths, write-tree) is transient: no fact about the commit (#280, #359)."""
+    reset_scratch()
     rc, _, err = git("checkout", "-q", "--detach", other)
     if rc:
-        return "", f"cannot check out parent {other[:9]}: {err[:200] or 'unreadable object'}"
+        return "", f"cannot check out parent {other[:9]}: {err[:200] or 'unreadable object'}", True
     rc, _, err = git("merge", "--no-ff", "--no-commit", main_p)
     if rc:
         paths = git("diff", "--name-only", "--diff-filter=U")[1].split()
         if paths:
-            return "", "the clean merge of its parents has a real conflict in " + ", ".join(paths[:5])
-        return "", f"the merge of its parents cannot be computed: {err[:200] or 'git merge failed'}"
+            return "", "the clean merge of its parents has a real conflict in " + ", ".join(paths[:5]), False
+        return "", f"the merge of its parents cannot be computed: {err[:200] or 'git merge failed'}", True
     rc, tree, err = git("write-tree")
-    return (tree, "") if not rc and tree else ("", f"write-tree failed: {err[:200]}")
+    return (tree, "", False) if not rc and tree else ("", f"write-tree failed: {err[:200]}", True)
 
 
 def _restore_scratch(head):
@@ -2313,24 +2340,41 @@ def _fetch_parents(shas):
         git("fetch", "-q", "--unshallow", "origin", timeout=step)
 
 
+def _main_parent(parents):
+    """(the parent on origin/main or "", whether an ancestry check failed): `merge-base --is-ancestor` exits 1 for
+    "not an ancestor" and another non-zero code for its own failure (a missing object, no repository), #359."""
+    failed = False
+    for p in reversed(parents):
+        rc = git("merge-base", "--is-ancestor", p, "origin/main")[0]
+        if rc == 0:
+            return p, False
+        failed = failed or rc != 1
+    return "", failed
+
+
 def sync_merge_why(sha, parents):
-    """"" when `sha` is a pure main sync, else the reason it is not (fail closed on any git failure)."""
+    """("", False) when `sha` is a pure main sync, else (the reason it is not, transient); fail closed on any git
+    failure. A non-2-parent merge, no parent on origin/main, a real conflict and a tree that differs are verdicts on
+    the commit. A failure of the scratch repo's own git operations is transient (#359): no fact about the commit, so
+    the caller retries it later, and it is never pure."""
     if len(parents) != 2:
-        return f"{sha[:9]} is not a 2-parent merge"
+        return f"{sha[:9]} is not a 2-parent merge", False
     _fetch_parents([sha, *parents])
-    main_p = next((p for p in reversed(parents) if git("merge-base", "--is-ancestor", p, "origin/main")[0] == 0), None)
+    main_p, failed = _main_parent(parents)
     if not main_p:
-        return f"{sha[:9]}: no parent is on origin/main (or a parent object is missing)"
+        return ((f"{sha[:9]}: a parent's ancestry cannot be read (a missing object?)", True) if failed else
+                (f"{sha[:9]}: no parent is on origin/main", False))
     other = parents[0] if main_p == parents[1] else parents[1]
     rc, head, _ = git("rev-parse", "HEAD")
-    merged, cause = _merge_tree(other, main_p)
+    merged, cause, transient = _merge_tree(other, main_p)
     _restore_scratch(head if not rc else "")
     if cause:
-        return f"{sha[:9]}: {cause}"
+        return f"{sha[:9]}: {cause}", transient
     rc, theirs, _ = git("rev-parse", f"{sha}^{{tree}}")
     if rc or not theirs:
-        return f"{sha[:9]}: its tree is unreadable"
-    return "" if merged == theirs else f"{sha[:9]}: tree differs from the clean merge of its parents (adds changes)"
+        return f"{sha[:9]}: its tree is unreadable", True
+    return ("", False) if merged == theirs else \
+        (f"{sha[:9]}: tree differs from the clean merge of its parents (adds changes)", False)
 
 
 def pure_sync_merge(sha, parents):
@@ -2339,7 +2383,7 @@ def pure_sync_merge(sha, parents):
     scratch repo (git 2.34 has no merge-tree --write-tree). THIS CHECK, not a signature, is the control: bot main-sync
     merges on the product repo are unsigned (github-actions[bot], verified=false), and a spoofed bot author still has
     to pass this check, so it cannot add code. Any git failure is False (fail closed), with the reason printed."""
-    why = sync_merge_why(sha, parents)
+    why, _ = sync_merge_why(sha, parents)
     if why:
         note(why)
     return not why
@@ -2369,8 +2413,9 @@ def commits_complete(n, listed):
 
 def bot_commits_why(n):
     """("", False) when every non-owner commit of PR n is a github-actions[bot] main-sync merge verified by
-    pure_sync_merge, else (reason, transient): transient only when a gh call failed. The bot author is NOT
-    signature-checked (its merges are unsigned); the pure-merge check is the control. The owner path of stack_ours trusts login attribution and only for PRs opened by the owner: an open owner
+    sync_merge_why, else (reason, transient): transient only when a gh call or the scratch repo's own git operation
+    failed (#359). The bot author is NOT signature-checked (its merges are unsigned); the pure-merge check is the
+    control. The owner path of stack_ours trusts login attribution and only for PRs opened by the owner: an open owner
     decision (#150)."""
     owner = REPO.split("/")[0].lower()
     rc, out, _ = gh_api(f"repos/{REPO}/pulls/{n}/commits", "--paginate", "--jq",
@@ -2386,7 +2431,11 @@ def bot_commits_why(n):
             continue
         if not (a == BOT and c == BOT):
             return f"#{n}: commit {sha[:9]} is by {a or 'an unknown author'}, not the owner or {BOT}", False
-        if not pure_sync_merge(sha, ps.split(",")):      # prints the precise reason
+        why, transient = sync_merge_why(sha, ps.split(","))
+        if transient:                     # the scratch repo failed, not the commit: never ours, retried (#359)
+            return f"#{n}: commit {sha[:9]} could not be checked in the scratch repo: {why}", True
+        if why:
+            note(why)                     # the precise reason, as pure_sync_merge prints it
             return f"#{n}: commit {sha[:9]} is not a pure main-sync merge", False
     return "", False
 
@@ -2425,10 +2474,11 @@ def stack_ours_why(nums):
     """(ours, why, transient): ours is True only when EVERY PR and EVERY commit in it is the repo owner's
     (update-branch merges record the owner as author) or a verified bot main-sync merge (pure_sync_merge). Any other
     author, a null login (unknown), an empty answer or a lookup error is False: self-hosted runners must never run
-    code we did not write (fail closed); `why` is the reason, `transient` is True only when a gh call failed (retry
-    later; every other False is permanent). No signature is required on the bot path (bot merges are unsigned; the
-    pure-merge check is the control). The owner path trusts login attribution and is limited to PRs opened by the
-    owner: an open owner decision recorded in #150."""
+    code we did not write (fail closed); `why` is the reason, `transient` is True only when a gh call or the scratch
+    repo's own git operation in the pure-sync recompute failed (retry later, #359; every other False is permanent).
+    No signature is required on the bot path (bot merges are unsigned; the pure-merge check is the control). The
+    owner path trusts login attribution and is limited to PRs opened by the owner: an open owner decision recorded
+    in #150."""
     owner = REPO.split("/")[0].lower()
     for n in nums:
         if pr_facts(n).get("isCrossRepository"):
@@ -4820,7 +4870,8 @@ def raise_aborted(aborts, unfinished):
 
 def run_on_hosts(hosts, nums, skip_known_red=False):
     """{pr: verdict}: the members dealt round-robin over `hosts` (least loaded first), one worker thread per host, each
-    host working its members one at a time. A verdict line names the host's ordinal when there are several."""
+    host working its members one at a time; a verdict line names the host's ordinal when there are several. Workers
+    are daemons (joined here): a build killed meanwhile exits after its cleanup, not after the hosts' members (#359)."""
     res, aborts, lock = {}, [], threading.Lock()
 
     def one(k, n):
@@ -4839,7 +4890,7 @@ def run_on_hosts(hosts, nums, skip_known_red=False):
             except BaseException as e:      # a SystemExit (die) in a worker thread would be lost: carry it out
                 aborts.append((n, *abort_of(e)))      # list.append is atomic
                 return
-    threads = [threading.Thread(target=work, args=(k, nums[k::len(hosts)])) for k in range(len(hosts))]
+    threads = [threading.Thread(target=work, args=(k, nums[k::len(hosts)]), daemon=True) for k in range(len(hosts))]
     for t in threads:
         t.start()
     for t in threads:
@@ -8786,6 +8837,7 @@ def plan_build_pass(a):
     if a.plan:
         return cmd_plan(a.prs, a.max, beside)
     if a.build and not a.dry_run:
+        trap_exit_signals()     # SIGTERM/SIGHUP run the finally below: a killed build gives its slot back (#359)
         reserve_slot()          # atomic with the cap and the other builders' PRs: the last free slot has one taker
     try:
         return cmd_build(a.prs, a.max, a.dry_run, a.precheck and not a.no_precheck, targeted_wanted(a), a.on, beside)

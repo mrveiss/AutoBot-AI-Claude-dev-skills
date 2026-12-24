@@ -254,7 +254,8 @@ class BotSyncOurs(unittest.TestCase):
             if a[0] == "write-tree": return 0, "T1", ""
             if a[0] == "rev-parse": return 0, "T1" if tree_same else "T2", ""
             return 0, "", ""
-        with mock.patch.object(SL, "gh_api", gh_api), mock.patch.object(SL, "git", git):
+        with mock.patch.object(SL, "gh_api", gh_api), mock.patch.object(SL, "git", git), \
+                mock.patch.object(SL, "reset_scratch"):         # the scripted git has no repo to reset (#359)
             return SL.stack_ours([7])
 
     def test_pure_sync_bot_merge_is_ours(self):
