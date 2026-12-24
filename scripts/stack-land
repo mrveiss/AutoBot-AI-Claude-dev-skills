@@ -1053,9 +1053,17 @@ def patch_id(patch):
     return p.stdout.split()[0]
 
 
+def exact_text(text, what):
+    """`text`, a child's decoded output, when it can be compared byte for byte; OSError when it holds U+FFFD. Invalid
+    UTF-8 decodes to it (pr-coordinator's CHILD_TEXT), so two different files would read as one (#359)."""
+    if "\ufffd" in text:
+        raise OSError(f"{what} is not valid UTF-8: it cannot be compared")
+    return text
+
+
 def own_patch_ids(ref):
     """Sorted patch ids of `ref`'s non-merge commits that origin/main does not hold; OSError when git cannot list or
-    show them."""
+    show them, or a patch is not valid UTF-8 (exact_text)."""
     rc, out, err = git("rev-list", "--no-merges", ref, "--not", "origin/main")
     if rc:
         raise OSError(err.strip()[:120])
@@ -1065,7 +1073,7 @@ def own_patch_ids(ref):
         if rc:
             raise OSError(err.strip()[:120])
         if patch.strip():                # an --allow-empty commit has no patch to fingerprint
-            ids.append(patch_id(patch))
+            ids.append(patch_id(exact_text(patch, f"the patch of {sha[:9]}")))
     return sorted(ids)
 
 
@@ -1691,7 +1699,8 @@ def locale_key_clash(mine, theirs):
 
 
 def locale_blob(ref, f):
-    """The text of `f` at `ref`; None when the file is absent there; OSError when git cannot say."""
+    """The text of `f` at `ref`; None when the file is absent there; OSError when git cannot say or the file is not
+    valid UTF-8 (exact_text)."""
     rc, out, _ = git("ls-tree", "--name-only", ref, "--", f)
     if rc:
         raise OSError(f"git ls-tree {ref} failed")
@@ -1700,7 +1709,7 @@ def locale_blob(ref, f):
     rc, text, _ = git("show", f"{ref}:{f}")
     if rc:
         raise OSError(f"git show {ref}:{f} failed")
-    return text
+    return exact_text(text, f"{ref}:{f}")
 
 
 def merge_base_sha(a, b):

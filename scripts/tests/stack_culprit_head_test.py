@@ -411,6 +411,21 @@ class RealRepo(Base):
         git_in(self.sc, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
         self.assertEqual(SL.changed_names(f"{new}~1", new), {"q.txt", "r.txt"})
 
+    def test_two_patches_that_differ_only_in_invalid_utf8_bytes_are_never_the_same(self):
+        """Decoded, a latin-1 e-acute and e-grave both read as U+FFFD: the two patches shared a patch id."""
+        heads = []
+        for branch, byte in (("acute", b"\xe9"), ("grave", b"\xe8")):
+            git_in(self.o, "checkout", "-q", "-B", branch, "main")
+            (self.o / "latin.txt").write_bytes(b"caf" + byte + b"\n")
+            git_in(self.o, "add", "latin.txt")
+            git_in(self.o, "commit", "-q", "-m", branch)
+            heads.append(f"origin/{branch}")
+        git_in(self.sc, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        with self.assertRaisesRegex(OSError, "not valid UTF-8"):
+            SL.same_patches(*heads)
+        with self.assertRaisesRegex(OSError, "not valid UTF-8"):
+            SL.locale_blob(heads[0], "latin.txt")
+
     def test_an_empty_commit_has_no_patch_id_and_patch_id_is_bounded(self):
         git_in(self.o, "commit", "-q", "--allow-empty", "-m", "empty")
         git_in(self.sc, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
