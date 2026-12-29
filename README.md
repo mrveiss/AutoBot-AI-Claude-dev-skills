@@ -72,7 +72,8 @@ Five router skills. Each `SKILL.md` is a short decision table; the full workflow
 
 - **`lifecycle`** (`autobot-dev-skills:lifecycle`) — the issue-to-merged-PR workflow. Covers the former `session-lifecycle`, `implement`, `batch-implement`, `drain`, `pr` and `github-cli` skills plus the absorbed AutoBot project skills `issue` (folded into `implement`), `commit`, `parallel`, `deploy` and `adopt` (`references/<old-name>.md`). Research (`research`, `research-to-issues`) lives in `/research-hub` in KarnakOS-private-skills.
 - **`review`** (`autobot-dev-skills:review`) — PR review and validation. Covers `review`, `review-fleet` and `pre-merge-validate`, plus the read-only reviewer lenses `code-reviewer`, `code-skeptic` and `security-auditor`.
-- **`audit`** (`autobot-dev-skills:audit`) — unwired-code and API-contract audits. Covers `api-wiring-audit` and `dead-code-audit` (which also holds the former AutoBot `dead-code-review`).
+- **`audit`** (`autobot-dev-skills:audit`) — unwired-code and API-contract audits. Covers `api-wiring-audit`,
+  `claims-audit` and `dead-code-audit` (which also holds the former AutoBot `dead-code-review`).
 - **`debug`** (`autobot-dev-skills:debug`) — full-stack debugging across layers. Covers `debug-autobot`.
 - **`engineering`** (`autobot-dev-skills:engineering`) — 20 domain lenses (backend, frontend, database, devops, performance, AI/ML, multimodal, testing, refactoring, architecture, planning, PRDs, design specs, documentation, content, sweeps, conversation compaction, memory capture and curation), one reference each. Invoke as `/autobot-dev-skills:engineering <lens>`.
 
