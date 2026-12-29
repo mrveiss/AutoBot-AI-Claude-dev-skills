@@ -47,7 +47,7 @@ Set `status`:
 - `broken`: nothing found, or it can never run on that path. A service defined only for another deployment path does
   not count.
 
-Change an existing status only when you can name the evidence that changed, and put that in `notes`.
+Change an existing status only when you can name the evidence that contradicts it, and put that in `notes`.
 
 If a search could not run, leave the old status and say so in `notes`. A failed search is not a broken claim.
 
@@ -86,9 +86,9 @@ lists, and put any match in that entry's `discovery_issue`. Then run it again wi
 and records their links in the inventory.
 
 It can also match the wrong issue, because it compares only the capability name with open issue titles. Open every
-link it reports as "Skipped (duplicate found)"; if the issue is about something else, remove the link and file the
-claim by hand. Give each new issue its milestone, phase label and parent, then run step 3 again so the report shows
-the links.
+link it reports as "Skipped (duplicate found)"; if the issue is about something else, file the claim by hand and put
+that issue's link in `discovery_issue` instead. Give each new issue its milestone, phase label and parent, then run
+step 3 again so the report shows the links.
 
 ## Result
 
