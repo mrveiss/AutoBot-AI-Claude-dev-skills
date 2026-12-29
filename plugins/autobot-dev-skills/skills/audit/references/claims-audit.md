@@ -9,21 +9,22 @@ Works in AutoBot-AI. The scripts live there in `.claude/skills/claims-audit/`; t
 - **Inventory:** `docs/verification-inventory.json`, the source for the report.
 - **Report:** `docs/verification.md`, generated from the inventory. Never edit it by hand.
 
-**Do not run `extract_claims.py` or `verify_claims.py` until AutoBot #24319 is closed.** They overwrite the
-inventory in a format the other two scripts cannot read, and lose IDs and issue links. Do steps 1 and 2 below
-yourself instead.
+**Do not run `verify_claims.py` until AutoBot #24319 is closed.** It overwrites the inventory in a format the other
+two scripts cannot read, and loses IDs and issue links. `extract_claims.py` only feeds it, so skip that too. The
+generated report still tells readers to run both. Do steps 1 and 2 below yourself instead.
 
 ## Steps
 
-Work in a worktree: steps 2 to 4 change tracked files.
+Work in a worktree: every step changes tracked files.
 
 ### 1. Collect claims
 
-Read the capability statements in `README.md`, `docs/architecture/` and `docs/developer/`. Code is evidence, not a
-source of claims.
+Start with every entry already in the inventory, wherever its `source` points. Keep its `id` and `discovery_issue`,
+and correct the `source` line if the text moved. If the claim is no longer in the docs, keep the entry, say so in
+`notes`, and list it in the result for the user to decide.
 
-Match each one to an existing inventory entry first. Keep that entry's `id` and `discovery_issue`; correct its
-`source` line if the text moved. Add an entry only for a claim that has none.
+Then read the capability statements in `README.md`, `docs/architecture/` and `docs/developer/`, and add an entry for
+each claim that has none. Code is evidence, not a source of claims.
 
 ### 2. Verify each claim
 
@@ -35,13 +36,18 @@ Look for the strongest evidence, and open the file you cite:
 | `router` | That module registered in `autobot-backend/initialization/router_registry/` |
 | `service` | A service in the compose files or Ansible roles |
 | `test` | A test that exercises the capability |
-| `implementation` | Code for it, with no route or service found |
+| `implementation` | The code that does it |
 
 Set `status`:
 
-- `wired`: a registered endpoint, or a defined service.
-- `partial`: code exists but part of the wiring is missing, or it lives somewhere other than the docs say.
-- `broken`: nothing found, or the code cannot be reached.
+- `wired`: it works on the path the docs describe. That is a registered endpoint, a service that path starts, or
+  working code where no endpoint or service applies.
+- `partial`: some of the wiring is missing, it is off by default on that path, or it lives somewhere other than the
+  docs say.
+- `broken`: nothing found, or it can never run on that path. A service defined only for another deployment path does
+  not count.
+
+Change an existing status only when you can name the evidence that changed, and put that in `notes`.
 
 If a search could not run, leave the old status and say so in `notes`. A failed search is not a broken claim.
 
@@ -77,8 +83,12 @@ python3 .claude/skills/claims-audit/file_issues.py --repo mrveiss/AutoBot-AI --d
 
 The script's own duplicate check can miss an issue it filed earlier. Search open and closed issues for each claim it
 lists, and put any match in that entry's `discovery_issue`. Then run it again without `--dry-run`; it files the rest
-and records their links in the inventory. Give each new issue its milestone, phase label and parent, then run step 3
-again so the report shows the links.
+and records their links in the inventory.
+
+It can also match the wrong issue, because it compares only the capability name with open issue titles. Open every
+link it reports as "Skipped (duplicate found)"; if the issue is about something else, remove the link and file the
+claim by hand. Give each new issue its milestone, phase label and parent, then run step 3 again so the report shows
+the links.
 
 ## Result
 
